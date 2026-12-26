@@ -89,7 +89,7 @@ Set the shared `World` once before filesystem access in each entry point and tes
 
 In-process sessions host driving `reader_sessions::SessionsApp` directly inside `stillfail-station-pion` (no `stillfail-pion --sessions` child process). It is the default and only runtime path for sessions (fail-fast on `STILLFAIL_PION_SESSIONS_HOST=0`).
 
-- Transport: `InProcessSessionsTransport` (in-process `reader_sessions::SessionsApp` over `EdgeMuxHub` `shell_call`, `host_shim` clocks/sync, and `sql_db::Db::attach`) passes frames with no stdout/stdin line framing (`on_direct_frame` / `heard_json` / `told_agent_json`, a re-entrancy-safe `drain`), while keeping JSON-RPC message envelopes compatible with the Node `--sessions` production CLI.
+- Transport: `InProcessSessionsTransport` (in-process `reader_sessions::SessionsApp` over `EdgeMuxHub` `shell_call`, `host_shim` clocks/sync, and `sql_db::Db::attach`) passes frames with no stdout/stdin line framing (`on_direct_frame` / `heard_json` / `told_agent_json`, a re-entrancy-safe `drain`), while keeping the JSON-RPC message envelopes of the `--sessions` CLI, which `stillfail-pion` still serves.
 - Hosts, all async and callback-replied:
   - `ActorsHost`/`ProgramShell` (`actors_types.pion`, `actors_host.pion`): the timers, and which program an ask goes to.
   - `#live`: `LiveHost`/`LiveFsWatchHub`.
