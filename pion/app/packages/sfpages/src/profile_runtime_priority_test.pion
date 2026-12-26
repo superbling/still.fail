@@ -1,0 +1,192 @@
+// Interactive tests for the profile-level "Available runtimes" row and panel in `accounts.pion`.
+
+import "codec"
+import "collections"
+import "motion"
+import "settings"
+import "sf"
+import "sfbase"
+import "signals"
+
+fn rt_patch_profile_json(p : codec::Json, supported : Array[String], disabled : Array[String], order : Array[String]) -> codec::Json {
+  let active : Array[String] = []
+  for r in order {
+    if supported.contains(r) && !disabled.contains(r) && !active.contains(r) { active.push(r) }
+  }
+  for r in supported {
+    if !disabled.contains(r) && !active.contains(r) { active.push(r) }
+  }
+  match p {
+    codec::Json::Object(m) => {
+      let out = collections::ordered_map_new()
+      let it = collections::ordered_map_iter_lazy(m)
+      while true {
+        match (it.next)() {
+          Some((k, v)) => out.set(k, v)
+          None => break
+        }
+      }
+      out.set("runtimes", codec::Json::Array(collections::arr_map(active, settings::str)))
+      if !supported.is_empty() {
+        out.set("supportedRuntimes", codec::Json::Array(collections::arr_map(supported, settings::str)))
+      } else {
+        out.remove("supportedRuntimes")
+      }
+      if !disabled.is_empty() {
+        out.set("disabledRuntimes", codec::Json::Array(collections::arr_map(disabled, settings::str)))
+      } else {
+        out.remove("disabledRuntimes")
+      }
+      if !order.is_empty() {
+        out.set("runtimeOrder", codec::Json::Array(collections::arr_map(order, settings::str)))
+      } else {
+        out.remove("runtimeOrder")
+      }
+      codec::Json::Object(out)
+    }
+    _ => p
+  }
+}
+
+fn rt_patch_station_value(v : Option[codec::Json], supported : Array[String], disabled : Array[String], order : Array[String]) -> Option[codec::Json] {
+  match v {
+    Some(codec::Json::Object(m)) => {
+      match m.get("overview") {
+        Some(codec::Json::Object(om)) => {
+          let next_o = collections::ordered_map_new()
+          let oit = collections::ordered_map_iter_lazy(om)
+          while true {
+            match (oit.next)() {
+              Some((k, v_item)) => {
+                if k == "profiles" {
+                  match v_item {
+                    codec::Json::Array(ps) => {
+                      let next_ps = collections::arr_map(ps, fn(item) {
+                        if settings::text(Some(item), "id") == "cc" {
+                          rt_patch_profile_json(item, supported, disabled, order)
+                        } else {
+                          item
+                        }
+                      })
+                      next_o.set(k, codec::Json::Array(next_ps))
+                    }
+                    _ => next_o.set(k, v_item)
+                  }
+                } else {
+                  next_o.set(k, v_item)
+                }
+              }
+              None => break
+            }
+          }
+          let next_s = collections::ordered_map_new()
+          let sit = collections::ordered_map_iter_lazy(m)
+          while true {
+            match (sit.next)() {
+              Some((k, v_item)) => next_s.set(k, if k == "overview" { codec::Json::Object(next_o) } else { v_item })
+              None => break
+            }
+          }
+          Some(codec::Json::Object(next_s))
+        }
+        _ => v
+      }
+    }
+    _ => v
+  }
+}
+
+test "profile_runtimes_row_shown stays false for legacy stations without supportedRuntimes and merge_hidden_runtime_order preserves hidden entries" {
+  let legacy = Some(settings::obj([
+    ("id", settings::str("cc")),
+    ("runtimes", codec::Json::Array([settings::str("claude"), settings::str("pi")])),
+  ]))
+  if profile_runtimes_row_shown(legacy) {
+    panic("legacy station without supportedRuntimes must hide Available runtimes row")
+  }
+  let merged = merge_hidden_runtime_order(["mar", "claude", "pi"], ["pi", "claude"])
+  if merged != ["mar", "pi", "claude"] {
+    panic("expected hidden mar to stay at index 0, got " + settings::join(merged, ","))
+  }
+}
+
+test "available runtimes row and panel toggle disabledRuntimes and reorder runtimeOrder independently" {
+  let supported = ["claude", "dsh", "pi"]
+  let dis_sig : signals::Signal[Array[String]] = signals::signal([])
+  let ord_sig : signals::Signal[Array[String]] = signals::signal(["mar", "claude", "dsh", "pi"])
+  let puts : Array[codec::Json] = []
+  let t = setting_tester(.Profile("ws1/st1", "cc"), 1280.0, over=fn(s) {
+    sfbase::Source::{
+      ..s,
+      topic_read: fn(name, params) {
+        let r = s.topic(name, params).get().snapshot()
+        if name == "station" {
+          sfbase::Topic::{ ..r, value: rt_patch_station_value(r.value, supported, dis_sig.get(), ord_sig.get()) }
+        } else {
+          r
+        }
+      },
+      call: fn(name, params, done) {
+        if name == "profile.put" {
+          let input = settings::field(Some(params), "input")
+          if settings::has(input, "disabledRuntimes") || settings::has(input, "runtimeOrder") {
+            puts.push(input.unwrap_or(codec::Json::Null))
+            if settings::has(input, "disabledRuntimes") {
+              dis_sig.set(settings::strings(input, "disabledRuntimes"))
+            }
+            if settings::has(input, "runtimeOrder") {
+              ord_sig.set(settings::strings(input, "runtimeOrder"))
+            }
+            done(Ok(settings::obj([])))
+            return
+          }
+        }
+        (s.call)(name, params, done)
+      },
+    }
+  })
+  scrolled_to(t, 1280.0, "可用运行时")
+  if t.find("可用运行时") is Option::None {
+    panic("expected Available runtimes row")
+  }
+  t.tap_text("可用运行时")
+  t.run_for(motion::presence_in_ms)
+  if !sf::presenting() {
+    panic("expected Available runtimes panel to open")
+  }
+  if t.find("优先") is Option::None {
+    panic("expected Preferred pill on first enabled runtime")
+  }
+  if t.audit() != [] {
+    panic("audit failed on Available runtimes panel: " + settings::join(t.audit(), "; "))
+  }
+  // Toggle DeepSeek Harness off -> must ONLY send disabledRuntimes (not runtimeOrder)
+  t.click(.Checkbox, label="DeepSeek Harness")
+  t.draw()
+  if puts.length() != 1 {
+    panic("expected 1 profile.put after toggling dsh, got " + puts.length().to_string())
+  }
+  if settings::strings(Some(puts[0]), "disabledRuntimes") != ["dsh"] {
+    panic("expected disabledRuntimes=[dsh]")
+  }
+  if settings::has(Some(puts[0]), "runtimeOrder") {
+    panic("toggle must not send runtimeOrder")
+  }
+  // Move Pi up (from index 2 -> index 1) -> must ONLY send runtimeOrder and preserve hidden "mar"
+  let up_buttons = t.all(.Button, label="上移")
+  if up_buttons.length() != 3 {
+    panic("expected 3 move-up buttons, got " + up_buttons.length().to_string())
+  }
+  let (ux, uy, uw, uh) = up_buttons[2].rect
+  t.tap(ux + uw * 0.5, uy + uh * 0.5)
+  t.draw()
+  if puts.length() != 2 {
+    panic("expected 2 profile.put calls after move-up, got " + puts.length().to_string())
+  }
+  if settings::has(Some(puts[1]), "disabledRuntimes") {
+    panic("reorder must not send disabledRuntimes")
+  }
+  if settings::strings(Some(puts[1]), "runtimeOrder") != ["mar", "claude", "pi", "dsh"] {
+    panic("expected runtimeOrder=[mar, claude, pi, dsh], got " + settings::join(settings::strings(Some(puts[1]), "runtimeOrder"), ","))
+  }
+}

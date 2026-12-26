@@ -4,9 +4,20 @@ import "host_mesh"
 import "station_common"
 
 fn StationListing::complete(self : StationListing, i : Int, result : Result[host_mesh::PeerAnswer,String]) -> Unit {
+  let id = field(self.rows[i],"id")
+  let here = prop(self.rows[i],"here") is Bool(true)
   match result {
-    Ok(answer) => self.rows[i] = answer.json()
+    Ok(answer) => {
+      let row = answer.json()
+      self.rows[i] = row
+      if !here {
+        match self.ws { Some(w) => peer_runtimes_keep(w, id, row); None => () }
+      }
+    }
     Err(e) => {
+      if !here {
+        match self.ws { Some(w) => peer_runtimes_drop(w, id); None => () }
+      }
       match self.rows[i] {
         Obj(fields) => base_codec::json_obj_set(fields,"unanswered",base_codec::json_str(e))
         _ => ()
@@ -18,6 +29,7 @@ fn StationListing::complete(self : StationListing, i : Int, result : Result[host
 }
 
 struct StationListing {
+  ws : Option[String]
   rows : Array[base_codec::Json]
   mut remaining : Int
   done : (Result[Array[base_codec::Json],String]) -> Unit
@@ -49,8 +61,19 @@ fn Remoting::station_directory(self : Remoting, ws : Option[String], done : (Res
 
 // Each station of `rows` said what it is: by the hub's answers where it gave one (`all`, null for none), else asked.
 fn Remoting::describe_rows(self : Remoting, plane : host_mesh::PlaneInbox, ws : Option[String], rows : Array[base_codec::Json], all : base_codec::Json, done : (Result[Array[base_codec::Json],String]) -> Unit) -> Unit {
-  let pending = StationListing::{rows:rows,remaining:0,done:done}
+  let pending = StationListing::{ws:ws,rows:rows,remaining:0,done:done}
   let lookups : Array[(Int,String)] = []
+  match ws {
+    Some(w) => {
+      let active_peers : Array[String] = []
+      for row in rows {
+        let rid = field(row,"id")
+        if rid != "" && !(prop(row,"here") is Bool(true)) { active_peers.push(rid) }
+      }
+      peer_runtimes_prune(w, active_peers)
+    }
+    None => ()
+  }
   for i in 0..<rows.length() {
     let id = field(rows[i],"id")
     if id == "" || id.starts_with("sandbox:") || field(rows[i],"unprotected") != "" { continue }
@@ -58,8 +81,13 @@ fn Remoting::describe_rows(self : Remoting, plane : host_mesh::PlaneInbox, ws : 
     let kept = prop(all,id)
     if whole && kept is Obj(_) {
       let ok = prop(kept,"ok")
-      if ok is Obj(_) { rows[i] = host_mesh::described_station(rows[i],ok); continue }
+      if ok is Obj(_) {
+        match ws { Some(w) => peer_runtimes_keep(w, id, ok); None => () }
+        rows[i] = host_mesh::described_station(rows[i],ok)
+        continue
+      }
       if field(kept,"code") == "sleeping" {
+        match ws { Some(w) => peer_runtimes_drop(w, id); None => () }
         match rows[i] {
           Obj(fields) => base_codec::json_obj_set(fields,"offline",base_codec::json_str(optional(field(kept,"error")).unwrap_or("station is sleeping")))
           _ => ()

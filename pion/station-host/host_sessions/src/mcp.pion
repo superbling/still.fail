@@ -387,14 +387,16 @@ fn mcp(w : World, workers : Scope, stop : host_runtime::CancelToken, db : sql_db
       } else if mcp_scope == "core" {
         // (the station's own tools alone, within its runtime's budget: a process from before that listed plugins here
         // still calls them here)
-        listed_tools(mcp_merged_decls(owner, session, isolated, external, upkeep, vault, plane, devices, connects, passwords, remoting, false), runtime, fold_tools=Some(fold_tools))
+        let allowed_rts = mcp_allowed_runtimes(w, owner.data, workspace)
+        listed_tools(station_tools::filter_runtime_enum(mcp_merged_decls(owner, session, isolated, external, upkeep, vault, plane, devices, connects, passwords, remoting, false), allowed_rts), runtime, fold_tools=Some(fold_tools))
       } else {
         let cmft_tools = owner.cmft.tools(session)
         cmft_listed_empty(owner, session, owner.cmft.note_listed(session, ""))
+        let allowed_rts = mcp_allowed_runtimes(w, owner.data, workspace)
         // (what other stations of the chat's workspace share is asked for off the actor: agents.ts `dynamicTools`)
         match owner.mcp {
           Some(m) if !external => {
-            let visible = mcp_merged_decls(owner, session, isolated, external, upkeep, vault, plane, devices, connects, passwords, remoting, false)
+            let visible = station_tools::filter_runtime_enum(mcp_merged_decls(owner, session, isolated, external, upkeep, vault, plane, devices, connects, passwords, remoting, false), allowed_rts)
             for it__ in cmft_tools {
               let (_, _, _, decl) = it__
               visible.push(station_tools::make_tool_decl(field(decl, "name"), field(decl, "description"), prop(decl, "inputSchema")))
@@ -405,7 +407,7 @@ fn mcp(w : World, workers : Scope, stop : host_runtime::CancelToken, db : sql_db
         }
         // (a session's own servers' tools within its runtime's budget as the station's are, never past it: mcp.ts
         // `listed` merges them before it fits)
-        listed_tools(mcp_merged_decls(owner, session, isolated, external, upkeep, vault, plane, devices, connects, passwords, remoting, true), runtime, fold_tools=Some(fold_tools))
+        listed_tools(station_tools::filter_runtime_enum(mcp_merged_decls(owner, session, isolated, external, upkeep, vault, plane, devices, connects, passwords, remoting, true), allowed_rts), runtime, fold_tools=Some(fold_tools))
       }
     }
     "tools/call" => match ToolCall::from_json_value(params) {
@@ -509,7 +511,9 @@ fn mcp(w : World, workers : Scope, stop : host_runtime::CancelToken, db : sql_db
             }
             match base_codec::json_get(call_args, "arguments") {
               None | Some(Null) => {
-                return Some(reply(200, RpcResult::{ jsonrpc: "2.0", id: id, result: text_result(base_codec::json_stringify(station_tools::declared_json(decl, None)), false) }.to_json()))
+                let allowed_rts = mcp_allowed_runtimes(w, owner.data, workspace)
+                let shown_decl = station_tools::filter_decl_runtime_enum(decl, allowed_rts)
+                return Some(reply(200, RpcResult::{ jsonrpc: "2.0", id: id, result: text_result(base_codec::json_stringify(station_tools::declared_json(shown_decl, None)), false) }.to_json()))
               }
               Some(sub_args) => {
                 call_name = target
@@ -560,6 +564,132 @@ fn mcp(w : World, workers : Scope, stop : host_runtime::CancelToken, db : sql_db
     _ => return Some(failure(id,-32601,"method not found"))
   }
   Some(reply(200,RpcResult::{jsonrpc:"2.0",id:id,result:result}.to_json()))
+}
+
+let MCP_PEER_RUNTIMES : Mutex[Map[String, (Int64, String)]] = Mutex::new(Map::new())
+let PEER_RUNTIMES_TTL_MS : Int64 = 60_000L
+
+fn peer_runtimes_keep(ws : String, station : String, described : base_codec::Json, now_ms~ : Int64 = host_shim::wall_ms()) -> Unit {
+  if ws == "" || station == "" { return }
+  let key = ws + "\n" + station
+  match prop(described, "runtimes") {
+    Arr(items) => {
+      // Keep even `[]` as `"[]"` so we distinguish "peer reported no enabled runtimes" from "peer unknown".
+      let rtext = base_codec::json_stringify(base_codec::json_arr(items))
+      MCP_PEER_RUNTIMES.with_lock(fn(m : Map[String, (Int64, String)]) -> Unit {
+        if m.contains(key) || m.length() < CONNECT_LAST_SAID_MOST { m.set(key, (now_ms, rtext)) }
+      })
+    }
+    _ => {
+      // Described without `runtimes`: drop any stale cached entry so we fail open instead of using stale data.
+      MCP_PEER_RUNTIMES.with_lock(fn(m : Map[String, (Int64, String)]) -> Unit {
+        let _ = m.remove(key)
+      })
+    }
+  }
+}
+
+fn peer_runtimes_drop(ws : String, station : String) -> Unit {
+  if ws == "" || station == "" { return }
+  let key = ws + "\n" + station
+  MCP_PEER_RUNTIMES.with_lock(fn(m : Map[String, (Int64, String)]) -> Unit {
+    let _ = m.remove(key)
+  })
+}
+
+fn peer_runtimes_prune(ws : String, active_ids : Array[String]) -> Unit {
+  if ws == "" { return }
+  let prefix = ws + "\n"
+  MCP_PEER_RUNTIMES.with_lock(fn(m : Map[String, (Int64, String)]) -> Unit {
+    let stale : Array[String] = []
+    for k in m.keys() {
+      if k.starts_with(prefix) {
+        let station = k.slice(prefix.length(), k.length())
+        if !active_ids.contains(station) { stale.push(k) }
+      }
+    }
+    for k in stale { let _ = m.remove(k) }
+  })
+}
+
+// Returns `Some(runtimes)` only when EVERY peer in `peer_ids` has a fresh (<60s TTL) cached `runtimes` entry for `ws`
+// (or `peer_ids` is empty for a single-station workspace). Returns `None` (fail-open) if any peer is unknown or stale.
+fn peer_runtimes_known_for(ws : String, peer_ids : Array[String], now_ms~ : Int64 = host_shim::wall_ms()) -> Option[Array[String]] {
+  if peer_ids.length() == 0 { return Some([]) }
+  if ws == "" { return None }
+  let raw_texts : Array[String] = []
+  let mut missing = false
+  MCP_PEER_RUNTIMES.with_lock(fn(m : Map[String, (Int64, String)]) -> Unit {
+    for pid in peer_ids {
+      let key = ws + "\n" + pid
+      match m.get(key) {
+        Some((ts, text)) if now_ms - ts <= PEER_RUNTIMES_TTL_MS => raw_texts.push(text)
+        _ => { missing = true; break }
+      }
+    }
+  })
+  if missing { return None }
+  let out : Array[String] = []
+  for text in raw_texts {
+    match base_codec::json_parse(text) {
+      Ok(Arr(items)) => {
+        for it in items {
+          match it { Str(s) if s != "" && !out.contains(s) => out.push(s); _ => () }
+        }
+      }
+      _ => return None
+    }
+  }
+  Some(out)
+}
+
+fn workspace_peer_ids(cloud : base_codec::Json, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  if ws == "" { return out }
+  let own = field(cloud, "station")
+  let add = fn(raw : base_codec::Json) -> Unit {
+    for p in values(raw) {
+      let id = field(p, "id")
+      if id != "" && id != own && !out.contains(id) { out.push(id) }
+    }
+  }
+  if field(cloud, "workspace") == ws { add(prop(cloud, "peers")) }
+  match prop(cloud, "joined") {
+    Arr(js) => { for j in js { if field(j, "workspace") == ws { add(prop(j, "peers")) } } }
+    _ => ()
+  }
+  out
+}
+
+// Runtimes with at least one enabled account in `workspace` (local config.json + peer stations' known runtimes),
+// used to dynamically prune `chat_create` and `chat_configure` `runtime` enums in MCP `tools/list`.
+// - Single-station workspace or all known peers in `ws` reported `runtimes`: returns `Some(out)` (`Some([])` when all disabled).
+// - Multi-station workspace with any peer whose `runtimes` is not yet known (e.g. cold start): returns `None` (fail-open).
+fn mcp_allowed_runtimes(w : World, data : String, workspace : Option[String]) -> Option[Array[String]] {
+  let cfg = match disk_json(w, data + "/config.json") {
+    Ok(c) => c
+    Err(_) => return None
+  }
+  let cloud_path = data + "/mesh/cloud.json"
+  let cloud = match disk_json(w, cloud_path) {
+    Ok(c) => c
+    Err(_) => if fs_exists(w, cloud_path) { return None } else { base_codec::json_null() }
+  }
+  let home = optional(field(cloud, "workspace"))
+  let ws = workspace.unwrap_or(home.unwrap_or(""))
+  let peer_ids = workspace_peer_ids(cloud, ws)
+  let peer_rts = match peer_runtimes_known_for(ws, peer_ids) {
+    Some(rts) => rts
+    None => return None
+  }
+  let out : Array[String] = []
+  for r in enabled_runtimes_in(cfg, home, ws) {
+    if !out.contains(r) { out.push(r) }
+  }
+  for r in peer_rts {
+    if !out.contains(r) { out.push(r) }
+  }
+  Some(out)
 }
 
 // The tools `/mcp` merges for a session (`merged`; mcp.ts `mergeTools`): the station's own it may see, then its own

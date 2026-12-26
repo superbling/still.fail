@@ -108,13 +108,50 @@ fn peer_create(w : World, r : Remoting, cloud : base_codec::Json, ws : String, p
     if !(copy is Null) && (field(copy,"name").trim() == "" || field(copy,"name").length() > 128) { return Err(reject("presetCopy: a preset needs a name")) }
     if wants_preset && copy is Null { return Err(reject("presetCopy: a preset needs a name")) }
     let model_copy = prop(copy,"model")
+    let model = match optional(field(model_copy,"model")) { Some(v) => Some(v); None => optional(field(ask,"model")) }
+    let named_profile = optional(field(model_copy,"profile")).unwrap_or(field(ask,"profile").trim())
     let requested = if field(model_copy,"runtime") != "" { field(model_copy,"runtime") } else if model_copy is Obj(_) {
       preset_model_runtime(cfg_res.unwrap_or(base_codec::json_null()),statuses_kept(db),field(copy,"name"),field(model_copy,"model"),ws,home,field(ask,"runtime"))?
-    } else { field(ask,"runtime") }
-    let model = match optional(field(model_copy,"model")) { Some(v) => Some(v); None => optional(field(ask,"model")) }
+    } else {
+      let mut rt = field(ask,"runtime")
+      let want_speed = optional(field(model_copy,"speed")).unwrap_or(field(ask,"speed")).trim()
+      if prop(ask,"runtimeGiven") is Bool(false) {
+        if named_profile != "" {
+          match cfg_res {
+            Ok(cfg) => match config_profile_named(cfg, named_profile) {
+              Ok(pid) => {
+                let disabled = string_items(prop(cfg,"disabledRuntimes"))
+                for raw_p in values(prop(cfg, "profiles")) {
+                  if field(raw_p, "id") != pid { continue }
+                  let prof_rts : Array[String] = []
+                  for r in effective_profile_runtimes(raw_p) {
+                    if !disabled.contains(r) && runtime_fits_speed(r, want_speed) && !prof_rts.contains(r) { prof_rts.push(r) }
+                  }
+                  let has_order = string_items(prop(raw_p,"runtimeOrder")).length() > 0
+                  if prof_rts.length() > 0 && (has_order || !prof_rts.contains(rt)) {
+                    rt = prof_rts[0]
+                  }
+                  break
+                }
+              }
+              Err(_) => ()
+            }
+            Err(_) => ()
+          }
+        } else {
+          match model {
+            Some(m) => match preferred_model_runtime_at(Some(w), db, r.data, ws, home, m, speed=want_speed, fallback_rt=rt) {
+              Some(pref) => rt = pref
+              None => ()
+            }
+            None => ()
+          }
+        }
+      }
+      rt
+    }
     let effort = optional(field(model_copy,"effort")).unwrap_or(field(ask,"effort"))
     let asked_effort = effort
-    let named_profile = optional(field(model_copy,"profile")).unwrap_or(field(ask,"profile").trim())
     let title = field(ask,"title")
     let creator = optional(field(ask,"createdBy")).unwrap_or(opener)
     let inherited = prop(ask,"inherited") is Bool(true) && copy is Null
@@ -558,7 +595,7 @@ fn peer_configure_at(
     if !(lead is Null) && !(lead is Obj(_)) { return Err(reject("lead must be an object")) }
     let parsed_change = parse_peer_change(change)?
     let warning = match parsed_change {
-      Some(c) => apply_session_change(db,key,c,now,picker,data=owner.data,cfg~)?
+      Some(c) => apply_session_change(db,key,c,now,picker,infer=true,data=owner.data,cfg~)?
       None => None
     }
     let mode = field(lead,"mode")
