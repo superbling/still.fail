@@ -1,0 +1,92 @@
+// Immediate stops of unspawned (queued) or already-gone adopted remote tasks must clear `queued`,
+// unfollow stale `followed_jobs` entries, persist first, and notify `on_remote_changed`.
+
+test "JobManager::stop clears queued, unfollows vanished followed jobs, and notifies on_remote_changed for remote tasks" {
+  let mem = MemFs::new(1000L)
+  let fs = mem.to_port()
+  let (backend, signals, _, alive) = make_test_backend()
+  let events : Array[String] = []
+  let remote_events : Array[String] = []
+  let unfollowed : Array[String] = []
+  let jm = JobManager::new(
+    "/data",
+    fs,
+    backend,
+    "",
+    fn(_s : String, _t : String) -> Unit {},
+    fn(j : JobRecord) -> Unit {
+      let tag = j.id + ":" + job_state_to_str(j.state) + ":" + (if j.queued { "true" } else { "false" })
+      remote_events.push(tag)
+      events.push("remote:" + tag)
+    },
+  )
+  jm.on_job_changed = fn(j : JobRecord) -> Unit {
+    events.push("persist:" + j.id + ":" + job_state_to_str(j.state) + ":" + (if j.queued { "true" } else { "false" }))
+  }
+  jm.on_unfollowed = fn(id : String) -> Unit { unfollowed.push(id) }
+
+  // 1) Queued waiting remote task (`queued: true, pgid: None`): stop clears queued, persists, and notifies peer.
+  let queued_remote = JobRecord::{ ..g5_job("remote_q1", JobState::Running, None), queued: true }
+  expect(jm.adopt_from_store(queued_remote, 1000L), "adopt queued remote task")
+  expect(jm.has_active_remote_jobs(), "queued remote task is active before stop")
+  let stopped_q = match jm.stop("remote_q1", 2000L, true) {
+    Ok(j) => j
+    Err(e) => panic("stop queued remote task failed: " + e)
+  }
+  expect(
+    stopped_q.state is Stopped && !stopped_q.queued && stopped_q.pgid is None && stopped_q.ended_at == Some(2000L),
+    "queued remote task transitions straight to Stopped with queued=false",
+  )
+  expect(!jm.has_active_remote_jobs(), "stopped queued remote task is no longer active")
+  expect(remote_events.length() == 1 && remote_events[0] == "remote_q1:stopped:false", "on_remote_changed fired for queued remote task")
+  expect(
+    events.length() == 2 && events[0] == "persist:remote_q1:stopped:false" && events[1] == "remote:remote_q1:stopped:false",
+    "persist_job runs before on_remote_changed for queued remote task",
+  )
+  match (fs.read_file)(jm.state_file("remote_q1")) {
+    Some(raw) => match parse_persisted_job(raw) {
+      Some(saved) => expect(saved.state is Stopped && !saved.queued && saved.ended_at == Some(2000L), "persisted state clears queued flag")
+      None => panic("invalid persisted state for remote_q1")
+    }
+    None => panic("missing persisted state for remote_q1")
+  }
+  check_activity(jm)
+  // Repeat stop on already-stopped remote task must be idempotent and never re-notify.
+  expect(jm.stop("remote_q1", 2001L, true).is_ok(), "repeat stop succeeds")
+  expect(remote_events.length() == 1, "repeat stop does not re-emit on_remote_changed")
+
+  // 2) Adopted followed remote task whose process vanished before stop(): unfollowed, never signalled, peer notified.
+  alive.set(777, true)
+  let followed_remote = g5_job("remote_f1", JobState::Running, Some(777))
+  expect(jm.adopt_from_store(followed_remote, 1000L), "adopt live remote task")
+  expect(jm.followed_jobs.contains("remote_f1"), "live remote task is followed")
+  alive.remove(777)
+  let stopped_f = match jm.stop("remote_f1", 2500L, true) {
+    Ok(j) => j
+    Err(e) => panic("stop vanished followed remote task failed: " + e)
+  }
+  expect(
+    stopped_f.state is Stopped && !stopped_f.queued && stopped_f.pgid is None && stopped_f.ended_at == Some(2500L),
+    "vanished followed remote task transitions to Stopped",
+  )
+  expect(!jm.followed_jobs.contains("remote_f1"), "removed from followed_jobs")
+  expect(unfollowed.length() == 1 && unfollowed[0] == "remote_f1", "on_unfollowed called for vanished followed job")
+  expect(signals.length() == 0, "stale pgid was never signalled")
+  expect(remote_events.length() == 2 && remote_events[1] == "remote_f1:stopped:false", "on_remote_changed fired for vanished followed remote task")
+  expect(
+    events.length() == 4 && events[2] == "persist:remote_f1:stopped:false" && events[3] == "remote:remote_f1:stopped:false",
+    "persist_job runs before on_remote_changed for vanished followed remote task",
+  )
+  check_activity(jm)
+
+  // 3) Non-remote queued local job: stop clears queued without firing on_remote_changed.
+  let local_queued = JobRecord::{ ..g5_job("local_q1", JobState::Queued, None), session: "local-chat", queued: true }
+  expect(jm.adopt_from_store(local_queued, 1000L), "adopt queued local job")
+  let stopped_l = match jm.stop("local_q1", 3000L, true) {
+    Ok(j) => j
+    Err(e) => panic("stop queued local job failed: " + e)
+  }
+  expect(stopped_l.state is Stopped && !stopped_l.queued && stopped_l.ended_at == Some(3000L), "local queued job stopped with queued=false")
+  expect(remote_events.length() == 2, "local job stop does not fire on_remote_changed")
+  check_activity(jm)
+}
