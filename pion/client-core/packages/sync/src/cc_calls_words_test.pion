@@ -718,3 +718,147 @@ test "a language confirmation stops when a new registration for the same browser
   held[0](Ok(row("replacement")))
   ww_must(calls.join(",") == "language,language,web", calls.join(","))
 }
+
+fn ww_phone_address(first : Int) -> Unit {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+  let kept : Map[String, Bytes] = Map::new()
+  core.set_asks_host(ww_host(kept))
+  let replies : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+  let addresses : Array[String] = []
+  core.set_cloud_op_executor(fn(_, _, _, body, _, _, answer) {
+    guard body is Some(b) else { panic("missing registration") }
+    let token = j_str(b, "token")
+    if j_str(b, "kind") == "fcm" {
+      addresses.push(token)
+      replies.push(answer)
+    } else if j_str(b, "kind") == "language" && base_codec::json_get(b, "id").is_none() {
+      addresses.push("lookup " + token)
+      answer(Ok(base_codec::json_obj([("id", base_codec::json_str("row")), ("ticket", base_codec::json_str("ticket")), ("lang", base_codec::json_str("en"))])))
+    } else {
+      ww_must(j_str(b, "kind") == "language" && j_str(b, "id") == "row" && j_str(b, "lang") == "ja", "update the row in Japanese")
+      addresses.push("update " + token)
+      answer(Ok(base_codec::json_null()))
+    }
+  })
+  let _ = ww_ok(ww_now(core,
+    #|{"id":1,"call":"prefs.set","params":{"language":"en"}}
+  ))
+  let _ = ww_ok(ww_now(core,
+    #|{"id":2,"call":"notify.set","params":{"on":true}}
+  ))
+  ww_later(core,
+    #|{"id":3,"call":"push.register","params":{"kind":"fcm","token":"old"}}
+  )
+  ww_later(core,
+    #|{"id":4,"call":"push.register","params":{"kind":"fcm","token":"new"}}
+  )
+  ww_must(addresses == ["old", "new"] && replies.length() == 2, "both registrations in flight")
+  for i in [first, 1 - first] {
+    replies[i](Ok(base_codec::json_null()))
+    let frames = ops_frames(core)
+    ww_must(frames.length() == 1 && ok_value(frame_of(frames, 3 + i)) is Some(base_codec::Json::Null), "answer each registration once")
+    guard kept.get(PUSH_KEY) is Some(bytes) else { panic("no saved address") }
+    guard base_codec::json_parse(bytes_to_str(bytes)) is base_codec::JsonParseResult::Ok(doc) else { panic("bad registration") }
+    ww_must(j_str(present::cj_at(doc, "registration"), "token") == "new", "a reply restored the old address")
+  }
+  let _ = ww_ok(ww_now(core,
+    #|{"id":5,"call":"prefs.set","params":{"language":"ja"}}
+  ))
+  ww_must(addresses == ["old", "new", "lookup new", "update new"], "look up and update the new phone address")
+}
+
+test "when a phone reports a new push address, the first reply cannot restore the old one while the new one is pending" {
+  ww_phone_address(0)
+}
+
+test "when a phone reports a new push address, the last reply for the old one cannot redirect a language change" {
+  ww_phone_address(1)
+}
+
+fn ww_hold_push(core : ClientCore, asked : Array[String]) -> Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] {
+  let held : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+  core.set_cloud_op_executor(fn(sub, method, path, body, _, _, answer) {
+    guard body is Some(b) else { panic("missing push address") }
+    ww_must(path == "/v1/push", "unexpected cloud operation")
+    asked.push(sub + " " + method + " " + j_str(b, "token"))
+    held.push(answer)
+  })
+  held
+}
+
+test "a preview change while the phone saves a new push address cannot restore the old one" {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+  core.notify_on = true
+  let kept : Map[String, Bytes] = Map::new()
+  let host = ww_host(kept)
+  core.set_asks_host(host)
+  let asked : Array[String] = []
+  let held = ww_hold_push(core, asked)
+  ww_later(core,
+    #|{"id":1,"call":"push.register","params":{"kind":"fcm","token":"old"}}
+  )
+  held[0](Ok(base_codec::json_null()))
+  ww_must(ok_value(frame_of(ops_frames(core), 1)) is Some(base_codec::Json::Null), "registered the old address")
+
+  // Delay just the first write. Changing previews can still read the old address.
+  let writes : Array[() -> Unit] = []
+  let storage = KeptHost::{ ..host.kept, set_k: fn(key, bytes, done) {
+    if key == PUSH_KEY && writes.is_empty() {
+      writes.push(fn() { (host.kept.set_k)(key, bytes, done) })
+    } else {
+      (host.kept.set_k)(key, bytes, done)
+    }
+  } }
+  core.set_asks_host(AsksHost::{ ..host, kept: storage })
+  ww_later(core,
+    #|{"id":2,"call":"push.register","params":{"kind":"fcm","token":"new"}}
+  )
+  ww_must(writes.length() == 1 && held.length() == 1, "the new address is not visible yet")
+  let _ = ww_ok(ww_now(core,
+    #|{"id":3,"call":"notify.set","params":{"preview":false}}
+  ))
+  ww_must(asked == ["u-alice POST old", "u-alice POST old"], "the preview change read the old address")
+  writes[0]()
+  ww_must(asked == ["u-alice POST old", "u-alice POST old", "u-alice POST new"], "register the new address")
+  held[2](Ok(base_codec::json_null()))
+  ww_must(ok_value(frame_of(ops_frames(core), 2)) is Some(base_codec::Json::Null), "registered the new address")
+  held[1](Ok(base_codec::json_null()))
+  ww_later(core,
+    #|{"id":4,"call":"notify.set","params":{"on":false}}
+  )
+  ww_must(asked == ["u-alice POST old", "u-alice POST old", "u-alice POST new", "u-alice DELETE new"], "turn off the new address: " + asked.join(", "))
+  held[3](Ok(base_codec::json_null()))
+  ww_must(frame_of(ops_frames(core), 4).is_some(), "turned off")
+}
+
+test "a new push address cannot hide an earlier account's registration failure" {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+  core.notify_on = true
+  core.auth_store.register_account(views::StoredAccount::{ sub: "u-bob", email: "bo@example.com", name: "Bo", picture: "", access: "a", refresh: "r", access_expires: 0L })
+  let kept : Map[String, Bytes] = Map::new()
+  core.set_asks_host(ww_host(kept))
+  let asked : Array[String] = []
+  let held = ww_hold_push(core, asked)
+  ww_later(core,
+    #|{"id":1,"call":"push.register","params":{"kind":"fcm","token":"old"}}
+  )
+  held[0](cloud_answer_of(cloud_reply_of(504, Bytes::new(0)), core.lang, ""))
+  ww_must(asked == ["u-alice POST old", "u-bob POST old"] && ops_frames(core).is_empty(), "wait for the second account")
+  ww_later(core,
+    #|{"id":2,"call":"push.register","params":{"kind":"fcm","token":"new"}}
+  )
+  held[2](Ok(base_codec::json_null()))
+  held[3](Ok(base_codec::json_null()))
+  ww_must(asked == ["u-alice POST old", "u-bob POST old", "u-alice POST new", "u-bob POST new"], "registered both accounts at the new address")
+  let newer = ops_frames(core)
+  ww_must(newer.length() == 1 && ok_value(frame_of(newer, 2)) is Some(base_codec::Json::Null), "new registration succeeded")
+  guard kept.get(PUSH_KEY) is Some(saved) else { panic("missing new address") }
+  held[1](Ok(base_codec::json_null()))
+  ww_must(kept.get(PUSH_KEY) == Some(saved), "the late reply changed the saved registration")
+  let older = ops_frames(core)
+  ww_must(older.length() == 1 && err_code(frame_of(older, 1)) == "http_504", "report the first account's error: " + base_codec::json_stringify(base_codec::json_arr(older)))
+  ww_must(core.push_pushing && b10p_with(kept) == "[\"u-alice\",\"u-bob\"]", "both accounts still have the new registration")
+}
