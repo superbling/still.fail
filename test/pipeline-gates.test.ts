@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, posix } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { gunzipSync } from "node:zlib";
 import { inputsByGit, inputsIn, inputsOf, tree } from "../scripts/native.ts";
 
@@ -2884,7 +2884,7 @@ test("tui-linux isolates Zig global and local cache directories per parallel tar
   assert.notEqual(x64.local, arm64.local);
 });
 
-test("sparse checkouts include local actions and the modules their jobs run", t => {
+function createSparseChecker(t: TestContext) {
   const root = join(import.meta.dirname, "..");
   // A directory match alone misses later exclusions and re-inclusions. Ask Git for the effective set.
   const tmp = mkdtempSync(join(tmpdir(), "station-sparse-"));
@@ -2905,7 +2905,6 @@ test("sparse checkouts include local actions and the modules their jobs run", t 
     return result;
   }
   const hashInputs = new Map<string, string[]>();
-  const missing = new Set<string>();
   // The checkout is fixed for this test. List each part once, then check it against every job's own rules.
   const checkout = tree(root);
   const byPart = new Map<string, ReturnType<typeof inputsByGit>>();
@@ -2918,6 +2917,34 @@ test("sparse checkouts include local actions and the modules their jobs run", t 
     }
     return files;
   }
+  function checkHashes(
+    value: unknown,
+    filesInTree: Set<string>,
+    onMissing: (file: string) => void,
+    skip?: (file: string) => boolean,
+  ) {
+    for (const match of JSON.stringify(value).matchAll(/hashFiles\(([^()]*)\)/g)) {
+      const args = match[1]!;
+      let files = hashInputs.get(args);
+      if (!files) {
+        const patterns = [...args.matchAll(/'([^']+)'/g)].map(m => m[1]!);
+        const specs = patterns.map(p => p.startsWith("!") ? ":(exclude,glob)" + p.slice(1) : ":(glob)" + p);
+        files = execFileSync("git", ["ls-files", "-z", "--", ...specs], { cwd: root, encoding: "utf8" })
+          .split("\0").filter(Boolean);
+        hashInputs.set(args, files);
+      }
+      for (const file of files) {
+        if (skip?.(file)) continue;
+        if (!filesInTree.has(file)) onMissing(file);
+      }
+    }
+  }
+  return { root, allFiles, trackedFiles, selected, nativeInputs, checkHashes };
+}
+
+test("sparse checkouts include local actions and the modules their jobs run", t => {
+  const { root, allFiles, trackedFiles, selected, nativeInputs, checkHashes: checkHashInputs } = createSparseChecker(t);
+  const missing = new Set<string>();
   const runnerInputs = nativeInputs("runner");
   const launcherInputs = nativeInputs("launcher");
   const hostInputs = [...runnerInputs, ...launcherInputs, ...["mesh", "cli", "rescue"].flatMap(nativeInputs)];
@@ -3037,21 +3064,12 @@ test("sparse checkouts include local actions and the modules their jobs run", t 
         }
       }
       function checkHashes(value: unknown, filesInTree: Set<string>) {
-        for (const match of JSON.stringify(value).matchAll(/hashFiles\(([^()]*)\)/g)) {
-          const args = match[1]!;
-          let files = hashInputs.get(args);
-          if (!files) {
-            const patterns = [...args.matchAll(/'([^']+)'/g)].map(m => m[1]!);
-            const specs = patterns.map(p => p.startsWith("!") ? ":(exclude,glob)" + p.slice(1) : ":(glob)" + p);
-            files = execFileSync("git", ["ls-files", "-z", "--", ...specs], { cwd: root, encoding: "utf8" })
-              .split("\0").filter(Boolean);
-            hashInputs.set(args, files);
-          }
-          for (const file of files) {
-            if (portableX64 && file.startsWith("pion/station-host/") && file.endsWith("_test.pion")) continue;
-            if (!filesInTree.has(file)) missing.add(job + " cache key needs " + file);
-          }
-        }
+        checkHashInputs(
+          value,
+          filesInTree,
+          file => missing.add(job + " cache key needs " + file),
+          file => portableX64 && file.startsWith("pion/station-host/") && file.endsWith("_test.pion"),
+        );
       }
       const sparseDirs = (paths: string) => paths.trim().split(/\s*\n\s*/)
         .filter(p => p && !p.startsWith("#")).map(p => p.replace(/^\/|\/$/g, ""));
@@ -3400,6 +3418,41 @@ test("both session gates restore the planned natives before tests and reject a s
     assert.ok(block.indexOf("pion-station-gate-natives-other") < block.indexOf("native.ts run mesh"));
   }
   assert.match(jobBlock(pionStation, "pion-station-gate"), /"\$PLAN_GATE_NATIVES" = "true" \] && \[ "\$RES_GATE_NATIVES" != "success"/);
+});
+
+test("gate-natives narrows its sparse checkout to runner and cli inputs", t => {
+  const { selected, nativeInputs, checkHashes } = createSparseChecker(t);
+  const block = jobBlock(pionStation, "gate-natives");
+  assert.match(block, /sparse-checkout-cone-mode:\s*false/);
+  const steps = docs[".github/workflows/pion-station.yml"]!.jobs!["gate-natives"]!.steps!;
+  const checkout = steps.find(step => step.uses?.startsWith("actions/checkout@"));
+  assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
+  const rules = String(checkout?.with?.["sparse-checkout"] ?? "");
+  const files = selected(rules);
+  for (const part of ["runner", "cli"]) {
+    for (const [file] of nativeInputs(part)) {
+      assert.ok(files.has(file), `gate-natives missing ${part} input ${file}`);
+    }
+  }
+  for (const required of [
+    "pion/station/TOOLCHAIN",
+    "pion/station-host/pion.lock",
+    ".github/actions/setup-native-linux/action.yml",
+    ".github/actions/node/action.yml",
+    ".node-version",
+    "scripts/native.ts",
+    "scripts/with-timeout.sh",
+  ]) {
+    assert.ok(files.has(required), `gate-natives missing ${required}`);
+  }
+  const missingHashes: string[] = [];
+  checkHashes(steps, files, file => missingHashes.push(file));
+  assert.deepEqual(missingHashes, []);
+  for (const excluded of ["station/src/main.ts", "pion/station-host/pion.toml"]) {
+    assert.ok(!files.has(excluded), `gate-natives should exclude ${excluded}`);
+  }
+  assert.ok(![...files].some(file => file.startsWith("station/")));
+  assert.deepEqual([...files].filter(file => file.startsWith("pion/station-host/")), ["pion/station-host/pion.lock"]);
 });
 
 // --- natives-mac / publish-mac -----------------------------------------------------------------------------------------
