@@ -59,20 +59,23 @@ fn write_numbers(t : sql_db::Db, tid : Int64, numbers : Array[(String, Int)]) ->
   Ok(())
 }
 
+/// Of `numbers`, those a chat keeps: of the ones deleted (`gone`), the last `GONE_NUMBERED_MOST` alone.
+fn numbers_kept(numbers : Array[(String, Int)], gone : (String) -> Bool) -> Array[(String, Int)] {
+  let theirs : Array[Int] = []
+  for a in numbers { if gone(a.0) { theirs.push(a.1) } }
+  theirs.sort()
+  let first = if theirs.length() > GONE_NUMBERED_MOST { theirs[theirs.length() - GONE_NUMBERED_MOST] } else { 0 }
+  let kept : Array[(String, Int)] = []
+  for a in numbers { if !gone(a.0) || a.1 >= first { kept.push(a) } }
+  kept
+}
+
 /// Session `key` is to be deleted for good: each of `threads` that others stay in keeps its agents' numbers, `key`'s too.
 fn keep_agent_numbers_in_tx(t : sql_db::Db, key : String, threads : Array[Int64]) -> Result[Unit, sql_db::SqlError] {
   if threads.length() == 0 || !t.has_column("threads", "agent_numbers")? { return Ok(()) }
   for tid in threads {
     let (numbers, here) = kept_numbers_in(t, tid)?
-    if here.length() < 2 { continue }
-    let gone = fn(a : (String, Int)) -> Bool { a.0 == key || !here.contains(a.0) }
-    let theirs : Array[Int] = []
-    for a in numbers { if gone(a) { theirs.push(a.1) } }
-    theirs.sort()
-    let first = if theirs.length() > GONE_NUMBERED_MOST { theirs[theirs.length() - GONE_NUMBERED_MOST] } else { 0 }
-    let now : Array[(String, Int)] = []
-    for a in numbers { if !gone(a) || a.1 >= first { now.push(a) } }
-    write_numbers(t, tid, now)?
+    if here.length() > 1 { write_numbers(t, tid, numbers_kept(numbers, fn(k : String) -> Bool { k == key || !here.contains(k) }))? }
   }
   Ok(())
 }
@@ -86,8 +89,8 @@ pub fn say_agent_numbers(db : sql_db::Db, row : Map[String, base_codec::Json]) -
 }
 
 /// A chat comes over the copy of it this station has (`tid`): its agents go by the numbers they have where it comes from
-/// (`said`, its row's). Whoever else is in it here keeps its own, or comes after them all where one of them has it. (A
-/// move given up on leaves them so.)
+/// (`said`, its row's). Whoever else has one here keeps it, deleted too, but where one of them goes by it: then who is in
+/// the chat here comes after them all, and one deleted goes by none. (A move given up on leaves them so.)
 pub fn take_agent_numbers_in_tx(t : sql_db::Db, tid : Int64, said : String) -> Result[Unit, sql_db::SqlError] {
   let numbers = read_numbers(said)
   if numbers.length() == 0 || !t.has_column("threads", "agent_numbers")? { return Ok(()) }
@@ -96,9 +99,11 @@ pub fn take_agent_numbers_in_tx(t : sql_db::Db, tid : Int64, said : String) -> R
   let mut last = last_number(numbers)
   if last_number(ours) > last { last = last_number(ours) }
   for a in ours {
-    if !here.contains(a.0) || number_of(numbers, a.0) > 0 { continue }
-    if taken(a.1) { last = last + 1 }
-    numbers.push((a.0, if taken(a.1) { last } else { a.1 }))
+    if number_of(numbers, a.0) > 0 { continue }
+    if !taken(a.1) { numbers.push(a) } else if here.contains(a.0) { last = last + 1; numbers.push((a.0, last)) }
   }
-  write_numbers(t, tid, numbers)
+  // (who comes with it is put in the chat after this, its session was before: one with none was deleted)
+  let sessions : Array[String] = []
+  for a in numbers { if t.first("SELECT 1 FROM sessions WHERE key = ?1", [base_codec::json_str(a.0)])? is Some(_) { sessions.push(a.0) } }
+  write_numbers(t, tid, numbers_kept(numbers, fn(k : String) -> Bool { !sessions.contains(k) }))
 }
