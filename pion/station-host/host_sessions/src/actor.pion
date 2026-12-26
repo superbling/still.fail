@@ -217,6 +217,8 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
   remoting.plugins = plugins
   if let Some(h) = upkeep { remoting.clones.active = h.pass.clones }
   match sched_policy_ensure(db) { Ok(_) => (); Err(e) => io_eprintln(w,"scheduling: " + e) }
+  // (a store locked as it was opened may lack it yet)
+  match station_store::ensure_opener_owed(db) { Ok(_) => (); Err(e) => io_eprintln(w,"what leaders are owed is not kept until the next start: " + e.message) }
   // (connect threads' first stations not yet taken, as the store says them now, tidied)
   route_intents_tidy_logged(w,db,data,plane)
   // (the store is ready here: the asks' table made and what no pending ask stages swept, before any agent can ask)
@@ -271,7 +273,7 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
     let group_bridge = host_connects::GroupBridge::new()
     let group_shell = host_connects::GroupShellTransport::new()
     let group_router = GroupShellRouter::new()
-    let owner = TurnOwner::{vault:vault,runners_stop: host_runtime::CancelToken::new(),signin_values:Map::new(),memory:memory,moves:moves,mcp:match mcp { Some(m) => Some(McpServers::new(w, m, data=data, plugins=plugins)); None => None },rooms:rooms, cascades: Map::new(),inbox_changed:false,assets:assets,site_instructions:site_instructions,status_procs:status_procs,failed_input:Map::new(),notices:remoting.notices,quota_generation:Map::new(),warm:Map::new(),left:Map::new(),warm_count:count,warm_grace:grace,accounts:Map::new(),events:events,active:Map::new(),box:box,data:data,port:port,nudging:Map::new(),said_turns:Map::new(), asked_to_name: Map::new(),stopping:Map::new(),clearing:Map::new(),switching:Map::new(),waited:Map::new(),suspending:Map::new(),progress_reminded:Map::new(),active_progress:Map::new(),interrupted:Map::new(),read_back: Map::new(), afresh_pending: Map::new(),long_chat_pending:Map::new(),hooks:hooks,waiting:Map::new(),retries:SessionRetries::new(),archived:[],borrow:Borrowing::new(share),comma_bridge:comma_bridge.clone(),group_bridge:group_bridge.clone(),owner_active:OwnerActivity::new(),tar_waiters:Map::new(),tar_lock_waiters:Map::new(),next_tar_id:usage_shell_id+1L,stop:stop,copies:copies,once:match moves { Some(m) => m.once; None => host_mesh::OnceBook::new(data=data) },names:remoting.events.shared.names,opener:Some(fn(turn : String, child : String, state : String, words : String) -> Unit { remoting.tell_opener(turn,child,state,words) }),remote_live:None,cmft:CmftState::new(carry=cmft_carry.unwrap_or(CmftCarry::new()), handover_flag=handover_flag),tiers:TierWaits::new(),told:Some(fn(rows : Array[base_codec::Json]) -> Unit { remoting.events.changed(rows) }),connect_bots:Map::new(),people:match connects { Some(c) => Some(c.people); None => None },tags_told:Map::new(),failover:FailoverState::new(),chat_made:Some(fn(key : String, at : Int64) -> Unit { engine.hooks.made(key,at) }),sayer:None,model_servers:ModelServersHub::new(),device_tunnels:LocalDeviceTunnels::new(), link: LinkRooms::new()}
+    let owner = TurnOwner::{vault:vault,runners_stop: host_runtime::CancelToken::new(),signin_values:Map::new(),memory:memory,moves:moves,mcp:match mcp { Some(m) => Some(McpServers::new(w, m, data=data, plugins=plugins)); None => None },rooms:rooms, cascades: Map::new(),inbox_changed:false,assets:assets,site_instructions:site_instructions,status_procs:status_procs,failed_input:Map::new(),notices:remoting.notices,quota_generation:Map::new(),warm:Map::new(),left:Map::new(),warm_count:count,warm_grace:grace,accounts:Map::new(),events:events,active:Map::new(),box:box,data:data,port:port,nudging:Map::new(),said_turns:Map::new(), asked_to_name: Map::new(),stopping:Map::new(),clearing:Map::new(),switching:Map::new(),waited:Map::new(),suspending:Map::new(),progress_reminded:Map::new(),active_progress:Map::new(),interrupted:Map::new(),read_back: Map::new(), afresh_pending: Map::new(),long_chat_pending:Map::new(),hooks:hooks,waiting:Map::new(),retries:SessionRetries::new(),archived:[],borrow:Borrowing::new(share),comma_bridge:comma_bridge.clone(),group_bridge:group_bridge.clone(),owner_active:OwnerActivity::new(),tar_waiters:Map::new(),tar_lock_waiters:Map::new(),next_tar_id:usage_shell_id+1L,stop:stop,copies:copies,once:match moves { Some(m) => m.once; None => host_mesh::OnceBook::new(data=data) },names:remoting.events.shared.names,opener:Some(fn(turn : String, child : String, state : String, words : String) -> Unit { remoting.tell_opener(turn,child,state,words) }),remote_live:None,cmft:CmftState::new(carry=cmft_carry.unwrap_or(CmftCarry::new()), handover_flag=handover_flag),tiers:TierWaits::new(),told:Some(fn(rows : Array[base_codec::Json]) -> Unit { remoting.events.changed(rows) }),connect_bots:Map::new(),people:match connects { Some(c) => Some(c.people); None => None },tags_told:Map::new(),failover:FailoverState::new(held_runners=remoting.notices.looked_in),chat_made:Some(fn(key : String, at : Int64) -> Unit { engine.hooks.made(key,at) }),sayer:None,model_servers:ModelServersHub::new(),device_tunnels:LocalDeviceTunnels::new(), link: LinkRooms::new()}
     // (the plugins' schedule signals, read by the account pick on this actor from memory alone)
     owner.failover.sched_signals = match plugins { Some(p) => Some(p.signals); None => None }
     report_starting_phase(w, control_fd, "sessions_open")
@@ -971,6 +973,7 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
         }
         watch.at_sub(SUB_DELIVER_PENDING)
         if starter_email_waits_due(owner.mono_ms()) { remoting.notified = true }
+        remoting.tell_owed()
         if tell_moved_calls(w, db, owner) { remoting.notified = true }
         if settle_owed_acks(Some(w), db, owner, owner.mono_ms()) { remoting.notified = true }
         if remoting.notified {
@@ -1557,6 +1560,7 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
                   match deliver_pending(w,s,engine,db,owner,only_keys=Some(keys)) { Err(e) => io_eprintln(w,e); _ => () }
                 }
               }
+              Some(HandInsEnded) => hand_ins_ended(owner)
               Some(RostersChanged) => {
                 if remoting.has_active_rig_jobs() { remoting.reconcile_rig_revocations(w) }
                 if serving { remoting.login_cards_gone() }
@@ -2056,7 +2060,7 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
                   }
                   Retry(key, body) => match retry_failed(w,s,engine,db,owner,key,body) { Ok(_) => reply(200,"{\"ok\":true}"); Err((code,err)) => said_refusal(code,err) }
                   Evict(key) => {
-                    owner.notices.clear(key)
+                    owner.notices.clear_told(key)
                     match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
                     match owner.active.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
                     reply(200,"{}")
@@ -2817,11 +2821,13 @@ fn actor_handle_ended_with(
     let _ = owner.nudging.remove(key)
     clear_said_turn(owner, key)
     ledger_clear(owner, key, turn=turn)
+    owed_read_by(w_opt, db, owner, key, turn)
     owner.failover.tools.reset_restarts(key)
     // (its opener told, read before its end lets its state go; not of one that goes on at once, nor of an archived
     // chat's, told as it was archived)
     let goes_on = owner.switching.get(key) == Some(turn) || (match owner.clearing.get(key) { Some((t, true)) => t == turn; _ => false })
     let told = if is_compact || goes_on || session_archived(db, key) { None } else { Some(stopped_opener_state(db, key, turn)) }
+    match (owner.opener, told) { (Some(_), Some((state, words))) => engine.owed.tells(turn, state, words, now_ms); _ => () }
     on_stopping(s_opt, run)
     match (owner.opener, told) { (Some(tell), Some((state, words))) => tell(turn, key, state, words); _ => () }
     return false
@@ -2896,6 +2902,13 @@ fn actor_handle_ended_with(
       _ => ()
     }
   }
+  if !is_compact {
+    if error is Some(e) && agent_gone(e, fail_kind) {
+      match w_opt { Some(w) => written_gone(w, db, owner, key, turn); None => () }
+      // (none to look in: what the turn did says it)
+      if !owner.failover.held_runners.contains(key) { owed_read_by(w_opt, db, owner, key, turn, gone=true) }
+    } else { owed_read_by(w_opt, db, owner, key, turn) }
+  }
   if error.is_some() {
     cancel_model_switch(owner,key,turn~)
     let _ = owner.nudging.remove(key)
@@ -2917,8 +2930,9 @@ fn actor_handle_ended_with(
     return false
   }
   let kept = if error.is_none() { keep_ask(db, owner, key, run) } else { None }
+  let opener_said = gave_up_kept(owner, key, turn)
   let opener = opener_of_end(owner, key, turn, kept.is_some())
-  match finish_with(w_opt, engine, db, key, turn, error, now_ms, lengths~, ran=true, comma_bridge=Some(owner.comma_bridge.clone()), group_bridge=Some(owner.group_bridge.clone()), data=data, s_opt=s_opt, opener~, remote_live=owner.remote_live, fail_kind=fail_kind, slack_live=slack_live, owner=Some(owner), unread=words_unread(owner, key, run), owe=true) {
+  match finish_with(w_opt, engine, db, key, turn, error, now_ms, lengths~, ran=true, comma_bridge=Some(owner.comma_bridge.clone()), group_bridge=Some(owner.group_bridge.clone()), data=data, s_opt=s_opt, opener~, remote_live=owner.remote_live, fail_kind=fail_kind, slack_live=slack_live, owner=Some(owner), unread=words_unread(owner, key, run), owe=true, opener_said~) {
     Err(e) => {
       match engine.owed.by.get(key) {
         Some(o) if o.turn == turn => { o.opener = Some(opener); o.put_off(now_mono_ms); owed_end_log(w_opt, key, turn, e) }

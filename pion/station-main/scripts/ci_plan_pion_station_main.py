@@ -275,6 +275,7 @@ HOST_E2E_ONLY_EXACT = frozenset({
     "pion/station-host/tests/e2e/chat-handover-opener.test.ts",
     "pion/station-host/tests/e2e/chat-handover-told.test.ts",
     "pion/station-host/tests/e2e/chat-handover-usage.test.ts",
+    "pion/station-host/tests/e2e/opener-notice-owed.test.ts",
     "pion/station-host/tests/e2e/cmft-auto-tiers.test.ts",
     "pion/station-host/tests/e2e/cmft-dispatch.test.ts",
     "pion/station-host/tests/e2e/cmft-v2-lifecycle.test.ts",

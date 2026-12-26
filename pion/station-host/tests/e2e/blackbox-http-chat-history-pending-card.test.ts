@@ -212,6 +212,11 @@ test("blackbox MCP: chat_history says which card is still pending (the latest un
     assert.equal((after.match(/Answer card: no longer pending/g) ?? []).length, 2, after);
     // (the agent's answer to that message in first, so the card below is the chat's latest)
     await given("the agent answered", async () => ((await history(5)).includes("a-reply-1") ? true : null), station.err);
+    // (and its turn over: a card posted and closed while it goes on is told to it, and it answers once more, last again)
+    const turns = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+    try {
+      await given("its turn over", async () => ((turns.prepare("SELECT COUNT(*) AS n FROM turns WHERE ended_at IS NULL").get() as { n: number }).n === 0 ? true : null), station.err);
+    } finally { turns.close(); }
     // One a person closed with its closing choice (PUT /threads/:id/closed-card) is no longer pending either.
     assert.equal((await tool("chat_post", { to, text: "closable", card: { type: "options", options: [{ label: "Done", action: "close" }] } })).error, false);
     await given("the new card pending", async () => ((await history(1)).includes("Answer card: pending") ? true : null), station.err);

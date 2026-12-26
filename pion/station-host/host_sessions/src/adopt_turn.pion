@@ -431,7 +431,7 @@ fn manual_resume_notice(w_opt : Option[World], db : sql_db::Db, owner : TurnOwne
 
 // (`words`: the config's, which the station says it in; none, the station's default language. `goes_on`: it waits to go
 // on by itself, which the next process is left: crash_resumes.pion `crash_wait_kept`)
-fn end_cut_off_in_db(db : sql_db::Db, key : String, turn : String, at : Int64, bind_notice~ : Bool = true, words~ : Option[host_upkeep::Words] = None, goes_on~ : Option[Bool] = None, by_stop~ : Bool = false) -> Result[Bool, sql_db::SqlError] {
+fn end_cut_off_in_db(db : sql_db::Db, key : String, turn : String, at : Int64, bind_notice~ : Bool = true, words~ : Option[host_upkeep::Words] = None, goes_on~ : Option[Bool] = None, by_stop~ : Bool = false, owed~ : Option[base_codec::Json] = None) -> Result[Bool, sql_db::SqlError] {
   db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
     let row = match t.first("SELECT thread, declared, about_n FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [base_codec::json_str(turn), base_codec::json_str(key)])? {
       Some(r) => r
@@ -462,6 +462,7 @@ fn end_cut_off_in_db(db : sql_db::Db, key : String, turn : String, at : Int64, b
     let _ = t.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)])?
     match goes_on { Some(unread) => crash_wait_kept(t, key, turn, unread)?; None => () }
     if by_stop { stop_resume_counted(t, key, at)? }
+    match owed { Some(o) => { let _ = job_runs::opener_owe(owed_rows(t, key), "", key, o)? }; None => () }
     Ok(true)
   })
 }
@@ -469,9 +470,11 @@ fn end_cut_off_in_db(db : sql_db::Db, key : String, turn : String, at : Int64, b
 fn end_cut_off(w : World, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, key : String, turn : String) -> Unit {
   let at = clock_now_ms(w)
   note_cut_off_unread(db, owner, key, turn)
-  match end_cut_off_in_db(db, key, turn, at, words=Some(host_upkeep::config_lang(w, owner.data))) {
-    Ok(true) => end_cut_off_told(w, e, db, owner, key, turn)
-    Ok(false) => ()
+  let words = host_upkeep::config_lang(w, owner.data)
+  if owner.opener.is_some() { e.owed.tells(turn, "failed", cut_off_notice(words).0, at) }
+  match end_cut_off_in_db(db, key, turn, at, words=Some(words), owed=e.owed.telling.get(turn)) {
+    Ok(true) => { let _ = e.owed.telling.remove(turn); end_cut_off_told(w, e, db, owner, key, turn) }
+    Ok(false) => { let _ = e.owed.telling.remove(turn) }
     Err(err) => {
       // (its card, where it is still read, outlives the cut as it does in the write; a wait does not)
       let (declared, wait) = match db.first("SELECT declared,wait_seconds FROM turns WHERE id=?1 AND ifnull(declared,'')<>'waiting'", [base_codec::json_str(turn)]) {
@@ -488,6 +491,8 @@ fn end_cut_off_told(w : World, e : SessionEngine, db : sql_db::Db, owner : TurnO
   let _ = e.store("setRunning", [base_codec::json_str(key), base_codec::json_bool(false)])
   // (offered to be taken up again, or let be, by a person: session_actions.pion `resume_interrupted`)
   owner.interrupted.set(key, true)
+  // (what it was handed of the chats it leads)
+  owner.notices.look = true
   let turn_tid = match db.first("SELECT thread FROM turns WHERE id=?1", [base_codec::json_str(turn)]) {
     Ok(Some(r)) => match sql_db::row_val(r, "thread") { Num(d, _) if d > 0.0 => d.to_int64(); _ => 0L }
     _ => 0L

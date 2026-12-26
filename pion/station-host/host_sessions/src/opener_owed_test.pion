@@ -1,0 +1,405 @@
+// What a chat's leader is owed (opener_owed.pion), told until it is read: over a kill, a stop, a lost answer and a move.
+import "base_codec"
+import "host_mesh"
+import "sql_db"
+import "station_sys"
+
+let OO_WS : String = "ws-1"
+
+struct OoStation {
+  name : String
+  data : String
+  db : sql_db::Db
+  owner : TurnOwner
+  engine : SessionEngine
+  plane : host_mesh::PlaneInbox
+  remote : Remoting
+}
+
+fn oo_open(w : World, name : String, data : String, db : sql_db::Db) -> OoStation {
+  let owner = br_clock_owner(wt_test_owner(data), ActorClock::new(1700000000000L, 0L))
+  let engine = r2_test_engine(data, owner.events)
+  owner.failover.owed = engine.owed
+  let plane = host_mesh::PlaneInbox::new()
+  let remote = open_remoting(w, engine, data, data, 0, db, waiting_jobs(data), owner.notices, Some(plane), owner.box, publication_slot(), None)
+  owner.opener = Some(fn(turn : String, child : String, state : String, words : String) -> Unit { remote.tell_opener(turn, child, state, words) })
+  OoStation::{ name, data, db, owner, engine, plane, remote }
+}
+
+fn oo_station(w : World, name : String) -> OoStation {
+  let data = scratch("opener-owed-" + name)
+  sw_seed_cloud(data, name, name, OO_WS)
+  oo_open(w, name, data, wt_setup_db(data))
+}
+
+// The same station's next process: what the one before kept in memory is gone.
+fn OoStation::again(self : OoStation, w : World) -> OoStation {
+  self.engine.close()
+  let next = oo_open(w, self.name, self.data, self.db)
+  next.remote.tell_owed()
+  next
+}
+
+fn OoStation::close(self : OoStation) -> Unit {
+  self.engine.close()
+  self.db.close()
+}
+
+fn OoStation::chat(self : OoStation, key : String) -> Unit { ot_session(self.db, key, 1L) }
+
+fn OoStation::opened(self : OoStation, child_station : String, child : String, parent_station : String, parent : String) -> Unit {
+  jno_must_run(self.db, "INSERT INTO opened_chats(child_station,child,parent_station,parent,key,title,link,created_at,led) VALUES(?1,?2,?3,?4,?2,'Led chat','',500,1)", [
+    base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(parent_station), base_codec::json_str(parent),
+  ])
+}
+
+// Turn `turn` of chat `key` ends done; `told` false: its station is killed as soon as the end is written.
+fn OoStation::ends(self : OoStation, key : String, turn : String, told~ : Bool = true, at~ : Int64 = remote_now()) -> Unit {
+  r2_seed_turn(self.db, key, turn, "cc", "input", 1000L)
+  jno_must_run(self.db, "UPDATE turns SET declared='all_done',need=?2 WHERE id=?1", [base_codec::json_str(turn), base_codec::json_str("words of " + turn)])
+  self.owner.active.set(key, r2_make_run("cc", turn, ["cc"]))
+  let tell = self.owner.opener
+  if !told { self.owner.opener = Some(fn(_ : String, _ : String, _ : String, _ : String) -> Unit { () }) }
+  let _ = actor_handle_ended_with(None, None, self.engine, self.db, self.owner, key, turn, None, self.data, at, 10000L)
+  self.owner.opener = tell
+}
+
+// What waits for chat `key`'s agent.
+fn OoStation::heard(self : OoStation, key : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in self.owner.notices.pending.get(key).unwrap_or([]) { out.push(n.text) }
+  out
+}
+
+fn OoStation::reads(self : OoStation, key : String) -> Unit {
+  let pending = PendingInput::{ deliveries: [], notices_upto: self.owner.notices.serial, choices: [], widgets: [], moved: false, newest: "" }
+  debug_assert(commit_pending_input(self.db, self.owner.notices, key, pending, 70000L).is_ok(), "taken")
+}
+
+fn OoStation::owes(self : OoStation) -> String {
+  ot_said(self.db, "SELECT child_station||'/'||child||':'||(SELECT group_concat(json_extract(value,'$.id')) FROM json_each(owed)) AS said FROM opened_chats WHERE owed IS NOT NULL ORDER BY child_station,child")
+}
+
+// What `from` asks now is answered by `to`; `lost`: the answer never comes. How many asks there were.
+fn oo_carry(from : OoStation, to : OoStation, lost~ : Bool = false) -> Int { oo_carry_any(from, [to], lost~) }
+
+// The same, each ask answered by the one of `all` it is for.
+fn oo_carry_any(from : OoStation, all : Array[OoStation], lost~ : Bool = false) -> Int {
+  let mut n = 0
+  while from.plane.input.try_recv() is Ok(Some(msg)) {
+    match msg {
+      host_mesh::PlaneMessage::Ask(_, peer, raw, _, _, reply) => {
+        n += 1
+        let mut to = all[0]
+        for s in all { if s.name == peer { to = s } }
+        debug_assert(peer == to.name, "asked " + peer)
+        let ask = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => panic(e) }
+        let cloud = to.remote.cloud_state()
+        let said = match field(ask, "method") {
+          "session.notice" => peer_notice(to.remote, cloud, OO_WS, from.name, ask)
+          "session.notice.owed" => peer_owed_at(to.db, cloud, OO_WS, ask, fn(p : String, t : String, o : OwedToOpener) -> Unit { to.remote.notify_owed(p, t, o, false) })
+          m => panic("asked " + m)
+        }
+        if lost { reply.tell_unreached("the connection was lost") } else {
+          match said {
+            Ok(j) => reply.tell(Ok(host_mesh::PeerAnswer::of(j, None)))
+            Err(e) => oo_refused(from, reply.token, e.message)
+          }
+        }
+        oo_answers(from)
+      }
+      _ => ()
+    }
+  }
+  n
+}
+
+fn oo_refused(at : OoStation, token : Int64, why : String) -> Unit {
+  match at.remote.asks.get(token) {
+    Some(done) => {
+      let _ = at.remote.asks.remove(token)
+      done(host_mesh::PeerReply::{ token, result: Err(why), refused: true, unreached: false, stopped: false, stopping: false, no_bytes: false })
+    }
+    None => ()
+  }
+}
+
+fn oo_answers(at : OoStation) -> Unit {
+  while at.remote.peer_out.try_recv() is Ok(Some(r)) {
+    match at.remote.asks.get(r.token) { Some(done) => { let _ = at.remote.asks.remove(r.token); done(r) }; None => () }
+  }
+}
+
+test "opener_owed: a leader here hears of an end its station was killed right after, and once read never again" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  a.chat("p")
+  a.chat("c")
+  a.opened("", "c", "", "p")
+  a.ends("c", "t1", told=false)
+  debug_assert(a.owes() == "/c:t1:all_done", "kept with the end: " + a.owes())
+  let b = a.again(w)
+  let first = b.heard("p")
+  debug_assert(first.length() == 1 && first[0].contains("words of t1"), first.join("|"))
+  // Killed before it is read: told again, by the same number.
+  let c = b.again(w)
+  let second = c.heard("p")
+  let number = "Notice " + opener_owed_number("t1:all_done")
+  debug_assert(second.length() == 1 && second[0].contains(number) && first[0].contains(number) && second[0].contains("may have read this already"), second.join("|"))
+  c.reads("p")
+  debug_assert(c.owes() == "", "read, and owed no more: " + c.owes())
+  let d = c.again(w)
+  debug_assert(d.heard("p").length() == 0, "told once it was read: " + d.heard("p").join("|"))
+  d.close()
+}
+
+test "opener_owed: a turn whose end met a locked store owes its leader as it is written" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  a.chat("p")
+  a.chat("c")
+  a.opened("", "c", "", "p")
+  debug_assert(a.db.set_busy_timeout_ms(0).is_ok())
+  match a.engine.app.gen().resources.db { Some(own) => debug_assert(own.set_busy_timeout_ms(0).is_ok()); None => panic("no store") }
+  owe_locked(a.db, fn() -> Unit { () })
+  r2_seed_turn(a.db, "c", "t1", "cc", "input", 1000L)
+  jno_must_run(a.db, "UPDATE turns SET declared='all_done' WHERE id='t1'", [])
+  a.owner.active.set("c", r2_make_run("cc", "t1", ["cc"]))
+  owe_locked(a.db, fn() -> Unit { let _ = actor_handle_ended_with(None, None, a.engine, a.db, a.owner, "c", "t1", None, a.data, 61000L, 10000L) })
+  debug_assert(a.owes() == "", "nothing written yet")
+  let handed = a.engine.owed.hand_on()
+  let b = a.again(w)
+  b.engine.owed.take_up(handed)
+  // The next turn's start writes the end of the one before it.
+  debug_assert(b.engine.start_turn_for(70000L, "t2", base_codec::json_str("c"), "input", base_codec::json_null()).is_ok())
+  debug_assert(b.owes() == "/c:t1:all_done", "written with it: " + b.owes())
+  let c = b.again(w)
+  debug_assert(c.heard("p").length() == 1, "told")
+  c.close()
+}
+
+test "opener_owed: a leader on another station is asked again until it answers, and hears it once" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  let b = oo_station(w, "st-b")
+  a.chat("c")
+  a.opened("", "c", "st-b", "p")
+  b.chat("p")
+  b.opened("st-a", "c", "", "p")
+  a.ends("c", "t1", told=false)
+  let a2 = a.again(w)
+  // Taken there, its answer lost.
+  debug_assert(oo_carry(a2, b, lost=true) == 1 && b.heard("p").length() == 1, "told")
+  debug_assert(a2.owes() == "/c:t1:all_done", "owed till it is answered: " + a2.owes())
+  let due = a2.remote.opener_asks_delay(login_now())
+  debug_assert(due > 0L && due <= LOGIN_TOLD_MS, "asked again in a second, not at once: " + due.to_string())
+  // That station is killed before its agent reads it, this one too.
+  let b2 = b.again(w)
+  debug_assert(b2.heard("p").length() == 1, "that station owes it now")
+  let a3 = a2.again(w)
+  debug_assert(oo_carry(a3, b2) == 1 && a3.owes() == "", "answered: " + a3.owes())
+  debug_assert(b2.heard("p").length() == 1, "one notice: " + b2.heard("p").join("|"))
+  b2.reads("p")
+  debug_assert(b2.owes() == "" && b2.again(w).heard("p").length() == 0, "read once")
+  a3.close()
+}
+
+test "opener_owed: a leader's station not reached is asked again ever later, and at once when it is heard from" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  let b = oo_station(w, "st-b")
+  a.chat("c")
+  a.opened("", "c", "st-b", "p")
+  b.chat("p")
+  b.opened("st-a", "c", "", "p")
+  a.ends("c", "t1")
+  a.ends("c", "t2")
+  for i in 0..<12 {
+    while a.plane.input.try_recv() is Ok(Some(msg)) {
+      match msg { host_mesh::PlaneMessage::Ask(_, _, _, _, _, reply) => { reply.tell_unreached("offline"); oo_answers(a) }; _ => () }
+    }
+    let ask = a.remote.opener_asks[owed_key("", "c")]
+    debug_assert(ask.tries == i + 1 && ask.due - login_now() <= LOGIN_TOLD_MOST_MS, "try " + i.to_string())
+    a.remote.opener_asks_tick(ask.due)
+  }
+  while a.plane.input.try_recv() is Ok(Some(msg)) { match msg { host_mesh::PlaneMessage::Ask(_, _, _, _, _, reply) => { reply.tell_unreached("offline"); oo_answers(a) }; _ => () } }
+  a.remote.opener_asks_tick(0L, peer="st-c")
+  debug_assert(oo_carry(a, b) == 0, "another station heard from")
+  a.remote.opener_asks_tick(0L, peer="st-b")
+  debug_assert(oo_carry(a, b) == 2 && a.owes() == "", "both, one after the other: " + a.owes())
+  let heard = b.heard("p")
+  debug_assert(heard.length() == 2 && heard[0].contains("words of t1") && heard[1].contains("words of t2"), heard.join("|"))
+  a.close()
+  b.close()
+}
+
+test "opener_owed: a leader's station that refuses one is not asked again" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  let b = oo_station(w, "st-b")
+  a.chat("c")
+  a.opened("", "c", "st-b", "p")
+  b.chat("p")
+  a.ends("c", "t1")
+  debug_assert(oo_carry(a, b) == 1 && a.owes() == "" && a.remote.opener_asks_delay(login_now()) == -1L, "it opened no such chat: " + a.owes())
+  a.close()
+  b.close()
+}
+
+test "opener_owed: a leader's station never reached is given up after a week, and the chat says so" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  a.chat("c")
+  a.opened("", "c", "st-b", "p")
+  jno_must_run(a.db, "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1','c',1)", [])
+  a.ends("c", "t1", at=remote_now() - OPENER_OWED_MS - 1000L)
+  let mut asked = 0
+  while asked <= OPENER_OWED_TRIES && a.plane.input.try_recv() is Ok(Some(msg)) {
+    match msg { host_mesh::PlaneMessage::Ask(_, _, _, _, _, reply) => { asked += 1; reply.tell_unreached("offline"); oo_answers(a) }; _ => () }
+    match a.remote.opener_asks.get(owed_key("", "c")) { Some(ask) => a.remote.opener_asks_tick(ask.due); None => () }
+  }
+  debug_assert(asked == OPENER_OWED_TRIES && a.owes() == "", asked.to_string() + " " + a.owes())
+  debug_assert(ot_said(a.db, "SELECT CAST(COUNT(*) AS TEXT) AS said FROM entries WHERE thread=1") == "1", "said in its chat")
+  a.close()
+}
+
+test "opener_owed: past the most a row keeps, the oldest are counted and the last is told" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  a.chat("p")
+  a.chat("c")
+  a.opened("", "c", "", "p")
+  for i in 1..<12 { a.ends("c", "t" + i.to_string(), told=false) }
+  let b = a.again(w)
+  let heard = b.heard("p")
+  debug_assert(heard.length() == 8, heard.length().to_string())
+  debug_assert(heard[0].contains("words of t4") && heard[0].contains("3 earlier ends"), heard[0])
+  debug_assert(heard[7].contains("words of t11") && !heard[7].contains("earlier ends"), heard[7])
+  b.close()
+}
+
+test "opener_owed: a leader archived, or that lets the chat go, is owed nothing" (w : World) {
+  station_sys::set_world(w)
+  for how in ["archived", "let go", "another"] {
+    let a = oo_station(w, "st-a")
+    a.chat("p")
+    a.chat("q")
+    a.chat("c")
+    a.opened("", "c", "", "p")
+    a.ends("c", "t1")
+    match how {
+      "archived" => { jno_must_run(a.db, "UPDATE sessions SET archived_at=5 WHERE key='p'", []); a.remote.archived("p") }
+      "let go" => jno_must_run(a.db, "UPDATE opened_chats SET led=0", [])
+      _ => jno_must_run(a.db, "UPDATE opened_chats SET parent='q'", [])
+    }
+    let b = a.again(w)
+    debug_assert(b.owes() == "" && b.heard("p").length() == 0 && b.heard("q").length() == 0, how + ": " + b.owes())
+    b.close()
+  }
+}
+
+// `key` went from `at` to `to`.
+fn OoStation::went(self : OoStation, key : String, to : String) -> Unit {
+  jno_must_run(self.db, "INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES(?1,?2,?3,1,1,5)", [base_codec::json_str(key), base_codec::json_str(to), base_codec::json_str(OO_WS)])
+  jno_must_run(self.db, "UPDATE sessions SET ws='handed:'||?2 WHERE key=?1", [base_codec::json_str(key), base_codec::json_str(OO_WS)])
+  self.owner.notices.look = true
+  self.remote.tell_owed()
+}
+
+test "opener_owed: a leader that moves before it reads one is told it where it is" (w : World) {
+  station_sys::set_world(w)
+  // The chat stays here.
+  let a = oo_station(w, "st-a")
+  let b = oo_station(w, "st-b")
+  a.chat("p")
+  a.chat("c")
+  a.opened("", "c", "", "p")
+  a.ends("c", "t1")
+  b.chat("p")
+  b.opened("st-a", "c", "", "p")
+  a.went("p", "st-b")
+  debug_assert(a.heard("p").length() == 0, "no longer here")
+  debug_assert(oo_carry(a, b) == 1 && a.owes() == "" && b.heard("p").length() == 1, a.owes() + b.heard("p").join("|"))
+  a.close()
+  b.close()
+  // The chat is on a third station, or on the one its leader went to: this one took it over from there.
+  for where in ["st-d", "st-b"] {
+    let a = oo_station(w, "st-a")
+    let b = oo_station(w, "st-b")
+    a.chat("p")
+    a.opened(where, "c", "", "p")
+    let ask = base_codec::json_obj([
+      ("method", base_codec::json_str("session.notice")), ("session", base_codec::json_str("c")), ("to", base_codec::json_str("p")),
+      ("state", base_codec::json_str("all_done")), ("words", base_codec::json_str("words of t1")), ("id", base_codec::json_str("t1:all_done")),
+    ])
+    debug_assert(peer_notice(a.remote, a.remote.cloud_state(), OO_WS, where, ask).is_ok() && a.heard("p").length() == 1, "taken over")
+    b.chat("p")
+    if where == "st-b" { b.chat("c"); b.opened("", "c", "", "p") } else { b.opened(where, "c", "", "p") }
+    a.went("p", "st-b")
+    debug_assert(oo_carry(a, b) == 1 && a.owes() == "" && b.heard("p").length() == 1, where + ": " + a.owes() + b.heard("p").join("|"))
+    debug_assert(ot_said(b.db, "SELECT child_station AS said FROM opened_chats") == (if where == "st-b" { "" } else { where }), "the chat is where it was")
+    // Asked again by who did not hear the answer, it is one still.
+    debug_assert(peer_owed_at(b.db, b.remote.cloud_state(), OO_WS, ask, fn(_ : String, _ : String, _ : OwedToOpener) -> Unit { panic("told twice") }).is_ok())
+    a.close()
+    b.close()
+  }
+}
+
+test "opener_owed: a chat that moves leaves what its leader is owed to the station it left" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  let b = oo_station(w, "st-b")
+  a.chat("c")
+  a.opened("", "c", "st-b", "p")
+  a.ends("c", "t1", told=false)
+  b.chat("p")
+  b.chat("c")
+  b.opened("", "c", "", "p")
+  a.went("c", "st-b")
+  debug_assert(oo_carry(a, b) == 1 && a.owes() == "" && b.heard("p").length() == 1, a.owes() + b.heard("p").join("|"))
+  a.close()
+  b.close()
+}
+
+test "opener_owed: a chat that comes to its leader's station keeps what the leader has yet to read of it" (w : World) {
+  station_sys::set_world(w)
+  let b = oo_station(w, "st-b")
+  b.chat("p")
+  b.chat("c")
+  b.opened("st-a", "c", "", "p")
+  let tell = fn(turn : String) -> Unit {
+    let ask = base_codec::json_obj([
+      ("session", base_codec::json_str("c")), ("to", base_codec::json_str("p")), ("state", base_codec::json_str("all_done")),
+      ("words", base_codec::json_str("words of " + turn)), ("id", base_codec::json_str(turn + ":all_done")),
+    ])
+    debug_assert(peer_notice(b.remote, b.remote.cloud_state(), OO_WS, "st-a", ask).is_ok(), "taken over")
+  }
+  tell("t1")
+  // It is staged, then activated; one more told in between.
+  let row = base_codec::json_obj([
+    ("child_station", base_codec::json_str("")), ("child", base_codec::json_str("c")), ("parent_station", base_codec::json_str("st-b")), ("parent", base_codec::json_str("p")),
+    ("key", base_codec::json_str("c")), ("created_at", base_codec::json_int(500)), ("led", base_codec::json_int(1)),
+    ("owed", base_codec::json_str("[{\"id\":\"t0:all_done\",\"parent\":\"p\",\"state\":\"all_done\",\"words\":\"\",\"at\":1}]")),
+  ])
+  debug_assert(b.db.tx(fn(t : sql_db::Db) -> Result[Int, sql_db::SqlError] { handoff_chat_put_opened(t, "c", row, "st-a", "st-b", "") }).is_ok(), "staged")
+  tell("t2")
+  debug_assert(b.db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { handoff_chat_home_opened(t, "c", "st-a") }).is_ok(), "activated")
+  debug_assert(b.owes() == "/c:t1:all_done,t2:all_done", "what it left owed there is that station's to tell: " + b.owes())
+  b.reads("p")
+  debug_assert(b.owes() == "", "struck off where it is now: " + b.owes())
+  b.close()
+}
+
+test "opener_owed: a store without the column tells its leaders from memory" (w : World) {
+  station_sys::set_world(w)
+  let a = oo_station(w, "st-a")
+  jno_must_run(a.db, "ALTER TABLE opened_chats DROP COLUMN owed", [])
+  a.chat("p")
+  a.chat("c")
+  a.opened("", "c", "", "p")
+  a.ends("c", "t1")
+  debug_assert(a.heard("p").length() == 1, "told")
+  a.reads("p")
+  a.remote.archived("p")
+  a.close()
+}

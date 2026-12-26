@@ -1,0 +1,77 @@
+// What a chat's leader is owed (job_runs `opener_owed.pion`), as the chat or its leader goes to another station: the row
+// that goes says none of it. The station that owes it owes it on, and tells the leader where it is now (host_sessions
+// `opener_owed.pion`): a move is long, and what is owed meanwhile would miss it. Only a row that gives way here to
+// another of the same chat hands it what it owes.
+import "base_codec"
+import "job_runs"
+import "sql_db"
+
+/// One told a leader here (`hub_relay_dedup`), from whichever station: its chat may move on before the answer is heard.
+pub fn opener_told_key(ws : String, parent : String, child : String, id : String) -> HubRelayDedupKey {
+  HubRelayDedupKey::{ source_peer: "", workspace_id: ws, method: "session.notice", target: parent, relay_key: child + "\n" + id }
+}
+
+/// Whether a station asked to take notice `id` over (`over`: how many had it before) has yet to: then it is written down
+/// that it did. Each that hands one on raises the number, so a leader that comes back to a station it was at is told
+/// there what it did not read elsewhere, while whoever asks again, not having heard the answer, is told it was taken: by
+/// this station, or by one it was handed on to since.
+pub fn opener_told_first(t : sql_db::Db, key : HubRelayDedupKey, over : Int, at : Int64) -> Result[Bool, sql_db::SqlError] {
+  let first = hub_relay_put_tx(t, key, at)?
+  if over <= 0 { return Ok(first) }
+  let n = over.to_string()
+  let mut pad = ""
+  for _ in n.length()..<6 { pad += "0" }
+  let nth = HubRelayDedupKey::{ ..key, method: key.method + ".over", relay_key: key.relay_key + "\n" + pad + n }
+  if t.first("SELECT 1 FROM hub_relay_dedup WHERE source_peer = ?1 AND workspace_id = ?2 AND method = ?3 AND target = ?4 AND relay_key >= ?5 AND relay_key < ?6 LIMIT 1", [
+    base_codec::json_str(nth.source_peer), base_codec::json_str(nth.workspace_id), base_codec::json_str(nth.method), base_codec::json_str(nth.target),
+    base_codec::json_str(nth.relay_key), base_codec::json_str(key.relay_key + "\n:"),
+  ])?.is_some() { return Ok(false) }
+  hub_relay_put_tx(t, nth, at)
+}
+
+fn owed_moves_db(t : sql_db::Db, child : String) -> job_runs::RunsDb {
+  job_runs::RunsDb::new(
+    fn(sql : String, args : Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] { t.all(sql, args) },
+    fn(sql : String, args : Array[base_codec::Json]) -> Result[Int, sql_db::SqlError] { t.run_opened_view_child(sql, args, child, false) },
+  )
+}
+
+/// What the row of `child` on `station` owes `parent`, the oldest first (none on a store from before `owed`).
+pub fn opener_owed_kept(t : sql_db::Db, station : String, child : String, parent : String) -> Result[Array[base_codec::Json], sql_db::SqlError] {
+  match t.first("SELECT * FROM opened_chats WHERE child_station = ?1 AND child = ?2 AND parent = ?3", [base_codec::json_str(station), base_codec::json_str(child), base_codec::json_str(parent)])? {
+    Some(r) => Ok(job_runs::opener_owed_list(sql_db::row_val(r, "owed")))
+    None => Ok([])
+  }
+}
+
+fn owed_at(owed : base_codec::Json) -> Int64 { match base_codec::json_get(owed, "at") { Some(Num(n, _)) => n.to_int64(); _ => 0L } }
+
+/// The row of `child` on `station` owes `parent`, its leader, what `was` kept too, each where it ended.
+pub fn opener_owed_take(t : sql_db::Db, station : String, child : String, parent : String, was : Array[base_codec::Json]) -> Result[Unit, sql_db::SqlError] {
+  if was.length() == 0 { return Ok(()) }
+  let own = opener_owed_kept(t, station, child, parent)?
+  let on = owed_moves_db(t, child)
+  let _ = job_runs::opener_owed_clear(on, station, child)?
+  let all : Array[base_codec::Json] = []
+  for list in [was, own] {
+    for o in list {
+      let mut i = all.length()
+      while i > 0 && owed_at(all[i - 1]) > owed_at(o) { i = i - 1 }
+      all.insert(i, o)
+    }
+  }
+  for o in all { let _ = job_runs::opener_owe(on, station, child, o)? }
+  Ok(())
+}
+
+/// Row `was`, put back as a hand-over is given up, owing what its row here owes now: a chat goes on ending turns while
+/// its leader is on the way. One that gave way to another row owes what it owed.
+pub fn opener_owed_still(t : sql_db::Db, was : Map[String, base_codec::Json]) -> Result[Map[String, base_codec::Json], sql_db::SqlError] {
+  let back : Map[String, base_codec::Json] = Map::new()
+  for k in was.keys() { back.set(k, was[k]) }
+  match t.first("SELECT * FROM opened_chats WHERE child_station = ?1 AND child = ?2 AND parent = ?3", [sql_db::row_val(was, "child_station"), sql_db::row_val(was, "child"), sql_db::row_val(was, "parent")])? {
+    Some(now) if now.contains("owed") => back.set("owed", sql_db::row_val(now, "owed"))
+    _ => ()
+  }
+  Ok(back)
+}

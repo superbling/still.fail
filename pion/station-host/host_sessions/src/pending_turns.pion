@@ -540,11 +540,13 @@ fn handle_turn_steer_rejected(owner : TurnOwner, key : String, turn : String) ->
 // What was handed to session `key` taken as delivered in one transaction; what it has yet to take after it, counted in
 // that transaction, where messages or letters were taken (store.ts `markDelivered`), else none.
 // The job runs whose notices were handed in are bound to the turn `turn` took them (settled as it ends: job_runs).
-// `after`: the notices through that one were not handed in with it.
-fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, pending : PendingInput, at : Int64, turn~ : String = "", written~ : Bool = false, after~ : Int64 = 0L) -> Result[Option[Int64],sql_db::SqlError] {
+// `after`: the notices through that one were not handed in with it. `read` false: its process has yet to read them, so
+// what is owed of them stays owed (opener_owed.pion).
+fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, pending : PendingInput, at : Int64, turn~ : String = "", written~ : Bool = false, after~ : Int64 = 0L, read~ : Bool = true) -> Result[Option[Int64],sql_db::SqlError] {
   let now = sql_db::int64_to_json(at)
   let k = base_codec::json_str(key)
-  let left = if pending.deliveries.length()>0 || pending.choices.length()>0 || pending.widgets.length()>0 || pending.moved { db.tx(fn(t : sql_db::Db) -> Result[Option[Int64],sql_db::SqlError] {
+  let owes = if read { owes_through(notices.snapshot_through(key,pending.notices_upto,after~)) } else { [] }
+  let left = if pending.deliveries.length()>0 || pending.choices.length()>0 || pending.widgets.length()>0 || pending.moved || owes.length()>0 { db.tx(fn(t : sql_db::Db) -> Result[Option[Int64],sql_db::SqlError] {
     for item in pending.deliveries {
       if item.letter {
         let _ = t.run("UPDATE letter_deliveries SET delivered_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND delivered_at IS NULL",[now,k,item.thread,item.n])?
@@ -556,6 +558,10 @@ fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, p
       let _ = t.run("UPDATE card_choices SET told_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND told_at IS NULL",[now,k,sql_db::row_val(choice,"thread"),sql_db::row_val(choice,"n")])?
     }
     if written { written_steers_read_in_tx(t, key, pending)? }
+    if owes.length() > 0 {
+      let name = written_notices_name(t, key, turn, pending.notices_upto)?
+      for o in owes { o.taken(t, turn, name, at)? }
+    }
     station_store::mark_widget_models_told(t, key, pending.widgets, at)?
     if pending.moved {
       station_store::mark_moved_note_told(t, key, at)?

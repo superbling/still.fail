@@ -2,6 +2,7 @@ import "base_codec"
 import "host_mesh"
 import "host_native"
 import "host_upkeep"
+import "job_runs"
 import "sql_db"
 import "station_ops"
 import "station_store"
@@ -233,19 +234,23 @@ fn opener_remote_check(note : OpenerNotice, hops : Int) -> Option[String] {
   None
 }
 
+// `turn` of chat `child` ended as `state`, kept with its end already, or kept now (what is no end of a turn, or is told
+// apart from it).
 fn Remoting::tell_opener(self : Remoting, turn : String, child : String, state : String, words : String) -> Unit {
+  let id = job_runs::opener_owed_id(turn,state)
+  match job_runs::opener_owe(owed_rows(self.db,child),"",child,job_runs::opener_owed_json(id,state,words,remote_now())) {
+    Err(e) => io_eprintln(self.world(),"what the leader of " + child + " is told is kept in memory alone: " + e.message)
+    Ok(_) => ()
+  }
+  for o in self.owed_of(child) { if job_runs::opener_owed_id_of(o) == id { self.send_owed(child); return } }
+  // (a store that could not keep it: told once, from memory)
   let cloud = self.cloud_state()
   let home = field(cloud,"workspace")
-  let own = field(cloud,"station")
-  let ws_hint = match self.db.first("SELECT COALESCE(ws,?2) ws FROM sessions WHERE key=?1",[base_codec::json_str(child),base_codec::json_str(home)]) {
-    Ok(Some(r)) => text_column(r,"ws")
-    _ => home
-  }
   tell_opener_flow(
     self.db,
     home,
-    own,
-    peer_chat_link(cloud,ws_hint,child),
+    field(cloud,"station"),
+    self.chat_link(cloud,home,child),
     child,
     state,
     words,
@@ -266,20 +271,27 @@ fn Remoting::tell_local_opener(self : Remoting, turn : String, note : OpenerNoti
   )
 }
 
+// `id`: what the leader's station knows it by however often it is asked; one from before passes over it.
+fn opener_request(on : Remoting, note : OpenerNotice, id : Option[String], carried : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  let came_from : Array[base_codec::Json] = []
+  for st in opener_came_from(on.db,on.data,note.own,note.child) { came_from.push(base_codec::json_str(st)) }
+  let fields = [
+    ("method",base_codec::json_str("session.notice")),("session",base_codec::json_str(note.child)),("to",base_codec::json_str(note.parent)),
+    ("state",base_codec::json_str(note.state)),("words",nullable_text(note.words)),("title",base_codec::json_str(note.title)),
+    ("link",nullable_text(note.link)),
+    ("cameFrom",base_codec::json_arr(came_from)),
+  ]
+  match id { Some(i) => fields.push(("id",base_codec::json_str(i))); None => () }
+  for f in carried { fields.push(f) }
+  base_codec::json_obj(fields)
+}
+
 fn Remoting::tell_opener_on(self : Remoting, turn : String, note : OpenerNotice, station : String, hops : Int) -> Unit {
   match opener_remote_check(note,hops) {
     Some(err) => { self.opener_not_told(turn,note.child,err); return }
     None => ()
   }
   let plane = match self.plane { Some(p) => p; None => { self.opener_not_told(turn,note.child,"this station is not on the mesh"); return } }
-  let came_from : Array[base_codec::Json] = []
-  for st in opener_came_from(self.db,self.data,note.own,note.child) { came_from.push(base_codec::json_str(st)) }
-  let request = base_codec::json_obj([
-    ("method",base_codec::json_str("session.notice")),("session",base_codec::json_str(note.child)),("to",base_codec::json_str(note.parent)),
-    ("state",base_codec::json_str(note.state)),("words",nullable_text(note.words)),("title",base_codec::json_str(note.title)),
-    ("link",nullable_text(note.link)),
-    ("cameFrom",base_codec::json_arr(came_from)),
-  ])
   let reply = self.pending(fn(result : Result[host_mesh::PeerAnswer,String]) -> Unit {
     match result {
       Ok(answer) => {
@@ -289,7 +301,7 @@ fn Remoting::tell_opener_on(self : Remoting, turn : String, note : OpenerNotice,
       Err(e) => self.opener_not_told(turn,note.child,e)
     }
   })
-  let _ = plane.try_enqueue_ask_to(Some(note.workspace),station,request,None,reply)
+  let _ = plane.try_enqueue_ask_to(Some(note.workspace),station,opener_request(self,note,None,[]),None,reply)
 }
 
 fn Remoting::follow_opener(self : Remoting, turn : String, note : OpenerNotice, was : String, moved : String, hops : Int) -> Unit {

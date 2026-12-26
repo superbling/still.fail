@@ -33,6 +33,9 @@ struct HeldRunner {
   mut away : Bool
   // Its session file, read once it is over, to say what of its messages it had (written_ids.pion).
   look : Option[WrittenLook]
+  // Its turn failed here as its agent went, and is not gone on with by itself: what it never had waits for the next
+  // message, as the rest of what a failed turn left.
+  gone : Bool
 }
 
 fn HeldRunner::later(self : HeldRunner, now : Int64) -> Unit {
@@ -104,8 +107,8 @@ fn written_holder_over(owner : TurnOwner, key : String, id : String) -> Bool {
   false
 }
 
-fn written_hold(owner : TurnOwner, key : String, id : String, who : Option[(Int, Int64)], away~ : Bool = false, look~ : Option[WrittenLook] = None) -> Unit {
-  owner.failover.held_runners.set(key, HeldRunner::{ id, who, at: host_shim::wall_ms(), due: owner.mono_ms(), wait: HELD_FIRST_MS, asked: false, away, look })
+fn written_hold(owner : TurnOwner, key : String, id : String, who : Option[(Int, Int64)], away~ : Bool = false, look~ : Option[WrittenLook] = None, gone~ : Bool = false) -> Unit {
+  owner.failover.held_runners.set(key, HeldRunner::{ id, who, at: host_shim::wall_ms(), due: owner.mono_ms(), wait: HELD_FIRST_MS, asked: false, away, look, gone })
 }
 
 // The runner of `key`'s slot `stamp` noted with its turn as not seen to be over (`SteerQueue::lost`). Busy with that turn,
@@ -144,6 +147,22 @@ fn written_steers_ended(db : sql_db::Db, owner : TurnOwner, key : String, run : 
   lost
 }
 
+// Turn `turn` of `key` failed as its Claude Code went (`gone`), this station still here: what that had of what it was
+// written, a message just read among it, its session file says once it is over (written_ids.pion). Its own words, that
+// it read one, come up to a tenth of a second before the file has it.
+fn written_gone(w : World, db : sql_db::Db, owner : TurnOwner, key : String, turn : String) -> Unit {
+  if session_runtime_of(db, key) != "claude" { return }
+  let look = match written_look(w, db, owner, key, turn) { Some(l) => l; None => return }
+  let (id, who, away) = match owner.failover.held_runners.get(key) {
+    Some(h) => (h.id, h.who, h.away)
+    None => {
+      let id = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, key)
+      (id, host_upkeep::runner_named(station_drivers::runners_dir(owner.data, "/"), id), false)
+    }
+  }
+  written_hold(owner, key, id, who, away~, look=Some(look), gone=true)
+}
+
 // A workspace is back: the end of each process held for a session of it (`here`) is asked now, and what that held given
 // as it is over.
 fn written_held_back(owner : TurnOwner, here : (String) -> Bool) -> Unit {
@@ -168,6 +187,7 @@ fn written_held_by(owner : TurnOwner, id : String) -> Bool {
 fn written_unhold(owner : TurnOwner, key : String) -> Unit {
   let h = match owner.failover.held_runners.get(key) { Some(h) => h; None => return }
   let _ = owner.failover.held_runners.remove(key)
+  owner.notices.look = true
   let runners = station_drivers::runners_dir(owner.data, "/")
   let warm = match owner.warm.get(key) { Some(r) => r.id == h.id; None => false }
   let over = match h.who { Some((pid, _)) => host_upkeep::runner_pid_over(runners, h.id, pid); None => false }
@@ -249,13 +269,16 @@ fn written_given(db : sql_db::Db, owner : TurnOwner, key : String, found~ : Map[
     }
     _ => false
   }
-  let looked = match owner.failover.held_runners.get(key) { Some(h) => match h.look { Some(l) => l.turn; None => "" }; None => "" }
+  let (looked, gone) = match owner.failover.held_runners.get(key) { Some(h) => (match h.look { Some(l) => l.turn; None => "" }, h.gone); None => ("", false) }
+  // (something came since it failed: that starts the next turn, with all that waits)
+  let newer = gone && (match pending_newest_for(db, owner, key) { Ok(Some(cur)) => owner.failed_input.get(key) != Some(cur); _ => false })
   written_ids_settle(db, key, now, looked, found, host_shim::wall_ms())?
+  owed_turn_over(db, owner.notices, key, looked, gone=true, found~)?
   if written_steers_kept(db)? {
     for r in db.all("SELECT DISTINCT turn FROM written_steers WHERE session=?1 AND turn<>?2", [base_codec::json_str(key), base_codec::json_str(now)])? { written_steers_back(db, key, text_column(r, "turn"))? }
   }
   written_unhold(owner, key)
-  if refresh_retry_hold {
+  if refresh_retry_hold || (gone && !newer) {
     if pending_newest_for(db, owner, key) is Ok(Some(next_newest)) {
       fail_input(owner, key, next_newest)
     }

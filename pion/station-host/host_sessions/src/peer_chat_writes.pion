@@ -1,9 +1,11 @@
 import "base_codec"
 import "host_mesh"
+import "job_runs"
 import "readops_core"
 import "sql_db"
 import "station_drivers"
 import "station_common"
+import "station_store"
 import "station_sys"
 
 // A login of workspace `ws` (the one `named`, if any) that runs `model` on `runtime`, judged as the pool reads it
@@ -311,10 +313,10 @@ fn opened_link_of(cloud : base_codec::Json, ws : String, peer : String, child : 
 }
 
 fn peer_notice(r : Remoting, cloud : base_codec::Json, ws : String, peer : String, ask : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
-  peer_notice_at(r.db,cloud,ws,peer,ask,fn(parent : String) -> Unit { r.events.changed([comma_session_row(parent)]) },fn(parent : String, text : String) -> Unit { r.notify(parent,text) })
+  peer_notice_at(r.db,cloud,ws,peer,ask,fn(parent : String) -> Unit { r.events.changed([comma_session_row(parent)]) },fn(parent : String, text : String) -> Unit { r.notify(parent,text) },on_owed=Some(fn(parent : String, text : String, owes : OwedToOpener) -> Unit { r.notify_owed(parent,text,owes,false) }))
 }
 
-fn peer_notice_at(db : sql_db::Db, cloud : base_codec::Json, ws : String, peer : String, ask : base_codec::Json, on_changed : (String) -> Unit, on_notify : (String, String) -> Unit) -> Result[base_codec::Json,sql_db::SqlError] {
+fn peer_notice_at(db : sql_db::Db, cloud : base_codec::Json, ws : String, peer : String, ask : base_codec::Json, on_changed : (String) -> Unit, on_notify : (String, String) -> Unit, on_owed~ : Option[(String, String, OwedToOpener) -> Unit] = None) -> Result[base_codec::Json,sql_db::SqlError] {
   let parent = field(ask,"to")
   let child = field(ask,"session")
   match local_opener_move(db,parent,field(cloud,"workspace"),ws)? {
@@ -325,17 +327,73 @@ fn peer_notice_at(db : sql_db::Db, cloud : base_codec::Json, ws : String, peer :
   if !["all_done","need_human","failed","stopped",OPENER_COMPACT_FAILED,OPENER_GOES_ON].contains(state) { return Err(reject("state must be all_done, need_human, failed, stopped, compact_failed or goes_on")) }
   let record = match opened_notice_record(db,cloud,ws,peer,ask)? {
     Some(row) => row
-    None => return Err(reject(parent+" opened no chat "+child+" on that station"))
+    None => return Err(reject(leader_coming(db,parent,child,at=" on that station")))
   }
   let lead = sql_db::row_val(record,"led")
   let led = lead is Num(n,_) && n == 1.0
   if (lead is Num(n,_) && n == 0.0) || (state == OPENER_COMPACT_FAILED && !led) { return Ok(base_codec::json_obj([("told",base_codec::json_bool(false))])) }
+  let kept = owed_from_peer(db,ws,text_column(record,"child_station"),ask)?
+  if kept is Some(None) { return Ok(base_codec::json_obj([("told",base_codec::json_bool(true))])) }
+  let owes = match kept { Some(o) => o; None => None }
   let set = if state == OPENER_COMPACT_FAILED { 0 } else { db.run_opened_view_child("UPDATE opened_chats SET state=?1 WHERE child_station=?2 AND child=?3",[base_codec::json_str(opened_state(state)),sql_db::row_val(record,"child_station"),base_codec::json_str(child)],child,true)? }
   // (the opener, a session here, told its led chat's state: store.ts `setOpenedState`)
   if set > 0 { on_changed(parent) }
   let title = optional(field(ask,"title")).unwrap_or(optional(text_column(record,"title")).unwrap_or(child))
-  on_notify(parent,opener_notice_text(title,text_column(record,"link"),state,field(ask,"words"),led))
+  let text = opener_notice_text(title,text_column(record,"link"),state,field(ask,"words"),led)
+  match (owes,on_owed) {
+    (Some(o),Some(f)) => f(parent,text,o)
+    _ => on_notify(parent,text)
+  }
   Ok(base_codec::json_obj([("told",base_codec::json_bool(true))]))
+}
+
+// What `ask` tells leader `to` of a chat, kept in its row here (the one naming `station`) before it is answered: who asks
+// owes it no more from then on. None: it says no id, a station from before. Some(None): the leader was told it before.
+fn owed_from_peer(db : sql_db::Db, ws : String, station : String, ask : base_codec::Json) -> Result[Option[Option[OwedToOpener]],sql_db::SqlError] {
+  let (parent,child,id) = (field(ask,"to"),field(ask,"session"),field(ask,"id"))
+  if id == "" { return Ok(None) }
+  station_store::hub_inbox_ensure(db)?
+  // (missing where the store was locked as this station started: asked again till it is there, never told from memory)
+  station_store::ensure_opener_owed(db)?
+  let now = remote_now()
+  let over = owed_count(ask,"over")
+  let owed = base_codec::json_obj([
+    ("id",base_codec::json_str(id)),("state",base_codec::json_str(field(ask,"state"))),("words",base_codec::json_str(field(ask,"words"))),
+    ("at",sql_db::int64_to_json(now)),("more",prop(ask,"more")),("over",base_codec::json_int(over + 1)),
+  ])
+  let owed = if owed_count(ask,"tries") > 0 { with_key(owed,"tries",base_codec::json_int(owed_count(ask,"tries"))) } else { owed }
+  let owed = if owed_again_said(ask) { with_key(owed,"again",base_codec::json_int(1)) } else { owed }
+  // (one the row has already is told from there)
+  let first = db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
+    Ok(station_store::opener_told_first(t,station_store::opener_told_key(ws,parent,child,id),over,now)? && job_runs::opener_owe(owed_rows(t,child),station,child,owed)?)
+  })?
+  Ok(Some(if first { Some(OwedToOpener::{station,child,parent,owed:with_key(owed,"parent",base_codec::json_str(parent))}) } else { None }))
+}
+
+/// What a station told of a chat before the chat or its leader went to another, told on by it to the leader where it is
+/// now (`session.notice.owed`): the chat may be on any station, this one too, so the row says nothing of who asks. A
+/// station from before refuses the method.
+fn peer_owed_at(db : sql_db::Db, cloud : base_codec::Json, ws : String, ask : base_codec::Json, on_owed : (String, String, OwedToOpener) -> Unit) -> Result[base_codec::Json,sql_db::SqlError] {
+  let (parent,child,home) = (field(ask,"to"),field(ask,"session"),field(cloud,"workspace"))
+  let told = fn(yes : Bool) -> Result[base_codec::Json,sql_db::SqlError] { Ok(base_codec::json_obj([("told",base_codec::json_bool(yes))])) }
+  match local_opener_move(db,parent,home,ws)? {
+    Some(station) => return Ok(base_codec::json_obj([("told",base_codec::json_bool(false)),("movedTo",base_codec::json_str(station))]))
+    None => ()
+  }
+  if field(ask,"id") == "" { return Err(reject("id is required")) }
+  let row = match db.first("SELECT o.child_station,o.title,o.link,o.led FROM opened_chats o JOIN sessions s ON s.key=o.parent WHERE o.parent=?1 AND o.child=?2 AND o.parent_station='' AND COALESCE(s.ws,?4)=?3 ORDER BY o.created_at,o.rowid LIMIT 1",[
+    base_codec::json_str(parent),base_codec::json_str(child),base_codec::json_str(ws),base_codec::json_str(home),
+  ])? {
+    Some(r) => r
+    None => return Err(reject(leader_coming(db,parent,child)))
+  }
+  if sql_db::row_val(row,"led") is Num(n,_) && n == 0.0 { return told(false) }
+  match owed_from_peer(db,ws,text_column(row,"child_station"),ask)? {
+    Some(Some(o)) => on_owed(parent,owed_row_text(row,child,field(ask,"title"),field(ask,"link"),o.owed),o)
+    Some(None) => ()
+    None => ()
+  }
+  told(true)
 }
 
 fn peer_configure(w : World, s : Scope, engine : SessionEngine, r : Remoting, owner : TurnOwner, cloud : base_codec::Json, ws : String, peer : String, ask : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {

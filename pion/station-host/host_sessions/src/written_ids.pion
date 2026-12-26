@@ -6,9 +6,9 @@ import "station_sys"
 
 // What each message written to Claude Code was named by (its line's `uuid`), kept before the write. Claude Code keeps
 // that name in its session file with the message (a prompt's `uuid`, a queued one's `source_uuid`) as it takes it. Where
-// the station, the runner and Claude Code all went at once, nobody is left to ask what it had: the file is. One it has is
-// not given again. One it never had, though the store says delivered, is. Where that is not certain the store is
-// believed as before. The rows of a turn go as the next begins.
+// the station, the runner and Claude Code all went at once, or Claude Code alone (written_held.pion `written_gone`),
+// nobody is left to ask what it had: the file is. One it has is not given again. One it never had, though the store says
+// delivered, is. Where that is not certain the store is believed as before. The rows of a turn go as the next begins.
 let WRITTEN_IDS_DDL : String = "CREATE TABLE IF NOT EXISTS written_ids (session TEXT NOT NULL, turn TEXT NOT NULL, uuid TEXT NOT NULL, sid TEXT NOT NULL, at INTEGER NOT NULL, kind INTEGER NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (session, uuid, kind, thread, n)) WITHOUT ROWID"
 
 fn written_ids_kept(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] { db.has_schema("table", "written_ids") }
@@ -16,6 +16,8 @@ fn written_ids_kept(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] { db.has_
 // The name `p` is written to `key`'s Claude Code under in `turn`, "" where it has none: nothing in it, or not kept.
 fn written_id_for(db : sql_db::Db, key : String, turn : String, p : PendingInput, at : Int64) -> String {
   let refs = written_refs(p)
+  // (the station's own notices in it, which are no message: under no thread, by the last one's number)
+  if p.notices_upto > 0L { refs.push((0, base_codec::json_int(0), sql_db::int64_to_json(p.notices_upto))) }
   if refs.length() == 0 { return "" }
   let uuid = fresh_id()
   if uuid == "" { return "" }
@@ -30,6 +32,12 @@ fn written_id_for(db : sql_db::Db, key : String, turn : String, p : PendingInput
     Ok(())
   })
   if kept.is_ok() { uuid } else { "" }
+}
+
+// The name the notices through `upto` were written to `turn` under, "" where they had none.
+fn written_notices_name(t : sql_db::Db, key : String, turn : String, upto : Int64) -> Result[String, sql_db::SqlError] {
+  if turn == "" || !written_ids_kept(t)? { return Ok("") }
+  Ok(match t.first("SELECT uuid FROM written_ids WHERE session=?1 AND turn=?2 AND kind=0 AND thread=0 AND n=?3 ORDER BY at DESC LIMIT 1", [base_codec::json_str(key), base_codec::json_str(turn), sql_db::int64_to_json(upto)])? { Some(r) => text_column(r, "uuid"); None => "" })
 }
 
 // The name `mark` (written_marks.pion) gives its write, "" for none.
@@ -81,6 +89,8 @@ fn writes_at_once(version : String) -> Bool {
 
 let LOOK_CHUNK : Int64 = 1048576L
 
+let LOOK_BEHIND_MS : Int64 = 60000L
+
 // What the file says of each name: whether it is there (true), or surely never was (false). One it does not settle is left
 // out. Read from its end, in chunks, never whole in memory. Only the last chunk's lines are parsed: what came after a
 // write stands behind it, all of it only where they begin before the write.
@@ -93,6 +103,8 @@ fn WrittenLook::run(self : WrittenLook, chunk~ : Int64 = LOOK_CHUNK) -> Map[Stri
   let over = 128L
   let mut end = size
   let mut tail = ""
+  let mut first = self.names[0].1
+  for name in self.names { if name.1 < first { first = name.1 } }
   while end > 0L {
     let from = if end > chunk { end - chunk } else { 0L }
     let upto = if end + over < size { end + over } else { size }
@@ -105,6 +117,9 @@ fn WrittenLook::run(self : WrittenLook, chunk~ : Int64 = LOOK_CHUNK) -> Map[Stri
       if text.contains("\"uuid\":\"" + name.0 + "\"") || text.contains("\"source_uuid\":\"" + name.0 + "\"") { out.set(name.0, true) } else { left = true }
     }
     if !left { return out }
+    // (what stands before the first of these writes is not theirs: a long conversation is not read through. Lines are not
+    // strictly in the order of their times)
+    if first_said_at(text) is Some(at) && at < first - LOOK_BEHIND_MS { break }
     end = from
   }
   if written_file_size(path) != Some(size) { return out }
@@ -112,6 +127,17 @@ fn WrittenLook::run(self : WrittenLook, chunk~ : Int64 = LOOK_CHUNK) -> Map[Stri
   let whole = size <= chunk
   if at_once { for name in self.names { if !out.contains(name.0) && since < name.1 && (whole || (from > 0L && from < name.1)) { out.set(name.0, false) } } }
   out
+}
+
+// When the first whole line of `text` that says so was written.
+fn first_said_at(text : String) -> Option[Int64] {
+  let lines = text.split("\n")
+  for i in 1..<lines.length() {
+    if lines[i].contains("\"timestamp\":\"") && base_codec::json_parse(lines[i]) is Ok(entry) {
+      if js_json::js_parse_iso(field(entry, "timestamp")) is Some(ms) { return Some(ms.to_int64()) }
+    }
+  }
+  None
 }
 
 fn written_file_size(path : String) -> Option[Int64] {
