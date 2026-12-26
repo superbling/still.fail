@@ -786,6 +786,50 @@ async function fcmHarness() {
 const presence = (h: Harness, tokens: { access_token: string }, value: unknown) =>
   h.fetch("/v1/presence", { method: "POST", headers: { authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json" }, body: JSON.stringify(value) });
 
+test("a late opt-out leaves the same phone registered after re-enabling push", async () => {
+  const { h, sent } = await fcmHarness();
+  try {
+    const { station, aliceTokens } = await workspace(h);
+    const phone = { kind: "fcm", token: "phone_keep_1" };
+    const run = "111122223333444455556666";
+    const post = async (off: number, preview: boolean) => {
+      const r = await register(h, aliceTokens, "POST", { ...phone, pushOrder: { run, off }, preview });
+      assert.equal(r.status, 204);
+    };
+    const remove = async (off: number) => {
+      const r = await register(h, aliceTokens, "DELETE", { ...phone, pushOrder: { run, off } });
+      assert.equal(r.status, 204);
+    };
+    const check = async (n: number, hidden = false) => {
+      const start = sent().length;
+      const r = await notify(h, station, [notice(["alice@example.test"], { kind: "failed", text: "private detail" })]);
+      assert.deepEqual(await r.json(), { sent: n });
+      await h.settled();
+      const messages = sent().slice(start);
+      assert.deepEqual(messages.map(x => x.token), n ? [phone.token] : []);
+      assert.ok(!JSON.stringify(messages).includes(run));
+      if (n) assert.equal(messages[0].data.body.includes("private detail"), !hidden);
+    };
+    assert.equal((await register(h, aliceTokens, "POST", phone)).status, 204);
+    await post(1, true);
+    await remove(1);
+    await check(1);
+    // Updating the preview registers a new row. The next off still applies.
+    await post(1, false);
+    await remove(1);
+    await check(1, true);
+    await remove(2);
+    await check(0);
+    await post(3, true);
+    await remove(1);
+    await check(1);
+    assert.equal((await register(h, aliceTokens, "DELETE", phone)).status, 204);
+    await check(0);
+  } finally {
+    await h.close();
+  }
+});
+
 test("a person at a desktop hears there, not on their phone: of the chat in front nothing, elsewhere all but a safe-mode request", async () => {
   const { h, sent } = await fcmHarness();
   try {

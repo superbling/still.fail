@@ -9,7 +9,7 @@ import { appProduct, type MovedApp } from "../pushProduct.ts";
 import type { ProvisionKeyView, Role, WorkspaceView } from "../types";
 import { sendIfOpen } from "../ws-send";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { ENROLLMENT_TTL_SEC, LIMITS, LIST, MANAGERS, REVOCATION_DAYS, cleanEmoji, cleanIcon, cleanName, fail, type PushAppTarget, type PushDevice, type PushRegistration, type Row } from "./types";
+import { ENROLLMENT_TTL_SEC, LIMITS, LIST, MANAGERS, REVOCATION_DAYS, cleanEmoji, cleanIcon, cleanName, fail, type PushOrder, type PushAppTarget, type PushDevice, type PushRegistration, type Row } from "./types";
 
 /** Uppercase Crockford Base32 ULID, used to advance past persisted future push IDs after clock rollbacks or restarts. */
 const ULID_UPPER = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
@@ -713,11 +713,13 @@ export class DirectoryStations {
    * Registers a device's push subscription or token to an account's session (moving it there from the account's other),
    * as the app of `product`. Registered again, a token keeps the credential that took it (`pushApps`): it is the same app's.
    */
-  registerPush(sub: string, sid: string, device: PushDevice, lang: Lang = "zh", shows: Shows | null = null, product: string | null = null): void {
+  registerPush(sub: string, sid: string, device: PushDevice, lang: Lang = "zh", shows: Shows | null = null, product: string | null = null, order: PushOrder | null = null): void {
     const [column, value] = device.kind === "web" ? ["endpoint", device.endpoint] : ["token", device.token];
     const nowMs = clock.now();
     const now = nowSeconds();
-    const said = shows ? JSON.stringify(shows) : null;
+    // Keep the last opt-out with the preferences on this registration. Old readers ignore it,
+    // and moving the row to another cloud preserves it. Only showsOf's fields reach delivery.
+    const said = order ? JSON.stringify({ ...shows, pushOrder: order }) : shows ? JSON.stringify(shows) : null;
     let id = "";
     this.#db.ctx.storage.transactionSync(() => {
       // Seed strictly past surviving push rows, persisted sequence high-water mark, and in-memory state so restarts,
@@ -797,9 +799,17 @@ export class DirectoryStations {
   }
 
   /** Takes a device's registration off an account (another account's is left alone). */
-  unregisterPush(sub: string, device: { endpoint: string } | { token: string }): void {
-    if ("endpoint" in device) this.#db.run("DELETE FROM push WHERE sub = ? AND endpoint = ?", sub, device.endpoint);
-    else this.#db.run("DELETE FROM push WHERE sub = ? AND token = ?", sub, device.token);
+  unregisterPush(sub: string, device: { endpoint: string } | { token: string }, order: PushOrder | null = null): void {
+    const [column, value] = "endpoint" in device ? ["endpoint", device.endpoint] : ["token", device.token];
+    // A new registration can already be active by the time this removal arrives. A later
+    // deliberate opt-out still removes it, even if a preview update changed its row ID.
+    this.#db.run(
+      `DELETE FROM push WHERE sub = ? AND ${column} = ? AND
+         (CASE WHEN json_valid(shows) THEN
+           json_extract(shows, '$.pushOrder.run') = ? AND json_extract(shows, '$.pushOrder.off') >= ?
+         END) IS NOT TRUE`,
+      sub, value, order?.run ?? null, order?.off ?? null,
+    );
   }
 
   /** The credential that took each of these registrations (push.ts), conditioned on the send-time registration ID and channel/env. */

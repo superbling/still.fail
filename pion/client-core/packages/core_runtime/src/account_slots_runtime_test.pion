@@ -1293,3 +1293,97 @@ test "a promoted account keeps its own change of push language" {
   sl_must(kept.get(sync::PUSH_KEY) == original, "no local push writes")
   sl_must(emitted("\"id\":34,\"ok\"") == 1 && emitted("\"id\":34,") == 1, "one preference reply")
 }
+
+test "a phone can turn push off again after another account takes over and changes the preview" {
+  let h = Harness::new()
+  let a = sl_account("a")
+  let b = sl_account("b")
+  let dev = sl_session(h, a, [a, b])
+  wire_asks_host(dev.core, h.sh, false)
+  let peer = sl_open(h, dev, b.sub)
+  let kept : Map[String, Bytes] = Map::new()
+  let url = IT_ORIGIN + "/v1/push"
+  let phone = "{\"kind\":\"fcm\",\"token\":\"one-phone\"}"
+  let settle = fn(slot : RuntimeSession) -> Unit {
+    let _ = h.rt.run_ready()
+    rat_storage(h, kept)
+    let _ = drain_and_emit(slot)
+    rat_storage(h, kept)
+  }
+  let ask = fn(slot : RuntimeSession, id : Int, name : String, params : String) -> Unit {
+    send(h, slot, "{\"id\":" + id.to_string() + ",\"call\":\"" + name + "\",\"params\":" + params + "}")
+  }
+  let done = fn(slot : RuntimeSession, id : Int) -> Unit {
+    settle(slot)
+    let key = "\"id\":" + id.to_string() + ","
+    sl_must(emitted(key + "\"ok\"") == 1 && emitted(key) == 1, "expected one success for " + id.to_string())
+    sl_must(h.fetches_of(url) == 0, "unexpected extra push after " + id.to_string())
+  }
+  let push = fn(slot : RuntimeSession, acct : AccountInfo, verb : String, status : Int) -> base_codec::Json {
+    settle(slot)
+    guard h.take_fetch(url) is Some(c) else { panic("missing " + acct.sub + " " + verb) }
+    sl_must(call_header(c, "authorization") == "Bearer " + acct.access && opt_str_param(c.args, "method") == Some(verb), "expected " + acct.sub + " " + verb)
+    let body = match base_codec::json_parse(bytes_to_str(c.bytes.unwrap_or(Bytes::new(0)))) {
+      base_codec::JsonParseResult::Ok(j) => j
+      _ => panic("missing push body")
+    }
+    sl_must(opt_str_param(body, "kind") == Some("fcm") && opt_str_param(body, "token") == Some("one-phone"), "same phone")
+    h.reply(c, status, if status == 504 { "{\"error\":\"gateway_timeout\"}" } else { "" })
+    body
+  }
+  let enable = fn(id : Int) -> base_codec::Json {
+    ask(dev, id, "notify.set", "{\"on\":true}")
+    done(dev, id)
+    sl_must(dev.core.notify_on && peer.core.notify_on, "both on")
+    ask(dev, id + 1, "push.register", phone)
+    let _ = push(dev, a, "POST", 204)
+    let second = push(dev, b, "POST", 204)
+    done(dev, id + 1)
+    second
+  }
+  let finish_off = fn(slot : RuntimeSession, id : Int) -> Unit {
+    done(slot, id)
+    sl_must(!slot.core.notify_on && kept.get(sync::PUSH_KEY).is_none(), "off before the app follows up")
+    ask(slot, id + 1, "push.unregister", "{}")
+    done(slot, id + 1)
+  }
+
+  // The phone sees a timeout for B. Its removal can reach the server after the next registration.
+  let _ = enable(61)
+  ask(dev, 63, "notify.set", "{\"on\":false}")
+  let _ = push(dev, a, "DELETE", 204)
+  let late = push(dev, b, "DELETE", 504)
+  finish_off(dev, 63)
+  sl_must(!peer.core.notify_on, "B saw off too")
+  let again = enable(65)
+  sl_must(base_codec::json_get(again, "preview") is Some(base_codec::Json::Bool(true)), "preview initially on")
+
+  ask(dev, 67, "auth.signOut", "{\"account\":\"" + a.sub + "\"}")
+  let logout = so_logout(h)
+  sl_must(call_header(logout, "authorization") == "Bearer " + a.refresh, "only A signs out")
+  h.reply(logout, 204, "")
+  done(peer, 67)
+  sl_must(dev.stopped && is_primary_slot(peer) && peer.core.notify_on, "B took over with notifications on")
+  ask(peer, 68, "notify.set", "{\"preview\":false}")
+  let refreshed = push(peer, b, "POST", 204)
+  done(peer, 68)
+  sl_must(base_codec::json_get(refreshed, "preview") is Some(base_codec::Json::Bool(false)), "B changed preview")
+  ask(peer, 69, "notify.set", "{\"on\":false}")
+  let last = push(peer, b, "DELETE", 204)
+  finish_off(peer, 69)
+
+  let order = fn(body : base_codec::Json) -> base_codec::Json {
+    base_codec::json_get(body, "pushOrder").unwrap_or(base_codec::json_null())
+  }
+  let run = opt_str_param(order(late), "run")
+  let number = fn(body : base_codec::Json) -> Int {
+    sl_must(run.is_some() && opt_str_param(order(body), "run") == run, "one run across both accounts")
+    match base_codec::json_get(order(body), "off") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int()
+      _ => panic("missing removal number")
+    }
+  }
+  sl_must(number(late) > 0 && number(again) >= number(late), "the new registration follows the removal")
+  sl_must(number(refreshed) == number(again), "changing the preview keeps the order")
+  sl_must(number(last) > number(refreshed), "turning push off again removes the registration")
+}

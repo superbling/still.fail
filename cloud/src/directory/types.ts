@@ -111,6 +111,9 @@ export const fail = (status: number, code: string): never => {
 
 export type Row = Record<string, SqlStorageValue>;
 
+/** This registration followed the numbered request to stop notifications in this run of the app. */
+export type PushOrder = { run: string; off: number };
+
 /** A device to push to, as registered (POST /v1/push). */
 export type PushDevice =
   | { kind: "web"; endpoint: string; p256dh: string; auth: string }

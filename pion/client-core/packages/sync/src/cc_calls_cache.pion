@@ -542,7 +542,8 @@ fn ClientCore::call_push_unregister(self : ClientCore, id : Int64) -> Option[pro
 fn ClientCore::push_unregister_k(self : ClientCore, done : () -> Unit) -> Unit {
   // (`attend.setPushing(false)`; a giving on its way writes nothing back after this)
   self.push_pushing = false
-  self.push_gen += 1L
+  self.push_order.off += 1L
+  let off = self.push_order.off
   let host = match self.asks.host {
     Some(h) => h
     None => {
@@ -573,6 +574,8 @@ fn ClientCore::push_unregister_k(self : ClientCore, done : () -> Unit) -> Unit {
               None => ()
             }
           }
+          if self.push_order.run == "" { self.push_order.run = base_codec::hex_encode(self.db.shell.random(12)) }
+          gone.push(("pushOrder", self.push_order_json(off)))
           let subs : Array[String] = []
           for a in self.auth_store.accounts {
             subs.push(a.sub)
@@ -583,6 +586,12 @@ fn ClientCore::push_unregister_k(self : ClientCore, done : () -> Unit) -> Unit {
       }
     })
   })
+}
+
+/// After an off request times out, a new registration can reach the server first.
+/// Compare the two only within this run. A settings update does not advance the counter.
+fn ClientCore::push_order_json(self : ClientCore, off : Int64) -> base_codec::Json {
+  base_codec::json_obj([("run", base_codec::json_str(self.push_order.run)), ("off", base_codec::json_int64(off))])
 }
 
 /// One account told the registration is gone, then the next (`for (const account of core.accounts.list())`), each only
@@ -676,16 +685,16 @@ fn ClientCore::call_push_register(self : ClientCore, id : Int64, params : base_c
     None => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
   let kept = base_codec::json_obj([("registration", params), ("with", base_codec::json_arr([])), ("lang", base_codec::json_null())])
-  // (a letting go meanwhile, `push.unregister` or `notify.set` off, moves `push_gen`: what this giving says after it
+  // (a letting go meanwhile, `push.unregister` or `notify.set` off, moves `push_order.off`: what this giving says after it
   // puts no `#pushing` back)
-  let gen = self.push_gen
+  let gen = self.push_order.off
   // (kept whatever the host says of it: `Effect.ignore`)
   (host.kept.set_k)(PUSH_KEY, base_codec::json_stringify(kept).to_bytes(), fn(_r : Result[Unit, String]) -> Unit {
     self.push_registered_k(fn(r : Result[Unit, protocol::CoreError]) -> Unit {
       // (`#registered`: given, the push says a notice while no page is in view)
       match r {
         Ok(_) => {
-          if self.push_gen == gen {
+          if self.push_order.off == gen {
             self.push_pushing = true
           }
           self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
@@ -790,8 +799,8 @@ fn ClientCore::push_language_k(self : ClientCore, sub : String) -> Unit {
   }
   let update = PushLanguageUpdate::{ again: false, replaced: false }
   self.push_languages.set(sub, update)
-  let gen = self.push_gen
-  let current = fn() -> Bool { !update.replaced && self.push_gen == gen && self.notify_on && self.signed_in_here(sub) }
+  let gen = self.push_order.off
+  let current = fn() -> Bool { !update.replaced && self.push_order.off == gen && self.notify_on && self.signed_in_here(sub) }
   let done = fn() -> Unit {
     self.push_languages.remove(sub)
     if update.again { self.push_language_k(sub) }
@@ -869,9 +878,9 @@ fn ClientCore::push_registered_k(
       return
     }
   }
-  let gen = self.push_gen
+  let gen = self.push_order.off
   (host.kept.get_k)(PUSH_KEY, fn(got : Result[Option[Bytes], String]) -> Unit {
-    if self.push_gen != gen {
+    if self.push_order.off != gen {
       k(Ok(()))
       return
     }
@@ -923,7 +932,7 @@ fn ClientCore::push_registered_k(
       base_codec::Json::Obj(fs) => {
         let out : Array[(String, base_codec::Json)] = []
         for f in fs {
-          if f.0 != "lang" && f.0 != "kinds" && f.0 != "preview" && f.0 != "muted" && f.0 != "dndUntil" && f.0 != "suppressWhenActive" {
+          if f.0 != "pushOrder" && f.0 != "lang" && f.0 != "kinds" && f.0 != "preview" && f.0 != "muted" && f.0 != "dndUntil" && f.0 != "suppressWhenActive" {
             out.push(f)
           }
         }
@@ -961,7 +970,7 @@ struct PushGiving {
   left : Array[String]
   at : Int
   failed : Option[protocol::CoreError]
-  /// `push_gen` as it began: let go of since, nothing more given or written back.
+  /// `push_order.off` as it began: let go of since, nothing more given or written back.
   gen : Int64
   k : (Result[Unit, protocol::CoreError]) -> Unit
 }
@@ -969,7 +978,7 @@ struct PushGiving {
 /// One account given the registration, then the next; after the last what each took kept, whatever the host says of
 /// it, and the last refusal said.
 fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
-  if self.push_gen != g.gen {
+  if self.push_order.off != g.gen {
     (g.k)(Ok(()))
     return
   }
@@ -1004,13 +1013,21 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
   }
   let owner = self.push_core(sub).unwrap_or(self)
   let pending = owner.push_languages.get(sub)
-  (g.exec)(sub, "POST", "/v1/push", Some(g.reg), false, still, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+  let body = match g.reg {
+    base_codec::Json::Obj(fields) if self.push_order.run != "" && g.gen > 0L && self.notify_on => {
+      let payload = fields.copy()
+      payload.push(("pushOrder", self.push_order_json(g.gen)))
+      base_codec::json_obj(payload)
+    }
+    _ => g.reg
+  }
+  (g.exec)(sub, "POST", "/v1/push", Some(body), false, still, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
     match r {
       Ok(_) => {
         g.with.push(sub)
         // Only the language update that preceded this registration belongs to the old row.
         if pending is Some(update) { update.replaced = true }
-        if g.code != self.lang && self.push_gen == g.gen { owner.push_language_k(sub) }
+        if g.code != self.lang && self.push_order.off == g.gen { owner.push_language_k(sub) }
         self.push_give_k(PushGiving::{ ..g, at: g.at + 1 })
       }
       Err(e) => self.push_give_k(PushGiving::{ ..g, at: g.at + 1, failed: Some(e) })

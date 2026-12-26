@@ -60,6 +60,13 @@ const validApnsToken = (value: unknown): value is string => typeof value === "st
 /** Browsers give base64url keys, some with padding. */
 const unpadded = (value: unknown) => (typeof value === "string" ? value.replace(/=+$/, "") : value);
 
+function pushOrder(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const { run, off } = value as Record<string, unknown>;
+  return typeof run === "string" && /^[a-f0-9]{24}$/.test(run) && typeof off === "number" && Number.isSafeInteger(off) && off > 0
+    ? { run, off } : null;
+}
+
 /** POST /v1/push and DELETE /v1/push, for a signed-in account's session. */
 export async function registration(request: Request, env: Env, sub: string, sid: string): Promise<Response> {
   let input: Record<string, unknown>;
@@ -70,10 +77,11 @@ export async function registration(request: Request, env: Env, sub: string, sid:
     return reply({ error: "invalid_request" }, 400);
   }
   const dir = env.DIRECTORY.getByName("primary");
+  const order = pushOrder(input.pushOrder);
   if (request.method === "DELETE") {
-    if (validEndpoint(input.endpoint)) await dir.unregisterPush(sub, { endpoint: input.endpoint });
-    else if (input.kind !== "fcm" && validApnsToken(input.token)) await dir.unregisterPush(sub, { token: input.token.toLowerCase() });
-    else if (validToken(input.token)) await dir.unregisterPush(sub, { token: input.token });
+    if (validEndpoint(input.endpoint)) await dir.unregisterPush(sub, { endpoint: input.endpoint }, order);
+    else if (input.kind !== "fcm" && validApnsToken(input.token)) await dir.unregisterPush(sub, { token: input.token.toLowerCase() }, order);
+    else if (validToken(input.token)) await dir.unregisterPush(sub, { token: input.token }, order);
     else return reply({ error: "invalid_request" }, 400);
     return new Response(null, { status: 204 });
   }
@@ -137,7 +145,7 @@ export async function registration(request: Request, env: Env, sub: string, sid:
   const lang = typeof input.lang === "string" && input.lang ? langOf(input.lang) : requestLang(request);
   // What it shows of notices (its kinds, whether what was said), as its settings say: none said, all in full.
   // Which product's app it is: the one whose origin it asked on (a guest's: guests.ts `asOrigin`).
-  await dir.registerPush(sub, sid, device, lang, showsOf(input), productOf(env.PUBLIC_ORIGIN).id);
+  await dir.registerPush(sub, sid, device, lang, showsOf(input), productOf(env.PUBLIC_ORIGIN).id, order);
   return new Response(null, { status: 204 });
 }
 
