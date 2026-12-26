@@ -1,0 +1,217 @@
+// Real-SQLite tests for read-only account opens (`PRAGMA user_version > 1` and `PRAGMA query_only=ON`):
+// missing or non-current `entry_edit`, `chat_pin_folder`, and `chat_unmade` indexes must be recorded in
+// `db.indexes_later` so `INDEXED BY` queries fall back instead of failing with `no such index` / `cannot use index`.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+let RDI_LEGACY_PIN_FOLDER : String = "CREATE INDEX chat_pin_folder ON chat (station, pin_folder, id) WHERE archived = 0 AND pin_folder IS NOT NULL"
+let RDI_LEGACY_UNMADE : String = "CREATE INDEX chat_unmade ON chat (made) WHERE made IS NULL OR made < 7"
+let RDI_LEGACY_ENTRY_EDIT : String = "CREATE INDEX entry_edit ON entry (station, thread, json_extract(json, '$.target')) WHERE json_extract(json, '$.kind') = 'edit'"
+
+fn rdi_ok[T](res : sql::SqlResult[T], what : String) -> T {
+  match res {
+    sql::SqlResult::Ok(v) => v
+    sql::SqlResult::Err(e) => panic("ro_deferred_indexes_test " + what + ": " + e.message)
+  }
+}
+
+fn rdi_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("ro_deferred_indexes_test failed: " + msg)
+  }
+}
+
+fn rdi_query_only_shell(s : SqliteShell) -> shell::Shell {
+  shell::Shell::stood_in(
+    effect::Runtime::new(),
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let res = s.answer(op, args)
+      if op == "sql.open" && res is shell::AskResult::Ok(info) {
+        guard id_arg(info) is Some(id) else { panic("missing connection id") }
+        guard s.db_of(id) is Some(conn) else { panic("missing connection") }
+        if conn.exec("PRAGMA query_only=ON") is Err(e) {
+          panic(e.message)
+        }
+      }
+      res
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+}
+
+fn rdi_seed(db : sql::Sql) -> Unit {
+  let _ = rdi_ok(
+    db.run(
+      "INSERT INTO entry (station, thread, n, json) VALUES ('ws/a', 7, 1, ?)",
+      params=[
+        base_codec::json_str(
+          "{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"alice@example.com\",\"text\":\"hello\",\"at\":100}",
+        ),
+      ],
+    ),
+    "seed person msg",
+  )
+  for n in 2..<11 {
+    let body = if n == 8 {
+      "{\"n\":8,\"kind\":\"edit\",\"target\":1,\"authorKind\":\"person\",\"author\":\"alice@example.com\",\"text\":\"hello edited\",\"at\":108}"
+    } else {
+      "{\"n\":" + n.to_string() + ",\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"ag\",\"text\":\"reply " + n.to_string() + "\",\"at\":" + (100 + n).to_string() + "}"
+    }
+    let _ = rdi_ok(
+      db.run(
+        "INSERT INTO entry (station, thread, n, json) VALUES ('ws/a', 7, ?, ?)",
+        params=[base_codec::json_int(n), base_codec::json_str(body)],
+      ),
+      "seed entry " + n.to_string(),
+    )
+  }
+  rdi_ok(
+    db.exec(
+      "INSERT INTO chat (station,id,archived,ord,thread,session,last_active,mine,project,led,state,running,asks,tone,pinned_at,hidden,watched,unread,made,created_at,pin_folder,json) VALUES ('ws/a','c1',0,1.0,7,'s1',500,1,'proj-a',0,'run',1,0,NULL,1000,0,1,1,8,1001,'pf-a','{\"pinFolder\":\"pf-a\",\"createdAt\":1001,\"project\":\"proj-a\"}')",
+    ),
+    "seed chat",
+  )
+}
+
+fn rdi_page_raw() -> Array[(Int, base_codec::Json)] {
+  [
+    (1, base_codec::json_obj([("kind", base_codec::json_str("message"))])),
+    (2, base_codec::json_obj([("kind", base_codec::json_str("message"))])),
+    (3, base_codec::json_obj([("kind", base_codec::json_str("message"))])),
+  ]
+}
+
+fn rdi_check_entry_edit_fallback(db : sql::Sql, label : String) -> Unit {
+  rdi_must(db.is_read_only(), label + ": handle must be read-only")
+  rdi_must(db.indexes_later.contains("entry_edit"), label + ": entry_edit must be marked in indexes_later")
+  let people = rdi_ok(store::people_entries_of(db, "ws/a", 7, 10, [1]), label + " people_entries_of")
+  rdi_must(people.length() == 2 && people[0].0 == 1 && people[1].0 == 8, label + ": expected person msg 1 and edit 8")
+  let past = rdi_ok(store::chat_edits_past(store::MdStore::new(db, "ws/a"), 7, rdi_page_raw()), label + " chat_edits_past")
+  rdi_must(past.is_none(), label + ": chat_edits_past must return None when entry_edit is deferred")
+  let win = rdi_ok(store::chat_window_at_weighted(store::MdStore::new(db, "ws/a"), 7, 1, 2, 1, 10), label + " chat_window_at_weighted")
+  rdi_must(win.entries.length() == 0 && !win.fwd_complete, label + ": chat_window_at_weighted must return empty fallback")
+}
+
+test "read-only open marks missing or legacy entry_edit in indexes_later for both user_version > 1 and query_only" {
+  // A) Dropped entry_edit opened via PRAGMA query_only=ON at current user_version
+  let s1 = SqliteShell::new(effect::Runtime::new())
+  let db1 = rdi_ok(store::open_account_db(s1.sh, "ro-edit-qo"), "open writable").db
+  rdi_seed(db1)
+  rdi_ok(db1.exec("DROP INDEX entry_edit"), "drop entry_edit")
+  db1.close()
+  let ro1 = rdi_ok(store::open_account_db(rdi_query_only_shell(s1), "ro-edit-qo"), "open query_only").db
+  rdi_check_entry_edit_fallback(ro1, "query_only missing entry_edit")
+  ro1.close()
+  s1.dispose()
+
+  // B) Dropped entry_edit opened via future user_version > 1
+  let s2 = SqliteShell::new(effect::Runtime::new())
+  let db2 = rdi_ok(store::open_account_db(s2.sh, "ro-edit-future"), "open writable").db
+  rdi_seed(db2)
+  rdi_ok(db2.exec("DROP INDEX entry_edit; PRAGMA user_version = 9999"), "drop entry_edit + bump version")
+  db2.close()
+  let ro2 = rdi_ok(store::open_account_db(s2.sh, "ro-edit-future"), "open future version").db
+  rdi_check_entry_edit_fallback(ro2, "user_version>1 missing entry_edit")
+  ro2.close()
+  s2.dispose()
+
+  // C) Legacy 3-column entry_edit opened via PRAGMA query_only=ON
+  let s3 = SqliteShell::new(effect::Runtime::new())
+  let db3 = rdi_ok(store::open_account_db(s3.sh, "ro-edit-legacy"), "open writable").db
+  rdi_seed(db3)
+  rdi_ok(db3.exec("DROP INDEX entry_edit; " + RDI_LEGACY_ENTRY_EDIT), "install legacy entry_edit")
+  db3.close()
+  let ro3 = rdi_ok(store::open_account_db(rdi_query_only_shell(s3), "ro-edit-legacy"), "open legacy query_only").db
+  rdi_check_entry_edit_fallback(ro3, "query_only legacy entry_edit")
+  ro3.close()
+  s3.dispose()
+}
+
+test "read-only open marks missing or legacy chat_pin_folder and chat_unmade in indexes_later" {
+  // A) Missing chat_pin_folder (user_version > 1 and query_only=ON)
+  let s1 = SqliteShell::new(effect::Runtime::new())
+  let db1 = rdi_ok(store::open_account_db(s1.sh, "ro-pin-missing"), "open writable").db
+  rdi_seed(db1)
+  rdi_ok(db1.exec("DROP INDEX chat_pin_folder"), "drop chat_pin_folder")
+  db1.close()
+  let ro_qo = rdi_ok(store::open_account_db(rdi_query_only_shell(s1), "ro-pin-missing"), "open query_only").db
+  rdi_must(ro_qo.indexes_later.contains("chat_pin_folder"), "query_only missing chat_pin_folder")
+  let rows_qo = rdi_ok(store::query_personal_folder_rows(ro_qo, ["ws/a"], judged=false), "personal folders query_only")
+  rdi_must(rows_qo.length() == 1 && rows_qo[0].id == "c1" && rows_qo[0].folder == "pf-a" && rows_qo[0].created_at == 1001L && rows_qo[0].whole, "query_only fallback row")
+  ro_qo.close()
+
+  let db1b = rdi_ok(store::open_account_db(s1.sh, "ro-pin-missing-future"), "open writable").db
+  rdi_seed(db1b)
+  rdi_ok(db1b.exec("DROP INDEX chat_pin_folder; PRAGMA user_version = 9999"), "drop chat_pin_folder + bump version")
+  db1b.close()
+  let ro_f = rdi_ok(store::open_account_db(s1.sh, "ro-pin-missing-future"), "open future").db
+  rdi_must(ro_f.indexes_later.contains("chat_pin_folder"), "future missing chat_pin_folder")
+  let rows_f = rdi_ok(store::query_personal_folder_rows(ro_f, ["ws/a"], judged=false), "personal folders future")
+  rdi_must(rows_f.length() == 1 && rows_f[0].id == "c1" && rows_f[0].folder == "pf-a", "future fallback row")
+  ro_f.close()
+  s1.dispose()
+
+  // B) Legacy 3-column chat_pin_folder
+  let s2 = SqliteShell::new(effect::Runtime::new())
+  let db2 = rdi_ok(store::open_account_db(s2.sh, "ro-pin-legacy"), "open writable").db
+  rdi_seed(db2)
+  rdi_ok(db2.exec("DROP INDEX chat_pin_folder; " + RDI_LEGACY_PIN_FOLDER), "install legacy chat_pin_folder")
+  db2.close()
+  let ro2 = rdi_ok(store::open_account_db(rdi_query_only_shell(s2), "ro-pin-legacy"), "open legacy pin").db
+  rdi_must(ro2.indexes_later.contains("chat_pin_folder"), "legacy chat_pin_folder must be deferred")
+  let rows2 = rdi_ok(store::query_personal_folder_rows(ro2, ["ws/a"], judged=true), "personal folders legacy pin")
+  rdi_must(rows2.length() == 1 && rows2[0].id == "c1" && rows2[0].whole, "legacy pin fallback row")
+  ro2.close()
+  s2.dispose()
+
+  // C) Missing or legacy chat_unmade while chat_pin_folder is current
+  let s3 = SqliteShell::new(effect::Runtime::new())
+  let db3 = rdi_ok(store::open_account_db(s3.sh, "ro-unmade-legacy"), "open writable").db
+  rdi_seed(db3)
+  rdi_ok(db3.exec("DROP INDEX chat_unmade; " + RDI_LEGACY_UNMADE + "; PRAGMA user_version = 9999"), "install legacy chat_unmade")
+  db3.close()
+  let ro3 = rdi_ok(store::open_account_db(s3.sh, "ro-unmade-legacy"), "open legacy unmade").db
+  rdi_must(!ro3.indexes_later.contains("chat_pin_folder"), "current chat_pin_folder stays active")
+  rdi_must(ro3.indexes_later.contains("chat_unmade"), "legacy chat_unmade must be deferred")
+  let rows3 = rdi_ok(store::query_personal_folder_rows(ro3, ["ws/a"], judged=true), "personal folders judged with legacy unmade")
+  rdi_must(rows3.length() == 1 && rows3[0].id == "c1" && rows3[0].folder == "pf-a", "judged query succeeds without chat_unmade")
+  ro3.close()
+  s3.dispose()
+}
+
+test "read-only open keeps current entry_edit, chat_pin_folder, and chat_unmade active with zero writes" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = rdi_ok(store::open_account_db(s.sh, "ro-current-ok"), "open writable").db
+  rdi_seed(db)
+  db.close()
+
+  let at = s.ran.length()
+  let ro = rdi_ok(store::open_account_db(rdi_query_only_shell(s), "ro-current-ok"), "open current query_only").db
+  rdi_must(ro.is_read_only(), "read-only handle")
+  rdi_must(!ro.indexes_later.contains("entry_edit"), "current entry_edit must stay active")
+  rdi_must(!ro.indexes_later.contains("chat_pin_folder"), "current chat_pin_folder must stay active")
+  rdi_must(!ro.indexes_later.contains("chat_unmade"), "current chat_unmade must stay active")
+  for i in at..<s.ran.length() {
+    let stmt = s.ran[i]
+    rdi_must(stmt.starts_with("SELECT ") || stmt == "PRAGMA user_version", "read-only open wrote: " + stmt)
+  }
+
+  let people = rdi_ok(store::people_entries_of(ro, "ws/a", 7, 10, [1]), "current people_entries_of")
+  rdi_must(people.length() == 2 && people[0].0 == 1 && people[1].0 == 8, "current people_entries_of rows")
+  let past = rdi_ok(store::chat_edits_past(store::MdStore::new(ro, "ws/a"), 7, rdi_page_raw()), "current chat_edits_past")
+  match past {
+    Some(edits) => rdi_must(edits.length() == 1 && edits[0].0 == 8, "current chat_edits_past found edit 8")
+    None => panic("expected Some edits when entry_edit is current")
+  }
+  let win = rdi_ok(store::chat_window_at_weighted(store::MdStore::new(ro, "ws/a"), 7, 1, 2, 1, 10), "current chat_window_at_weighted")
+  rdi_must(win.entries.length() == 8 && win.fwd_last == 8, "current weighted window extended through edit 8")
+  let rows = rdi_ok(store::query_personal_folder_rows(ro, ["ws/a"], judged=true), "current personal folders")
+  rdi_must(rows.length() == 1 && rows[0].id == "c1" && rows[0].folder == "pf-a", "current personal folder row")
+  ro.close()
+  s.dispose()
+}
