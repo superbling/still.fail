@@ -300,6 +300,64 @@ pub fn ClientCore::finish_call_doing(self : ClientCore, ev : protocol::CoreEvent
   }
 }
 
+/// Whether call `id` currently has an in-flight `doing` entry on this core.
+pub fn ClientCore::has_call_doing(self : ClientCore, id : Int64) -> Bool {
+  self.doing_calls.contains(id)
+}
+
+/// Detach and return call `id`'s in-flight `doing` entry and whether it was already published (`said`).
+pub fn ClientCore::take_call_doing(self : ClientCore, id : Int64) -> Option[(DoingEntry, Bool)] {
+  let c = match self.doing_calls.get(id) {
+    Some(c) => c
+    None => return None
+  }
+  self.doing_calls.remove(id)
+  self.inbox_carry_resume()
+  if c.epoch != self.account_epoch {
+    return None
+  }
+  match self.doing.take(c.entry) {
+    Some(e) => Some((e, c.said))
+    None => None
+  }
+}
+
+/// Adopt a detached `DoingEntry` as call `id`'s in-flight `doing` entry on this core.
+pub fn ClientCore::adopt_call_doing(self : ClientCore, id : Int64, entry : DoingEntry, said : Bool) -> Unit {
+  match self.doing_calls.get(id) {
+    Some(was) => self.doing.end(was.entry)
+    None => ()
+  }
+  let new_entry = self.doing.adopt(entry)
+  self.doing_calls.set(id, CallDoing::{ entry: new_entry, epoch: self.account_epoch, said, first: !call_waits_elsewhere(entry.call) })
+}
+
+/// Detach and return a `doing` entry by tracker entry id without touching `doing_calls`.
+pub fn ClientCore::take_detached_doing(self : ClientCore, entry : Int) -> Option[DoingEntry] {
+  self.doing.take(entry)
+}
+
+/// Adopt a `DoingEntry` onto this core's `doing` tracker without binding it to `doing_calls`.
+pub fn ClientCore::adopt_detached_doing(self : ClientCore, entry : DoingEntry) -> Int {
+  self.doing.adopt(entry)
+}
+
+/// Settle a detached `doing` entry on call completion or error without touching `doing_calls`.
+pub fn ClientCore::finish_detached_doing(self : ClientCore, entry : Int, said : Bool, err : Option[protocol::CoreError]) -> Unit {
+  if self.doing.get(entry).is_none() {
+    return
+  }
+  match err {
+    Some(e) if !doing_ends_quietly(e.code) => self.doing_failed_a_moment(entry, e.message)
+    _ => {
+      self.doing.end(entry)
+      if said {
+        self.push_topic_changes("doing")
+      }
+    }
+  }
+}
+
 /// Row `entry` failed: said so, then let go of after `FAILED_SHOWN_MS` unless the account went meanwhile.
 fn ClientCore::doing_failed_a_moment(self : ClientCore, entry : Int, why : String) -> Unit {
   self.doing.fail(entry, why)

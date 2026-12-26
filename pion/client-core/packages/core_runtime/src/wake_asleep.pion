@@ -22,27 +22,119 @@ let WAKE_ASLEEP_MS : Int64 = 1260000L
 /// The most asks of the Hub one person's ask makes: one per Hub wait (30 s) over `WAKE_ASLEEP_MS`, and a few more.
 let WAKE_ASLEEP_ASKS : Int = 45
 
+/// How a waiter's `doing` row (if any) is owned on the primary's `ClientCore`.
+enum AsleepWaiterDoing {
+  None
+  ById
+  Detached(Int, Bool)
+}
+
+/// One call waiting on an `AsleepCall`: normally its `WireOutGen` and `doing` entry live on the primary's `ClientCore`;
+/// `gen` and `doing` hold detached ownership only if `promote_slot` encounters an unrelated in-flight call on the
+/// promoted slot with the same numeric id.
+struct AsleepWaiter {
+  id : Int64
+  mut gen : Option[protocol::WireOutGen]
+  mut doing : AsleepWaiterDoing
+}
+
 /// A person's ask to wake a serverless station not yet answered: the calls that asked (answered together as it ends),
 /// the slot whose Hub pool wakes it, whether that slot's asks are under way.
 struct AsleepCall {
-  ids : Array[Int64]
+  waiters : Array[AsleepWaiter]
   owner : RuntimeSession
   mut running : Bool
 }
 
+fn new_asleep_waiter(id : Int64, has_doing : Bool) -> AsleepWaiter {
+  AsleepWaiter::{ id: id, gen: None, doing: if has_doing { AsleepWaiterDoing::ById } else { AsleepWaiterDoing::None } }
+}
+
+/// Whether any in-flight `asleep_calls` waiter on `dev` still holds call `id`.
+fn has_asleep_waiter(dev : RuntimeSession, id : Int64) -> Bool {
+  for asleep in dev.asleep_calls.keys() {
+    match dev.asleep_calls.get(asleep) {
+      Some(call) => {
+        for w in call.waiters {
+          if w.id == id {
+            return true
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn asleep_is_active(dev : RuntimeSession, asleep : String, call : AsleepCall) -> Bool {
+  match dev.asleep_calls.get(asleep) {
+    Some(cur) => physical_equal(cur, call)
+    None => false
+  }
+}
+
 /// Call `id` asked to wake `asleep` (`<workspace>/<station>`): held for its answer on the primary, the slot that holds
 /// the workspace to wake it. False for an `asleep` that names no station (answered at once, as any wake).
-fn hold_asleep_call(sess : RuntimeSession, id : Int64, asleep : String) -> Bool {
+fn hold_asleep_call(sess : RuntimeSession, id : Int64, asleep : String, track_doing : Bool = true) -> Bool {
   let dev = slot_dev(sess)
   let at = asleep.index_of("/")
   if at <= 0 || at + 1 >= asleep.length() {
     return false
   }
+  let waiter = new_asleep_waiter(id, track_doing && sess.core.has_call_doing(id))
   match dev.asleep_calls.get(asleep) {
-    Some(call) => call.ids.push(id)
-    None => dev.asleep_calls.set(asleep, AsleepCall::{ ids: [id], owner: asleep_owner(dev, asleep.slice(0, at)), running: false })
+    Some(call) => call.waiters.push(waiter)
+    None => dev.asleep_calls.set(asleep, AsleepCall::{ waiters: [waiter], owner: asleep_owner(dev, asleep.slice(0, at)), running: false })
   }
   true
+}
+
+/// Move in-flight serverless wake calls from retiring primary `old` to promoted primary `next`, preserving each
+/// waiter's `WireOutGen` and `doing` entry without clobbering any unrelated call on `next` sharing the same id.
+fn promote_asleep_calls(old : RuntimeSession, next : RuntimeSession) -> Unit {
+  for asleep in old.asleep_calls.keys() {
+    match old.asleep_calls.get(asleep) {
+      Some(call) => {
+        for w in call.waiters {
+          let id_busy = next.core.peek_call_wire_gen(w.id).is_some() || next.core.has_call_doing(w.id)
+          let gen = match w.gen {
+            Some(_) => w.gen
+            None => old.core.take_call_wire_gen(w.id)
+          }
+          match gen {
+            Some(g) => if !id_busy {
+              next.core.adopt_call_wire_gen(w.id, g)
+              w.gen = None
+            } else {
+              w.gen = Some(g)
+            }
+            None => ()
+          }
+          let taken = match w.doing {
+            AsleepWaiterDoing::None => None
+            AsleepWaiterDoing::ById => old.core.take_call_doing(w.id)
+            AsleepWaiterDoing::Detached(eid, said) => match old.core.take_detached_doing(eid) {
+              Some(entry) => Some((entry, said))
+              None => None
+            }
+          }
+          match taken {
+            Some((entry, said)) => if !id_busy {
+              next.core.adopt_call_doing(w.id, entry, said)
+              w.doing = AsleepWaiterDoing::ById
+            } else {
+              w.doing = AsleepWaiterDoing::Detached(next.core.adopt_detached_doing(entry), said)
+            }
+            None => w.doing = AsleepWaiterDoing::None
+          }
+        }
+        next.asleep_calls.set(asleep, call)
+      }
+      None => ()
+    }
+  }
+  old.asleep_calls.clear()
 }
 
 /// The slot that wakes a station of workspace `ws`: the open slot of the account that holds it, else the primary (told
@@ -79,8 +171,8 @@ fn wake_asleep(sess : RuntimeSession, wake : Wake) -> Unit {
   let ws = wake.asleep.slice(0, at)
   let station = wake.asleep.slice(at + 1, wake.asleep.length())
   match sess.hub_pool {
-    Some(pool) => ask_asleep(sess, pool, wake, ws, station, sess.core.account_epoch, sess.sh.rt.now() + WAKE_ASLEEP_MS, WAKE_ASLEEP_ASKS)
-    None => asleep_answered(dev, wake.asleep, None)
+    Some(pool) => ask_asleep(sess, pool, wake, ws, station, call, sess.core.account_epoch, sess.sh.rt.now() + WAKE_ASLEEP_MS, WAKE_ASLEEP_ASKS)
+    None => asleep_answered(dev, wake.asleep, call, None)
   }
 }
 
@@ -92,6 +184,7 @@ fn ask_asleep(
   wake : Wake,
   ws : String,
   station : String,
+  call : AsleepCall,
   epoch : Int64,
   until : Int64,
   left : Int,
@@ -99,41 +192,64 @@ fn ask_asleep(
   pool.wake_asleep_k(ws, station, fn(woke : effect::Exit[Bool]) -> Unit {
     let dev = slot_dev(sess)
     if sess.stopped || sess.core.account_epoch != epoch {
-      asleep_answered(dev, wake.asleep, None)
+      asleep_answered(dev, wake.asleep, call, None)
       return
     }
     match woke {
       effect::Exit::Succeeded(up) => {
-        asleep_answered(dev, wake.asleep, None)
-        if up {
+        let active = asleep_is_active(dev, wake.asleep, call)
+        asleep_answered(dev, wake.asleep, call, None)
+        if active && up && !dev.stopped {
           runtime_wake(sess, Wake::{ ..wake, at: sess.sh.rt.now(), away: 0L, network: false, retry: true, station: wake.asleep, asleep: "" }, device=false)
         }
       }
       effect::Exit::Failed(effect::EffectError::Custom(code)) if (code == "station_wake_timeout" || code == "station_wake_dropped") && left > 1 && sess.sh.rt.now() < until =>
-      ask_asleep(sess, pool, wake, ws, station, epoch, until, left - 1)
+      if asleep_is_active(dev, wake.asleep, call) {
+        ask_asleep(sess, pool, wake, ws, station, call, epoch, until, left - 1)
+      }
       effect::Exit::Failed(effect::EffectError::Custom("station_wake_forbidden")) =>
-      asleep_answered(dev, wake.asleep, Some(("station_wake_forbidden", "station.core.wakeForbidden")))
-      _ => asleep_answered(dev, wake.asleep, Some(("station_wake_failed", "station.core.wakeFailed")))
+      asleep_answered(dev, wake.asleep, call, Some(("station_wake_forbidden", "station.core.wakeForbidden")))
+      _ => asleep_answered(dev, wake.asleep, call, Some(("station_wake_failed", "station.core.wakeFailed")))
     }
   })
 }
 
+fn answer_asleep_waiter(dev : RuntimeSession, w : AsleepWaiter, failed : Option[(String, String)]) -> Unit {
+  let ev = match failed {
+    Some((code, key)) => protocol::CoreEvent::Err(w.id, protocol::CoreError::{ code: code, message: i18n::tr(sess_lang(dev), key) })
+    None => protocol::CoreEvent::Ok(w.id, base_codec::json_obj([]), None)
+  }
+  match w.doing {
+    AsleepWaiterDoing::None => ()
+    AsleepWaiterDoing::ById => dev.core.finish_call_doing(ev)
+    AsleepWaiterDoing::Detached(eid, said) => {
+      let err = match ev {
+        protocol::CoreEvent::Err(_, e) => Some(e)
+        _ => None
+      }
+      dev.core.finish_detached_doing(eid, said, err)
+    }
+  }
+  let gen = match w.gen {
+    Some(_) => w.gen
+    None => dev.core.call_wire_gen_out(ev)
+  }
+  emit_with_gen(ev, gen)
+}
+
 /// The asks to wake `asleep` answered: done (`None`: up, or nothing to wake), else refused or failed, said in the
-/// core's words for it (`station.core.*`, as a write to the station says them).
-fn asleep_answered(dev : RuntimeSession, asleep : String, failed : Option[(String, String)]) -> Unit {
-  let call = match dev.asleep_calls.get(asleep) {
-    Some(c) => c
-    None => return
+/// core's words for it (`station.core.*`, as a write to the station says them). Only settles when `call` is still the
+/// active entry for `asleep`.
+fn asleep_answered(dev : RuntimeSession, asleep : String, call : AsleepCall, failed : Option[(String, String)]) -> Unit {
+  if !asleep_is_active(dev, asleep, call) {
+    return
   }
   dev.asleep_calls.remove(asleep)
   if dev.stopped {
     return
   }
-  for id in call.ids {
-    match failed {
-      Some((code, key)) => emit_call_err(dev, id, code, i18n::tr(sess_lang(dev), key))
-      None => emit_reply(dev, protocol::CoreEvent::Ok(id, base_codec::json_obj([]), None))
-    }
+  for w in call.waiters {
+    answer_asleep_waiter(dev, w, failed)
   }
   let _ = drain_and_emit(dev)
 }

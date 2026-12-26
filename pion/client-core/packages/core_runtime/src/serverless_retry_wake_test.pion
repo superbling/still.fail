@@ -1,4 +1,7 @@
 import "base_codec"
+import "protocol"
+import "sync"
+import "views"
 
 // A person's ask to wake a serverless station (`client.wake {asleep}`, wake_asleep.pion): one the Hub keeps asleep,
 // never asked anything since it slept, is woken by the Hub in the slot that holds its workspace, and the ask answered
@@ -194,7 +197,7 @@ test "a second ask while the station wakes joins the first, both answered as it 
 test "the slot holding the workspace wakes its station when told the ask as other slots are" {
   let (h, sess) = retry_wake_hub(retry_wake_asleep)
   // (as `tell_other_slots` tells each slot beside the primary: no device of its own; this slot the one that holds it)
-  sess.asleep_calls.set(IT_WS1 + "/st1", AsleepCall::{ ids: [], owner: sess, running: false })
+  sess.asleep_calls.set(IT_WS1 + "/st1", AsleepCall::{ waiters: [], owner: sess, running: false })
   runtime_wake(sess, wake_of(h.rt.now(), base_codec::json_obj([("retry", base_codec::json_bool(true)), ("asleep", base_codec::json_str(IT_WS1 + "/st1"))])), device=false)
   let _ = take_hub_ws_call(h, "ws.close")
   let _ = take_hub_ws_call(h, "ws.next")
@@ -216,4 +219,607 @@ test "a retry of every station wakes no serverless station asleep, answered at o
 test "an ask to wake a serverless station keeps the wake one of every station" {
   let wake = wake_of(0L, base_codec::json_obj([("retry", base_codec::json_bool(true)), ("asleep", base_codec::json_str("ws/st1"))]))
   runtime_integration_must(wake.station == "" && wake.asleep == "ws/st1" && wake.retry, "every station tried again, one woken")
+}
+
+fn retry_wake_dialled_ws(h : Harness, ws : String, stations : String) -> Unit {
+  let url = retry_wake_url
+  guard h.take_fetch(IT_ORIGIN + "/v1/hub/token") is Some(grant) else { panic("no Hub grant requested") }
+  h.reply(grant, 200, "{\"hub_url\":\"" + url + "\",\"client_id\":\"test\",\"token\":\"grant\",\"workspaces\":[\"" + ws + "\"]}")
+  let open = take_hub_ws_call(h, "ws.open", url=url)
+  h.sh.answer(open.id, base_codec::json_obj([("id", base_codec::json_int(17))]))
+  hub_ws_reply(h, "{\"type\":\"challenge\",\"nonce\":\"nonce\"}")
+  let hello = take_hub_ws_call(h, "ws.send")
+  h.sh.answer(hello.id, base_codec::json_obj([]))
+  hub_ws_reply(h, "{\"type\":\"welcome\",\"caps\":[\"streams-v1\",\"client-wake\"]}")
+  let roster = hub_ws_sent(h, "client.stations")
+  hub_ws_reply(h, "{\"type\":\"client.stations.ok\",\"id\":\"" + roster + "\",\"workspace\":\"" + ws + "\",\"stations\":" + stations + "}")
+}
+
+fn retry_wake_me_hub(h : Harness, slot : RuntimeSession, a : AccountInfo, ws : String) -> Unit {
+  read_me(h, slot)
+  let _ = h.rt.run_ready()
+  let me = sl_me(a, [ws])
+  rls_answer_as(h, IT_ORIGIN + "/v1/me", a.access, 200, me.slice(0, me.length() - 1) + ",\"hub_url\":\"" + retry_wake_url + "\"}")
+  let _ = h.rt.run_ready()
+  match rls_take_as(h, IT_ORIGIN + "/v1/workspaces/" + ws, a.access) {
+    Some(call) => h.reply(call, 200, "{\"id\":\"" + ws + "\",\"name\":\"W\",\"rev\":1,\"members\":[{\"sub\":\"" + a.sub + "\",\"email\":\"" + a.email + "\",\"role\":\"owner\"}],\"stations\":[]}")
+    None => panic("missing workspace read for " + ws)
+  }
+  let _ = h.rt.run_ready()
+  retry_wake_dialled_ws(h, ws, retry_wake_asleep)
+}
+
+test "a secondary slot's in-flight serverless wake survives primary sign-out and answers joined asks" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub(h, cs, c, SL_WC)
+  runtime_integration_must(physical_equal(asleep_owner(sess, SL_WC), cs), "company slot owns SL_WC")
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":99,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = take_hub_ws_call(h, "ws.close")
+  let _ = take_hub_ws_call(h, "ws.next")
+  retry_wake_dialled_ws(h, SL_WC, retry_wake_asleep)
+  let sent = retry_wakes_sent(h, "st1")
+  runtime_integration_must(sent.length() == 1, "company slot asked the Hub to wake st1")
+  runtime_integration_must(retry_wake_unanswered(99), "wake ask pending before primary sign-out")
+
+  // Primary signs out while company slot's serverless wake is still in flight; company slot is promoted.
+  runtime_integration_must(sign_out_slot(sess, p.sub), "primary slot signed out")
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted to primary")
+  runtime_integration_must(retry_wake_unanswered(99), "wake ask still pending on promoted slot")
+
+  // A second ask after promotion joins the still-running wake rather than starting a duplicate.
+  send(h, cs, "{\"id\":100,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":false,\"retry\":false,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  runtime_integration_must(retry_wakes_sent(h, "st1").length() == 0, "no duplicate Hub wake sent after promotion")
+  runtime_integration_must(retry_wake_unanswered(100), "joined ask pending")
+
+  hub_ws_reply(h, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent[0] + "\",\"status\":\"online\"}")
+  runtime_integration_must(retry_wake_answered(99, "ok"), "pre-promotion wake ask answered once station is up")
+  runtime_integration_must(retry_wake_answered(100, "ok"), "post-promotion joined ask answered once station is up")
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "a primary slot's own in-flight serverless wake settles when it signs out and promotes another slot" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  retry_wake_me_hub(h, sess, p, SL_WP)
+  sl_me_came(h, cs, c, [SL_WC], [SL_STC])
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":101,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WP + "/st1\"}}")
+  let _ = take_hub_ws_call(h, "ws.close")
+  let _ = take_hub_ws_call(h, "ws.next")
+  retry_wake_dialled_ws(h, SL_WP, retry_wake_asleep)
+  let sent = retry_wakes_sent(h, "st1")
+  runtime_integration_must(sent.length() == 1, "primary slot asked the Hub to wake st1")
+  runtime_integration_must(retry_wake_unanswered(101), "primary wake ask pending")
+
+  runtime_integration_must(sign_out_slot(sess, p.sub), "primary slot signed out")
+  let _ = h.rt.run_ready()
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted to primary")
+  runtime_integration_must(retry_wake_answered(101, "ok"), "signed-out primary's wake ask settled cleanly")
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+fn retry_wake_take_ws_op(h : Harness, op : String, ws_id : Int) -> HeldCall {
+  let _ = h.rt.run_ready()
+  for call in h.held {
+    if !call.taken && call.op == op && base_codec::json_get(call.args, "id") is Some(base_codec::Json::Num(n, _)) && n.to_int() == ws_id {
+      call.taken = true
+      return call
+    }
+  }
+  panic("missing Hub " + op + " for socket " + ws_id.to_string())
+}
+
+fn retry_wake_me_hub_url(h : Harness, slot : RuntimeSession, a : AccountInfo, ws : String) -> Unit {
+  read_me(h, slot)
+  let _ = h.rt.run_ready()
+  let me = sl_me(a, [ws])
+  rls_answer_as(h, IT_ORIGIN + "/v1/me", a.access, 200, me.slice(0, me.length() - 1) + ",\"hub_url\":\"" + retry_wake_url + "\"}")
+  let _ = h.rt.run_ready()
+  match rls_take_as(h, IT_ORIGIN + "/v1/workspaces/" + ws, a.access) {
+    Some(call) => h.reply(call, 200, "{\"id\":\"" + ws + "\",\"name\":\"W\",\"rev\":1,\"members\":[{\"sub\":\"" + a.sub + "\",\"email\":\"" + a.email + "\",\"role\":\"owner\"}],\"stations\":[]}")
+    None => ()
+  }
+  let _ = h.rt.run_ready()
+}
+
+fn retry_wake_dialled_ws_id(h : Harness, ws : String, ws_id : Int, stations : String, bearer : String = "") -> Unit {
+  let _ = h.rt.run_ready()
+  let grant = if bearer.length() > 0 {
+    match rls_take_as(h, IT_ORIGIN + "/v1/hub/token", bearer) {
+      Some(g) => g
+      None => panic("no Hub grant requested for " + bearer)
+    }
+  } else {
+    match h.take_fetch(IT_ORIGIN + "/v1/hub/token") {
+      Some(g) => g
+      None => panic("no Hub grant requested")
+    }
+  }
+  h.reply(grant, 200, "{\"hub_url\":\"" + retry_wake_url + "\",\"client_id\":\"test\",\"token\":\"grant\",\"workspaces\":[\"" + ws + "\"]}")
+  let open = take_hub_ws_call(h, "ws.open", url=retry_wake_url)
+  h.sh.answer(open.id, base_codec::json_obj([("id", base_codec::json_int(ws_id))]))
+  hcw_ws_reply_for(h, ws_id, "{\"type\":\"challenge\",\"nonce\":\"nonce\"}")
+  let hello = retry_wake_take_ws_op(h, "ws.send", ws_id)
+  h.sh.answer(hello.id, base_codec::json_obj([]))
+  hcw_ws_reply_for(h, ws_id, "{\"type\":\"welcome\",\"caps\":[\"streams-v1\",\"client-wake\"]}")
+  let roster = hcw_ws_sent_for(h, ws_id, "client.stations")
+  hcw_ws_reply_for(h, ws_id, "{\"type\":\"client.stations.ok\",\"id\":\"" + roster + "\",\"workspace\":\"" + ws + "\",\"stations\":" + stations + "}")
+}
+
+fn retry_wake_sign_out_primary(sess : RuntimeSession, sub : String) -> Bool {
+  let dev = slot_dev(sess)
+  let list : Array[views::StoredAccount] = []
+  let sessions : Map[String, String] = Map::new()
+  for a in dev.accounts {
+    if a.sub == sub { continue }
+    list.push(stored_of(a))
+    if a.session.length() > 0 { sessions.set(a.sub, a.session) }
+  }
+  sync_mem_accounts_from_list(dev, list, sessions)
+  sign_out_slot(dev, sub)
+}
+
+fn retry_wake_reply_count(id : Int) -> Int {
+  emitted("\"id\":" + id.to_string() + ",\"ok\"") + emitted("\"id\":" + id.to_string() + ",\"error\"")
+}
+
+fn retry_wake_frame_gen(frame : String, conn : Int64, auth_gen : Int) -> Bool {
+  match base_codec::json_parse(frame) {
+    base_codec::JsonParseResult::Ok(j) => {
+      let c_ok = match base_codec::json_get(j, "conn") {
+        Some(base_codec::Json::Num(n, _)) => n.to_int64() == conn
+        _ => false
+      }
+      let a_ok = match base_codec::json_get(j, "authGen") {
+        Some(base_codec::Json::Num(n, _)) => n.to_int() == auth_gen
+        _ => false
+      }
+      c_ok && a_ok
+    }
+    _ => false
+  }
+}
+
+test "a retired primary's retained Hub callback after retry cannot settle a promoted slot's new wake for the same station" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  retry_wake_me_hub_url(h, sess, p, SL_WS)
+  retry_wake_dialled_ws_id(h, SL_WS, 17, retry_wake_asleep, bearer=p.access)
+  retry_wake_me_hub_url(h, cs, c, SL_WS)
+  runtime_integration_must(physical_equal(asleep_owner(sess, SL_WS), sess), "primary owns shared workspace SL_WS")
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":250,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  let ag1 = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":101,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WS + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WS, 18, retry_wake_asleep, bearer=p.access)
+  let sent_a1 = hcw_ws_sent_for(h, 18, "client.wake")
+  // Trigger one timeout retry so the stale callback originates from the recursive `ask_asleep` call.
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.err\",\"id\":\"" + sent_a1 + "\",\"code\":\"timeout\",\"error\":\"station did not wake in time\"}")
+  let sent_a2 = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent_a2.length() > 0 && sent_a2 != sent_a1, "slot A retried wake on socket 18")
+  runtime_integration_must(retry_wake_unanswered(101), "slot A wake still pending after retry")
+
+  // Hold slot A's Hub connection open across sign-out (as a pending device withdrawal does).
+  let epoch_a = sess.core.account_epoch
+  sess.sign_out_routes.set(epoch_a, SignOutRoutes::{ pending: 1, detached: None })
+  runtime_integration_must(retry_wake_sign_out_primary(sess, p.sub), "primary slot signed out")
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted to primary")
+  let f101 = rsg_frames(101)
+  runtime_integration_must(f101.length() == 1 && retry_wake_answered(101, "ok"), "slot A wake settled once by retire_slot: " + emitted_text())
+  runtime_integration_must(retry_wake_frame_gen(f101[0], conn, ag1), "retired primary wake reply kept conn and authGen: " + f101[0])
+  runtime_integration_must(sess.core.peek_call_wire_gen(101L).is_none() && cs.core.peek_call_wire_gen(101L).is_none(), "no orphaned call_wire_gen for 101")
+  runtime_integration_must(!sl_value(250).contains(SL_WS + "/st1"), "retired primary wake cleared from doing: " + sl_value(250))
+
+  // Promoted slot B now owns SL_WS and dials its own Hub socket 19, then starts a new wake for SL_WS/st1.
+  retry_wake_dialled_ws_id(h, SL_WS, 19, retry_wake_asleep, bearer=c.access)
+  let ag2 = cs.core.auth.global_gen()
+  send(h, cs, "{\"id\":102,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WS + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 19)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 19)
+  retry_wake_dialled_ws_id(h, SL_WS, 20, retry_wake_asleep, bearer=c.access)
+  let sent_b = hcw_ws_sent_for(h, 20, "client.wake")
+  runtime_integration_must(sent_b.length() > 0 && retry_wake_unanswered(102), "promoted slot B wake pending on socket 20")
+  runtime_integration_must(sl_value(250).contains(SL_WS + "/st1") && sl_value(250).contains("\"stage\":\"running\""), "slot B wake running on doing: " + sl_value(250))
+
+  // Stale callback from retired slot A arrives BEFORE slot B's Hub answers.
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent_a2 + "\",\"status\":\"online\"}")
+  runtime_integration_must(retry_wake_unanswered(102), "stale callback from retired slot A must not resolve slot B's wake: " + emitted_text())
+  runtime_integration_must(retry_wake_reply_count(101) == 1, "slot A id 101 still has exactly one terminal reply")
+  runtime_integration_must(sl_value(250).contains(SL_WS + "/st1") && sl_value(250).contains("\"stage\":\"running\""), "slot B wake stays running on doing after stale callback")
+
+  match sess.sign_out_routes.get(epoch_a) {
+    Some(e) => e.pending = 0
+    None => ()
+  }
+  close_sign_out_routes(sess, epoch_a)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(retry_wake_unanswered(102), "closing slot A detached routes leaves slot B wake pending")
+
+  // Slot B's Hub now returns a real forbidden error.
+  hcw_ws_reply_for(h, 20, "{\"type\":\"client.wake.err\",\"id\":\"" + sent_b + "\",\"code\":\"forbidden\",\"error\":\"wake requires write access to the workspace\"}")
+  let f102 = rsg_frames(102)
+  runtime_integration_must(f102.length() == 1 && retry_wake_answered(102, "error") && f102[0].contains("station_wake_forbidden"), "slot B wake receives real forbidden error once: " + emitted_text())
+  runtime_integration_must(retry_wake_frame_gen(f102[0], conn, ag2), "slot B error reply kept conn and authGen: " + f102[0])
+  runtime_integration_must(retry_wake_reply_count(101) == 1 && retry_wake_reply_count(102) == 1, "each request id received exactly one terminal answer")
+  runtime_integration_must(sl_value(250).contains(SL_WS + "/st1") && sl_value(250).contains("\"stage\":\"failed\""), "slot B wake marked failed on doing: " + sl_value(250))
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "a promoted secondary wake preserves conn, authGen, duplicate-id protection, and doing lifecycle through failure" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":251,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  let ag103 = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":103,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(103), "company wake pending before promotion")
+  runtime_integration_must(sl_value(251).contains(SL_WC + "/st1") && sl_value(251).contains("\"stage\":\"running\""), "wake running on doing before promotion: " + sl_value(251))
+
+  runtime_integration_must(retry_wake_sign_out_primary(sess, p.sub), "primary slot signed out")
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted to primary")
+  runtime_integration_must(sess.core.peek_call_wire_gen(103L).is_none() && cs.core.peek_call_wire_gen(103L).is_some(), "call_wire_gen transferred from retired primary to promoted slot")
+  runtime_integration_must(sl_value(251).contains(SL_WC + "/st1") && sl_value(251).contains("\"stage\":\"running\""), "doing row stayed running across promote_slot: " + sl_value(251))
+
+  // Reusing in-flight id 103 on the promoted slot is rejected without disturbing the pending wake.
+  send(h, cs, "{\"id\":103,\"call\":\"prefs.get\",\"params\":{}}")
+  let dup = rsg_frames(103)
+  runtime_integration_must(dup.length() == 1 && dup[0].contains("\"invalid_params\""), "duplicate in-flight id rejected on promoted slot: " + emitted_text())
+  runtime_integration_must(cs.core.peek_call_wire_gen(103L).is_some(), "duplicate rejection kept promoted wake gen intact")
+
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.err\",\"id\":\"" + sent + "\",\"code\":\"wake_failed\",\"error\":\"station failed to wake\"}")
+  let f103 = rsg_frames(103)
+  runtime_integration_must(f103.length() == 2 && f103[1].contains("\"error\"") && f103[1].contains("station_wake_failed"), "promoted wake answered wake_failed once: " + emitted_text())
+  runtime_integration_must(retry_wake_frame_gen(f103[1], conn, ag103), "promoted wake kept original conn and authGen: " + f103[1])
+  runtime_integration_must(cs.core.peek_call_wire_gen(103L).is_none(), "call_wire_gen cleaned on completion")
+  runtime_integration_must(sl_value(251).contains(SL_WC + "/st1") && sl_value(251).contains("\"stage\":\"failed\""), "doing row transitioned to failed on promoted slot: " + sl_value(251))
+
+  let _ = h.rt.advance(sync::doing_failed_shown_ms() + 1)
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(!sl_value(251).contains(SL_WC + "/st1"), "failed doing row expired cleanly: " + sl_value(251))
+  runtime_integration_must(sess.core.doing.count() == 0 && cs.core.doing.count() == 0, "no orphaned doing rows on either slot")
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "promote_slot preserves an asleep wake's wire gen and doing row without clobbering a colliding call id on the promoted slot" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":252,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  // Seed an unrelated in-flight call on secondary `cs` with the same numeric id (104).
+  let ag_other = cs.core.auth.global_gen() + 7
+  cs.core.adopt_call_wire_gen(104L, protocol::WireOutGen::{ conn, auth_gen: Some(ag_other), vault_gen: None })
+  cs.core.begin_call_doing(104L, "chat.rename", base_codec::json_obj([("title", base_codec::json_str("keep"))]))
+  cs.core.call_doing_said(104L)
+
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":104,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(104), "wake pending before promotion")
+
+  runtime_integration_must(retry_wake_sign_out_primary(sess, p.sub), "primary slot signed out")
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted to primary")
+  runtime_integration_must(match cs.core.peek_call_wire_gen(104L) { Some(g) => g.auth_gen == Some(ag_other); None => false }, "promoted slot's own colliding call_wire_gen preserved")
+  let during = sl_value(252)
+  runtime_integration_must(during.contains("chat.rename") && during.contains(SL_WC + "/st1"), "both colliding call and promoted wake visible on doing: " + during)
+
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent + "\",\"status\":\"online\"}")
+  let fw = rsg_frames(104)
+  runtime_integration_must(fw.length() == 1 && fw[0].contains("\"ok\"") && retry_wake_frame_gen(fw[0], conn, ag_wake), "promoted wake answered with its own authGen: " + emitted_text())
+  runtime_integration_must(match cs.core.peek_call_wire_gen(104L) { Some(g) => g.auth_gen == Some(ag_other); None => false }, "wake completion left promoted slot's own call_wire_gen intact")
+  let after_wake = sl_value(252)
+  runtime_integration_must(after_wake.contains("chat.rename") && !after_wake.contains(SL_WC + "/st1"), "wake doing row cleared while colliding call stays running: " + after_wake)
+
+  emit_reply(cs, protocol::CoreEvent::Ok(104L, base_codec::json_null(), None))
+  let _ = drain_and_emit(cs)
+  let fo = rsg_frames(104)
+  runtime_integration_must(fo.length() == 2 && retry_wake_frame_gen(fo[1], conn, ag_other), "promoted slot's own call answered with its own authGen: " + emitted_text())
+  runtime_integration_must(cs.core.peek_call_wire_gen(104L).is_none() && cs.core.doing.count() == 0, "both calls cleaned up completely")
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "silent promoted wake does not clobber colliding doing row and duplicate-id protection outlives colliding call" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":253,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  // Seed two colliding calls on secondary `cs`: 104 (collides with silent ok wake) and 105 (collides with silent failed wake).
+  let ag_other = cs.core.auth.global_gen() + 7
+  cs.core.adopt_call_wire_gen(104L, protocol::WireOutGen::{ conn, auth_gen: Some(ag_other), vault_gen: None })
+  cs.core.begin_call_doing(104L, "loginSession.revoke", base_codec::json_obj([("session", base_codec::json_str("s-keep"))]))
+  cs.core.call_doing_said(104L)
+  cs.core.adopt_call_wire_gen(105L, protocol::WireOutGen::{ conn, auth_gen: Some(ag_other), vault_gen: None })
+  cs.core.begin_call_doing(105L, "chat.rename", base_codec::json_obj([("title", base_codec::json_str("keep-fail"))]))
+  cs.core.call_doing_said(105L)
+
+  // Send two silent wakes (`retry: false`, no doing row) on primary `sess` with colliding ids 104 and 105.
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":104,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":false,\"retry\":false,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let sent1 = hcw_ws_sent_for(h, 17, "client.wake")
+  runtime_integration_must(sent1.length() > 0 && retry_wake_unanswered(104), "silent wake 104 pending on socket 17")
+  send(h, sess, "{\"id\":105,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":false,\"retry\":false,\"asleep\":\"" + SL_WC + "/st2\"}}")
+  let sent2 = hcw_ws_sent_for(h, 17, "client.wake")
+  runtime_integration_must(sent2.length() > 0 && retry_wake_unanswered(105), "silent wake 105 pending on socket 17")
+
+  // Promote via real `auth.signOut` and confirm both silent wakes stay pending without touching colliding doing rows.
+  send(h, sess, "{\"id\":900,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + p.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  settle_storage(h)
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted via real auth.signOut")
+  let f900 = rsg_frames(900)
+  runtime_integration_must(f900.length() == 1 && f900[0].contains("\"ok\""), "auth.signOut replied ok once: " + emitted_text())
+
+  // Colliding call 104 on promoted slot finishes FIRST, clearing call_wire_gen[104] while migrated wake 104 is still pending.
+  emit_reply(cs, protocol::CoreEvent::Ok(104L, base_codec::json_null(), None))
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(cs.core.peek_call_wire_gen(104L).is_none(), "colliding call 104 released call_wire_gen")
+  // Reusing id 104 while migrated wake 104 is still in flight MUST be rejected with invalid_params.
+  send(h, cs, "{\"id\":104,\"call\":\"prefs.get\",\"params\":{}}")
+  let dup104 = rsg_frames(104)
+  runtime_integration_must(dup104.length() == 2 && dup104[1].contains("\"invalid_params\""), "duplicate id 104 rejected while migrated wake still pending: " + emitted_text())
+
+  // Seed a new colliding doing row for 104 on cs before wake 104 finishes ok to verify silent ok does not delete it.
+  cs.core.begin_call_doing(104L, "loginSession.revoke", base_codec::json_obj([("session", base_codec::json_str("s-ok"))]))
+  cs.core.call_doing_said(104L)
+  hcw_ws_reply_for(h, 17, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent1 + "\",\"status\":\"online\"}")
+  let after_ok = sl_value(253)
+  runtime_integration_must(after_ok.contains("loginSession.revoke") && after_ok.contains("\"stage\":\"running\""), "silent wake ok did not delete colliding doing row 104: " + after_ok)
+  let f104_end = rsg_frames(104)
+  runtime_integration_must(f104_end.length() == 3 && f104_end[2].contains("\"ok\"") && retry_wake_frame_gen(f104_end[2], conn, ag_wake), "migrated wake 104 answered with wake authGen: " + emitted_text())
+  // Once wake 104 settled, id 104 is free to reuse again.
+  emit_reply(cs, protocol::CoreEvent::Ok(104L, base_codec::json_null(), None))
+  let _ = drain_and_emit(cs)
+  send(h, cs, "{\"id\":104,\"call\":\"prefs.get\",\"params\":{}}")
+  let f104_reuse = rsg_frames(104)
+  runtime_integration_must(f104_reuse.length() == 5 && f104_reuse[4].contains("\"ok\""), "id 104 accepted once migrated wake finished: " + emitted_text())
+
+  // Silent wake 105 fails -> MUST NOT stamp error onto colliding chat.rename(105) doing row.
+  hcw_ws_reply_for(h, 17, "{\"type\":\"client.wake.err\",\"id\":\"" + sent2 + "\",\"code\":\"wake_failed\",\"error\":\"station failed to wake\"}")
+  let after_err = sl_value(253)
+  runtime_integration_must(after_err.contains("chat.rename") && after_err.contains("\"stage\":\"running\"") && !after_err.contains("\"stage\":\"failed\""), "silent wake failure did not corrupt colliding doing row 105: " + after_err)
+  let f105 = rsg_frames(105)
+  runtime_integration_must(f105.length() == 1 && f105[0].contains("\"error\"") && retry_wake_frame_gen(f105[0], conn, ag_wake), "silent wake 105 answered with wake authGen: " + emitted_text())
+
+  emit_reply(cs, protocol::CoreEvent::Ok(105L, base_codec::json_null(), None))
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(cs.core.doing.count() == 0, "all doing rows cleaned up")
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "real auth.signOut on retiring primary keeps promoted wake visible on existing doing subscription" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":254,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":106,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(106), "wake 106 pending before real auth.signOut")
+  runtime_integration_must(sl_value(254).contains(SL_WC + "/st1") && sl_value(254).contains("\"stage\":\"running\""), "wake 106 visible on doing before auth.signOut")
+
+  // Real auth.signOut settles on retiring primary AFTER promotion; it must reply ok and NOT push {"doing":[]} to sub 254.
+  send(h, sess, "{\"id\":901,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + p.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  settle_storage(h)
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted via real auth.signOut")
+  let f901 = rsg_frames(901)
+  runtime_integration_must(f901.length() == 1 && f901[0].contains("\"ok\""), "real auth.signOut replied ok once: " + emitted_text())
+  let after_signout = sl_value(254)
+  runtime_integration_must(after_signout.contains(SL_WC + "/st1") && after_signout.contains("\"stage\":\"running\""), "real auth.signOut did not wipe promoted wake from doing sub 254: " + after_signout)
+
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent + "\",\"status\":\"online\"}")
+  let f106 = rsg_frames(106)
+  runtime_integration_must(f106.length() == 1 && f106[0].contains("\"ok\"") && retry_wake_frame_gen(f106[0], conn, ag_wake), "promoted wake 106 answered ok once with original conn/authGen: " + emitted_text())
+  runtime_integration_must(!sl_value(254).contains(SL_WC + "/st1") && cs.core.doing.count() == 0, "doing sub 254 cleared once wake completed")
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "same-id non-doing call succeeding on promoted slot does not clear promoted wake doing row before wake fails" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":255,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  // Start a same-id read/query (`account.referral`, no doing row) on secondary `cs` with id 106.
+  send(h, cs, "{\"id\":106,\"call\":\"account.referral\",\"params\":{\"account\":\"" + c.sub + "\"}}")
+  let ref_req = match h.take_fetch("https://cloud.example/v1/me/referral") {
+    Some(r) => r
+    None => panic("expected GET /v1/me/referral fetch for id 106")
+  }
+  runtime_integration_must(cs.core.peek_call_wire_gen(106L).is_some() && !cs.core.has_call_doing(106L), "referral 106 holds wire_gen without a doing row on cs")
+
+  // Start retry wake 106 (with doing row) on primary `sess`, then promote via real auth.signOut.
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":106,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(106), "wake 106 pending before auth.signOut")
+
+  send(h, sess, "{\"id\":902,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + p.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  settle_storage(h)
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted")
+
+  // Same-id account.referral(106) succeeds FIRST -> must NOT clear wake 106's running doing row.
+  h.reply(ref_req, 200, "{\"code\":\"REF1\",\"claims\":0,\"claimed\":false}")
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(cs)
+  let after_ref = sl_value(255)
+  runtime_integration_must(after_ref.contains(SL_WC + "/st1") && after_ref.contains("\"stage\":\"running\""), "account.referral(106) ok must not clear wake 106 doing row: " + after_ref)
+
+  // Wake 106 then fails -> doing row must transition to failed with wake error, and both calls answer once.
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.err\",\"id\":\"" + sent + "\",\"code\":\"wake_failed\",\"error\":\"station failed to wake\"}")
+  let after_fail = sl_value(255)
+  runtime_integration_must(after_fail.contains(SL_WC + "/st1") && after_fail.contains("\"stage\":\"failed\""), "wake 106 failure must stay visible on doing sub 255: " + after_fail)
+  let f106 = rsg_frames(106)
+  runtime_integration_must(f106.length() == 2 && f106[0].contains("\"ok\"") && f106[1].contains("\"error\"") && retry_wake_frame_gen(f106[1], conn, ag_wake), "both id-106 calls answered once with their own outcome/gen: " + emitted_text())
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "same-id non-doing call failing on promoted slot does not stamp error onto promoted wake doing row before wake succeeds" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  unsafe { pion_rt_test_emitted_clear() }
+  send(h, sess, "{\"id\":256,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  // Start a same-id read/query (`account.referral`, no doing row) on secondary `cs` with id 106.
+  send(h, cs, "{\"id\":106,\"call\":\"account.referral\",\"params\":{\"account\":\"" + c.sub + "\"}}")
+  let ref_req = match h.take_fetch("https://cloud.example/v1/me/referral") {
+    Some(r) => r
+    None => panic("expected GET /v1/me/referral fetch for id 106")
+  }
+  runtime_integration_must(cs.core.peek_call_wire_gen(106L).is_some() && !cs.core.has_call_doing(106L), "referral 106 holds wire_gen without a doing row on cs")
+
+  // Start retry wake 106 (with doing row) on primary `sess`, then promote via real auth.signOut.
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":106,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(106), "wake 106 pending before auth.signOut")
+
+  send(h, sess, "{\"id\":903,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + p.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  settle_storage(h)
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted")
+
+  // Same-id account.referral(106) FAILS FIRST -> must NOT overwrite wake 106's doing row with referral error.
+  h.reply(ref_req, 403, "{\"error\":\"referral lookup rejected\"}")
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(cs)
+  let after_ref_err = sl_value(256)
+  runtime_integration_must(
+    after_ref_err.contains(SL_WC + "/st1") &&
+    after_ref_err.contains("\"stage\":\"running\"") &&
+    !after_ref_err.contains("referral lookup rejected") &&
+    !after_ref_err.contains("\"stage\":\"failed\""),
+    "account.referral(106) error must not corrupt wake 106 doing row: " + after_ref_err,
+  )
+
+  // Wake 106 then succeeds -> doing row clears completely with no lingering referral failure.
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent + "\",\"status\":\"online\"}")
+  let after_ok = sl_value(256)
+  runtime_integration_must(!after_ok.contains(SL_WC + "/st1") && !after_ok.contains("referral lookup rejected") && cs.core.doing.count() == 0, "doing sub 256 cleared cleanly after wake 106 succeeded: " + after_ok)
+  let f106 = rsg_frames(106)
+  runtime_integration_must(f106.length() == 2 && f106[0].contains("\"error\"") && f106[1].contains("\"ok\"") && retry_wake_frame_gen(f106[1], conn, ag_wake), "both id-106 calls answered once with their own outcome/gen: " + emitted_text())
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
 }
