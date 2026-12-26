@@ -49,7 +49,7 @@ const PARTS: [RegExp, Part[]][] = [
   [/^shared\/(lock|log-keep)\.ts$/, ["station", "cloud"]],
   [/^shared\/(release-keys|moved-from|tofu-form)\.ts$/, ["station", "web", "android", "desktop"]],
   [/^shared\//, ["station"]],
-  // The station: station/ (src/, assets/, and its native parts; not its tests), and mesh/ in the history before it (the Rust one).
+  // The station: station/ (assets/, its native parts, and src/ in the history before the Pion station took over; not its tests), and mesh/ in the history before that (the Rust one).
   [/^station\/(src|native|assets)\/|^mesh\//, ["station"]],
   // still.fail's app in pure Pion (pion/app on pion/ui, its core's host in client/hermes-host before iOS took the Pion
   // core alone and it was deleted: kept for the commits from before), every app's since the MoonBit app went (the web's too). What one platform's own files alone build reaches that platform (iOS is no part

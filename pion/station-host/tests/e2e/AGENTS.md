@@ -19,5 +19,5 @@ compare what each did (`rows-parity-compare.ts`), held to `rows-parity-baseline.
   test cannot ask it, and a write a read-only member is let through says why under `viewer_may`.
 - Who holds the other engine's old behavior to be the bug takes it to the Pion station's cutover owners, and the pull
   request does not merge until they rule.
-- The cutover owners keep the baseline and the comparer. When the Node station is removed, the `station-host-rows-parity`
-  CI job goes with `check-station`.
+- The cutover owners keep the baseline and the comparer, and say when the `station-host-rows-parity` CI job goes. It does
+  not go with the Node station's sources: its judge is fetched whole (`scripts/last-node-release.sh`).

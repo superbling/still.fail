@@ -11,7 +11,7 @@
   made for it (`src/relay-registry.ts`), so deploying a relay puts it on no cloud's list. An enrolled IPv4 relay whose row
   has an operator-configured `move_to` allowlist may move its own URL to an allowed target IPv4 (or IPv4:port) via
   `x-stillfail-relay-now` on `POST /v1/relays/load` when the request comes from that IP and the previous URL has been quiet. A workspace's own relays and the ways it turned off are its stations'
-  (`station/src/mesh/ways.ts`): what is kept of them here is for the stations and devices from before, and for a
+  (`pion/station-host/host_mesh/src/ways_sync.pion`): what is kept of them here is for the stations and devices from before, and for a
   browser or a device that reaches no station yet (its relays only `/v1/me` names), told to stations once as their
   first. The stations say theirs on their presence sockets (`ways.put`), the newest record kept (`#waysPut`). A
   station's chats, sessions, runtime accounts and usage are the station's; the cloud never holds them nor passes a
@@ -84,7 +84,7 @@
   that add no station still go on, so a plan going down never strands a lock. It is defense in depth: the hard cap is
   enrollment's and joining's; a station's presence `lock.put` is never refused by it (refused, a chain the stations
   took would part from the cloud's, put again on every state frame), and a moved lock is not held to it (stations pass each
-  other nothing of a chain that did not move, `station/src/cloud/AGENTS.md`). A `moved` this cloud does not keep already is refused 403
+  other nothing of a chain that did not move). A `moved` this cloud does not keep already is refused 403
   `handover_disabled` before anything is written, from a device or a station (no chain is handed over any more); a chain
   that moved before keeps its entries, their idempotent re-submission and its reset by receipts. Production `Env` has
   no moved-override var; only the test Worker (`test/worker.ts` `testMovedPolicy`) enables `allowMoved` for harness
@@ -122,8 +122,8 @@
   no stand-in for (only R2 and send_email have one) needs one there. Whatever names the cloud stays a var, never a
   host written in code: a self-hosted cloud's names are only known as it runs. `pnpm side` (side/selfhost.test.ts,
   the side run's) runs it on workerd for real, signing in through an SMTP relay and an OpenID provider.
-- The control plane's contract is shared with Comma (AFK-surf/Cue): `station/src/cloud/provider.ts` holds what differs.
-  A change to a station-facing route keeps both working.
+- The control plane's contract is shared with Comma (AFK-surf/Cue), but for
+  `pion/station-main/packages/station_cloud/src/provider.pion`. A change to a station-facing route keeps both working.
 - Tests run in Miniflare with everything outside mocked: `pnpm run types && pnpm run check && pnpm test`, one file
   `pnpm exec tsx --test test/<file>.test.ts` (or `pnpm test test/<file>.test.ts`). `pnpm test` is `test/run.ts`: it
   bundles the tests' Workers once for every file (`test/bundles.ts`) and, on Linux, gives them a temporary directory

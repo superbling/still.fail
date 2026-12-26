@@ -2108,7 +2108,7 @@ test("plan.sh tiers bundle, skips noop check-base/check-linux with inline guards
     }
   }
   for (const p of [
-    "station/test/runner.test.ts",
+    "station/test/temp-dir.test.ts",
     "station/test/setup-env.mjs",
     "station/test/run-files.mjs",
     "station/test/pion-station-hygiene.test.ts",
@@ -2259,8 +2259,8 @@ test("plan.sh tiers bundle, skips noop check-base/check-linux with inline guards
     checkPlan([p], { GITHUB_EVENT_NAME: "pull_request" }, (flags) => assert.equal(flags.win_installer_test, "false", `PR win_installer_test false for ${p}`));
   }
   for (const p of [
-    "station/src/cli.ts",
-    "station/src/sessions/hub.ts",
+    "station/assets/agents/repo-rules-hook.mjs",
+    "station/native/rescue/src/main.rs",
     "bin/stillfail",
     "client/i18n/catalog/en/station.json",
     "client/i18n/catalog/en/web-pages.json",
@@ -2344,14 +2344,14 @@ test("plan.sh tiers bundle, skips noop check-base/check-linux with inline guards
     });
   }
   {
-    checkPlan(["station/src/cli.ts"], {}, (mqSrc) => {
-      assert.equal(mqSrc.station_tests, "true", "merge_group station_tests true for station/src/cli.ts");
-      assert.equal(mqSrc.station_tests_pr, "false", "merge_group station_tests_pr false for station/src/cli.ts");
+    checkPlan(["station/assets/agents/repo-rules-hook.mjs"], {}, (mqAssets) => {
+      assert.equal(mqAssets.station_tests, "true", "merge_group station_tests true for station/assets/agents/repo-rules-hook.mjs");
+      assert.equal(mqAssets.station_tests_pr, "false", "merge_group station_tests_pr false for station/assets/agents/repo-rules-hook.mjs");
     });
-    checkPlan(["station/src/cli.ts"], { GITHUB_EVENT_NAME: "pull_request" }, (prSrc) => {
-      assert.equal(prSrc.station_tests, "false", "PR station_tests deferred to merge_group for station/src/cli.ts");
-      assert.equal(prSrc.station_tests_pr, "false", "PR station_tests_pr false when no station/test/*.test.ts changed");
-      assert.equal(prSrc.check_base, "true", "PR check_base stays true for station/src/cli.ts");
+    checkPlan(["station/assets/agents/repo-rules-hook.mjs"], { GITHUB_EVENT_NAME: "pull_request" }, (prAssets) => {
+      assert.equal(prAssets.station_tests, "false", "PR station_tests deferred to merge_group for station/assets/agents/repo-rules-hook.mjs");
+      assert.equal(prAssets.station_tests_pr, "false", "PR station_tests_pr false when no station/test/*.test.ts changed");
+      assert.equal(prAssets.check_base, "true", "PR check_base stays true for station/assets/agents/repo-rules-hook.mjs");
     });
 
     checkPlan(["station/test/foo.test.ts"], {}, (mqTest) => {
@@ -2417,7 +2417,6 @@ test("plan.sh tiers bundle, skips noop check-base/check-linux with inline guards
     checkPlan([p], { GITHUB_EVENT_NAME: "pull_request" }, (flags) => assert.equal(flags.station_host_sessions, "true", `PR station_host_sessions kept for direct path ${p}`));
   }
   for (const p of [
-    "station/src/main.ts",
     "pion/station-host/host_upkeep/src/copies.pion",
     "pion/station/packages/sql_db/src/sql_db.pion",
     "scripts/native.ts",
@@ -2493,7 +2492,7 @@ test("station_win_arm64_tests decouples station-win-arm64-tests from pion/statio
     "pion/station-main/packages/station_ops/src/foo.pion",
     "pion/station-main/packages/station_jobs/src/walk.pion",
     "cloud/src/install-windows.ts",
-    "station/src/terminals/terminals.ts",
+    "station/assets/screens/linux-x11.py",
   ]) {
     checkPlan(p, {}, (out) => {
       assert.equal(out.station, "true", `merge_group station true for ${p}`);
@@ -2537,22 +2536,19 @@ test("station_win_arm64_tests decouples station-win-arm64-tests from pion/statio
   verify();
 });
 
-test("station/src and station/native Rust keep check-linux (timers/listeners need root deps), check-base (with plan-covers), and check-rust", async () => {
+test("station/test/support and station/native Rust keep check-linux (test-sleeps/listeners need root deps), check-base, and check-rust", async () => {
   const batch = planBatch("pull_request");
   const { checkPlan, verify } = batch.group();
 
 
   for (const p of [
-    "station/src/cli.ts",
-    "station/src/store/usage-cache.ts",
-    "station/src/api/routes/chats.ts",
-    "station/src/mesh/cred.ts",
+    "station/test/support/mesh/endpoint.ts",
     "station/test/support/vault/crypto.ts",
   ]) {
     for (const ev of ["pull_request", "merge_group"]) {
       checkPlan(p, { GITHUB_EVENT_NAME: ev }, (out) => {
         assert.equal(out.check_base, "true", `${ev} check_base must stay true for ${p}`);
-        assert.equal(out.check_linux, "true", `${ev} check_linux must stay true (timers/listeners need root deps) for ${p}`);
+        assert.equal(out.check_linux, "true", `${ev} check_linux must stay true (test-sleeps needs root deps) for ${p}`);
       });
     }
   }
@@ -2577,11 +2573,6 @@ test("station/src and station/native Rust keep check-linux (timers/listeners nee
       });
     }
   }
-
-  assert.match(
-    check,
-    /if part station && \[ "\$\{plan_covers_ran:-0\}" = 0 \] && touches '\^station\/src\/' && ! \{ \[ "\$\{STILLFAIL_CHECK_LINUX_RUNS:-0\}" = 1 \] && touches "\$ts_plan_covers_paths"; \}; then\n\s+prep station deps station\n\s+step "what is deployed for each file" after station index node scripts\/plan-covers\.ts\n\s+plan_covers_ran=1/,
-  );
   await batch.run();
   verify();
 });
@@ -2704,7 +2695,7 @@ test("a planned base job can take the shared parser gates without changing G3", 
   const range = "a".repeat(40) + ".." + "b".repeat(40);
   const host = "pion/station-host/host_sessions/src/codex.pion";
   const nested = "pion/station-host/tests/e2e/rows-parity.test.ts";
-  const inputs = ["station/src/cli.ts", "pion/launcher/tests/blackbox/tests/windows.rs", "station/test/foo.test.ts",
+  const inputs = ["station/native/rescue/src/main.rs", "pion/launcher/tests/blackbox/tests/windows.rs", "station/test/foo.test.ts",
     host + "\n" + nested, nested, "pion/station-main/packages/station_sys/native/station_sys_test.c"];
   const events = ["pull_request", "merge_group"];
   const plans = await planMatrix(events.flatMap(GITHUB_EVENT_NAME =>

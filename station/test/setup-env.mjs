@@ -1,9 +1,7 @@
 import { afterEach, beforeEach } from "node:test";
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import Module from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { isMainThread } from "node:worker_threads";
 import { finishLeft, leftRunning, markTestFile, unix } from "./left-running.ts";
 import { UNPINNED_PION } from "./pion-pinned.ts";
@@ -74,42 +72,6 @@ if (!process.env.STILLFAIL_TEST_TMP) {
     rmSync(own, { recursive: true, force: true, maxRetries: 3 });
   });
 }
-
-// A test's store made fresh is copied from one this run made at the same clock time (store-template.ts): store.ts is
-// given that wrapper of its `Store.open` as it loads, so a test file that never opens one loads none of it.
-const storeUrl = pathToFileURL(join(import.meta.dirname, "../src/store/store.ts")).href;
-const templateUrl = pathToFileURL(join(import.meta.dirname, "store-template.ts")).href;
-Module.registerHooks({
-  load(url, context, nextLoad) {
-    const loaded = nextLoad(url, context);
-    if (url !== storeUrl || loaded.source == null) return loaded;
-    const tail = `
-import { templated as __storeTemplated } from ${JSON.stringify(templateUrl)};
-const __openTemplatedStore = (rawDb, path, archive, clock = liveClock) => {
-  const memory = path === ":memory:";
-  const priority = new Int32Array(new SharedArrayBuffer(8));
-  const db = timed(rawDb, undefined, undefined, priority);
-  try {
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-    db.exec(\`PRAGMA cache_size = -\${CACHE_KIB}; PRAGMA wal_autocheckpoint = \${WAL_PAGES};\`);
-    db.exec(\`PRAGMA journal_size_limit = \${WAL_KEEP_BYTES};\`);
-  } catch (e) {
-    db.close();
-    throw e;
-  }
-  if (archive !== null) return new Store(db, archive, null, clock, priority.buffer);
-  if (memory) {
-    const dir = join(tmpdir(), \`stillfail-archive-\${randomBytes(8).toString("hex")}\`);
-    mkdirSync(dir, { recursive: true });
-    return new Store(db, dir, dir, clock, priority.buffer);
-  }
-  return new Store(db, join(dirname(path), "archive"), null, clock, priority.buffer);
-};
-Store.open = __storeTemplated(Store.open, __openTemplatedStore);
-`;
-    return { ...loaded, source: `${loaded.source}${tail}` };
-  },
-});
 
 // What a test file started is gone when it ends. The runner waits for the end of each file's output, and a process
 // that file started with its output (a far side in a sandbox, a fake's helper, a `tail -f`) holds it while it lives:

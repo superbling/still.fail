@@ -1,5 +1,5 @@
-// A directory in a folder macOS protects, named to a station launchd runs (src/ops/places.ts
-// "Directories and files the station is given"), end to end on a Mac: a dev cloud (cloud/test/dev.ts), a station of
+// A directory in a folder macOS protects, named to a station launchd runs
+// (pion/station-host/host_connects/src/places.pion), end to end on a Mac: a dev cloud (cloud/test/dev.ts), a station of
 // this checkout started as launchd starts one (a job in the GUI session running the launcher itself; macOS keeps
 // Desktop and the rest from it), still.fail Helper started by it, and a member's device on iroh. A Codex session of
 // "the machine's" (a rollout under the station's CODEX_HOME) ran in ~/Desktop/<a folder of this run's>, a name only:
@@ -11,7 +11,8 @@
 // as the station stops (the helper with it). Which folder: FOLDER (desktop, documents, downloads; default the first the
 // helper has no grant for, else it stops: a grant there leaves nothing to see).
 //
-//   node station/side/places-e2e.ts   (a worktree with `pnpm run build:node` in station/ and `pnpm run build:cloud` at the
+//   node scripts/native.ts run station-pion -- node station/side/places-e2e.ts
+//                                     (a worktree with `pnpm run build` in station/ and `pnpm run build:cloud` at the
 //                                     top, the iroh dev relay on :3340; PORT, default 8937, and PORT+1..+4 free; run
 //                                     where the person is logged in: the job goes in their GUI session)
 //
@@ -22,10 +23,10 @@ import { randomBytes } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Connection, type Endpoint, loadMesh } from "../src/mesh/native.ts";
-import { ALPN, Reader, writeLine } from "../src/mesh/serve.ts";
-import { HELPER_APP } from "../src/helper/app.ts";
 import { stationProgram } from "../test/node-engine.ts";
+import { ADMIN_ALPN } from "../test/support/mesh/alpns.ts";
+import { type Connection, type Endpoint, loadMesh } from "../test/support/mesh/native.ts";
+import { Reader, writeLine } from "../test/support/mesh/wire.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const PORT = Number(process.env.PORT ?? 8937);
@@ -33,6 +34,8 @@ const ORIGIN = `http://127.0.0.1:${PORT}`;
 const RELAY = process.env.RELAY ?? "http://127.0.0.1:3340";
 const WORK = process.env.WORK ?? "/tmp/places-e2e";
 const LABEL = "dev.stillfail.places-e2e";
+/// The helper's name in a release.
+const HELPER_APP = "still.fail Helper.app";
 const native = (what: string) => execFileSync(process.execPath, [join(ROOT, "scripts/native.ts"), "file", what], { encoding: "utf8" }).trim();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const say = (s: string) => console.log(`\n== ${s}`);
@@ -118,7 +121,7 @@ async function readLine(stream: { read(): Promise<Buffer | null> }): Promise<any
   }
 }
 async function member(device: Endpoint, station: string, credential: string): Promise<Connection> {
-  const conn = await device.connect({ id: station, relays: [RELAY] }, ALPN);
+  const conn = await device.connect({ id: station, relays: [RELAY] }, ADMIN_ALPN);
   const first = await conn.openBi();
   await first.write(Buffer.from(JSON.stringify({ credential, protocol: 2 }) + "\n"));
   const hello = await readLine(first);
@@ -185,7 +188,7 @@ async function main(): Promise<boolean> {
   mkdirSync(join(data, "homes/fake"), { recursive: true });
   const codex = join(WORK, "codex");
   // The person's own home: the folders macOS protects are the real ones.
-  const env = { HOME: homedir(), CODEX_HOME: codex, PATH: `${join(ROOT, "station/test/fake")}:${join(process.execPath, "..")}:/usr/bin:/bin:/usr/sbin:/sbin`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), STILLFAIL_HELPER: release };
+  const env = { HOME: homedir(), CODEX_HOME: codex, PATH: `${join(ROOT, "station/test/fake")}:${join(process.execPath, "..")}:/usr/bin:/bin:/usr/sbin:/sbin`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), STILLFAIL_HELPER: release };
   const command = (await api(alice, "POST", `/v1/workspaces/${dev}/enrollments`, { name: "places-e2e" })).command as string;
   execFileSync(launcher, ["enroll", ...command.split(" ").slice(3), "--app", app, "--data", data], { env: { ...process.env, ...env } });
   writeFileSync(join(data, "config.json"), JSON.stringify({ autoUpdate: false, maxNudges: 0, autoArchiveDays: 0, profiles: [{ id: "fake", runtime: "codex", home: "homes/fake", models: ["gpt-5.5"] }] }));
@@ -193,7 +196,7 @@ async function main(): Promise<boolean> {
   startStation(launcher, env);
   await until(async () => online(), "station online");
 
-  const device = await mesh.bind({ secretKey: randomBytes(32), alpns: [ALPN], relayUrls: [RELAY], discovery: false });
+  const device = await mesh.bind({ secretKey: randomBytes(32), alpns: [ADMIN_ALPN], relayUrls: [RELAY], discovery: false });
   await device.online();
   const credential = (await api(alice, "POST", `/v1/workspaces/${dev}/credential`, { device: device.id() })).credential as string;
   const conn = await member(device, station, credential);

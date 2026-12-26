@@ -19,5 +19,5 @@ suite() {
 }
 suite "$bin" "$bin"
 suite "$bin" "$bin" --ignored
-cargo test --manifest-path "$manifest" --locked --test node_flags
+cargo test --manifest-path "$manifest" --locked --test station_flags
 bash pion/launcher/scripts/test-no-node-self-heal.sh "$bin"

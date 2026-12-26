@@ -1,7 +1,6 @@
-// What the Node station (station/src) does and the Pion station (pion/station-host, on pion/station-main's and
-// pion/station's packages) only looks like it does: a setting it keeps, shows and copies but never acts on, a function
-// ported with its tests that nothing calls, a message or state nothing makes, words the Node station says that it never
-// says, a hook, tool or runtime request of the Node station with no place in it. Each compiles, passes its own tests and reads as done to a grep.
+// What the Pion station (pion/station-host, on pion/station-main's and pion/station's packages) only looks like it does:
+// a function written with its tests that nothing calls, a message or state nothing makes. Each compiles, passes its own
+// tests and reads as done to a grep.
 //
 //   node scripts/pion-station-gaps.ts             refuses a gap the list below does not name, and a line there that is
 //                                                 no gap any more
@@ -21,19 +20,13 @@ import { join, resolve } from "node:path";
 import { lex, type Token } from "./lex.ts";
 
 const ALLOW = "scripts/pion-station-gaps.allow";
-/// The suites' ledger; its `hooks` says where the Pion station does what each of the Node station's session hooks does.
+/// The black-box suites' ledger, which says of each whether an assertion is missing from it.
 const LEDGER = "pion/station-host/e2e/blackbox-suites.json";
-const CATALOG = "client/i18n/catalog/zh/station.json";
 const TOPS = ["pion/station-host", "pion/station-main/packages", "pion/station/packages"];
 /// General libraries, which other programs of the repository are built on too.
 const LIBRARIES = new Set(["host_shim", "sql_db", "sqlite_ffi"]);
 /// The most tokens of a function that only calls another with less to say.
 const SHORT = 80;
-/// Ways the program's `main` takes that are not the Pion station: the reader it runs for a Node station, and the turns
-/// of the Node station's sessions, which the sessions app carries and this station never starts (its own are
-/// host_sessions' actor's).
-const NOT_THE_STATION = new Set(["host_main>reader_cli", "reader_sessions>sessions_actors"]);
-
 export type Files = Map<string, string>;
 export type Gap = { key: string; at: string };
 
@@ -48,11 +41,6 @@ type Item = {
   line: number;
   /// Names it uses: `a::b::c` as written, `.m` for a method called on a value.
   uses: Set<string>;
-  /// The string literals in it.
-  strings: Set<string>;
-  /// Strings it asks an object for (`json_get(p, "x")`), and those it writes, by the line.
-  asks: Map<string, number>;
-  writes: Set<string>;
   imports: Map<string, string>;
   /// An enum's variants, with their lines; and the names it makes a value by, apart from the patterns that take one.
   variants: Map<string, number>;
@@ -62,11 +50,6 @@ type Item = {
 };
 
 const HEADS = new Set(["fn", "let", "val", "struct", "enum", "trait", "impl", "type", "test"]);
-const NO_CALL = new Set(["if", "match", "in", "return", "while", "for", "else"]);
-/// A call that writes the field it names; and one that takes a word as it is, or compares it.
-const WRITES = /(^|_)(set|put|remove|insert|push|add|delete|without)(_|$)/;
-const WORDS = /^(json_str|jstr|s|Str|Some|Ok|Err|text|print|println|eprintln|panic|contains|starts_with|ends_with|index_of|split)$/;
-
 const production = (path: string) =>
   path.endsWith(".pion") && path.includes("/src/") && !path.endsWith("_test.pion") && !/\/(tests|integration)\//.test(path) &&
   TOPS.some((top) => path.startsWith(top + "/"));
@@ -86,8 +69,6 @@ function interpolated(literal: string): string[] {
   }
   return out;
 }
-
-const textOf = (literal: string) => (literal.startsWith("#|") ? literal.slice(2) : literal.slice(1, -1));
 
 function use(tokens: Token[], uses: Set<string>) {
   for (let i = 0; i < tokens.length; i++) {
@@ -168,17 +149,17 @@ function itemsOf(path: string, text: string): Item[] {
       if (t.kind === "word" && /^[A-Z]/.test(t.text) && !taken.has(i)) item!.makes.add(t.text);
     });
   };
-  const calls: string[] = [];
+  let depth = 0;
   let line = 0;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
     const first = t.line !== line;
     line = t.line;
-    if (first && calls.length === 0 && t.kind === "word" && /^(pub|extern|import|fn|let|val|struct|enum|trait|impl|type|test)$/.test(t.text)) {
+    if (first && depth === 0 && t.kind === "word" && /^(pub|extern|import|fn|let|val|struct|enum|trait|impl|type|test)$/.test(t.text)) {
       close(i);
       item = null;
       if (t.text === "import") {
-        const name = textOf(tokens[i + 1]!.text);
+        const name = tokens[i + 1]!.text.slice(1, -1);
         imports.set(tokens[i + 2]?.text === "as" && tokens[i + 2]!.line === t.line ? tokens[i + 3]!.text : name, name);
         continue;
       }
@@ -193,32 +174,23 @@ function itemsOf(path: string, text: string): Item[] {
       from = i + 1;
       line = tokens[i]?.line ?? line;
       if (kind === "test") continue;
-      item = { pkg, name, kind, file: path, line: t.line, uses: new Set(), strings: new Set(), asks: new Map(), writes: new Set(), imports, variants: new Map(), makes: new Set(), size: 0 };
+      item = { pkg, name, kind, file: path, line: t.line, uses: new Set(), imports, variants: new Map(), makes: new Set(), size: 0 };
       items.push(item);
       continue;
     }
-    if (t.kind === "punct") {
-      if (t.text === "(" || t.text === "[" || t.text === "{") calls.push(t.text === "(" ? "(" + (tokens[i - 1]?.kind === "word" ? tokens[i - 1]!.text : "") : t.text);
-      else if (t.text === ")" || t.text === "]" || t.text === "}") calls.pop();
-    } else if (t.kind === "lit" && item && (t.text.startsWith('"') || t.text.startsWith("#|"))) {
-      const said = textOf(t.text);
-      item.strings.add(said);
-      const call = calls.at(-1);
-      if (call === undefined || !call.startsWith("(")) continue;
-      const callee = call.slice(1);
-      if (callee === "" ? tokens[i + 1]?.text === "," : WRITES.test(callee)) item.writes.add(said);
-      else if (callee !== "" && !NO_CALL.has(callee) && !(WORDS.test(callee) && tokens[i - 1]?.text === "(")) item.asks.set(said, t.line);
-    }
+    if (t.kind !== "punct") continue;
+    if (t.text === "(" || t.text === "[" || t.text === "{") depth++;
+    else if (depth > 0 && (t.text === ")" || t.text === "]" || t.text === "}")) depth--;
   }
   close(tokens.length);
   return items;
 }
 
 /// What an item uses, found once: the items it names (with their package), the types it names, the methods it calls.
-type Links = { to: { pkg: string; items: Item[]; type: string | null }[]; methods: Item[][]; own: string | null };
+type Links = { to: { items: Item[]; type: string | null }[]; methods: Item[][]; own: string | null };
 
-/// What is reached from the program's `main` and from `also`, leaving out the package edges in `not`.
-function reacher(items: Item[]): (also?: ReadonlySet<Item>, not?: ReadonlySet<string>) => Set<Item> {
+/// What is reached from the program's `main` and from `also`.
+function reacher(items: Item[]): (also?: ReadonlySet<Item>) => Set<Item> {
   const named = new Map<string, Item[]>();
   const methods = new Map<string, Item[]>();
   const add = <K,>(map: Map<K, Item[]>, key: K, item: Item) => { const had = map.get(key); if (had) had.push(item); else map.set(key, [item]); };
@@ -240,11 +212,11 @@ function reacher(items: Item[]): (also?: ReadonlySet<Item>, not?: ReadonlySet<st
       let hit: Item[] | undefined;
       for (let n = parts.length; n > 0 && !hit; n--) hit = named.get(`${pkg}::${parts.slice(0, n).join("::")}`);
       const type = /^[A-Z]/.test(parts[0]!) ? `${pkg}::${parts[0]}` : null;
-      if (hit || type) found.to.push({ pkg, items: hit ?? [], type });
+      if (hit || type) found.to.push({ items: hit ?? [], type });
     }
     links.set(item, found);
   }
-  return (also = new Set(), not = new Set()) => {
+  return (also = new Set()) => {
     const seen = new Set<Item>();
     const queue: Item[] = [];
     const reach = (item: Item) => { if (!seen.has(item)) { seen.add(item); queue.push(item); } };
@@ -264,91 +236,12 @@ function reacher(items: Item[]): (also?: ReadonlySet<Item>, not?: ReadonlySet<st
         for (const m of call) { const of = links.get(m)!.own; if (of === null || types.has(of)) reach(m); else add(waiting, of, m); }
       }
       for (const link of to) {
-        if (not.has(`${item.pkg}>${link.pkg}`)) continue;
         for (const hit of link.items) reach(hit);
         if (link.type) type(link.type);
       }
     }
     return seen;
   };
-}
-
-// ---- What the Node station does ----
-
-const bare = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " ")).replace(/(^|\s)\/\/.*$/gm, "$1");
-const lineAt = (text: string, at: number) => { let n = 1; for (let i = text.indexOf("\n"); i >= 0 && i < at; i = text.indexOf("\n", i + 1)) n++; return n; };
-
-/// Every field of config.json that the Node station reads, with where: the station's, a profile's, a connect's, a
-/// binding's, a lent copy's.
-function settings(node: Files): Map<string, string> {
-  const out = new Map<string, string>();
-  const read = (path: string, pattern: RegExp, from = 0, to = Infinity) => {
-    const text = bare(node.get(path) ?? "");
-    for (const m of text.matchAll(pattern)) if (m.index >= from && m.index < to && !out.has(m[1]!)) out.set(m[1]!, `${path}:${lineAt(text, m.index)}`);
-  };
-  const config = "station/src/sessions/config.ts";
-  const text = bare(node.get(config) ?? "");
-  read(config, /\b(?:raw|p|c|bind|t|auto|poolLocal|p\.share)\??\.([a-zA-Z]+)\b(?!\()/g, text.indexOf("function connectBindOf"), text.indexOf("export const allModelsDisabled"));
-  read("station/src/accounts/check.ts", /\b(?:raw|p|c|p\.access|c\.bind|raw\.(?:backup|drive|tools))\??\.([a-zA-Z]+)\b(?!\()/g);
-  for (const path of node.keys()) {
-    if (!path.startsWith("station/src/")) continue;
-    read(path, /(?:\braw\(\)|\bconfig\.raw(?:\(\))?)\??\.([a-zA-Z]+)\b(?!\()/g);
-    read(path, /\b(?:p|profile|raw|had|prev|next|existing|copy|made)\??\.share\??\.([a-zA-Z]+)\b(?!\()/g);
-  }
-  return out;
-}
-
-/// The runtimes whose driver is a file, or files, of their name in host_sessions.
-const RUNTIME_FILE = /\/host_sessions\/src\/(claude|codex|mar|acp|cursor|agy|kiro|vibe|dsh|pi|copilot)(?:_[a-z_]+)?\.pion$/;
-
-/// What the Node station's drivers write to a runtime, by the name the runtime reads it by.
-function requests(node: Files): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const [path, source] of node) {
-    if (!/^station\/src\/agents\/[^/]+\.ts$/.test(path)) continue;
-    const text = bare(source);
-    for (const m of text.matchAll(/\b(?:method|subtype|op)\s*:\s*"([^"\\]+)"|\.(?:request|notify|call|ask)(?:<[^>()]*>)?\(\s*"([^"\\]+)"/g)) {
-      const name = m[1] ?? m[2]!;
-      if (!out.has(name)) out.set(name, `${path}:${lineAt(text, m.index)}`);
-    }
-  }
-  return out;
-}
-
-function tools(node: Files): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const [path, source] of node) {
-    if (!path.startsWith("station/src/")) continue;
-    const text = bare(source);
-    for (const m of text.matchAll(/\bname: "([a-z]+(?:_[a-z]+)+|computer|screen|browser|permissions|relays|login)",\s*(?:title|description|inputSchema|annotations)/g)) if (!out.has(m[1]!)) out.set(m[1]!, `${path}:${lineAt(text, m.index)}`);
-  }
-  return out;
-}
-
-/// The hooks a session of the Node station has into the rest of it (sessions/actor.ts `SessionDeps`).
-function hooks(node: Files): Map<string, string> {
-  const path = "station/src/sessions/actor.ts";
-  const text = bare(node.get(path) ?? "");
-  const from = text.indexOf("export type SessionDeps = {");
-  const to = text.indexOf("\n};", from);
-  const out = new Map<string, string>();
-  for (const m of text.matchAll(/^ {2}([a-zA-Z]+)\??[(:]/gm)) if (from >= 0 && m.index > from && m.index < to) out.set(m[1]!, `${path}:${lineAt(text, m.index)}`);
-  return out;
-}
-
-/// The keys of the words the Node station says, in its own sources or its sessions'.
-function words(files: Files, nodeItems: Iterable<Item>): Map<string, string> {
-  const keys = new Set<string>();
-  const flat = (at: string, value: unknown) => { if (typeof value === "string") keys.add(at); else for (const [k, v] of Object.entries(value ?? {})) flat(at === "" ? k : `${at}.${k}`, v); };
-  flat("", JSON.parse(files.get(CATALOG) ?? "{}"));
-  const out = new Map<string, string>();
-  for (const [path, source] of files) {
-    if (!path.startsWith("station/src/")) continue;
-    const text = bare(source);
-    for (const m of text.matchAll(/["'`](station(?:\.[\w-]+)+)["'`]/g)) if (keys.has(m[1]!) && !out.has(m[1]!)) out.set(m[1]!, `${path}:${lineAt(text, m.index)}`);
-  }
-  for (const item of nodeItems) for (const said of item.strings) if (keys.has(said) && !out.has(said)) out.set(said, `${item.file}:${item.line}`);
-  return out;
 }
 
 // ---- The gaps ----
@@ -359,7 +252,6 @@ export function findGaps(files: Files): Gap[] {
   for (const [path, text] of files) if (production(path)) items.push(...itemsOf(path, text));
   const reached = reacher(items);
   const program = reached();
-  const station = reached(new Set(), NOT_THE_STATION);
   const generated = (item: Item) => /_gen\.pion$|\/i18n_catalog\.pion$/.test(item.file);
 
   // A function or constant nothing calls. Only the first of a chain is said: what it alone calls goes with it.
@@ -395,48 +287,19 @@ export function findGaps(files: Files): Gap[] {
   for (const item of program) if (item.kind === "enum" && !generated(item) && !LIBRARIES.has(item.pkg) && !item.pkg.endsWith("_proto"))
     for (const [name, line] of item.variants) if (!made.has(name)) gaps.push({ key: `unmade ${item.pkg}::${item.name}::${name}`, at: `${item.file}:${line}` });
 
-  // What the station itself can say, ask for and write.
-  const said = new Set<string>();
-  const starts: string[] = [];
-  const readers = new Map<string, Item[]>();
-  for (const item of station) {
-    if (/\/i18n_catalog\.pion$/.test(item.file)) continue;
-    for (const s of item.strings) { said.add(s); if (/^station\.[\w.]*\.$/.test(s)) starts.push(s); }
-    // (a function that asks for a field and writes it only carries it; config_check.pion only refuses a wrong one)
-    if (!item.file.endsWith("/config_check.pion")) for (const s of item.asks.keys()) if (!item.writes.has(s)) { const had = readers.get(s); if (had) had.push(item); else readers.set(s, [item]); }
-  }
-
-  for (const [name, at] of settings(files)) {
-    const by = readers.get(name) ?? [];
-    if (by.length === 0) { gaps.push({ key: `setting ${name}`, at }); continue; }
-    const runtimes = new Set(by.map((i) => RUNTIME_FILE.exec(i.file)?.[1]));
-    if (runtimes.size === 1 && !runtimes.has(undefined)) gaps.push({ key: `setting ${name} only-${[...runtimes][0]}`, at });
-  }
-  const nodeSessions = items.filter((i) => i.pkg === "sessions_actors" && !station.has(i));
-  for (const [key, at] of words(files, nodeSessions)) if (!said.has(key) && !starts.some((s) => key.startsWith(s))) gaps.push({ key: `words ${key}`, at });
-  for (const [name, at] of requests(files)) if (!said.has(name)) gaps.push({ key: `request ${name}`, at });
-  for (const [name, at] of tools(files)) if (!said.has(name)) gaps.push({ key: `tool ${name}`, at });
-
-  const ledger = JSON.parse(files.get(LEDGER) ?? "{}") as { hooks?: Record<string, string>; suites?: { ts_file: string; status: string; missing_assertions?: string[] }[] };
-  const places = new Set([...station].map((i) => `${i.pkg}::${i.name}`));
-  const given = hooks(files);
-  for (const name of Object.keys(ledger.hooks ?? {})) if (!given.has(name)) gaps.push({ key: `hook ${name}`, at: `${LEDGER} (the Node station has no such hook)` });
-  for (const [name, at] of given) {
-    const place = ledger.hooks?.[name];
-    if (place === undefined || !places.has(place)) gaps.push({ key: `hook ${name}`, at: place === undefined ? at : `${at} (${LEDGER} names ${place}, which the station does not reach)` });
-  }
+  const ledger = JSON.parse(files.get(LEDGER) ?? "{}") as { suites?: { ts_file: string; status: string; missing_assertions?: string[] }[] };
   // (the number is of what the ledger says is missing: a suite cannot come to miss more unsaid)
   for (const suite of ledger.suites ?? []) if (suite.status !== "ported_new") gaps.push({ key: `suite ${suite.ts_file} ${suite.missing_assertions?.length ?? 0}`, at: LEDGER });
   const seen = new Set<string>();
   return gaps.filter((g) => !seen.has(g.key) && seen.add(g.key)).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
-const READ = [...TOPS, "station/src", LEDGER, CATALOG];
+const READ = [...TOPS, LEDGER];
 
 export function readTree(root: string): Files {
   const paths = execFileSync("git", ["ls-files", "-z", "--", ...READ], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 }).split("\0");
   const files: Files = new Map();
-  for (const path of paths) if (production(path) || (path.startsWith("station/src/") && path.endsWith(".ts")) || path === LEDGER || path === CATALOG) files.set(path, readFileSync(join(root, path), "utf8"));
+  for (const path of paths) if (production(path) || path === LEDGER) files.set(path, readFileSync(join(root, path), "utf8"));
   return files;
 }
 
@@ -468,14 +331,9 @@ export function problems(gaps: Gap[], allowed: string): string[] {
 }
 
 const WHY: Record<string, string> = {
-  uncalled: "the Pion station's program never calls it. Call it where the Node station does what it is for, or delete it",
-  unmade: "nothing in the Pion station's program makes this, so what it does with one never happens. Make it where the Node station does what it is for, or delete it",
-  setting: "the Node station acts on this setting and the Pion station does not (or for one runtime alone): reading it to save, show or copy it is no effect",
-  words: "the Node station says this and the Pion station never does",
-  request: "the Node station asks this of a runtime and the Pion station never does",
-  tool: "the Node station has this tool and the Pion station does not",
-  hook: `say in ${LEDGER}'s \`hooks\` which function the Pion station does it in`,
-  suite: "the ledger says these assertions are missing from the Pion station's suite",
+  uncalled: "the station's program never calls it. Call it where the station does what it is for, or delete it",
+  unmade: "nothing in the station's program makes this, so what it does with one never happens. Make it where the station does what it is for, or delete it",
+  suite: "the ledger says these assertions are missing from the suite",
 };
 
 const without = (text: string, found: ReadonlySet<string>) =>

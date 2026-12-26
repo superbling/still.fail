@@ -1,6 +1,6 @@
 #!/bin/sh
-# The Node station given to the launcher where a release has `station/stillfail-station-pion`, the one station it starts:
-# for the tests that hand a station between the two and the runs of a checkout's own build (station/test/node-engine.ts).
+# The last release on Node given to the launcher where a release has `station/stillfail-station-pion`, the one station it
+# starts: for the tests that hand a station from it to the Pion one (station/test/node-engine.ts).
 # It answers the launcher's `--version` as that station does, at the release's BUILD, and is else Node running main.js:
 # $STILLFAIL_TEST_NODE_MAIN, else the one beside this file (installed in a release), else the release's (`--app`).
 # (shell builtins alone: a test's PATH may hold its fakes and nothing else)

@@ -12,9 +12,9 @@ command (`packages/job_cli`), and behind `bin/stillfail`, `bin/stillfail.cmd` an
 - Depend only on `AFK-surf/pion`'s `std/*` packages. Never on `libstillfail_shell.a`, Node, SQLite, iroh, ghostty-vt,
   `pion/station*/` or `pion/app/`: `scripts/build.sh` refuses a binary past its size and one that links anything but
   the system's (`scripts/native.ts check-win` on Windows).
-- `job_cli` speaks the station's `/jobs/notify` and `/jobs/screen` (`station/src/jobs/jobs.ts`, Pion
-  `station_jobs`) byte for byte as the shell script it replaced: the same words, exit codes, usage lines and answers
-  read by the words they hold. A change to that wire changes both stations and this in one PR.
+- `job_cli` speaks the station's `/jobs/notify` and `/jobs/screen` (`pion/station-main/packages/station_jobs`) byte
+  for byte as the shell script it replaced: the same words, exit codes, usage lines and answers read by the words they
+  hold. A change to that wire changes the station and this in one PR.
 - `screen` gives the screen back on every way out: the command's end, a failed start, and this process told to stop.
   Every command (`screen`'s, `show`'s, one run with no screen) runs supervised: told to stop, this process gives the
   command a grace period, then asks its tree to end and kills it if it will not, and ends 128 + the signal. On POSIX

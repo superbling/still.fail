@@ -8,14 +8,6 @@ import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const LOCAL_IMPORT = /(?:\bfrom|\bimport)\s*\(?\s*["'](\.[^"']+)["']/g;
-// Shared helpers whose top-level `after()` hooks would otherwise bind to only the first file's
-// `t.test("file")` scope under `--batch` and never run again after hitting the ESM module cache.
-const SHARED_CLEANUP_HELPERS = [
-  ["hub-fakes.ts", "closeOpenRigs"],
-  ["memory-program.ts", "closeMemoryProgram"],
-]
-  .map(([name, fn]) => [resolve(import.meta.dirname, name), fn]);
-const SHARED_CLEANUP_MAP = new Map(SHARED_CLEANUP_HELPERS);
 
 function collectLocalDeps(absFile, src) {
   const deps = [];
@@ -30,8 +22,7 @@ function collectLocalDeps(absFile, src) {
 // Worker mode: run one isolated file or a batch of poolable files in-process (`isolation: "none"`),
 // streaming spec output and writing per-file durations to the timing file for the parent's `[timing]` report.
 // Multi-file batches wrap each file in `test(rel)` + nested `t.test("file")` so top-level module evaluation,
-// `before`/`after`/`beforeEach`/`afterEach` hooks, and deterministic global-state resets run strictly per file.
-// Shared cleanup helpers imported transitively by the batch are preloaded at root scope and invoked in each file's `t.after`.
+// `before`/`after`/`beforeEach`/`afterEach` hooks, and the reset of `console` run strictly per file.
 if (process.argv[2] === "--batch") {
   const timingFile = process.argv[3];
   const files = process.argv.slice(4);
@@ -47,35 +38,6 @@ if (process.argv[2] === "--batch") {
       (f.startsWith("/") ? relative(process.cwd(), f) : f).replaceAll("\\", "/"),
       pathToFileURL(resolve(f)).href,
     ]);
-    const resetModules = [
-      ["../src/ops/i18n.ts", "(m) => { m.setStationLang(null); m.setStationCloud(null); }"],
-      ["../src/ops/log.ts", "(m) => { m.hearLines(null); }"],
-      ["../src/accounts/catalog.ts", "(m) => { m.learn({}); m.clearProviderFacts(); }"],
-    ]
-      .map(([rel, body]) => [join(import.meta.dirname, rel), body])
-      .filter(([abs]) => existsSync(abs))
-      .map(([abs, body]) => [pathToFileURL(abs).href, body]);
-    const seen = new Set();
-    const queue = files.map((f) => resolve(f));
-    for (const f of queue) seen.add(f);
-    const cleanupModules = [];
-    const foundCleanups = new Set();
-    while (queue.length > 0) {
-      const cur = queue.shift();
-      let src;
-      try { src = readFileSync(cur, "utf8"); } catch { continue; }
-      for (const dep of collectLocalDeps(cur, src)) {
-        const fn = SHARED_CLEANUP_MAP.get(dep);
-        if (fn && !foundCleanups.has(dep) && existsSync(dep)) {
-          foundCleanups.add(dep);
-          cleanupModules.push([pathToFileURL(dep).href, fn]);
-        }
-        if (!seen.has(dep)) {
-          seen.add(dep);
-          queue.push(dep);
-        }
-      }
-    }
     const entrySrc = [
       'import { test } from "node:test";',
       "const savedConsole = {",
@@ -85,27 +47,12 @@ if (process.argv[2] === "--batch") {
       "  error: console.error,",
       "  debug: console.debug,",
       "};",
-      "const resetters = [];",
-      ...resetModules.map(([url, body], i) => `const __rm${i} = await import(${JSON.stringify(url)}); resetters.push(() => (${body})(__rm${i}));`),
-      "const cleanups = [];",
-      ...cleanupModules.map(([url, fn], i) => `const __cm${i} = await import(${JSON.stringify(url)}); cleanups.push(() => __cm${i}.${fn}());`),
-      "const resetGlobals = () => {",
-      "  Object.assign(console, savedConsole);",
-      "  for (const fn of resetters) fn();",
-      "};",
-      "const teardown = async () => {",
-      "  let firstErr;",
-      "  for (const fn of cleanups) {",
-      "    try { await fn(); } catch (err) { firstErr ??= err; }",
-      "  }",
-      "  resetGlobals();",
-      "  if (firstErr !== undefined) throw firstErr;",
-      "};",
+      "const resetConsole = () => { Object.assign(console, savedConsole); };",
       `const entries = ${JSON.stringify(entries)};`,
       "for (const [rel, url] of entries) {",
       "  test(rel, { concurrency: false }, async (t) => {",
-      "    resetGlobals();",
-      "    t.after(teardown);",
+      "    resetConsole();",
+      "    t.after(resetConsole);",
       '    await t.test("file", { concurrency: false }, async () => {',
       "      await import(url);",
       "    });",
@@ -180,7 +127,7 @@ if (process.argv[2] === "--batch") {
   }
 
   // Node's compile cache for the run, beside the scratch (tmpfs) and gone with it: each file's process strips and compiles
-  // only what no process before it did (the store, the hub, setup-env: most of a short file's start), where each began
+  // only what no process before it did (the support modules, setup-env: most of a short file's start), where each began
   // from the source before. A module changed during the run is compiled again (Node keys it by its text).
   if (!process.env.NODE_COMPILE_CACHE) {
     const cache = makeTestTmp();
@@ -198,27 +145,25 @@ if (process.argv[2] === "--batch") {
 
   // Conservative static safety filter for pooling small test files (`weight < 5`, matching `lightIso` below) into
   // shared worker processes. Lifecycle hooks (`before`/`after`/`beforeEach`/`afterEach`), child processes (guarded by
-  // left-running at exit), and resettable global state (`setStationLang`, `setStationCloud`, `hearLines`, `catalog`,
-  // `ops/config.ts`, `console.* =`) are isolated and reset per file by the `--batch` wrapper. Files that mutate
-  // process/env/non-reset globals, spawn workers/Jobs, mock modules/timers/clocks, use memoryMesh/proxy globals, or
-  // delegate test registration to a shared helper stay in their own isolated OS process.
+  // left-running at exit) and `console.* =` are isolated and reset per file by the `--batch` wrapper. Files that mutate
+  // process/env/other globals, spawn workers, mock modules/timers/clocks, use proxy globals, or delegate test
+  // registration to a shared helper stay in their own isolated OS process.
   const UNSAFE_FOR_POOL = [
     /process\.env\b[^;\n]*=|delete\s+process\.env|Object\.assign\(\s*process\.env/,
     /process\.(chdir|exit|on|once|umask|stdout|stderr|stdin|kill|argv|cwd|setMaxListeners)\b/,
     /node:worker_threads|LOCK_FORK_WORKERS/,
-    /left-running|STILLFAIL_TEST_FILE|store-template|setup-env|invalidatePionBinaryCache/,
-    /\b(setLog|globalThis\b)|mock\.method\(\s*console\b/,
-    /mock\.module|mock\.timers|mock\.method\(\s*(?:wall|Date)\b|Module\.registerHooks|Date\.now\s*=|wall\.\w+\s*=/,
-    /memoryMesh|globalAgent|setDefaultResultOrder|HTTP_PROXY|HTTPS_PROXY|NO_PROXY/,
-    /from\s+["']\.\/(_[\w-]+|move-world|accounts-fakes|lock-fork-pool|rules-fork-runner|dirsync-pair)\.ts["']/,
-    /\bnew\s+Jobs\b/,
+    /left-running|STILLFAIL_TEST_FILE|setup-env/,
+    /\bglobalThis\b|mock\.method\(\s*console\b/,
+    /mock\.module|mock\.timers|mock\.method\(\s*Date\b|Module\.registerHooks|Date\.now\s*=/,
+    /globalAgent|setDefaultResultOrder|HTTP_PROXY|HTTPS_PROXY|NO_PROXY/,
+    /from\s+["']\.\/(_[\w-]+|lock-fork-pool|rules-fork-runner)\.ts["']/,
   ];
   // Non-resettable global state mutations inside local test/ helper files still leak across files sharing a
   // `--batch` worker, even when the .test.ts entry file itself looks pure. Subset of global-state mutators only
   // (not full UNSAFE_FOR_POOL, which would reject read-only process.env checks in helpers).
   const UNSAFE_HELPER_STATE = [
-    /\b(setLog|globalThis\b)|mock\.method\(/,
-    /mock\.module|mock\.timers|Module\.registerHooks|Date\.now\s*=|wall\.\w+\s*=/,
+    /\bglobalThis\b|mock\.method\(/,
+    /mock\.module|mock\.timers|Module\.registerHooks|Date\.now\s*=/,
   ];
   const UNSAFE_HELPER_HOOK = /import\s*\{[^}]*\b(?:before|after|beforeEach|afterEach)\b[^}]*\}\s*from\s*["']node:test["']/;
   const REGISTERS_OWN_TESTS = /\b(test|it|describe)\s*\(/;
@@ -234,8 +179,7 @@ if (process.argv[2] === "--batch") {
       helperCache.set(absPath, empty);
       return empty;
     }
-    const unsafe = UNSAFE_HELPER_STATE.some((re) => re.test(src))
-      || (!SHARED_CLEANUP_MAP.has(absPath) && UNSAFE_HELPER_HOOK.test(src));
+    const unsafe = UNSAFE_HELPER_STATE.some((re) => re.test(src)) || UNSAFE_HELPER_HOOK.test(src);
     const deps = collectLocalDeps(absPath, src);
     const info = { unsafe, deps };
     helperCache.set(absPath, info);

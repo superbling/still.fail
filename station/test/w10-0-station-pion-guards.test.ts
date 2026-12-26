@@ -374,7 +374,6 @@ test("scripts/check.sh Pion static guards reject negative mutations and allow co
   putIn(baseDir, "scripts/pion-station-gaps.ts", "process.exit(0);\n");
   putIn(baseDir, "test/pion-station-gaps.test.ts", "");
   putIn(baseDir, "station/test/refusal-catalog.test.ts", "");
-  putIn(baseDir, "station/test/refusal-codes.test.ts", "");
   putIn(baseDir, "station/test/pion-refusal-calls.test.ts", "");
   putIn(baseDir, "pion/station-main/packages/station_cli/src/cli.pion", "pub fn ok() -> Int { 1 }\n");
 

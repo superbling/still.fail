@@ -234,8 +234,6 @@ MAIN_INPUTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     ((".github/ensure-win-unzip.sh",), ("host_win",)),
     ((".github/actions/ensure-sqlite-dev/",), ("fullstack",)),
     (("scripts/with-timeout.sh",), ("client_core_test",)),
-    # (dynamically invoked by station/src/updates/release.ts when applying deltas from a checkout)
-    (("scripts/delta.ts",), ("client_core_contract",)),
     # (the root's package.json and pnpm-lock.yaml)
     (("package.json", "pnpm-lock.yaml"), ("client_core_contract",)),
     # (the native shell the live contract and Windows real-SQLite WAL worker test link, `scripts/native.ts`'s `shell`
@@ -1088,7 +1086,7 @@ _MAIN_IGNORED_GITHUB_FILES = frozenset({
 })
 # Existing root `scripts/*` files visible in cone-mode sparse checkouts that no pion-ui.yml downstream group reads
 # (`scripts/git-history.sh` and `scripts/build-ui-pack-seed.sh` are only read by `plan`, which runs unconditionally;
-# `scripts/native.ts`, `scripts/with-timeout.sh`, and `scripts/delta.ts` are mapped explicitly above; any new/unknown
+# `scripts/native.ts` and `scripts/with-timeout.sh` are mapped explicitly above; any new/unknown
 # `scripts/*` fails open).
 _MAIN_IGNORED_SCRIPT_FILES = frozenset({
     "scripts/acquire-pipeline-natives.sh",
@@ -1108,6 +1106,7 @@ _MAIN_IGNORED_SCRIPT_FILES = frozenset({
     "scripts/ci_mq_native_artifact.py",
     "scripts/crash-symbols.ts",
     "scripts/delta-fast.c",
+    "scripts/delta.ts",
     "scripts/deployed-marker.py",
     "scripts/orphan-tests.ts",
     "scripts/pion-station-gaps.allow",
@@ -1190,8 +1189,6 @@ _MAIN_IGNORED_SCRIPT_FILES = frozenset({
     "scripts/station-slice.sh",
     "scripts/station-support-apart.ts",
     "scripts/station-windows-posix-guard.ts",
-    "scripts/station-words.allow",
-    "scripts/station-words.ts",
     "scripts/test-mq-cancel-stale.py",
     "scripts/test-sleeps.allow.json",
     "scripts/test-sleeps.ts",
@@ -1233,13 +1230,11 @@ _MAIN_IGNORED_ACTION_PREFIXES: tuple[str, ...] = (
 )
 
 # Cone-mode sparse-checkout sibling directories exposed by `pion-client-core-contract` that no pion-ui.yml job reads
-# (`station/src/` is here for the pushes that still change it, though no job checks it out; real consumers such as
-# `station/test/fixtures/vault-vectors.json`, `pion/station-host/...`, `web/public/avatars/`, and `cloud/src/` are
-# mapped in `plan_paths(..., main=True)` before `_is_main_ignored` is consulted).
+# (real consumers such as `station/test/fixtures/vault-vectors.json`, `pion/station-host/...`, `web/public/avatars/`,
+# and `cloud/src/` are mapped in `plan_paths(..., main=True)` before `_is_main_ignored` is consulted).
 _MAIN_IGNORED_PREFIXES: tuple[str, ...] = (
     "station/test/",
     "pion/station-host/",
-    "station/src/",
     "web/",
     "cloud/",
 )
@@ -1262,7 +1257,6 @@ _MAIN_IGNORED_EXACT = frozenset({
     "pion/station/TOOLCHAIN",
     "pion/station-main/hygiene-exceptions.json",
     "station/.gitignore",
-    "station/e2e-display.ts",
     "station/package.json",
     "station/pnpm-lock.yaml",
     "station/pnpm-workspace.yaml",

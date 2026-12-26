@@ -437,7 +437,7 @@ MAIN_INPUTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
      NODE_HOST_KEYS),
     (("pion/rules/js/", "client/i18n/notice-code.ts", "client/i18n/notice-edit-vectors.json",
       "station/test/setup-env.mjs", "station/test/fixtures/reader-serve/golden.json",
-      "station/test/reference.ts", "station/test/reference/"),
+      "station/test/reference/"),
      NODE_HOST_KEYS),
     (("station/test/notice-bodies.json",),
      ("main_unit",)),
@@ -516,17 +516,14 @@ def _is_host_token_pr_direct(path: str) -> bool:
         or path in SIDE_CORE_EXACT
         or _is_launcher_runtime(path)
         # (what each role is answered on each member route: member-route-matrix-parity.test.ts)
-        or path.startswith("station/src/api/routes/")
-        or path in ("station/src/api/admin.ts", "station/src/api/seen.ts", "station/src/terminals/module.ts",
-                    "pion/station-host/host_sessions/src/member_reads.pion",
+        or path in ("pion/station-host/host_sessions/src/member_reads.pion",
                     "pion/station-host/host_sessions/src/member_marks.pion",
                     "pion/station-host/host_sessions/src/members.pion")
-        or path.startswith(("station/src/vault/", "station/test/support/vault/"))
+        or path.startswith("station/test/support/vault/")
         or path in (
             "cloud/test/dev.ts",
             "cloud/test/harness.ts",
             "cloud/test/bundles.ts",
-            "station/src/cloud/vault-lock.ts",
             "pion/station-host/host_vault/src/vault_reset.pion",
             "pion/station-main/packages/station_cloud/src/vault_lock.pion",
             "pion/station-main/packages/station_vault/src/store.pion",
@@ -613,7 +610,7 @@ UPKEEP_CONTRACTS = (
     "pion/station-host/tests/hub_rig/",
 )
 
-LAUNCHER_INPUT = re.compile(r"^(station/test/w10-0-station-pion-guards\.test\.ts|scripts/(check\.sh|mesh-base\.ts|native\.ts|i18n-words\.ts)|pion/app/scripts/check-hygiene\.sh|pion/launcher/[\s\S]+|station/src/(cli|ops/launcher)\.ts|station/test/support/mesh/.+|pion/station-main/packages/mesh_(wire|door|accept)/.+|\.github/workflows/pion-station-main\.yml|\.node-version)$")
+LAUNCHER_INPUT = re.compile(r"^(station/test/w10-0-station-pion-guards\.test\.ts|scripts/(check\.sh|mesh-base\.ts|native\.ts|i18n-words\.ts)|pion/app/scripts/check-hygiene\.sh|pion/launcher/[\s\S]+|pion/station-host/host_main/src/main\.pion|station/test/support/mesh/.+|pion/station-main/packages/mesh_(wire|door|accept)/.+|\.github/workflows/pion-station-main\.yml|\.node-version)$")
 
 
 def plan_paths(
@@ -841,9 +838,9 @@ def plan_paths(
         if matched_exact:
             continue
 
-        # Note: `station/src/` (outside its vault) and `cloud/src/` are not in `on.push.paths`;
-        # these rules apply when such files change alongside a workflow-triggering path on the same branch.
-        if p == "station/test/mb-harness.ts" or p.startswith(("station/src/", "station/test/support/")):
+        # Note: `cloud/src/` is not in `on.push.paths`;
+        # its rule applies when such files change alongside a workflow-triggering path on the same branch.
+        if p == "station/test/mb-harness.ts" or p.startswith("station/test/support/"):
             out["host_unit"] = True
             out["host_portable_x64"] = True
             out["host_e2e"] = True
@@ -1329,7 +1326,6 @@ MAIN_IGNORED_PREFIXES: tuple[str, ...] = (
     "station/docker/",
     "station/l4es/",
     "station/tools/",
-    "station/integration/",
     # (only host_sessions unit tests read golden-corpus, which run in pipeline.yml's station-host-sessions)
     "station/test/golden-corpus/",
     "apps/",
@@ -1440,8 +1436,6 @@ MAIN_IGNORED_SCRIPT_FILES: frozenset[str] = frozenset({
     "scripts/station-slice.sh",
     "scripts/station-support-apart.ts",
     "scripts/station-windows-posix-guard.ts",
-    "scripts/station-words.allow",
-    "scripts/station-words.ts",
     "scripts/test-mq-cancel-stale.py",
     "scripts/test-sleeps.allow.json",
     "scripts/test-sleeps.ts",
@@ -1559,7 +1553,6 @@ MAIN_IGNORED_EXACT: frozenset[str] = frozenset({
     "pion/station/scripts/test_ci_plan_pion_station.py",
     "shared/fixtures/fresh-cases.json",
     "station/.gitignore",
-    "station/e2e-display.ts",
     "station/pnpm-workspace.yaml",
     "station/tsconfig.json",
     # (only host_sessions unit tests read these fixtures, which run in pipeline.yml's station-host-sessions)

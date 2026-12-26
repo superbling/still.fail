@@ -217,7 +217,7 @@ echo 1 > "$app/APP_DOOR"
 printf '%s000\n' "$(git -C "$root" show -s --format=%ct HEAD)" > "$app/BUILT_AT"
 [ -z "$win" ] || node "$root/scripts/native.ts" check-win "$app" "$platform" --redist agent-desktop.exe >&2
 # What a release must hold for the station to serve its agents, and the TypeScript station it must not hold any more: a
-# station/dist left by `build:node` (tests of that station) would bring it back.
+# station/dist left from when a checkout still built it would bring it back.
 for rel in NODE_VERSION station/colab-sandbox.mjs station/browser-run.mjs "station/stillfail-station-pion$x"; do
   [ -f "$app/$rel" ] && [ -s "$app/$rel" ] || { echo "station-bundle.sh: the release lacks $rel" >&2; exit 1; }
 done

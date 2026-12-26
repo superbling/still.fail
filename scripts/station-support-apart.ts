@@ -1,182 +1,135 @@
-// station/test/support holds what tests outside station/ (the Pion station's, the core's, the rules') take of the
-// TypeScript station. It stands without station/src, which goes with the Node station: nothing in it may import from
-// there, and no file outside station/ may name one of its modules by the old place there. Nor may one reach
-// station/src at all, by whatever it imports of station/test or anywhere else. scripts/check.sh runs this
-// for every JavaScript or TypeScript change, on a whole checkout: a sparse one, whose missing files would pass
-// unread, is refused. The station's own tests that outlive the Node station (`KEPT`) are held to the same: they reach
-// station/src by nothing they import, and name none of it; nor do they, or whatever they import, read a file of it or
-// put a path into it together (`readInto`). An import made as the program runs, out of pieces, is refused in the
-// support modules, and in the others it is found where the file itself says the pieces (`placesIn`).
+// The Node station is gone: the Pion station is the one there is. Nothing is put back in its place (`GONE`), and no code
+// here imports from there, reads it or puts a path into it together. A comment, a test's title and a fixture's words may
+// still say what was there: it stays the reference, in the history (the root AGENTS.md).
+//
+// JavaScript and TypeScript are read token by token: each string, whole or put together (`+`, `${…}`, `join`, `resolve`,
+// `new URL`, a constant) as far as the text says it. Of any other language's file, each string whole. Of what names a
+// path bare (a shell, a workflow, a list), each path. None of them in a comment.
+// Each is taken from where the text says it is: a module from beside its file, what `import.meta` begins from there.
+// Where it does not say (the directory a program runs in, a variable), from the root and from beside its file. A path
+// that ends as such a one does in another directory (`pion/station/…`) is that directory's.
+// scripts/check.sh runs this for every change, before any package is installed (so it takes none), on a whole
+// checkout: a sparse one, whose missing files would pass unread, is refused.
 // Prints each line that is not so, and fails then.
 //   node scripts/station-support-apart.ts
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { join, posix, resolve } from "node:path";
-import { stripComments } from "./check-listeners.ts";
 
-const SUPPORT = "station/test/support/";
-const SOURCE = "station/src/";
-/// The files looked at, by their name's end.
+/// (put together here: this file is one of those looked at)
+export const GONE = ["station", "src"].join("/");
+/// The files read as code, by their name's end.
 const CODE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
-/// The tests under station/ that do not go with the Node station: what goes with it is what is not here. One that is
-/// taken away, or moved, is taken out or renamed here.
-export const KEPT = [
-  "station/side/browser-run.test.ts",
-  "station/side/pion-scale-gate.test.ts",
-  "station/side/pion-station-cli-e2e.test.ts",
-  "station/side/pion-station-cutover-e2e.test.ts",
-  "station/side/pion-station-hooks-tui-e2e.test.ts",
-  "station/side/pion-station-rig-e2e.test.ts",
-  "station/side/pion-station-sessions-host-e2e.test.ts",
-  "station/side/pion-station-whole-e2e.test.ts",
-  "station/side/sandbox-bridge.test.ts",
-  "station/test/agent-bridges.test.ts",
-  "station/test/agy-stop-hook.test.ts",
-  "station/test/airplay-worker.test.ts",
-  "station/test/browser-run.test.ts",
-  "station/test/built-in-skills.test.ts",
-  "station/test/child-processes.test.ts",
-  "station/test/colab-sandbox.test.ts",
-  "station/test/cursor-bridge.test.ts",
-  "station/test/dsh-bridge.test.ts",
-  "station/test/features-registry.test.ts",
-  "station/test/free-port.test.ts",
-  "station/test/front-wire-ops.test.ts",
-  "station/test/golden-corpus-gates.test.ts",
-  "station/test/handoff-chat-tables.test.ts",
-  "station/test/job-cli.test.ts",
-  "station/test/left-running.test.ts",
-  "station/test/lock-bind-rules.test.ts",
-  "station/test/lock-fork-choice.test.ts",
-  "station/test/lock-roster.test.ts",
-  "station/test/lock-roster4.test.ts",
-  "station/test/lock-rules.test.ts",
-  "station/test/mb-admin-cli.test.ts",
-  "station/test/mb-fault-lock-and-mesh.test.ts",
-  "station/test/mb-fault-net-and-backpressure.test.ts",
-  "station/test/mb-station-e2e.test.ts",
-  "station/test/person-lock-rules.test.ts",
-  "station/test/pion-cmft-sqlite.test.ts",
-  "station/test/pion-refusal-calls.test.ts",
-  "station/test/pion-static-guards.test.ts",
-  "station/test/pion-station-hygiene.test.ts",
-  "station/test/refusal-catalog.test.ts",
-  "station/test/release-signing.test.ts",
-  "station/test/repo-rules-hook.test.ts",
-  "station/test/rig-form.test.ts",
-  "station/test/rules-fold.test.ts",
-  "station/test/rules-fork-person-a.test.ts",
-  "station/test/rules-fork-person-b.test.ts",
-  "station/test/rules-fork-person-c.test.ts",
-  "station/test/rules-fork.test.ts",
-  "station/test/rules-lock.test.ts",
-  "station/test/rules-runtime.test.ts",
-  "station/test/runner-windows.test.ts",
-  "station/test/scale-reads.test.ts",
-  "station/test/setup-env-host.test.ts",
-  "station/test/station-bundle-builders.test.ts",
-  "station/test/station-bundle.test.ts",
-  "station/test/temp-dir.test.ts",
-  "station/test/vibe-bridge.test.ts",
-  "station/test/w10-0-station-pion-guards.test.ts",
-  "station/test/wave-a4-install-cli.test.ts",
-];
-/// The paths into station/src a kept test's helper puts together and reads nothing of, by file. Each goes with what it
-/// is for.
-export const UNREAD: Record<string, string[]> = {
-  // (compared with each module Node loads, to wrap the Node station's store in its own tests: with none loaded, idle)
-  "station/test/setup-env.mjs": ["station/src/store/store.ts"],
+/// What names a path bare: a shell, a workflow, a list, a patch, and a file whose name has no end (a script, a Dockerfile).
+const BARE = /(?:^|\/)(?:[^./]+|[^/]*\.(?:sh|ya?ml|ps1|cmd|patch|allow|service|timer|conf|gitignore|gitattributes))$/;
+/// What is words alone. The paths an AGENTS.md names are held to what is there by scripts/agents-paths.ts.
+const WORDS = /\.md$/;
+/// The paths there a file names of the history, each a string that nothing loads or reads, and why. Any other it names is
+/// held as anywhere.
+export const HISTORY: Record<string, { paths: string[]; why: string }> = {
+  "test/changelog-entries.test.ts": { paths: [`${GONE}/slack/files.ts`, `${GONE}/x.ts`], why: "a release's notes say the parts of commits made while the Node station was there" },
 };
-/// A path into station/src written out in a kept test, from wherever.
-const WRITTEN = /(["'`])(?:[^"'`\n]*\/)?station\/src(?:\/[^"'`\n]*)?\1/g;
-/// What may stand between a word of an import and its path: space, and comments (`import(/* … */ "./a.ts")`).
-const GAP = String.raw`(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\n]*\n)*`;
-/// A module or a file named beside the one that names it: an import of either kind, `require`, what either resolves,
-/// and `new URL`. Read of the text as it is, comments too: one written out in a comment is one a reader goes by.
-/// (a `$` is a letter like any other but in a template, whose path is then not written out)
-const PATH = String.raw`(?:(["'])(\.{1,2}(?:/[^"'\x60\n]*)?)\1|\x60(\.{1,2}(?:/[^"'\x60\n$]*)?)\x60)`;
-const NAMED = new RegExp(String.raw`(?:\bfrom|\bimport|\b(?:import(?:\.meta\.resolve)?|require(?:\.resolve)?|new(?=[\s/])${GAP}URL)${GAP}\()${GAP}${PATH}`, "g");
-/// A module named from the root and made a URL, as a program written out for `node -e` imports one.
-const FROM_ROOT = new RegExp(String.raw`\bpathToFileURL${GAP}\(${GAP}join${GAP}\(${GAP}\w+${GAP},${GAP}(["'\x60])(station/[^"'\x60\n$]*)\1`, "g");
-/// The trees whose tests take these modules: with none of one's files listed, this looked at the wrong place.
-export const OUTSIDE = ["pion/station-host/tests/", "pion/client-core/test/", "pion/rules/test/", "test/", "e2e/"];
 
-/// What is wrong in the tracked files under `root`, a line each; `kept`, the station's own tests held to it.
-export function wrongs(root: string, kept: string[] = KEPT): string[] {
-  const listed = execFileSync("git", ["ls-files", "-v", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 }).split("\0")
-    .map((line) => ({ absent: /^s$/i.test(line[0] ?? ""), file: line.slice(2) })).filter(({ file }) => CODE.test(file));
-  // (the station's own files too: a way to station/src may go through any of its tests)
-  const sparse = listed.filter(({ absent }) => absent);
+/// What is wrong in the tracked files under `root`, a line each.
+export function wrongs(root: string): string[] {
+  /// What `git` says, a file each; `grep` answers 1 where it finds none.
+  const git = (...args: string[]): string[] => {
+    const { status, stdout, stderr, error } = spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
+    if (error || (status !== 0 && !(args[0] === "grep" && status === 1))) throw error ?? new Error(`git ${args.join(" ")}: ${stderr}`);
+    return stdout.split("\0").filter(Boolean);
+  };
+  const listed = git("ls-files", "-v", "-z").map((line) => ({ absent: /^s$/i.test(line[0]!), file: line.slice(2) }));
+  const sparse = listed.filter(({ absent, file }) => absent && !WORDS.test(file));
   if (sparse.length > 0) return [`${sparse[0]!.file}: not checked out (${sparse.length} such files): run this on a whole checkout`];
-  const files = listed.map(({ file }) => file).filter((file) => !file.startsWith("station/") || file.startsWith(SUPPORT));
-  const none = [SUPPORT, ...OUTSIDE].filter((dir) => !files.some((file) => file.startsWith(dir)));
-  if (none.length > 0) return none.map((dir) => `${dir}: no file there, so nothing of it was looked at`);
 
-  const wrong: string[] = [];
-  /// The lines a kept test writes such a path on, said already.
-  const written = new Set<string>();
-  const listedFiles = new Set(listed.map(({ file }) => file));
-  for (const file of kept) {
-    if (!listedFiles.has(file) || !existsSync(join(root, file))) {
-      wrong.push(`${file}: a kept test that is not there: take it out of KEPT, or put it back`);
-      continue;
-    }
+  const wrong = listed.filter(({ file }) => file.startsWith(`${GONE}/`)).map(({ file }) => `${file}: the Node station is gone: nothing goes back there`);
+  if (wrong.length === 0 && existsSync(join(root, GONE))) wrong.push(`${GONE}: still there: take away what is left of the Node station`);
+  const code = git("grep", "-lzIw", "src", "--", "*.ts", "*.mts", "*.cts", "*.js", "*.mjs", "*.cjs", "*.tsx", "*.jsx");
+  // (of the others, those with a line that says both, and those beside it, where `src` is enough)
+  const other = [...git("grep", "-lzIF", "-e", "station", "--and", "-e", "src"), ...git("grep", "-lzIw", "src", "--", "station")].filter((file) => !CODE.test(file) && !WORDS.test(file));
+  for (const file of [...new Set([...code, ...other])].sort()) {
+    if (file.startsWith(`${GONE}/`)) continue;
     const text = readFileSync(join(root, file), "utf8");
-    for (const m of text.matchAll(WRITTEN)) {
-      const place = `${file}:${text.slice(0, m.index).split("\n").length}`;
-      wrong.push(`${place}: writes ${m[0].slice(1, -1)}, which goes with the Node station`);
-      written.add(place);
+    for (const { at, path, plain } of into(file, text)) {
+      if (plain && HISTORY[file]?.paths.includes(path)) continue;
+      wrong.push(`${file}:${text.slice(0, at).split("\n").length}: names ${path}, which went with the Node station`);
     }
   }
-  const held = kept.filter((file) => listedFiles.has(file));
-  /// The places of station/src already said here, each with its file and line.
-  const told = new Set<string>();
-  const old = files.filter((file) => file.startsWith(SUPPORT)).map((file) => file.slice(SUPPORT.length).replace(/[.]/g, "\\."));
-  const oldPlace = new RegExp(`station/src/(?:${old.join("|")})["']`, "g");
-  for (const file of files) {
-    // (one removed and not yet staged)
-    if (!existsSync(join(root, file))) continue;
-    const text = readFileSync(join(root, file), "utf8");
-    const say = (source: string, at: number, what: string, path?: string) => {
-      const place = `${file}:${source.slice(0, at).split("\n").length}`;
-      wrong.push(`${place}: ${what}`);
-      if (path !== undefined) told.add(`${place} ${path}`);
-    };
-    if (!file.startsWith(SUPPORT)) {
-      for (const m of text.matchAll(oldPlace)) say(text, m.index, `names ${m[0].slice(0, -1)}: take it from ${SUPPORT}`, m[0].slice(0, -1));
-      continue;
-    }
-    const code = stripComments(text);
-    for (const m of code.matchAll(/\bfrom\s*["']([^"'\n]+)["']|\bimport\s*["']([^"'\n]+)["']|\b(?:import|require)\s*\(\s*["']([^"'\n]+)["']/g)) {
-      const path = (m[1] ?? m[2] ?? m[3])!;
-      if (!path.startsWith(".")) continue;
-      const to = posix.join(posix.dirname(file), path);
-      if (!to.startsWith(SUPPORT) && !to.startsWith("shared/")) say(code, m.index, `imports ${to}`, to);
-    }
-    for (const m of code.matchAll(/\b(?:import|require)\s*\(\s*[^"'\s)]/g)) say(code, m.index, "imports a path it does not write out");
+  return wrong;
+}
+
+/// A place that names a path into it: its index, and the path from the root. `plain`: a string that is that path from
+/// the root, which nothing here loads or reads.
+export type Named = { at: number; path: string; plain?: boolean };
+
+/// Each place of `text`, `file`'s, that names a path into it. A first look passes over most files, which hold no such
+/// thing however it is written (but a name itself put together, `"s" + "rc"`): of code outside station/, the two names
+/// each a part of a path; of the rest, both in one word, in quotes where the language has any.
+export function into(file: string, text: string): Named[] {
+  const beside = file.startsWith("station/");
+  if (CODE.test(file)) {
+    if (!/["'`}/\\]src["'`/\\$?#]/.test(text) || !(beside || /["'`}/\\](?<!pion[\\/]{1,2})station["'`/\\$?#]/.test(text))) return [];
+    return readInto(file, text);
   }
-  return [...wrong, ...reached(root, [...files, ...held], told), ...read(root, held, written)];
+  if (!beside && !(BARE.test(file) ? /station[\\/]+(?:\S*\.[\\/]+)?src(?![\w-])/ : /["'][^\s"'`]*station[\\/]+(?:[^\s"'`]*\.[\\/]+)?src(?![\w-])/).test(text)) return [];
+  const said = BARE.test(file) ? pathsOf(file, text) : stringsOf(file, text);
+  return said.flatMap(({ at, value }) => {
+    const path = placed(value, ["/", posix.dirname(file)]);
+    return path === undefined ? [] : [{ at, path }];
+  });
 }
 
-/// The file `path` (from the root) names, as Node, a bundler or TypeScript finds it: itself, or, where no file is so
-/// named, the one with an ending added, the source of the `.js` it says, or a directory's index. Itself where none is.
-function fileOf(root: string, path: string): string {
-  const is = (file: string) => statSync(join(root, file), { throwIfNoEntry: false })?.isFile() === true;
-  if (is(path)) return path;
-  const ends = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".tsx", ".jsx"];
-  const source = /^(.*)\.([cm]?)js(x?)$/.exec(path);
-  return [
-    ...ends.map((end) => path + end),
-    ...(source ? [`${source[1]}.${source[2]}ts${source[3]}`, `${source[1]}.tsx`] : []),
-    ...ends.map((end) => posix.join(path, `index${end}`)),
-  ].find(is) ?? path;
+/// `path` from the root, where it is in it from one of `bases`, directories from the root: its `.`, `..` and `\` read.
+/// `/` is the root with nothing above it, for a path whose `..` go up from no directory the text says; one that begins
+/// with `/` goes on from what is not said, and is taken from there alone.
+function placed(path: string, bases: string[]): string | undefined {
+  const written = path.replaceAll("\\", "/").replace(/[?#].*$/s, "");
+  return (written.startsWith("/") ? bases.slice(0, 1) : bases)
+    .map((base) => posix.join(base, written).replace(/^\//, ""))
+    .find((whole) => `${whole}/`.startsWith(`${GONE}/`));
 }
 
-/// The way from `file` back to the one it was reached from first, as a line's end says it.
-function wayOf(from: Map<string, string | null>, file: string): string {
-  const way = [file];
-  while (from.get(way.at(-1)!) != null) way.push(from.get(way.at(-1)!)!);
-  return way.length > 1 ? `, reached from ${way.slice(1).join(" from ")}` : "";
+/// The paths a shell, a workflow or a list names outside a comment: what stands between the marks a path has none of,
+/// what a variable before it holds left out.
+function pathsOf(file: string, text: string): { at: number; value: string }[] {
+  const found: { at: number; value: string }[] = [];
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const said = line.slice(0, /(?:^|\s)#/.exec(line)?.index);
+    for (const m of said.matchAll(/(?:\$env:\w+|\$\w+|%\w+%)?(?:\*\*[\\/])?([^\s"'`,;:=(){}<>|&[\]$%^!+@~]+)/g)) {
+      const value = file.endsWith(".patch") ? m[1]!.replace(/^[ab]\//, "") : m[1]!;
+      if (/[\\/]/.test(value)) found.push({ at: start + m.index, value });
+    }
+    start += line.length + 1;
+  }
+  return found;
+}
+
+/// How a language says a comment, by its files' ends: any other as C does.
+const COMMENTS: [file: RegExp, comment: string][] = [
+  [/\.(?:py|toml|lock|rb|cfg|pro|example)$/, String.raw`#[^\n]*`],
+  [/\.(?:lean|sql)$/, String.raw`--[^\n]*|\/-[\s\S]*?-\/|\/\*[\s\S]*?\*\/`],
+  [/\.(?:html|xml|svg|plist)$/, String.raw`<!--[\s\S]*?-->|\/\*[\s\S]*?\*\/|(?<=^\s*)\/\/[^\n]*`],
+];
+/// Whose `'` begins a string, and not a letter or a lifetime.
+const SINGLE = /\.(?:py|toml|lock|rb|cfg|pro|example|sql|html|xml|svg|plist|css|jsonc?|txt)$/;
+
+/// The strings of a file of another language, its comments passed over: each that is one word, and each such a string
+/// holds in quotes of its own (JSON written in a string).
+function stringsOf(file: string, text: string): { at: number; value: string }[] {
+  const comment = COMMENTS.find(([files]) => files.test(file))?.[1] ?? String.raw`\/\/[^\n]*|\/\*[\s\S]*?\*\/`;
+  const single = SINGLE.test(file) ? String.raw`'(?:\\[^\n]|[^'\\\n])*'` : String.raw`'(?:\\[^\n']+|\\'|[^'\\\n])'`;
+  // (three quotes hold words over several lines, Python's notes among them)
+  const all = new RegExp(String.raw`${comment}|"""[\s\S]*?"""|'''[\s\S]*?'''|\br(#*)"([\s\S]*?)"\1|"((?:\\[^\n]|[^"\\\n])*)"|(${single})`, "gm");
+  const found: { at: number; value: string }[] = [];
+  for (const m of text.matchAll(all)) {
+    const read = (value: string) => value.replace(/\\(.)/gs, (_, c: string) => (c === "\\" ? "/" : /[ntr]/.test(c) ? " " : c));
+    const value = m[2] ?? (m[3] !== undefined ? read(m[3]) : m[4] !== undefined ? read(m[4].slice(1, -1)) : undefined);
+    if (value === undefined) continue;
+    const words = /["']/.test(value) ? [...value.matchAll(/(["'])([^"'\s]+)\1/g)].map((inner) => inner[2]!) : [value];
+    for (const one of words) if (!/\s/.test(one)) found.push({ at: m.index, value: one });
+  }
+  return found;
 }
 
 /// What reads or lists the file its first argument names, by its name alone (`fs.` before it or not).
@@ -185,8 +138,10 @@ const READS = new Set(["readFile", "readdir", "exists", "stat", "lstat", "access
 
 /// A path as far as the text says it: from the repository's root (`root`), from a place it does not say (`somewhere`:
 /// a variable of another file, an argument), or as it is written, from where the program runs (`written`).
-/// `cut`: more follows that the text does not say.
-type Said = { from: "root" | "somewhere" | "written"; path: string; cut?: boolean };
+/// `cut`: more follows that the text does not say. `less`: the text says more, which is not read here.
+type Said = { from: "root" | "somewhere" | "written"; path: string; cut?: boolean; less?: boolean };
+/// What begins a URL of another place than these files.
+const ELSEWHERE = /^(?!file:)[a-z][a-z\d+.-]*:\/\//i;
 
 /// A word, a string (its `value`), a template (what is written of it, and the tokens of each `${…}`), a number, a
 /// regular expression, or a mark. `mate`: a bracket's other half, by its index.
@@ -242,6 +197,8 @@ function tokensOf(text: string, from = 0, inTemplate = false): { tokens: Token[]
     } else if (c === "`") {
       const written = [""];
       const inner: Token[][] = [];
+      // (which takes a `\` as it is written)
+      const raw = tokens.at(-1)?.text === "raw" && tokens.at(-2)?.text === "." && tokens.at(-3)?.text === "String";
       i++;
       while (i < text.length && text[i] !== "`") {
         if (text[i] === "$" && text[i + 1] === "{") {
@@ -249,7 +206,7 @@ function tokensOf(text: string, from = 0, inTemplate = false): { tokens: Token[]
           inner.push(one.tokens);
           written.push("");
           i = one.end + 1;
-        } else written[written.length - 1] += letter();
+        } else written[written.length - 1] += raw && text[i] === "\\" ? text.slice(i, i += 2) : letter();
       }
       add("template", at, Math.min(text.length, i + 1), { written, inner });
     } else if (/[\p{L}_$#]/u.test(c)) {
@@ -347,9 +304,10 @@ function valueAt(list: Token[], i: number, end: number, plain = false): Value | 
   else value = { is: "token", at: i, token: first, next: i + 1 };
   for (;;) {
     const n: number = value.next;
-    const token = list[n];
+    const token: Token | undefined = list[n];
     if (token === undefined || n >= end) return value;
     if (isMark(token, ".", "?.") && isWord(list[n + 1])) value = { is: "member", at: i, of: value, name: list[n + 1]!.text, next: n + 2 };
+    else if (token.kind === "template" && value.is === "member" && value.name === "raw") value = { is: "token", at: i, token, next: n + 1 };
     else if (isMark(token, "[") || (isMark(token, "?.") && isMark(list[n + 1], "["))) {
       const range = inside(token.text === "[" ? n : n + 1);
       value = { is: "indexed", at: i, of: value, range, next: range.b + 1 };
@@ -426,27 +384,8 @@ function constantsOf(list: Token[], heads: Set<Token>, constants = new Map<strin
   return constants;
 }
 
-/// A place of a file, by its index, and the path from the root it says. `cut`: more of it follows that the file does
-/// not say.
-type Place = { at: number; path: string; cut?: boolean };
-
-/// Each place of `text` that reads a file of station/src, or joins a path into it.
-export const readInto = (file: string, text: string): Place[] => (/\bsrc\b/.test(text) ? placesIn(file, text).read : []);
-
-/// An import, or what else `NAMED` finds, whose path may be put together: not one string alone, from beside the file.
-const ONE = String.raw`${GAP}(?:"[^"\n]*"|'[^'\n]*')${GAP}`;
-const MADE = new RegExp(String.raw`\b(?:(?:import(?:\.meta\.resolve)?|require(?:\.resolve)?)${GAP}\((?!${ONE}[,)])|URL${GAP}\((?!${ONE}(?:\)|,${GAP}import\.meta\.url\b)))`);
-
-/// `import`, `require`, and the `resolve` of either.
-const isLoad = (of: Value): boolean => (of.is === "token" ? isWord(of.token, "import", "require")
-  : of.is === "member" && of.name === "resolve" && (of.of.is === "token" ? isWord(of.of.token, "require")
-    : of.of.is === "member" && of.of.name === "meta" && of.of.of.is === "token" && isWord(of.of.of.token, "import")));
-
-/// What `text` puts together of paths, as far as it says them. `read`: each file of station/src it reads, or path it
-/// joins into it. `loaded`: each module it imports, or file beside itself it makes a URL of, by more than one string:
-/// `"../a/" + "b.ts"`, a constant, a template with something in it. A path from a place the text does not say is taken
-/// from the root and from beside the file; a read's as it is written, from station/ too, where its tests run.
-function placesIn(file: string, text: string): { read: Place[]; loaded: Place[] } {
+/// Each place of JavaScript or TypeScript that names a path into it, whole or put together.
+function readInto(file: string, text: string): Named[] {
   const { tokens } = tokensOf(text);
   const here = posix.dirname(file);
   const heads = new Set<Token>();
@@ -454,29 +393,28 @@ function placesIn(file: string, text: string): { read: Place[]; loaded: Place[] 
   /// The name something is called by: `join`, or that of `path.join`.
   const called = (value: Value): string => (value.is === "token" && value.token.kind === "word" ? value.token.text : value.is === "member" ? value.name : "");
   const somewhere: Said = { from: "somewhere", path: "" };
-  /// `parts` one after the other, `between` them: up to the first whose words the text does not say.
-  const together = (parts: Said[], between: string): Said => {
-    const [first, ...rest] = parts;
-    if (first === undefined || first.cut) return somewhere;
-    let path = first.path;
+  const unread: Said = { ...somewhere, less: true };
+  /// `parts` one after the other, `between` them: up to the first whose words the text does not say, and from somewhere
+  /// after a first whose end it does not say.
+  const together = ([first = somewhere, ...rest]: Said[], between: string): Said => {
+    const whole = { ...(first.cut ? unread : first) };
     for (const part of rest) {
-      if (part.from !== "written") return { from: first.from, path, cut: true };
-      path += between + part.path;
-      if (part.cut) return { from: first.from, path, cut: true };
+      if (part.from === "written") whole.path += between + part.path;
+      if (part.from !== "written" || part.cut) return { ...whole, cut: true };
     }
-    return { from: first.from, path };
+    return whole;
   };
   /// What an expression says: values, `+` between them, and maybe the type it is taken `as`.
   const said = ({ list, a, b }: Range, seen: string[] = []): Said => {
     const parts: Said[] = [];
     for (let i = a; i < b;) {
       const value = valueAt(list, i, b);
-      if (value === undefined) return parts.length === 0 ? somewhere : together([...parts, somewhere], "");
+      if (value === undefined) return parts.length === 0 ? unread : together([...parts, unread], "");
       parts.push(saidOf(value, seen));
       const next = list[value.next];
       if (value.next >= b || isWord(next, "as", "satisfies")) break;
-      if (isMark(next, "*", "/", "%", "++", "--")) return together([...parts.slice(0, -1), somewhere], "");
-      if (!isMark(next, "+")) return somewhere;
+      if (isMark(next, "*", "/", "%", "++", "--")) return together([...parts.slice(0, -1), unread], "");
+      if (!isMark(next, "+")) return unread;
       i = value.next + 1;
     }
     return parts.length === 1 ? parts[0]! : together(parts, "");
@@ -507,9 +445,11 @@ function placesIn(file: string, text: string): { read: Place[]; loaded: Place[] 
     if (value.is === "indexed" || value.is === "listed") return somewhere;
     const name = called(value.of);
     if (value.is === "made") {
-      if (name !== "URL" || value.args.length !== 2) return somewhere;
+      if (name !== "URL") return somewhere;
       const [path, base] = [of(value.args[0]), of(value.args[1])];
-      if (path.from !== "written" || base.from !== "root" || base.cut) return somewhere;
+      if (value.args.length === 1 || path.from !== "written" || ELSEWHERE.test(path.path)) return path;
+      if (ELSEWHERE.test(base.path)) return { ...base, cut: true };
+      if (base.from !== "root" || base.cut) return { ...path, from: "somewhere", less: true };
       // (from the directory a URL's last `/` ends, which one that ends in `..` has too)
       return { ...path, from: "root", path: posix.join(base.path.endsWith("/") ? base.path : posix.dirname(base.path), path.path.replace(/(?<=^|\/)\.\.?$/, "$&/")) };
     }
@@ -526,101 +466,78 @@ function placesIn(file: string, text: string): { read: Place[]; loaded: Place[] 
     return somewhere;
   };
 
-  const read: Place[] = [];
-  const loaded: Place[] = [];
-  const looked = (at: number, whole: Said): boolean => {
-    const bases = whole.from === "root" ? ["."] : whole.from === "somewhere" ? [".", here] : [".", here, "station"];
-    if (whole.from === "written" && whole.path.startsWith("/")) return false;
-    const path = bases.map((base) => posix.join(base, whole.path)).find((one) => `${one}/`.startsWith(SOURCE));
-    if (path !== undefined) read.push({ at, path });
+  const found: Named[] = [];
+  const put = (at: number, path: string | undefined, plain = false): boolean => {
+    if (path !== undefined) found.push({ at, path, plain });
     return path !== undefined;
   };
-  /// A module put together, or a file beside this one: whether it is one of station/src.
-  const loads = (at: number, whole: Said): boolean => {
-    // (a query is no part of the file: `./a.ts?fresh=${n}` says the whole of it)
-    const asked = whole.path.search(/[?#]/);
-    const said = asked < 0 ? whole : { ...whole, path: whole.path.slice(0, asked), cut: false };
-    const cut = said.cut === true;
-    // (a module's name that begins with `.` is from beside the file, any other as it is written a package's)
-    const bases = said.from === "root" ? ["."] : said.from === "somewhere" ? [".", here] : /^\.{1,2}(?:\/|$)/.test(said.path) ? [here] : [];
-    if (said.path === "" || bases.length === 0) return false;
-    const paths = bases.map((base) => posix.join(base, said.path));
-    const path = paths.find((one) => `${one}/`.startsWith(SOURCE));
-    if (path !== undefined || said.from !== "somewhere") loaded.push({ at, path: path ?? paths[0]!, cut });
-    return path !== undefined;
-  };
-  /// Whether an argument is one string alone, which `NAMED` finds as it is written.
-  const alone = ({ list, a, b }: Range) => b - a === 1 && (list[a]!.kind === "text" || (list[a]!.kind === "template" && list[a]!.inner.length === 0));
-  const visit = ({ list, a, b }: Range): void => {
+  /// What is said, from where it is: from `bases` as it is written, from the root alone past what the text does not say.
+  const looked = (at: number, whole: Said, bases = ["/", here]): boolean =>
+    put(at, whole.from === "root" ? placed(whole.path, ["."]) : whole.from === "somewhere" ? placed(`./${whole.path}`, ["/"]) : placed(whole.path, bases));
+  /// Whether its strings are no paths by themselves: they are the parts of one path, and not of words or `--name=` too,
+  /// or of a URL of no file here.
+  const decides = (whole: Said) => ELSEWHERE.test(whole.path) || !(whole.cut || whole.less || /[\s=:]/.test(whole.path));
+  /// A module's name: one that begins with `.` from beside the file, and nowhere else.
+  const moduleOf = (whole: Said): Said => (whole.from === "written" && /^\.{1,2}(?:[\\/]|$)/.test(whole.path) ? { ...whole, from: "root", path: posix.join(here, whole.path.replaceAll("\\", "/")) } : whole);
+  /// A string, or a piece of a template after its first (`bases` the root alone): such a path whole, and no words.
+  const literal = (at: number, path: string, bases = ["/", here], plain = false): boolean => !/\s/.test(path) && put(at, placed(path, bases), plain && path.startsWith(`${GONE}/`));
+
+  /// Each value of `range`, what `+` puts together as one. `decided`: its own strings were looked at, as the path they say.
+  const visit = ({ list, a, b }: Range, decided = false): void => {
     for (let i = a; i < b;) {
-      const value = valueAt(list, i, b);
-      if (value) visitValue(list, value);
-      i = value?.next ?? i + 1;
+      const first = valueAt(list, i, b);
+      if (first === undefined) {
+        i++;
+        continue;
+      }
+      const parts = [first];
+      for (let n = first.next; n + 1 < b && isMark(list[n], "+"); n = parts.at(-1)!.next) {
+        const more = valueAt(list, n + 1, b);
+        if (more === undefined) break;
+        parts.push(more);
+      }
+      i = parts.at(-1)!.next;
+      const at = list[first.at]!.at;
+      const loaded = isWord(list[first.at - 1], "from", "import");
+      const whole = parts.length > 1 || loaded || (first.is === "token" && first.token.kind === "template") ? said({ list, a: first.at, b: i }) : undefined;
+      const one = whole && (loaded ? moduleOf(whole) : whole);
+      if (one && !decided && !/\s/.test(one.path) && looked(at, one)) continue;
+      for (const part of parts) visitValue(list, part, decided || (one !== undefined && decides(one)), parts.length === 1);
     }
   };
-  const visitValue = (list: Token[], value: Value): void => {
-    if (value.is === "token") return value.token.inner.forEach((inner) => visit({ list: inner, a: 0, b: inner.length }));
-    // (`open(name) {` and `open(name: string)` say what is called so, and call nothing)
-    if (value.is === "called" && !heads.has(list[value.range.a - 1]!) && !value.args.some(({ a }) => isWord(list[a]) && (isMark(list[a + 1], ":") || (isMark(list[a + 1], "?") && isMark(list[a + 2], ":"))))) {
-      const name = called(value.of);
-      if (isLoad(value.of) && value.args[0] && !alone(value.args[0]) && loads(list[value.at]!.at, said(value.args[0]))) return;
-      // (the whole of it said once: not the join a read is given as well)
-      if ((name === "join" || name === "resolve") && looked(list[value.at]!.at, saidOf(value, []))) return;
-      if (READS.has(name) && value.args[0] && looked(list[value.at]!.at, said(value.args[0]))) return;
+  const visitValue = (list: Token[], value: Value, decided = false, alone = false): void => {
+    if (value.is === "token") {
+      const { kind, at, value: written, written: pieces, inner } = value.token;
+      if (!decided && kind === "text") literal(at, written, undefined, alone);
+      if (!decided && kind === "template") pieces.some((piece, n) => literal(at, piece, n === 0 ? undefined : ["/"]));
+      return inner.forEach((one) => visit({ list: one, a: 0, b: one.length }));
     }
-    if (value.is === "made" && called(value.of) === "URL" && value.args.length === 2 && !(alone(value.args[0]!) && said(value.args[1]!).path === file) && loads(list[value.at]!.at, saidOf(value, []))) return;
+    // (`open(name) {` and `open(name: string)` say what is called so, and call nothing)
+    const calls = value.is === "called" && !heads.has(list[value.range.a - 1]!) && !value.args.some(({ a }) => isWord(list[a]) && (isMark(list[a + 1], ":") || (isMark(list[a + 1], "?") && isMark(list[a + 2], ":"))));
+    if ((calls || value.is === "made") && value.args[0]) {
+      const name = called(value.of);
+      const at = list[value.at]!.at;
+      const [arg, ...others] = value.args;
+      /// The place looked at, or its strings by themselves.
+      const done = (whole: Said, ranges: Range[], bases?: string[]): void => {
+        if (looked(at, whole, bases)) return;
+        for (const range of ranges) visit(range, decides(whole));
+        visitValue(list, value.of);
+      };
+      if (value.is === "made") {
+        if (name === "URL") return done(saidOf(value, []), value.args);
+      } else if (LOADS(value.of)) return done(moduleOf(said(arg!)), [arg!]), others.forEach((range) => visit(range));
+      else if (name === "join" || name === "resolve") return done(saidOf(value, []), value.args);
+      // (a file under station/ is read from there too, where its tests run)
+      else if (READS.has(name)) return done(said(arg!), [arg!], file.startsWith("station/") ? ["/", here, "station"] : undefined), others.forEach((range) => visit(range));
+    }
     if ("of" in value) visitValue(list, value.of);
     if ("range" in value) visit(value.range);
   };
+  /// `import`, `require`, and the `resolve` of either.
+  const LOADS = (of: Value): boolean => /^(?:import|require)$/.test(of.is === "token" ? called(of) : "")
+    || (of.is === "member" && of.name === "resolve" && (called(of.of) === "require" || (of.of.is === "member" && of.of.name === "meta" && called(of.of.of) === "import")));
   visit({ list: tokens, a: 0, b: tokens.length });
-  return { read, loaded };
-}
-
-/// Each place where a kept test, or what it imports, however far, reads a file of station/src or joins a path into it,
-/// but the lines in `written` and what `UNREAD` lists.
-function read(root: string, kept: string[], written: Set<string>): string[] {
-  const from = new Map<string, string | null>(kept.map((file) => [file, null]));
-  reached(root, kept, new Set(), from);
-  return [...from.keys()].filter((file) => CODE.test(file) && existsSync(join(root, file))).flatMap((file) => {
-    const text = readFileSync(join(root, file), "utf8");
-    return readInto(file, text).filter(({ path }) => !UNREAD[file]?.includes(path))
-      .map(({ at, path }) => ({ place: `${file}:${text.slice(0, at).split("\n").length}`, path }))
-      .filter(({ place }) => !written.has(place))
-      .map(({ place, path }) => `${place}: reads ${path}, which goes with the Node station${wayOf(from, file)}`);
-  });
-}
-
-/// Each place where what `files` import, however far, comes to name a file of station/src: a line, with the way there.
-/// One in `told` was said already. `from`: every file come to, each with the one it was reached from first.
-function reached(root: string, files: string[], told: Set<string>, from = new Map<string, string | null>(files.map((file) => [file, null]))): string[] {
-  const found: string[] = [];
-  // (a map gives what is added while it is walked)
-  for (const [file] of from) {
-    if (!CODE.test(file) || !existsSync(join(root, file))) continue;
-    const all = readFileSync(join(root, file), "utf8");
-    // (a support module says in its comments where it came from)
-    const text = file.startsWith(SUPPORT) ? stripComments(all) : all;
-    const named: (Place & { written: number })[] = [
-      ...[...text.matchAll(NAMED)].map((m) => ({ m, said: (m[2] ?? m[3])!, dir: posix.dirname(file) })),
-      ...[...text.matchAll(FROM_ROOT)].map((m) => ({ m, said: m[2]!, dir: "." })),
-      // (where the path is written: an import of many lines is said there)
-    ].map(({ m, said, dir }) => ({ at: m.index, path: posix.join(dir, said.replace(/[?#].*$/, "")), written: m.index + m[0].lastIndexOf(said) }));
-    const loaded = MADE.test(text) ? placesIn(file, text).loaded : [];
-    const lineOf = (index: number) => text.slice(0, index).split("\n").length;
-    const into = ({ path }: Place) => `${path}/`.startsWith(SOURCE);
-    // (one put together is said by the whole of it, not by its first string as well)
-    const whole = new Set(loaded.filter(into).map(({ at }) => at));
-    for (const one of [...named.filter((n) => !into(n) || !whole.has(n.at)), ...loaded.map((l) => ({ ...l, written: l.at }))]) {
-      const { at, path, cut, written } = one;
-      if (into(one)) {
-        if ([lineOf(at), lineOf(written)].some((line) => told.has(`${file}:${line} ${path}`))) continue;
-        found.push(`${file}:${lineOf(at)}: names ${path}${wayOf(from, file)}`);
-      } else if (!cut && !path.startsWith("..")) {
-        const to = fileOf(root, path);
-        if (!from.has(to)) from.set(to, file);
-      }
-    }
-  }
   return found;
 }
 

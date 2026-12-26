@@ -15,33 +15,17 @@ status=0
 for part in $parts; do
   echo "· side: $part"
   case $part in
-    # The station's of real processes and the file system as they take their time (station/side): a lock across
-    # processes, logs followed by fs.watch, two endpoints on one station's key at a real iroh-relay, and iOS Simulators.
-    # The full Pion station E2E and scale files run separately under `station-pion` and `pion-scale` below so side-mac stays within its budget.
-    # Keep the native parts list in sync with `station/package.json` `test:side`.
+    # The scripts a release gives its agents (station/assets), on real processes as they take their time
+    # (station/side): the browser's against a real Chromium, a sandbox's connection gone silent. The full Pion station
+    # E2E and scale files run separately under `station-pion` and `pion-scale` below.
     station) (
       cd station
-      # Non-screen side tests each use isolated temp dirs and ephemeral ports, so run them concurrently
-      # to keep `side-mac` well under its 10-minute budget even when iOS Simulator rendering spikes under load;
-      # keep `side/screen-*.test.ts` serial because they share `SIM_SHARED_UDID`, `SIM_DUO_UDID`, and the desktop screen.
-      node ../scripts/native.ts run mesh runner archive-rs pion-reader iroh-relay mesh-relay -- sh -c '
-        rc=0
-        set --
-        for f in side/*.test.ts; do
-          case $f in side/pion-station-*.test.ts|side/pion-scale-gate.test.ts|side/screen-*.test.ts) ;; *) set -- "$@" "$f" ;; esac
-        done
-        if [ $# -gt 0 ]; then
-          node --import ./test/setup-env.mjs --test --test-concurrency="${STILLFAIL_SIDE_STATION_JOBS:-4}" "$@" || rc=1
-        fi
-        set --
-        for f in side/screen-*.test.ts; do
-          [ -e "$f" ] && set -- "$@" "$f"
-        done
-        if [ $# -gt 0 ]; then
-          node --import ./test/setup-env.mjs --test --test-concurrency=1 "$@" || rc=1
-        fi
-        exit $rc
-      '
+      # (each uses isolated temp dirs and ephemeral ports, so they run concurrently)
+      set --
+      for f in side/*.test.ts; do
+        case $f in side/pion-station-*.test.ts|side/pion-scale-gate.test.ts) ;; *) set -- "$@" "$f" ;; esac
+      done
+      node --import ./test/setup-env.mjs --test --test-concurrency="${STILLFAIL_SIDE_STATION_JOBS:-4}" "$@"
     ) || status=1 ;;
     # The full Pion station's real-machine E2E suite (station/side/pion-station-*.test.ts), using the prebuilt
     # `station-pion` and `pion-reader` binaries via scripts/native.ts instead of resolving/building per test file.
@@ -50,7 +34,7 @@ for part in $parts; do
     station-pion) (
       # The two-station run beside them takes the built host by its path.
       (cd station && \
-        node ../scripts/native.ts run mesh runner archive-rs pion-reader launcher station-pion cli -- sh -ec '
+        node ../scripts/native.ts run mesh runner archive-rs pion-reader launcher station-pion cli iroh-relay -- sh -ec '
           export STILLFAIL_MB_STATION_BIN="${STILLFAIL_STATION_PION:?}"
           exec node --import ./test/setup-env.mjs --test --test-concurrency="${STILLFAIL_SIDE_PION_JOBS:-3}" \
             side/pion-station-*.test.ts ../pion/station-host/tests/peer_multistation_e2e.mjs

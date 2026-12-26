@@ -139,7 +139,7 @@ A file's Node source is its head comment's to say.
 
 - Use station_sys for Windows paths and wide environment reads. Narrow reads can lose non-ASCII characters.
   `scripts/station-windows-posix-guard.ts` checks it.
-- What it lacks against Node: `scripts/pion-station-gaps.ts`.
+- What it lacks: `scripts/pion-station-gaps.ts`.
 - The host links no system library for SQLite, HTTP, TLS or crypto: SQLite is the one `libstillfail_shell.a` bundles,
   and every outbound request, WebSocket and TLS socket goes through host_native's private shell
   (`host_native/native/net.h`, `host_native/native/sock.c`, `host_native/src/net.pion`), each call answered on the
@@ -185,6 +185,6 @@ on x64, `station-win-arm64` on ARM64).
 The native stream contract (small socket buffers, real OS threads, a child process group) runs with assertions enabled.
 Station tests take the built host's absolute path in `STILLFAIL_MB_STATION_BIN`. `tests/e2e/` holds the multi-station
 black-box suites restored, assertions unchanged, from the deleted `station/test/mb-*` files. Handovers from Node
-start from its last release (`scripts/last-node-release.sh`), never from `station/src/`. Never weaken one to
+start from its last release (`scripts/last-node-release.sh`), the one there is. Never weaken one to
 make this host pass: skip it by name until the host does it. Keep TAP inputs and counts in
 `tests/ci-tap-suites.json` with the tests on the PR head.

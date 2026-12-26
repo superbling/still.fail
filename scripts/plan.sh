@@ -78,7 +78,7 @@ linux_plan() {
       .github/*) [[ $path =~ $standalone_wf ]] || return 0; inline=false ;;
       # The stable changelog counts commits back to the start of the repository.
       docs/releases/*|scripts/changelog.ts) inline=false; bounded=false ;;
-      station/src/*|station/test/*|station/native/*|pion/station/*|pion/station-main/*|pion/station-host/*|pion/client-core/*|pion/launcher/*|scripts/front-generation.json) ;;
+      station/test/*|station/native/*|pion/station/*|pion/station-main/*|pion/station-host/*|pion/client-core/*|pion/launcher/*|scripts/front-generation.json) ;;
       client/*|cloud/*|pion/*|scripts/*|shared/*|station/*|test/*|web/*|package.json|pnpm-lock.yaml|tsconfig.json) inline=false ;;
       *) inline=false; bounded=false ;;
     esac
@@ -216,11 +216,11 @@ decide() {
   local updater_paths='^pion/(updater/|base/(packages/base_codec/|pion\.toml$))'
   local updater_excl='(_test\.(pion|c)$|/(AGENTS|CLAUDE|README)\.md$|^pion/updater/scripts/test\.sh$)'
   if has_but "$updater_paths" "$updater_excl"; then station=true; fi
-  # The station in TypeScript, its native parts (vendor/: the mesh addon's iroh; the shell its Pion programs link, client/shell
+  # The station's assets, its native parts (vendor/: the mesh addon's iroh; the shell its Pion programs link, client/shell
   # and the Cargo files of its workspace), its Pion reader/builder
-  # (pion/station and pion/base/packages/base_codec), its runner (pion/runner), launcher (pion/launcher) and jobs' stillfail-cli (pion/cli), its opt-in Pion station (pion/station-host, the pion/station-main packages it links, pion/rules/packages, pion/sched's sched_core and sched_plugin, pion/base's wire), the rules it checks the lock and
-  # vaults by (pion/rules/js), what it shares with the core (shared/: scripts/plan-covers.ts finds which), the words it says, the installer it carries (cloud/src/install*.ts: scripts/installers.ts), its deltas (scripts/delta.ts, delta-fast.c, release-deltas.ts) and what signs it (scripts/release-sign.ts with the words of release-included.ts and changelog.ts; its Mac programs, .github/sign-station.sh).
-  if has '^(station/(src|native|assets)/|shared/|client/shell/|libs/mesh-transport/|pion/rules/js/|client/whitespace\.ts$|station/(package\.json|pnpm-lock\.yaml)$|vendor/|client/i18n/(catalog/[^/]+/station(\.refused)?\.json|brand\.ts|notice-code\.ts|notice-codes\.json|notice-edit-vectors\.json)$|bin/|client/Cargo\.(toml|lock)$|scripts/(release|station-bundle)\.sh$|scripts/(native|installers|release-sign|release-included|changelog|delta|release-deltas)\.ts$|scripts/delta-fast\.c$|cloud/src/(install|install-windows|i18n)\.ts$|\.github/sign-station\.sh$)'; then station=true; fi
+  # (pion/station and pion/base/packages/base_codec), its runner (pion/runner), launcher (pion/launcher) and jobs' stillfail-cli (pion/cli), the station itself (pion/station-host, the pion/station-main packages it links, pion/rules/packages, pion/sched's sched_core and sched_plugin, pion/base's wire), the rules it checks the lock and
+  # vaults by (pion/rules/js), what it shares with the core (shared/), the words it says, the installer it carries (cloud/src/install*.ts: scripts/installers.ts), its deltas (scripts/delta.ts, delta-fast.c, release-deltas.ts) and what signs it (scripts/release-sign.ts with the words of release-included.ts and changelog.ts; its Mac programs, .github/sign-station.sh).
+  if has '^(station/(native|assets)/|shared/|client/shell/|libs/mesh-transport/|pion/rules/js/|client/whitespace\.ts$|station/(package\.json|pnpm-lock\.yaml)$|vendor/|client/i18n/(catalog/[^/]+/station(\.refused)?\.json|brand\.ts|notice-code\.ts|notice-codes\.json|notice-edit-vectors\.json)$|bin/|client/Cargo\.(toml|lock)$|scripts/(release|station-bundle)\.sh$|scripts/(native|installers|release-sign|release-included|changelog|delta|release-deltas)\.ts$|scripts/delta-fast\.c$|cloud/src/(install|install-windows|i18n)\.ts$|\.github/sign-station\.sh$)'; then station=true; fi
   if has_but '^(pion/station/(TOOLCHAIN$|pion\.(toml|lock)$|scripts/(build|ensure-pionc)\.sh$|packages/)|pion/station-main/|pion/station-host/|pion/cli/|pion/runner/(packages/|pion\.(toml|lock)$|scripts/build\.sh$)|pion/launcher/(launcher/|pion\.(toml|lock)$|scripts/build\.sh$)|pion/rules/packages/|pion/sched/(packages/(sched_core|sched_plugin)/|pion\.toml$)|pion/base/packages/wire/|pion/plugin_registry/(packages/plugin_registry/|pion\.toml$)|pion/plugin_sdk/packages/plugin_proto/|pion/tools/codecgen/(packages/codecgen_rt/|pion\.toml$))' '(_test\.(pion|c)$|-interop\.mjs$|/README\.md$|^pion/sched/packages/sched_plugin/testdata/|^pion/tools/codecgen/packages/codecgen_rt/(.*/)?(AGENTS|CLAUDE)\.md$|^pion/station-host/(.*/)?(tests|integration)/|^pion/station-main/scripts/(ci_plan_pion_station_main|test_ci_plan_pion_station_main)\.py$)'; then station=true; fi
   # The TUI's standalone client, its local Pion dependencies (by path or inherited from a workspace's manifest:
   # scripts/plan-covers.ts walks both), Shell archives, toolchain and release scripts.
@@ -315,7 +315,7 @@ decide() {
   # Run the station's Windows tests (ui-windows, station-win-arm64) when only those tests, or the support modules they import, change,
   # which plan no station (and release none on main).
   station_windows_test=false
-  if has '^scripts/windows-checks\.ts$|^cloud/test/install-windows-waiting\.test\.ts$|^test/stillfail-admin-wrapper\.test\.ts$|^station/test/(runner-windows|job-cli|windows-handoff|remote-windows-paths|ui-live)\.test\.ts$|^station/test/support/|^pion/station-host/(tests/(windows_[a-z_]+\.mjs|e2e/member-door\.ts)|host_connects/native/drive_write_win_test\.c|host_upkeep/native/command_win_test\.c|host_upkeep/native/memory_watch_win_test\.c|host_upkeep/native/share_files_win_test\.c|host_upkeep/native/runner_proc_win_test\.c|host_runtime/native/tree_win_test\.c|host_main/native/identity_win_test\.c|host_native/native/net_wake_win_test\.c|host_sessions/native/runner_socket_win_test\.c)$'; then station_windows_test=true; fi
+  if has '^scripts/windows-checks\.ts$|^cloud/test/install-windows-waiting\.test\.ts$|^test/stillfail-admin-wrapper\.test\.ts$|^station/test/(runner-windows|job-cli|ui-live)\.test\.ts$|^station/test/support/|^pion/station-host/(tests/(windows_[a-z_]+\.mjs|e2e/member-door\.ts)|host_connects/native/drive_write_win_test\.c|host_upkeep/native/command_win_test\.c|host_upkeep/native/memory_watch_win_test\.c|host_upkeep/native/share_files_win_test\.c|host_upkeep/native/runner_proc_win_test\.c|host_runtime/native/tree_win_test\.c|host_main/native/identity_win_test\.c|host_native/native/net_wake_win_test\.c|host_sessions/native/runner_socket_win_test\.c)$'; then station_windows_test=true; fi
   # Run station-win-arm64-tests only when its transitive inputs (runner, pion-reader, cli, and its tests; jobs.pion,
   # whose words job-cli.test.ts holds the job command to)
   # change, decoupling it from pion/station-host/, pion/station-main/, cloud/src/install*.ts, and release scripts.
@@ -391,7 +391,7 @@ decide() {
     station_host_macos_build=true
   fi
   local station_host_sessions_changed=false
-  if [ "${range:-}" = all ] || [ "$station_host_all" = true ] || [ "$station_host_macos_sessions" = true ] || has '^(pion/tools/codecgen/|client/i18n/(catalog/[^/]+/station\.json|brand\.ts)$|station/(src/|test/(mb-admin-cli\.test\.ts|mb-station-e2e\.test\.ts|sessions-host-ops\.json|mb-harness\.ts)$)|scripts/(acquire-shell-station|acquire-pipeline-natives|wait-shell|plan)\.sh$)' || pipeline_runs station_host_sessions; then station_host_sessions_changed=true; fi
+  if [ "${range:-}" = all ] || [ "$station_host_all" = true ] || [ "$station_host_macos_sessions" = true ] || has '^(pion/tools/codecgen/|client/i18n/(catalog/[^/]+/station\.json|brand\.ts)$|station/test/(mb-admin-cli\.test\.ts|mb-station-e2e\.test\.ts|sessions-host-ops\.json|mb-harness\.ts)$|scripts/(acquire-shell-station|acquire-pipeline-natives|wait-shell|plan)\.sh$)' || pipeline_runs station_host_sessions; then station_host_sessions_changed=true; fi
   # (after Linux's own: a change to a Mac job of pipeline.yml is no change to Linux's)
   if pipeline_runs station_host_macos_unit; then station_host_macos_unit=true; fi
   if pipeline_runs station_host_macos_sessions; then station_host_macos_sessions=true; fi

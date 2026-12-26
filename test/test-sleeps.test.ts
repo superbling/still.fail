@@ -18,7 +18,7 @@ test("each way of waiting on the wall is counted, a comment's and a test clock's
 
 test("the tests in scope, and what scripts/side.sh runs left out", () => {
   for (const f of ["station/test/a.test.ts", "cloud/test/a.test.ts", "test/b.test.ts", "e2e/peer.ts", "pion/station-host/tests/e2e/c.test.ts", "pion/station-host/host_connects/tests/src/d.pion", "client/shell/src/tests.rs"]) assert.ok(SCOPE.test(f), f);
-  for (const f of ["station/src/a.ts", "cloud/src/a.ts", "station/side/a.test.ts", "client/shell/src/lib.rs", "pion/station-host/host_main/src/a.pion"]) assert.ok(!SCOPE.test(f), f);
+  for (const f of ["station/assets/a.mjs", "cloud/src/a.ts", "station/side/a.test.ts", "client/shell/src/lib.rs", "pion/station-host/host_main/src/a.pion"]) assert.ok(!SCOPE.test(f), f);
   const side = sideFiles("run e2e/rigs.ts and pion/station-host/tests/steady/*.test.ts", ["e2e/rigs.ts", "e2e/peer.ts", "pion/station-host/tests/steady/load.test.ts", "pion/station-host/tests/e2e/x.test.ts"]);
   assert.deepEqual([...side].sort(), ["e2e/rigs.ts", "pion/station-host/tests/steady/load.test.ts"]);
 });
@@ -255,7 +255,7 @@ test("scripts/check.sh sleeps_main stays aligned with SCOPE including cloud/test
     assert.ok(!sleepsMain.test(f), `sleeps_main excludes inline unit test ${f}`);
   }
   for (const f of [
-    "station/src/a.ts",
+    "station/assets/a.mjs",
     "cloud/src/a.ts",
     "client/shell/src/lib.rs",
     "libs/mesh-transport/src/lib.rs",

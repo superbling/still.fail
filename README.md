@@ -162,16 +162,16 @@ Standard is unlocked with an invite code, or by referring 3 friends: each friend
 
 ## Repository
 
-- **Station (`station/`, `pion/station/`).** TypeScript on bundled Node with prebuilt native parts (launcher, Pion runner, mesh, screen, and Swift Helper on macOS) and a Pion reader/builder (`pion/station/`) that does every read, index build, and output parse. A pure-Pion station (`pion/station-host/` on the packages in `pion/station-main/`) ships beside it as an opt-in engine.
+- **Station (`pion/station-host/`, `pion/station-main/`, `pion/station/`, `station/`).** Written in Pion, with a Pion reader/builder (`pion/station/`) that does every read, index build, and output parse, and prebuilt native parts (launcher, Pion runner, mesh, screen, and Swift Helper on macOS). It runs its agents' scripts on a bundled Node.
 - **Clients (`pion/app/`, `pion/ui/`, `pion/client-core/`).** One cross-platform app for Android, iOS, macOS, Windows, Linux, and the web, written in Pion on `AFK-surf/invar`. Every native app (Android, iOS, macOS, Windows, Linux) runs the pure-Pion core (`pion/client-core/`) alone, with nothing of Hermes and no second core to switch or fall back to. The web app runs the same core compiled to WebAssembly in a worker. The core caches workspace state locally and syncs with stations over the mesh.
 
 | Path | Contents |
 | --- | --- |
-| `station/` | Station daemon (agent runtimes, Slack, Feishu, Telegram, Comma, jobs, files, screens, vault), native parts (`station/native/`), and Docker setup (`station/docker/`) |
+| `station/` | What the station runs with: its agents' scripts and skills (`station/assets/`), native parts (`station/native/`), Docker setup (`station/docker/`), and tests |
 | `client/` | Rust native shell (`shell/`), browser iroh (`iroh-wasm/`), and translations (`i18n/`) |
 | `apps/extension/` | Chrome and Edge extension to send browser pages, links, and selections to a chat ([README](apps/extension/README.md)) |
 | `libs/` | `mesh-transport` (Rust mesh packet transport) |
-| `pion/` | Pion workspaces: the cross-platform app (`app`: Android, iOS, macOS, Windows, Linux, web) and its component library (`ui`), the terminal client (`tui`), the station's reader/builder (`station`), the pure-Pion station (`station-host`, `station-main`, `station-test-harness`), `client-core`, the runner (`runner`), the station CLI (`cli`), the auto-updater (`updater`), scheduling (`sched`), plugins (`plugin_sdk`, `plugin_registry`) and their Wasm interpreter (`wasm_vm`), lock and vault rules (`rules`), `base`, and `tools` |
+| `pion/` | Pion workspaces: the cross-platform app (`app`: Android, iOS, macOS, Windows, Linux, web) and its component library (`ui`), the terminal client (`tui`), the station (`station-host`, `station-main`, `station-test-harness`: agent runtimes, Slack, Feishu, Telegram, Comma, jobs, files, screens, vault) and its reader/builder (`station`), `client-core`, the runner (`runner`), the station CLI (`cli`), the auto-updater (`updater`), scheduling (`sched`), plugins (`plugin_sdk`, `plugin_registry`) and their Wasm interpreter (`wasm_vm`), lock and vault rules (`rules`), `base`, and `tools` |
 | `web/` | Web host for the app plus sign-in, share, preview, and admin pages |
 | `website/` | Official site: [monoid.build](https://monoid.build) |
 | `cloud/` | Accounts, workspaces, relays, releases on Cloudflare Workers, and [self-hosted `workerd`](cloud/selfhost/README.md) |

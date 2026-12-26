@@ -111,8 +111,8 @@ class PlanPionUiTest(unittest.TestCase):
     def test_unrelated_station_branch_skips_everything(self) -> None:
         res = plan_paths([
             "pion/station-host/host_mesh/src/peer_rpc.pion",
-            "station/src/hub.ts",
-            "station/src/api/oldest.ts",
+            "station/assets/agents/repo-rules-hook.mjs",
+            "station/native/rescue/src/main.rs",
             ".github/workflows/pion-station-main.yml",
         ])
         self.assertEqual(res, {k: False for k in ALL_KEYS})
@@ -1622,7 +1622,7 @@ class WebBuildGroupTest(unittest.TestCase):
             "pion/client-core/test/sfreplay-audit.test.mjs",
             "pion/client-core/packages/core_gate/src/main.pion",
             "cloud/src/x.ts",
-            "station/src/api/x.ts",
+            "station/assets/agents/x.mjs",
             "client/i18n/present.ts",
             "pion/app/packages/sfapp_pages_test/src/a.pion",
             "pion/app/packages/sfreplay_flows/src/flow.pion",
@@ -2249,7 +2249,6 @@ class WorkflowTableTest(unittest.TestCase):
             if name.startswith("live-contract-") and name.endswith(".mjs"):
                 with open(os.path.join(tests, name), encoding="utf-8") as fh:
                     text = fh.read()
-                self.assertNotIn("station/src/", text, name)
                 read.update(re.findall(r'\bread\("(pion/station[^"]+)"\)', text))
         self.assertGreater(len(read), 20)
         for p in sorted(read):
@@ -2275,7 +2274,7 @@ class WorkflowTableTest(unittest.TestCase):
             for filename in ("pion.toml", "pion.lock"):
                 path = f"pion/{workspace}/{filename}"
                 self.assertTrue(visible(path, entries), path)
-        for path in ("station/test/accept.test.ts", "pion/station-host/host_sessions/src/unrelated.pion"):
+        for path in ("station/test/scale-reads.test.ts", "pion/station-host/host_sessions/src/unrelated.pion"):
             self.assertFalse(visible(path, entries), path)
         for path in (
             "pion/app/packages/sfapp/src/home_wbtest_test.pion",
@@ -2645,7 +2644,7 @@ class MainPlanTest(unittest.TestCase):
         # (every pion-ui.yml job includes scripts/ directly or through cone mode, so an unmapped scripts/* file fails open to all groups)
         out, _ = plan_main(["scripts/unmapped-sentinel.sh"], self.sparse, ok)
         self.assertEqual({k for k, v in out.items() if v}, set(ALL_KEYS))
-        out, _ = plan_main(["docs/development.md", "station/src/sessions/hub.ts", "station/src/main.ts"], self.sparse, ok)
+        out, _ = plan_main(["docs/development.md", "station/assets/agents/repo-rules-hook.mjs", "station/native/rescue/src/main.rs"], self.sparse, ok)
         self.assertEqual(out, {k: False for k in ALL_KEYS})
         # (a file beside a directory a sparse checkout names on the way down is in it: e.g. client/*)
         out, _ = plan_main(["client/unmapped-sentinel.ts"], self.sparse, ok)
@@ -2717,7 +2716,7 @@ class MainPlanTest(unittest.TestCase):
         # Unknown new .github/* files must continue to fail open.
         self.assertEqual(plan_main([".github/foo.sh"], self.sparse, ok)[0], {k: True for k in ALL_KEYS})
 
-    def test_plan_main_ignores_unreferenced_root_scripts_and_maps_delta(self) -> None:
+    def test_plan_main_ignores_unreferenced_root_scripts(self) -> None:
         import ci_plan_pion_ui as m
         ok = {k: None for k in ALL_KEYS}
         for p in (
@@ -2730,16 +2729,13 @@ class MainPlanTest(unittest.TestCase):
             "scripts/build-ui-pack-seed.sh",
             # (makes web/public/sw.js, which no pion-ui.yml job reads)
             "scripts/build-sw.mjs",
+            # (makes the releases' deltas, in their own workflows)
+            "scripts/delta.ts",
         ):
             self.assertIn(p, m._MAIN_IGNORED_SCRIPT_FILES)
             out, _ = plan_main([p], self.sparse, ok)
             self.assertEqual(out, {k: False for k in ALL_KEYS}, msg=p)
 
-        # scripts/delta.ts is invoked dynamically by station/src/updates/release.ts.
-        self.assertEqual(
-            {k for k, v in plan_main(["scripts/delta.ts"], self.sparse, ok)[0].items() if v},
-            {"client_core_contract"},
-        )
         # Active scripts and ALL_TRIGGER_EXACT must never overlap with _MAIN_IGNORED_SCRIPT_FILES.
         main_input_exact = {x for inputs, _ in MAIN_INPUTS for x in inputs if not x.endswith("/")}
         self.assertEqual(m._MAIN_IGNORED_SCRIPT_FILES & main_input_exact, set())
@@ -2841,9 +2837,8 @@ class MainPlanTest(unittest.TestCase):
 
         # Every exact ignored path, representative ignored prefix path, and scripts/pion-base-words.json maps to {}.
         prefix_samples = {
-            "station/test/": "station/test/accept.test.ts",
+            "station/test/": "station/test/scale-reads.test.ts",
             "pion/station-host/": "pion/station-host/host_plugins/src/api_gate.pion",
-            "station/src/": "station/src/agents/acp.ts",
             "web/": "web/public/_headers",
             "cloud/": "cloud/Dockerfile",
         }

@@ -1,4 +1,4 @@
-// The native parts the TypeScript station and clients use, prebuilt: each one
+// The native parts the station and clients use, prebuilt: each one
 // is named by a key, the hash of all that goes into it (its sources, as git has them, not its tests, and every vendored
 // crate it uses; its Cargo.lock; the Rust toolchain; the target; how it is built), and found, in this order, in
 //   1. the cache on this machine, which every worktree shares: ~/Library/Caches/stillfail-native (macOS),
@@ -688,7 +688,7 @@ const PARTS: Record<string, Part> = {
     targets: STATION_BINS,
     env: "STILLFAIL_MESH_NATIVE",
   },
-  // The TypeScript station's launcher (§2) and an agent's runner (§1).
+  // The station's launcher (§2) and an agent's runner (§1).
   // On Windows with stillfail-station-w.exe beside it: the launcher as the logon task runs it, with no window.
   launcher: {
     files: (t) => (WIN(t) ? ["stillfail-station.exe", "stillfail-station-w.exe"] : ["stillfail-station"]),
@@ -1126,9 +1126,9 @@ const PARTS: Record<string, Part> = {
       rmSync(tgz);
     },
   },
-  // still.fail's own relay (libs/mesh-transport's mesh-relay), for the side runs' tests of it
-  // (station/side/mesh-relay-daemon.test.ts, cloud/side/mesh-relay.test.ts): built where it runs, published nowhere
-  // (`publish: []`, so no CI job builds or fetches it for a release).
+  // still.fail's own relay (libs/mesh-transport's mesh-relay), for the side run's test of it
+  // (cloud/side/mesh-relay.test.ts): built where it runs, published nowhere (`publish: []`, so no CI job builds or
+  // fetches it for a release).
   "mesh-relay": {
     files: () => ["mesh-relay"],
     targets: ["darwin-arm64", "linux-x64", "linux-arm64"],
@@ -1707,7 +1707,7 @@ function trimCache(limit: number) {
     let total = entries.reduce((n, e) => n + e.bytes, 0);
     // Keep the most recently used copy of each (part, target) slot until all evictable superseded versions are gone:
     // otherwise a burst of station-pion/reader versions evicts a slot's sole cached copy (e.g. local-only `mesh-relay`,
-    // used every 4 h by `side-mac`, which takes 4-6 min to rebuild from scratch).
+    // used by the side run alone, which takes 4-6 min to rebuild from scratch).
     const newestBySlot = new Map<string, { dir: string; used: number }>();
     for (const e of entries) {
       const prev = newestBySlot.get(e.slot);

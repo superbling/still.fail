@@ -18,16 +18,15 @@ test("the Helper's Info.plist says still.fail only as the product's name, never 
   assert.match(other, /<key>CFBundleDisplayName<\/key>\s*<string>monoid Helper<\/string>/);
 });
 
-test("the Helper's guide has the same words whoever has it put up: either station, or the app for QCC", () => {
+test("the Helper's guide has the same words whoever has it put up: the station, or the app for QCC", () => {
   // Each line of a table: a key of the guide and the word of the catalog said for it.
   const said = (path: string) => {
     const source = readFileSync(join(import.meta.dirname, "..", path), "utf8");
     const pairs = [...source.matchAll(/"(permission_flow\.[\w.]+)"[^"\n]*(?:"station\.helper\.window\.|w\("|translated\("|prefix \+ ")(\w+)"/g)];
     return Object.fromEntries(pairs.map((pair) => [pair[1], pair[2]]));
   };
-  const node = said("station/src/screens/desktop.ts");
+  const station = said("pion/station-host/host_connects/src/helper_grants.pion");
   // (what macOS 27.3 has a person do is among them)
-  assert.equal(node["permission_flow.picker.accessibility.missing"], "pickControlMissing");
-  assert.deepEqual(said("pion/station-host/host_connects/src/helper_grants.pion"), node);
-  assert.deepEqual(said("pion/app/packages/settings/src/skydive_guide.pion"), node);
+  assert.equal(station["permission_flow.picker.accessibility.missing"], "pickControlMissing");
+  assert.deepEqual(said("pion/app/packages/settings/src/skydive_guide.pion"), station);
 });
