@@ -1,0 +1,136 @@
+// Snapshot and structural invariants for Antigravity CLI (`AGY_TOOL_BUDGET = 22000`) tool folding
+// and the `required` semantics of `indirect_tool`'s three forms (`full`, `named`, `countOnly`).
+
+import "base_codec"
+
+fn afs_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "agy_folded_snapshot: declared and indirect partition visible tools and match snapshot" {
+  let all = station_tools()
+  let visible : Map[String, Bool] = Map::new()
+  let mut visible_count = 0
+  for t in all {
+    if !is_hidden(t.name) && t.name != INDIRECT_TOOL {
+      visible.set(t.name, true)
+      visible_count += 1
+    }
+  }
+
+  let fit = fitted(all, AGY_TOOL_BUDGET)
+  let seen : Map[String, Bool] = Map::new()
+  let declared_names : Array[String] = []
+  for t in fit.declared {
+    afs_assert(!is_hidden(t.name) && t.name != INDIRECT_TOOL, "declared must exclude hidden/station_tool: " + t.name)
+    afs_assert(visible.get(t.name) == Some(true), "declared tool must be in visible: " + t.name)
+    afs_assert(seen.get(t.name) is None, "duplicate declared tool: " + t.name)
+    seen.set(t.name, true)
+    declared_names.push(t.name)
+  }
+  for t in fit.indirect {
+    afs_assert(!is_hidden(t.name) && t.name != INDIRECT_TOOL, "indirect must exclude hidden/station_tool: " + t.name)
+    afs_assert(visible.get(t.name) == Some(true), "indirect tool must be in visible: " + t.name)
+    afs_assert(seen.get(t.name) is None, "declared and indirect must be disjoint: " + t.name)
+    seen.set(t.name, true)
+  }
+  afs_assert(
+    fit.declared.length() + fit.indirect.length() == visible_count,
+    "declared + indirect must cover every visible tool",
+  )
+
+  // Pion `schemas.pion` carries `org_control` and `scheduling_policy` in addition to the TS test fixture
+  // (`visible = 59` vs `57`), so under `AGY_TOOL_BUDGET = 22000` `chat_list` (970 B) folds into
+  // `station_tool` while the lighter `chat_archive` (399 B) and `device_list` (335 B) fit directly.
+  let expected_declared : Array[String] = [
+    "chat_post",
+    "chat_state",
+    "chat_history",
+    "chat_read",
+    "chat_archive",
+    "station_task",
+    "station_file",
+    "job_start",
+    "job_list",
+    "job_log",
+    "job_stop",
+    "device_list",
+    "skill_read",
+    "search",
+  ]
+  afs_assert(
+    declared_names.length() == expected_declared.length(),
+    "declared snapshot length mismatch: got " + declared_names.length().to_string(),
+  )
+  for i in 0..<expected_declared.length() {
+    afs_assert(
+      declared_names[i] == expected_declared[i],
+      "declared snapshot mismatch at " + i.to_string() + ": got " + declared_names[i] + ", want " + expected_declared[i],
+    )
+  }
+}
+
+test "agy_folded_snapshot: indirect_tool required semantics across full, named, and countOnly forms" {
+  let fit = fitted(station_tools(), AGY_TOOL_BUDGET)
+  afs_assert(fit.indirect.length() > 0, "expected non-empty indirect tools under AGY_TOOL_BUDGET")
+
+  // 1) `full` form: has `required: ["name"]` and non-empty `properties.name.enum`.
+  let full = indirect_tool(fit.indirect, room=2147483647)
+  let full_w = tool_weight(full)
+  match base_codec::json_get(full.input_schema, "required") {
+    Some(Arr(req)) => {
+      afs_assert(req.length() == 1, "full form must require exactly 1 field")
+      match req[0] {
+        Str(s) => afs_assert(s == "name", "full form required[0] must be name, got " + s)
+        _ => panic("full form required[0] must be string")
+      }
+    }
+    _ => panic("full form must declare required: [\"name\"]")
+  }
+  match base_codec::json_get(full.input_schema, "properties") {
+    Some(props) => match base_codec::json_get(props, "name") {
+      Some(np) => match base_codec::json_get(np, "enum") {
+        Some(Arr(items)) => afs_assert(items.length() == fit.indirect.length(), "full form enum length mismatch")
+        _ => panic("full form missing name.enum")
+      }
+      None => panic("full form missing properties.name")
+    }
+    None => panic("full form missing properties")
+  }
+
+  // 2) `named` form (room just below full weight): omits `required`, keeps `properties.name.enum`.
+  let named = indirect_tool(fit.indirect, room=full_w - 1)
+  afs_assert(tool_weight(named) < full_w, "named form must be smaller than full form")
+  afs_assert(base_codec::json_get(named.input_schema, "required") is None, "named form must not declare required")
+  afs_assert(
+    named.description.contains("Call it with no name to list them"),
+    "named form description must mention no-name listing",
+  )
+  match base_codec::json_get(named.input_schema, "properties") {
+    Some(props) => match base_codec::json_get(props, "name") {
+      Some(np) => match base_codec::json_get(np, "enum") {
+        Some(Arr(items)) => afs_assert(items.length() == fit.indirect.length(), "named form enum length mismatch")
+        _ => panic("named form missing name.enum")
+      }
+      None => panic("named form missing properties.name")
+    }
+    None => panic("named form missing properties")
+  }
+
+  // 3) `countOnly` form (room = 0): omits `required` and `properties.name.enum`.
+  let count_only = indirect_tool(fit.indirect, room=0)
+  afs_assert(base_codec::json_get(count_only.input_schema, "required") is None, "countOnly form must not declare required")
+  afs_assert(
+    count_only.description.contains("Call it with no name first to list them"),
+    "countOnly form description must mention no-name listing",
+  )
+  match base_codec::json_get(count_only.input_schema, "properties") {
+    Some(props) => match base_codec::json_get(props, "name") {
+      Some(np) => afs_assert(base_codec::json_get(np, "enum") is None, "countOnly form must not declare name.enum")
+      None => panic("countOnly form missing properties.name")
+    }
+    None => panic("countOnly form missing properties")
+  }
+}

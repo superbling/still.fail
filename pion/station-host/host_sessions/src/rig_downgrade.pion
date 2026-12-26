@@ -27,12 +27,12 @@ fn rig_cloud_fs() -> station_cloud::CloudFs {
       Ok(())
     },
     remove_file: fn(p : String) -> Result[Unit, String] {
-      let _ = unlink(p.as_cstr())
+      let _ = unsafe { unlink(p.as_cstr()) }
       host_native::cloud_changed(p)
       Ok(())
     },
     rename_file: fn(src : String, dst : String) -> Result[Unit, String] {
-      if rename(src.as_cstr(), dst.as_cstr()) != 0 { return Err("cannot rename " + src) }
+      if (unsafe { rename(src.as_cstr(), dst.as_cstr()) }) != 0 { return Err("cannot rename " + src) }
       host_native::cloud_changed(src)
       host_native::cloud_changed(dst)
       Ok(())
@@ -53,38 +53,38 @@ enum RunnerExitWait {
 
 fn wait_runner_socket_exit_frame(fd : Int, parts : pieces::Pieces, timeout_ms : Int64) -> RunnerExitWait {
   let deadline = clock_monotonic_us() / 1000L + (if timeout_ms > 0L { timeout_ms } else { 0L })
-  let buf = ptr_alloc(4096L)
+  let buf = unsafe { ptr_alloc(4096L) }
   while true {
     let rem = deadline - clock_monotonic_us() / 1000L
     if rem <= 0L {
-      ptr_free(buf)
+      unsafe { ptr_free(buf) }
       return RunnerExitWait::TimedOut
     }
     let slice = if rem > 200L { 200L } else { rem }
-    let n = host_runner_read_timeout(fd, buf, 4096L, slice)
+    let n = unsafe { host_runner_read_timeout(fd, buf, 4096L, slice) }
     if n == 0L || n == -2L {
-      ptr_free(buf)
+      unsafe { ptr_free(buf) }
       return RunnerExitWait::SocketClosed
     }
     if n > 0L {
       let chunk = Bytes::new(n.to_int())
-      for i in 0..<n.to_int() { chunk[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
+      for i in 0..<n.to_int() { chunk[i] = unsafe { ptr_read_u8(buf, i.to_int64()) } as Byte }
       for line in parts.lines(chunk) {
         match RunnerFrame::from_json(line.to_string()) {
           Ok(frame) if frame.op == "exit" => {
-            ptr_free(buf)
+            unsafe { ptr_free(buf) }
             return RunnerExitWait::GotExit
           }
           _ => ()
         }
       }
       if parts.size > 1048576 {
-        ptr_free(buf)
+        unsafe { ptr_free(buf) }
         return RunnerExitWait::SocketClosed
       }
     }
   }
-  ptr_free(buf)
+  unsafe { ptr_free(buf) }
   RunnerExitWait::TimedOut
 }
 
@@ -207,18 +207,18 @@ fn decide_unreachable_runner_cleanup(
   }
 }
 
-// (`over`: another word that it has)
+// (`over`: another word that it has; one that is no child of this process is over unreaped too)
 fn wait_pid_exited(pid : Int, timeout_ms : Int64, group~ : Bool = false, over~ : (Int) -> Bool = fn(_ : Int) -> Bool { false }) -> Result[Unit, String] {
   let deadline = clock_monotonic_us() / 1000L + timeout_ms
   while true {
-    let _ = host_reap_nohang(pid)
-    if station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, group)) || over(pid) {
+    let _ = unsafe { host_reap_nohang(pid) }
+    if host_upkeep::process_over(pid, group~) || over(pid) {
       return Ok(())
     }
     if clock_monotonic_us() / 1000L >= deadline {
       return Err("timed out waiting for " + (if group { "process group " } else { "runner pid " }) + pid.to_string() + " to exit")
     }
-    let _ = usleep(20000)
+    let _ = unsafe { usleep(20000) }
   }
   Ok(())
 }
@@ -314,24 +314,24 @@ fn end_left_runner_with(runners : String, id : String, term_grace_ms : Int64, ki
     return LeftEnd::Kept("runner " + id + " may be connected to a station")
   }
   if socket != "" {
-    let fd = host_runner_connect(socket.as_cstr(), pid)
+    let fd = unsafe { host_runner_connect(socket.as_cstr(), pid) }
     if fd >= 0 {
-      let eh = host_runner_exit_handle(fd)
+      let eh = unsafe { host_runner_exit_handle(fd) }
       let parts = pieces::Pieces::new()
       // Single-place close: `close(fd)` runs once; `eh` is closed on write error or consumed by `wait_exit`.
       let ended = close_runner_via_socket_with(
         fn(line : String) -> Bool {
-          host_runner_write(fd, line.as_cstr(), line.to_bytes().length().to_int64()) >= 0
+          unsafe { host_runner_write(fd, line.as_cstr(), line.to_bytes().length().to_int64()) } >= 0
         },
-        fn() -> Unit { let _ = close(fd) },
-        fn() -> Unit { if eh >= 0 { let _ = close(eh) } },
+        fn() -> Unit { let _ = unsafe { close(fd) } },
+        fn() -> Unit { if eh >= 0 { let _ = unsafe { close(eh) } } },
         fn() -> Result[Unit, String] {
-          host_runner_wait_exit(eh)
+          unsafe { host_runner_wait_exit(eh) }
           wait_runner_exited(pid, 3000L)
         },
         wait_exit_frame=Some(fn(ms : Int64) -> RunnerExitWait { wait_runner_socket_exit_frame(fd, parts, ms) }),
         group_alive=Some(fn() -> Bool {
-          pgid > 1 && !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pgid, station_sys::SIG_PROBE, true))
+          pgid > 1 && !host_upkeep::process_over(pgid, group=true)
         }),
         term_grace_ms=term_grace_ms,
         kill_wait_ms=kill_wait_ms,
@@ -344,8 +344,8 @@ fn end_left_runner_with(runners : String, id : String, term_grace_ms : Int64, ki
   }
   // Socket missing or unreachable: clean ONLY if confirmed dead (ESRCH) or confirmed PID-reused, or once a runner that
   // no station can reach any more was ended (`end_lost_runner`).
-  let _ = host_reap_nohang(pid)
-  let alive = !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, false)) && !host_upkeep::runner_pid_taken(pid)
+  let _ = unsafe { host_reap_nohang(pid) }
+  let alive = !host_upkeep::process_over(pid) && !host_upkeep::runner_pid_taken(pid)
   let kept = match decide_unreachable_runner_cleanup(id, pid, alive, started_at, station_sys::proc_start_time_ms(pid)) {
     Err(why) => Some(why)
     // (a start time that does not match is no reused pid where the process is this very runner)
@@ -544,10 +544,9 @@ fn stop_all_live_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, why : St
     while true {
       let mut any_alive = false
       for pg in pgids {
-        let _ = host_reap_nohang(-pg) // reap zombie members of process group
-        let _ = host_reap_nohang(pg)
-        let rc = station_sys::proc_kill(pg, station_sys::SIG_PROBE, true)
-        if !station_sys::proc_kill_is_esrch(rc) {
+        let _ = unsafe { host_reap_nohang(-pg) } // reap zombie members of process group
+        let _ = unsafe { host_reap_nohang(pg) }
+        if !host_upkeep::process_over(pg, group=true) {
           any_alive = true
           let _ = station_sys::proc_kill(pg, station_sys::SIG_KILL, true)
         }
@@ -558,7 +557,7 @@ fn stop_all_live_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, why : St
       if clock_monotonic_us() / 1000L >= deadline {
         return Err("timed out waiting for stopped jobs to exit")
       }
-      let _ = usleep(20000)
+      let _ = unsafe { usleep(20000) }
     }
   }
   Ok(ids)

@@ -1,6 +1,7 @@
 // A person's message on a Hub that does not answer (`hub_second_way.pion`): asked on the P2P link too after
 // `SECOND_WAY_MS`, under the same key, only of a station known to keep a message's answer; the first answer settles it
-// once, a failed way waits for the other, and the Hub's own deadline stands.
+// once, a failed way waits for the other, and the Hub's own deadline stands. Those after it are asked on both at once for
+// a minute, until the Hub answers one in time.
 import "base_codec"
 import "effect"
 
@@ -85,20 +86,64 @@ fn SwRig::p2p_said(self : SwRig, i : Int, status : Int) -> Unit {
   self.h.drain()
 }
 
-/// The Hub's last stream answered `status`.
+/// The Hub's last stream answered `status`, or let go of as for a station it does not reach (0).
 fn SwRig::hub_said(self : SwRig, status : Int) -> Unit {
   let mut sid = 0L
   for f in self.h.sent { if f.kind == HUB_OPEN { sid = f.sid } }
-  self.h.frame(hub_test_res(sid, HUB_FIN, "{\"status\":" + status.to_string() + ",\"headers\":[]}", "hub".to_bytes()))
+  self.h.frame(if status == 0 {
+    hub_test_frame(HUB_RST, sid, 0, hub_number(HUB_STATION_OFFLINE.to_int64(), 2))
+  } else {
+    hub_test_res(sid, HUB_FIN, "{\"status\":" + status.to_string() + ",\"headers\":[]}", "hub".to_bytes())
+  })
 }
 
-fn SwRig::said(self : SwRig) -> String {
-  if self.out.length() != 1 { return "told " + self.out.length().to_string() + " times" }
-  match self.out[0] {
+fn sw_told(out : Array[effect::Exit[HttpReply]]) -> String {
+  if out.length() != 1 { return "told " + out.length().to_string() + " times" }
+  match out[0] {
     effect::Exit::Succeeded(r) => r.status.to_string() + " " + bytes_to_str(r.body)
     effect::Exit::Failed(_) => "failed"
     effect::Exit::Interrupted => "interrupted"
   }
+}
+
+fn SwRig::said(self : SwRig) -> String { sw_told(self.out) }
+
+/// Another message, under `key`, and what it is told.
+fn SwRig::more(self : SwRig, key : String) -> Array[effect::Exit[HttpReply]] {
+  let out : Array[effect::Exit[HttpReply]] = []
+  let _ = self.ask("POST", "/threads/7/messages", [("idempotency-key", key)], out)
+  out
+}
+
+/// Whether the last the Hub was asked, its `n`th, was asked under `key`.
+fn SwRig::hub_asked(self : SwRig, n : Int, key : String) -> Bool {
+  let mut opens = 0
+  let mut last = 0
+  for i in 0..<self.h.sent.length() { if self.h.sent[i].kind == HUB_OPEN { opens += 1; last = i } }
+  opens == n && base_codec::json_stringify(self.h.meta(last)).contains("\"" + key + "\"")
+}
+
+/// The Hub's word of a station.
+fn SwRig::life(self : SwRig, station : String, status : String, at : Int) -> Unit {
+  self.h.control("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"" + station + "\",\"status\":\"" + status + "\",\"at\":" + at.to_string() + "}")
+}
+
+/// Another station the same socket serves, of `build`: its P2P link's requests are `self`'s too.
+fn SwRig::beside(self : SwRig, station : String, build : String) -> SwRig {
+  self.life(station, "online", 1)
+  let said = StationBuildSaid::new()
+  said.hear([(BUILD_HEADER, build)])
+  let other = Transport::new(self.h.pool, "a", station, fn() -> Bool { true }, fn(_fresh, k) { k(effect::Exit::Succeeded("credential")) },
+    self.station.mesh_transport, self.station.mesh_streams, self.station.mesh_events, on_again=self.station.on_again, said=said)
+  SwRig::{ ..self, station: other, out: [] }
+}
+
+/// Its message the Hub did not answer in time, answered on the P2P link.
+fn SwRig::kept_waiting(self : SwRig) -> Unit {
+  let _ = self.send()
+  self.pass(SECOND_WAY_MS)
+  self.p2p_said(0, 200)
+  hub_must(self.said() == "200 p2p" && self.p2p.length() == 1, "the Hub kept one waiting: " + self.said())
 }
 
 fn SwRig::resets(self : SwRig) -> Int {
@@ -107,10 +152,10 @@ fn SwRig::resets(self : SwRig) -> Int {
   n
 }
 
-test "second way: a message the Hub does not answer is asked on the P2P link after 5 s, under its key, and told once" {
+test "second way: a message the Hub does not answer is asked on the P2P link after 3 s, under its key, and told once" {
   let r = SwRig::new("0.1.18397")
   let _ = r.send()
-  r.pass(SECOND_WAY_MS - 250)
+  r.pass(2750)
   hub_must(r.p2p.length() == 0, "the Hub alone until then")
   r.pass(250)
   hub_must(r.p2p.length() == 1 && header_said(r.p2p[0].0, "idempotency-key") == Some("k-7"), "asked once on the P2P link, the same key")
@@ -136,7 +181,7 @@ test "second way: the Hub's answer, come later, settles it and lets go of the P2
 test "second way: one answered in time is asked on the Hub alone" {
   let r = SwRig::new("0.1.18397")
   let _ = r.send()
-  r.pass(4000)
+  r.pass(SECOND_WAY_MS - 250)
   r.hub_said(200)
   r.pass(HUB_REQ_TIMEOUT_MS)
   hub_must(r.said() == "200 hub" && r.p2p.length() == 0 && r.again.length() == 0, "the Hub alone: " + r.said())
@@ -219,6 +264,108 @@ test "second way: the Hub's deadline asks nothing more while the second is under
   lost.h.stop()
 }
 
+test "second way: once the Hub kept one waiting, those of the minute after are asked on both at once, each under its one key" {
+  let r = SwRig::new("0.1.18397")
+  r.kept_waiting()
+  // (a minute from when the first was asked again, whatever was asked on both since)
+  let mut since = 0
+  for x in [(1, 0), (2, 30000), (3, 59750)] {
+    let (n, at) = x
+    r.pass(at - since)
+    since = at
+    let key = "k-" + at.to_string()
+    let out = r.more(key)
+    hub_must(r.hub_asked(n + 2, key) && r.p2p.length() == n + 1 && header_said(r.p2p[n].0, "idempotency-key") == Some(key), key + ": on both, the same key")
+    hub_must(header_said(r.p2p[n].0, WAKE_HEADER).is_none() && r.again.length() == n + 1 && r.again[n] == "hub_slow", key + ": as one asked again")
+    r.p2p_said(n, 200)
+    hub_must(sw_told(out) == "200 p2p" && r.resets() == n + 1, key + ": told once, the Hub's let go of: " + sw_told(out))
+  }
+  r.pass(60000 - since)
+  let out = r.more("k-after")
+  r.pass(2750)
+  hub_must(r.hub_asked(6, "k-after") && r.p2p.length() == 4, "then the Hub alone, for its whole time")
+  r.pass(250)
+  hub_must(r.p2p.length() == 5 && out.length() == 0, "slow still, it is asked again")
+  let _ = r.more("k-next")
+  hub_must(r.p2p.length() == 6, "and those after on both at once again")
+  r.h.stop()
+}
+
+test "second way: the Hub answering one in time is asked alone again; late, with a 5xx or on the P2P link it is not" {
+  let r = SwRig::new("0.1.18397")
+  let _ = r.send()
+  r.pass(3500)
+  r.hub_said(200)
+  hub_must(r.said() == "200 hub", "the first told late: " + r.said())
+  let late = r.more("k-late")
+  hub_must(r.p2p.length() == 2, "so the next is asked on both at once")
+  r.pass(3000)
+  r.hub_said(200)
+  hub_must(sw_told(late) == "200 hub", "told, late again: " + sw_told(late))
+  let busy = r.more("k-busy")
+  hub_must(r.p2p.length() == 3, "on both still")
+  r.hub_said(503)
+  hub_must(busy.length() == 0, "the P2P link's waited for")
+  r.p2p_said(2, 200)
+  hub_must(sw_told(busy) == "200 p2p", "then told: " + sw_told(busy))
+  // (the Hub without the station: one under way on the P2P link is not asked there again)
+  r.life("station", "offline", 2)
+  let away = r.more("k-away")
+  hub_must(r.p2p.length() == 4, "asked there once")
+  r.p2p_said(3, 200)
+  hub_must(sw_told(away) == "200 p2p", "and told: " + sw_told(away))
+  r.life("station", "online", 3)
+  // (lost there, then let go of by the Hub: the first way's own, answered in no time)
+  let turned = r.more("k-turned")
+  r.p2p_said(4, 0)
+  r.hub_said(0)
+  hub_must(r.p2p.length() == 6 && r.again[5] == HUB_FALLBACK_OFFLINE, "asked there again as the Hub lets go of it")
+  r.p2p_said(5, 200)
+  hub_must(sw_told(turned) == "200 p2p", "told: " + sw_told(turned))
+  let quick = r.more("k-quick")
+  hub_must(r.p2p.length() == 7, "on both still")
+  r.p2p_said(6, 0)
+  r.pass(2750)
+  hub_must(quick.length() == 0, "the P2P link's lost, the Hub's waited for")
+  r.hub_said(200)
+  hub_must(sw_told(quick) == "200 hub", "and told: " + sw_told(quick))
+  let alone = r.more("k-alone")
+  r.pass(2750)
+  hub_must(r.p2p.length() == 7, "in time, so the next is asked on the Hub alone")
+  r.hub_said(200)
+  hub_must(sw_told(alone) == "200 hub", "told: " + sw_told(alone))
+  r.h.stop()
+}
+
+test "second way: every station of the socket is asked so, but a read or a station of an older build, and none of the next socket" {
+  let r = SwRig::new("0.1.18397")
+  let other = r.beside("other", "0.1.18400")
+  let old = r.beside("old", "0.1.18396")
+  r.kept_waiting()
+  let read : Array[effect::Exit[HttpReply]] = []
+  let _ = r.ask("GET", "/overview", [], read)
+  let _ = old.send()
+  hub_must(r.p2p.length() == 1, "neither may be asked twice")
+  let _ = other.send()
+  hub_must(r.p2p.length() == 2 && r.hub_asked(5, "k-7"), "another station's message on both at once")
+  r.hub_said(200)
+  hub_must(other.said() == "200 hub", "the Hub in time for it: " + other.said())
+  let _ = r.more("k-8")
+  hub_must(r.p2p.length() == 2, "so the first station's is asked on the Hub alone")
+  r.h.stop()
+  let lost = SwRig::new("0.1.18397")
+  lost.kept_waiting()
+  lost.h.end_socket()
+  lost.h.refuse_open = false
+  for _ in 0..<62 { if lost.h.opened == 1 { lost.h.rt.advance(500); lost.h.drain() } }
+  lost.h.welcome()
+  let out = lost.more("k-8")
+  hub_must(lost.p2p.length() == 1, "the new socket has its time alone")
+  lost.hub_said(200)
+  hub_must(sw_told(out) == "200 hub", "told: " + sw_told(out))
+  lost.h.stop()
+}
+
 test "second way: let go of, it lets go of both and tells nothing after" {
   let r = SwRig::new("0.1.18397")
   let f = r.send()
@@ -260,10 +407,17 @@ test "second way: its span says how often it was asked, when first again and why
   r.pass(6000)
   r.p2p_said(0, 200)
   let text = sw_spans(core)
-  for want in ["\"stillfail.asks\":2", "\"stillfail.again_ms\":5000", "\"stillfail.again_why\":\"hub_slow\"", "\"stillfail.path\":\"direct\""] {
+  for want in ["\"stillfail.asks\":2", "\"stillfail.again_ms\":3000", "\"stillfail.again_why\":\"hub_slow\"", "\"stillfail.path\":\"direct\""] {
     hub_must(text.contains(want), want + " in " + text)
   }
   hub_must(core.client_reports.span_asks.length() == 0, "let go of with its span")
+  // (the next, asked on both at once)
+  let core = r.traced()
+  r.p2p_said(1, 200)
+  let text = sw_spans(core)
+  for want in ["\"stillfail.asks\":2", "\"stillfail.again_ms\":0", "\"stillfail.again_why\":\"hub_slow\"", "\"stillfail.path\":\"direct\""] {
+    hub_must(text.contains(want), want + " in " + text)
+  }
   r.h.stop()
 }
 

@@ -23,6 +23,7 @@ import "host_runtime"
 import "host_upkeep"
 import "host_vault"
 import "plugin_proto" as proto
+import "station_store"
 
 // A connect running here: what its driver is told through, and the tokens that end it (`stop` drains it, `hard` ends
 // whatever socket step it is in).
@@ -55,12 +56,12 @@ fn plugin_connect_key(ws : String, id : String, sha : String) -> String {
 }
 
 /// The message an external user wrote, as the sessions actor takes a connect's.
-pub fn plugin_inbound_event(msg : host_plugins::ConnectMessage) -> host_connects::ConnectInboundEvent {
+pub fn plugin_inbound_event(msg : host_plugins::ConnectMessage, trusted~ : Bool = false) -> host_connects::ConnectInboundEvent {
   host_connects::ConnectInboundEvent::{
     kind: "plugin", connect_id: "plugin:" + msg.plugin, workspace: msg.ws, surface: "plugin:" + msg.plugin, channel: msg.channel,
-    thread_ts: msg.channel, message_ts: msg.ts, author: msg.author, text: msg.text, attachments: None, is_mention: true,
-    // (Claude Code alone runs an external user's chat with no shell or file tool: station_drivers `no_local_tools`)
-    bind_runtime: "claude", bind_profile: "", explicit_runtime: "claude", explicit_model: "", ack: None, files_json: "", quoted: "",
+    thread_ts: if trusted { station_store::WORKSPACE_THREAD } else { msg.channel }, message_ts: msg.ts, author: msg.author, text: msg.text, attachments: None, is_mention: true,
+    // Keep the existing Claude binding for external and claimed messages.
+    bind_runtime: if trusted { "" } else { "claude" }, bind_profile: "", explicit_runtime: if trusted { "" } else { "claude" }, explicit_model: "", ack: None, files_json: "", quoted: "",
     from_bot: false,
     open_thread_id: "",
     message_position: "",
@@ -74,7 +75,7 @@ fn serve_plugin_connects(w : World, data : String, tools : host_plugins::PluginT
     // through a claim that holds goes on over a restart, one whose claim went meanwhile does not)
     host_plugins::settle_all_gates(w, data, tools.signals)
     host_plugins::claims_changed()
-    spawn(s, fn() -> Unit { host_upkeep::sessions_thread("plugin_claims", fn() -> Unit {
+    spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "plugin_claims", fn(s : Scope) -> Unit {
       while !host_runtime::cancelled(PLUGIN_CONNECTS_STOP) {
         host_plugins::claims_wait()
         // (waited for where the actor is behind, never dropped: plugin_identity_door.pion)
@@ -178,7 +179,7 @@ fn plugin_claimed(w : World, s : Scope, plane : host_mesh::PlaneInbox, here : St
         None => ()
       }
       // (looked at again once its time is past, if nothing else told this thread to before)
-      if fresh { spawn(s, fn() -> Unit { host_upkeep::sessions_thread("plugin_claim_due", fn() -> Unit { plugin_claim_due(until) }) }) }
+      if fresh { spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "plugin_claim_due", fn(s : Scope) -> Unit { plugin_claim_due(until) }) }) }
     }
   }
 }
@@ -253,7 +254,7 @@ fn plugin_connects_apply(w : World, s : Scope, data : String, tools : host_plugi
       plugin_connect_ended(k, r)
       continue
     }
-    spawn(s, fn() -> Unit { host_upkeep::sessions_thread("plugin_connect", fn() -> Unit { run_plugin_connect(w, tools, k, ws, id, r, inbound, vault, fn() { plugin_connect_may_run(data, here, ws, id, signals, plugin_connects_paused()) }) }) })
+    spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "plugin_connect", fn(s : Scope) -> Unit { run_plugin_connect(w, tools, k, ws, id, r, inbound, vault, fn() { plugin_connect_may_run(data, here, ws, id, signals, plugin_connects_paused()) }) }) })
   }
   PLUGIN_CONNECTS_SETTLING.unlock()
 }
@@ -356,14 +357,14 @@ fn run_plugin_connect(w : World, tools : host_plugins::PluginTools, key : String
     return
   }
   let wake = host_runtime::subscribe(r.hard)
-  scope(w, fn(ls : Scope) -> Unit {
-    let inbox = r.inbox
+  host_plugins::with_link_readers(w, host_plugins::LinkInbox::Connect(r.inbox), wake, fn(readers : host_plugins::LinkReaders) -> Unit {
     // (every dial, a redial too, only while this station still holds it and nothing stops it)
     let (wire, env) = plugin_driver_ways(w, tools, ws, id, vault, r.hard, wake, fn() { may_run() && !host_runtime::cancelled(r.stop) && !host_runtime::cancelled(PLUGIN_CONNECTS_STOP) }, fn(conn : Int64, h : Int64, first : String) -> Unit {
-      spawn(ls, fn() -> Unit { host_plugins::read_link(inbox, conn, h, wake, first) })
+      readers.hand(conn, h, first)
     })
     let d = host_plugins::ConnectDriver::new(tools, ws, id, m, sha, wasm, wire, env, fn(msg) {
-      let _ = inbound.send(plugin_inbound_event(msg))
+      let trusted = m.contributes.connect is Some(cc) && cc.identity_mode == "workspace"
+      let _ = inbound.send(plugin_inbound_event(msg, trusted~))
     })
     d.said = fn(words) { io_eprintln(w, "plugins: " + words) }
     let ended : Channel[String] = Channel::new(1)

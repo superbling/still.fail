@@ -2133,21 +2133,59 @@ test "file_stamp helpers: stamp_stepped_by and untracked SQL detection" {
   let rw1 = FileStamp::{ w0: (1L << 32L) | 0L, w1: 0L, w2: 0L, w3: 0L }
   expect(stamp_stepped_by(rw0, rw1, 1), "rollback 32-bit wrap +1")
 
-  // Mode 2 (WAL): +1 with mxFrame > 0 accepted; mxFrame == 0 rejected; mode switch rejected.
-  let w0 = FileStamp::{ w0: (2L << 32L) | 5L, w1: (1L << 32L) | 10L, w2: 1L, w3: 2L }
-  let w1 = FileStamp::{ w0: (2L << 32L) | 6L, w1: (2L << 32L) | 10L, w2: 3L, w3: 2L }
-  let w1_zero = FileStamp::{ w0: (2L << 32L) | 6L, w1: 10L, w2: 3L, w3: 2L }
-  let w2 = FileStamp::{ w0: (2L << 32L) | 7L, w1: (3L << 32L) | 10L, w2: 4L, w3: 2L }
-  expect(stamp_stepped_by(w0, w1, 1), "wal +1 with mxFrame>0")
+  // Mode 2 (WAL): accept same non-zero salt with strictly increasing mxFrame (including 0 -> >=1
+  // after CKPT_TRUNCATE) and single walRestartLog wraps (big-endian salt0 + 1, fresh salt1,
+  // pre mxFrame > 0, after mxFrame > 0). Reject zero pre salt, salt mismatches, and non-increasing mxFrame.
+  let salt_a = (0xEA653B32L << 32L) | 0xFB6B4749L
+  let salt_a_wrap = (0xEB653B32L << 32L) | 0xC51E725FL
+  let salt_a_plus2 = (0xEC653B32L << 32L) | 0x12384131L
+  let salt_a_same_s1 = (0xEB653B32L << 32L) | 0xFB6B4749L
+  let salt_carry_pre = (0xFF000001L << 32L) | 0x00000011L
+  let salt_carry_post = (0x00010001L << 32L) | 0x00000022L
+  let w0 = FileStamp::{ w0: (2L << 32L) | 5L, w1: (1L << 32L) | 10L, w2: 1L, w3: salt_a }
+  let w1 = FileStamp::{ w0: (2L << 32L) | 6L, w1: (2L << 32L) | 10L, w2: 3L, w3: salt_a }
+  let w1_zero = FileStamp::{ w0: (2L << 32L) | 6L, w1: 10L, w2: 3L, w3: salt_a }
+  let w1_same_mx = FileStamp::{ w0: (2L << 32L) | 6L, w1: (1L << 32L) | 10L, w2: 3L, w3: salt_a }
+  let w1_lower_mx = FileStamp::{ w0: (2L << 32L) | 6L, w1: 10L, w2: 3L, w3: salt_a }
+  let w1_salt = FileStamp::{ w0: (2L << 32L) | 6L, w1: (2L << 32L) | 10L, w2: 3L, w3: 99L }
+  let w0_zero = FileStamp::{ w0: (2L << 32L) | 5L, w1: 10L, w2: 1L, w3: salt_a }
+  let w0_zero_salt = FileStamp::{ w0: (2L << 32L) | 5L, w1: (1L << 32L) | 10L, w2: 1L, w3: 0L }
+  let w2 = FileStamp::{ w0: (2L << 32L) | 7L, w1: (3L << 32L) | 10L, w2: 4L, w3: salt_a }
+  let w_hi = FileStamp::{ w0: (2L << 32L) | 5L, w1: (1000L << 32L) | 10L, w2: 1L, w3: salt_a }
+  let w_wrap = FileStamp::{ w0: (2L << 32L) | 6L, w1: (3L << 32L) | 10L, w2: 3L, w3: salt_a_wrap }
+  expect(stamp_stepped_by(w0, w1, 1), "wal +1 with same salt and mxFrame>0")
+  expect(stamp_stepped_by(w0_zero, w1, 1), "wal +1 after CKPT_TRUNCATE (mx 0 -> >=1) with same w3")
+  expect(!stamp_stepped_by(w0_zero, w1_salt, 1), "wal +1 from mx 0 with different w3 rejected")
+  expect(!stamp_stepped_by(w0_zero, FileStamp::{ ..w1, w3: salt_a_wrap }, 1), "wal +1 from mx 0 with salt0_be+1 rejected")
+  expect(!stamp_stepped_by(w0_zero_salt, w1, 1), "wal +1 with pre.w3==0 rejected")
+  expect(!stamp_stepped_by(w0_zero_salt, FileStamp::{ ..w1, w3: 0L }, 1), "wal +1 with both w3==0 rejected")
+  expect(stamp_stepped_by(w_hi, w_wrap, 1), "wal +1 walRestartLog wrap with salt0_be+1 and fresh salt1")
+  expect(
+    stamp_stepped_by(
+      FileStamp::{ ..w_hi, w3: salt_carry_pre },
+      FileStamp::{ ..w_wrap, w3: salt_carry_post },
+      1,
+    ),
+    "wal +1 walRestartLog carry across big-endian salt0 byte",
+  )
+  expect(!stamp_stepped_by(w_hi, FileStamp::{ ..w_wrap, w3: salt_a_plus2 }, 1), "wal +1 wrap with salt0_be+2 rejected")
+  expect(!stamp_stepped_by(w_hi, FileStamp::{ ..w_wrap, w3: salt_a_plus2 }, 2), "wal wrap restricts salt0_be delta to +1")
+  expect(!stamp_stepped_by(w_hi, FileStamp::{ ..w_wrap, w3: salt_a_same_s1 }, 1), "wal +1 wrap with unchanged salt1 rejected")
+  expect(!stamp_stepped_by(w_hi, FileStamp::{ ..w_wrap, w3: 99L }, 1), "wal +1 wrap with random salt0 rejected")
+  expect(!stamp_stepped_by(w_hi, FileStamp::{ ..w_wrap, w1: 10L }, 1), "wal +1 wrap with after mxFrame==0 rejected")
   expect(!stamp_stepped_by(w0, w1_zero, 1), "wal +1 with mxFrame==0 rejected")
+  expect(!stamp_stepped_by(w0, w1_same_mx, 1), "wal +1 with equal mxFrame rejected")
+  expect(!stamp_stepped_by(w1, FileStamp::{ w0: (2L << 32L) | 7L, w1: (1L << 32L) | 10L, w2: 4L, w3: salt_a }, 1), "wal +1 with lower mxFrame rejected")
+  expect(!stamp_stepped_by(w0, w1_lower_mx, 1), "wal +1 with dropped mxFrame rejected")
+  expect(!stamp_stepped_by(w0, w1_salt, 1), "wal +1 with different salt w3 rejected")
   expect(!stamp_stepped_by(w0, w2, 1), "wal +2 rejected")
   expect(!stamp_stepped_by(r0, w1, 1), "mode switch rejected")
 
   expect(stamp_stepped_by(w0, w0, 0) && !stamp_stepped_by(w0, w1, 0), "zero requires identical stamp")
   expect(stamp_stepped_by(w0, w2, 2), "two pages written by separate commits")
   expect(!stamp_stepped_by(w0, w1, -1), "negative")
-  expect(stamp_stepped_by(w0, FileStamp::{ ..w0, w0: w0.w0 + 256L }, 256), "limit")
-  expect(!stamp_stepped_by(w0, FileStamp::{ ..w0, w0: w0.w0 + 257L }, 257), "over limit")
+  expect(stamp_stepped_by(w0, FileStamp::{ ..w0, w0: w0.w0 + 256L, w1: (257L << 32L) | 10L }, 256), "limit")
+  expect(!stamp_stepped_by(w0, FileStamp::{ ..w0, w0: w0.w0 + 257L, w1: (258L << 32L) | 10L }, 257), "over limit")
   // Untracked SQL detection
   expect(sql_creates_temp_or_attach("CREATE TEMP TABLE t(x INT)"), "create temp")
   expect(sql_creates_temp_or_attach("CREATE TEMPORARY TABLE t(x INT)"), "create temporary")
@@ -3058,7 +3096,15 @@ test "file_stamp LRU keeps a hot entry whose seq bumped at full capacity" {
           wave_pre: file_stamp_zero(),
           wave_expected_steps: 0,
           wave_dirty: false,
+          wave_dirty_reason: EXT_REASON_NONE,
           wave_had_overlap: false,
+          wave_had_truncate: false,
+          wave_hard_fail: false,
+          wave_untracked: false,
+          post_truncate_salt_fresh: false,
+          verify_pre_on_next_wave: false,
+          wal_dms_lost: false,
+          closing_conns: 0,
         },
       )
     }
@@ -3091,6 +3137,43 @@ test "file_stamp LRU keeps a hot entry whose seq bumped at full capacity" {
   clear_file_stamp_cache()
 }
 
+test "file_stamp_finish_wave allows fresh WAL salt only once after pure truncate with pre_chg >= 2" {
+  let pre = FileStamp::{ w0: (2L << 32L) | 20L, w1: 12L, w2: 0x1234L, w3: 0xD3C8BD72C97E5705L }
+  let after = FileStamp::{ w0: (2L << 32L) | 21L, w1: (1L << 32L) | 12L, w2: 0x5678L, w3: 0x9391F222867E161CL }
+  let same = fn() -> Option[FileStamp] { Some(after) }
+  let st_fresh = FileStampState::{
+    seq: 1,
+    ext_gen: 7,
+    has_stamp: true,
+    w0: pre.w0, w1: pre.w1, w2: pre.w2, w3: pre.w3,
+    in_flight: 1,
+    wave_has_pre: true,
+    wave_pre: pre,
+    wave_expected_steps: 1,
+    wave_dirty: false,
+    wave_dirty_reason: EXT_REASON_NONE,
+    wave_had_overlap: false,
+    wave_had_truncate: false,
+    wave_hard_fail: false,
+    wave_untracked: false,
+    post_truncate_salt_fresh: true,
+    verify_pre_on_next_wave: false,
+    wal_dms_lost: false,
+    closing_conns: 0,
+  }
+  expect(file_stamp_finish_wave(st_fresh, 1, false, EXT_REASON_NONE, false, false, Some(after), same).0, "solo first write after pure truncate keeps ext_gen")
+  expect(!file_stamp_finish_wave(FileStampState::{ ..st_fresh, post_truncate_salt_fresh: false }, 1, false, EXT_REASON_NONE, false, false, Some(after), same).0, "without fresh truncate flag random salt rejected")
+  expect(!file_stamp_finish_wave(FileStampState::{ ..st_fresh, wave_had_overlap: true }, 1, false, EXT_REASON_NONE, false, false, Some(after), same).0, "overlap rejected")
+  expect(!file_stamp_finish_wave(st_fresh, 1, false, EXT_REASON_NONE, false, true, Some(after), same).0, "untracked rejected")
+  expect(!file_stamp_finish_wave(st_fresh, 2, false, EXT_REASON_NONE, false, false, Some(FileStamp::{ ..after, w0: (2L << 32L) | 22L }), same).0, "steps != 1 rejected")
+  let pre_one = FileStamp::{ ..pre, w0: (2L << 32L) | 1L }
+  let after_two = FileStamp::{ ..after, w0: (2L << 32L) | 2L }
+  let st_one = FileStampState::{ ..st_fresh, w0: pre_one.w0, wave_pre: pre_one }
+  expect(!file_stamp_finish_wave(st_one, 1, false, EXT_REASON_NONE, false, false, Some(after_two), fn() -> Option[FileStamp] { Some(after_two) }).0, "pre_chg < 2 rejected")
+  expect(!stamp_after_pure_wal_truncate(pre, FileStamp::{ ..after, w3: 0L }), "zero after salt rejected")
+  expect(!stamp_after_pure_wal_truncate(pre, FileStamp::{ ..after, w1: 12L }), "zero after mx rejected")
+}
+
 test "file_stamp_decide covers Unchanged, InFlight non-mutation, missing stamp, and Changed ext_gen bump" {
   let s0 = FileStamp::{ w0: 10L, w1: 20L, w2: 30L, w3: 40L }
   let s1 = FileStamp::{ w0: 11L, w1: 20L, w2: 30L, w3: 40L }
@@ -3105,7 +3188,15 @@ test "file_stamp_decide covers Unchanged, InFlight non-mutation, missing stamp, 
     wave_pre: file_stamp_zero(),
     wave_expected_steps: 0,
     wave_dirty: false,
+    wave_dirty_reason: EXT_REASON_NONE,
     wave_had_overlap: false,
+    wave_had_truncate: false,
+    wave_hard_fail: false,
+    wave_untracked: false,
+    post_truncate_salt_fresh: false,
+    verify_pre_on_next_wave: false,
+    wal_dms_lost: false,
+    closing_conns: 0,
   }
   // Unchanged below LRU cap -> no write; at full cap with gap >= 4 -> bumps seq.
   let (r_u1, n_u1) = file_stamp_decide(idle, g0, Some(s0), false, 1, 100)
@@ -3134,4 +3225,322 @@ test "file_stamp_decide covers Unchanged, InFlight non-mutation, missing stamp, 
   // Idle with retry == true -> does not mutate FILE_STAMPS.
   let (r_rt, n_rt) = file_stamp_decide(idle, g0, Some(s1), true, 1, 10)
   expect(r_rt is ExternalStampCheck::Changed && n_rt is None, "retry skips mutation")
+}
+
+test "is_non_shared_ddl allows dropping workspace_up_copy_moved" {
+  let db = Db::mock_for_test(101L)
+  let g0 = outflow_chats_write_gen()
+  expect(is_non_shared_ddl("DROP TRIGGER workspace_up_copy_moved"), "exact trigger drop allowed")
+  expect(is_non_shared_ddl("  DROP TRIGGER workspace_up_copy_moved ; "), "trimmed trigger drop allowed")
+  expect(!is_non_shared_ddl("DROP TRIGGER other_trigger"), "other trigger drop rejected")
+  db.note_table_write("DROP TRIGGER workspace_up_copy_moved", false)
+  db.publish_shared_writes()
+  expect(outflow_chats_write_gen() == g0, "dropping workspace_up_copy_moved does not bump outflow gen")
+}
+
+test "outflow_all_counts distinguishes shared, unscoped, cap, and evict" {
+  let c0 = outflow_all_counts()
+  // shared via bump_all_shared_writes and note_all_shared_writes
+  bump_all_shared_writes()
+  let c1 = outflow_all_counts()
+  expect(c1.shared == c0.shared + 1 && c1.unscoped == c0.unscoped && c1.cap == c0.cap && c1.evict == c0.evict, "bump_all_shared_writes counts shared")
+  let db = Db::mock_for_test(102L)
+  db.note_all_shared_writes()
+  db.publish_outflow_chats()
+  let c2 = outflow_all_counts()
+  expect(c2.shared == c1.shared + 1, "note_all_shared_writes counts shared")
+  // unscoped via record_outflow_touch(None, None)
+  db.record_outflow_touch(None, None)
+  db.publish_outflow_chats()
+  let c3 = outflow_all_counts()
+  expect(c3.unscoped == c2.unscoped + 1, "unscoped touch counts unscoped")
+  // cap via OUTFLOW_TOUCH_MAX_PER_COMMIT + 1 distinct threads in one commit
+  for i in 0..<(OUTFLOW_TOUCH_MAX_PER_COMMIT + 1) {
+    db.record_outflow_touch(Some(i.to_int64() + 1L), None)
+  }
+  db.publish_outflow_chats()
+  let c4 = outflow_all_counts()
+  expect(c4.cap == c3.cap + 1, "commit exceeding cap counts cap")
+  // evict via pushing > OUTFLOW_TOUCH_RING_MOST distinct threads across sequential commits
+  for i in 0..<(OUTFLOW_TOUCH_RING_MOST + 3) {
+    tell_outflow_chats([OutflowTouch::Thread(10000L + i.to_int64())])
+  }
+  let c5 = outflow_all_counts()
+  expect(c5.evict > c4.evict, "ring overflow counts evict")
+}
+
+test "stamp_is_pure_wal_truncate matches only mode-2 header resets" {
+  let w0_m2 = (2L << 32L) | 55L
+  let w1_m2 = (4L << 32L) | 12L
+  let pre = FileStamp::{ w0: w0_m2, w1: w1_m2, w2: 0x123456789ABCDEF0L, w3: 0x1111222233334444L }
+  let reset_ok = FileStamp::{ w0: w0_m2, w1: 12L, w2: 0x123456789ABCDEF0L, w3: 0x9999AAAABBBBCCCCL }
+  let ext_ichg = FileStamp::{ w0: (2L << 32L) | 56L, w1: 12L, w2: 0x123456789ABCDEF0L, w3: 0x9999AAAABBBBCCCCL }
+  let ext_ck = FileStamp::{ w0: w0_m2, w1: 12L, w2: 0x123456789ABCDEF1L, w3: 0x9999AAAABBBBCCCCL }
+  let ext_npg = FileStamp::{ w0: w0_m2, w1: 13L, w2: 0x123456789ABCDEF0L, w3: 0x9999AAAABBBBCCCCL }
+  let non_zero_mx = FileStamp::{ w0: w0_m2, w1: (1L << 32L) | 12L, w2: 0x123456789ABCDEF0L, w3: 0x9999AAAABBBBCCCCL }
+  let m1 = FileStamp::{ w0: (1L << 32L) | 55L, w1: 12L, w2: 0x123456789ABCDEF0L, w3: 0L }
+  expect(stamp_is_pure_wal_truncate(pre, pre), "identical stamp ok")
+  expect(stamp_is_pure_wal_truncate(pre, reset_ok), "pure mode-2 reset ok")
+  expect(!stamp_is_pure_wal_truncate(pre, ext_ichg), "i_change delta rejected")
+  expect(!stamp_is_pure_wal_truncate(pre, ext_ck), "checksum delta rejected")
+  expect(!stamp_is_pure_wal_truncate(pre, ext_npg), "n_page delta rejected")
+  expect(!stamp_is_pure_wal_truncate(pre, non_zero_mx), "non-zero mx_frame rejected")
+  expect(!stamp_is_pure_wal_truncate(m1, reset_ok), "mode 1 rejected")
+}
+
+test "ext_gen_bump_counts maps untracked, failed, cap, and mismatch reasons" {
+  let c0 = ext_gen_bump_counts()
+  record_ext_gen_bump(EXT_REASON_UNTRACKED)
+  let c1 = ext_gen_bump_counts()
+  expect(c1.untracked == c0.untracked + 1 && c1.failed == c0.failed && c1.cap == c0.cap && c1.mismatch == c0.mismatch, "untracked bucket")
+  record_ext_gen_bump(EXT_REASON_FAILED)
+  let c2 = ext_gen_bump_counts()
+  expect(c2.failed == c1.failed + 1, "failed bucket")
+  record_ext_gen_bump(EXT_REASON_CAP)
+  let c3 = ext_gen_bump_counts()
+  expect(c3.cap == c2.cap + 1, "cap bucket")
+  record_ext_gen_bump(EXT_REASON_NONE)
+  let c4 = ext_gen_bump_counts()
+  expect(c4.mismatch == c3.mismatch + 1, "mismatch bucket")
+}
+
+test "file_stamp_finish_wave refuses B2 rescue on SQLITE_IOERR and counts failed" {
+  let pre = FileStamp::{ w0: (2L << 32L) | 10L, w1: (3L << 32L) | 12L, w2: 0x1234L, w3: 0x5678L }
+  let st = FileStampState::{
+    seq: 1,
+    ext_gen: 7,
+    has_stamp: true,
+    w0: pre.w0, w1: pre.w1, w2: pre.w2, w3: pre.w3,
+    in_flight: 1,
+    wave_has_pre: true,
+    wave_pre: pre,
+    wave_expected_steps: 0,
+    wave_dirty: true,
+    wave_dirty_reason: EXT_REASON_UNTRACKED,
+    wave_had_overlap: false,
+    wave_had_truncate: false,
+    wave_hard_fail: true,
+    wave_untracked: false,
+    post_truncate_salt_fresh: false,
+    verify_pre_on_next_wave: false,
+    wal_dms_lost: false,
+    closing_conns: 0,
+  }
+  let ioerr = 10
+  expect(!is_deterministic_non_io_sqlite_err(ioerr), "SQLITE_IOERR is hard fail")
+  let f0 = ext_gen_bump_counts().failed
+  let (keep, _, bump_reason) = file_stamp_finish_wave(
+    st, 0, true, EXT_REASON_UNTRACKED, true, false, Some(pre), fn() -> Option[FileStamp] { Some(pre) },
+  )
+  expect(!keep, "B2 must not rescue SQLITE_IOERR even when stamp equals pre")
+  expect(bump_reason == EXT_REASON_FAILED, "hard_fail overrides prior dirty reason with EXT_REASON_FAILED")
+  record_ext_gen_bump(bump_reason)
+  let f1 = ext_gen_bump_counts().failed
+  expect(f1 == f0 + 1, "failed bucket bumped exactly once")
+}
+
+test "is_deterministic_non_io_sqlite_err gates B1 away from IOERR, CORRUPT, FULL, and unknown codes" {
+  for code in [4, 5, 6, 8, 19, 20, 21, 25, 1555, 517, 261, 262, 520, 1299] {
+    expect(is_deterministic_non_io_sqlite_err(code), "expected deterministic code: " + code.to_string())
+  }
+  for code in [0, 1, 10, 266, 778, 11, 13, 14, 100, 101] {
+    expect(!is_deterministic_non_io_sqlite_err(code), "expected fail-closed code: " + code.to_string())
+  }
+}
+
+test "file_stamp_finish_wave always rereads on overlap so stale observed cannot mask newer commit" {
+  let s0 = FileStamp::{ w0: (2L << 32L) | 10L, w1: (3L << 32L) | 12L, w2: 0x1234L, w3: 0x5678L }
+  let s1 = FileStamp::{ w0: (2L << 32L) | 11L, w1: (4L << 32L) | 12L, w2: 0x1235L, w3: 0x5678L }
+  let s2 = FileStamp::{ w0: (2L << 32L) | 12L, w1: (5L << 32L) | 12L, w2: 0x1236L, w3: 0x5678L }
+  let st = FileStampState::{
+    seq: 1,
+    ext_gen: 7,
+    has_stamp: true,
+    w0: s0.w0, w1: s0.w1, w2: s0.w2, w3: s0.w3,
+    in_flight: 1,
+    wave_has_pre: true,
+    wave_pre: s0,
+    wave_expected_steps: 1,
+    wave_dirty: false,
+    wave_dirty_reason: EXT_REASON_NONE,
+    wave_had_overlap: true,
+    wave_had_truncate: false,
+    wave_hard_fail: false,
+    wave_untracked: false,
+    post_truncate_salt_fresh: false,
+    verify_pre_on_next_wave: false,
+    wal_dms_lost: false,
+    closing_conns: 0,
+  }
+  let (keep, final_stamp, _) = file_stamp_finish_wave(
+    st, 1, false, EXT_REASON_NONE, false, false, Some(s1), fn() -> Option[FileStamp] { Some(s2) },
+  )
+  expect(!keep, "stale observed S1 matching S0+1 must not hide live S2 on overlap")
+  match final_stamp {
+    Some(fs) => expect(stamp_eq(fs, s2), "published final_stamp must be live reread S2")
+    None => panic("expected Some(S2)")
+  }
+}
+
+test "file_stamp_finish_wave B2 rescues only zero-step tracked deterministic failures" {
+  let pre = FileStamp::{ w0: (2L << 32L) | 10L, w1: (3L << 32L) | 12L, w2: 0x1234L, w3: 0x5678L }
+  let base = FileStampState::{
+    seq: 1,
+    ext_gen: 7,
+    has_stamp: true,
+    w0: pre.w0, w1: pre.w1, w2: pre.w2, w3: pre.w3,
+    in_flight: 1,
+    wave_has_pre: true,
+    wave_pre: pre,
+    wave_expected_steps: 0,
+    wave_dirty: true,
+    wave_dirty_reason: EXT_REASON_FAILED,
+    wave_had_overlap: false,
+    wave_had_truncate: false,
+    wave_hard_fail: false,
+    wave_untracked: false,
+    post_truncate_salt_fresh: false,
+    verify_pre_on_next_wave: false,
+    wal_dms_lost: false,
+    closing_conns: 0,
+  }
+  let same = fn() -> Option[FileStamp] { Some(pre) }
+  // 1. untracked == true must fail closed even when 256-bit stamp equals pre.
+  let (k_u, _, r_u) = file_stamp_finish_wave(
+    FileStampState::{ ..base, wave_dirty_reason: EXT_REASON_UNTRACKED, wave_untracked: true },
+    0, true, EXT_REASON_UNTRACKED, false, true, Some(pre), same,
+  )
+  expect(!k_u && r_u == EXT_REASON_UNTRACKED, "untracked zero-write wave must fail closed")
+  // 2. untracked == false, steps == 0, hard_fail == false with stamp == pre keeps ext_gen.
+  let (k_ok, _, _) = file_stamp_finish_wave(base, 0, true, EXT_REASON_FAILED, false, false, Some(pre), same)
+  expect(k_ok, "tracked zero-step deterministic failure keeps ext_gen")
+  // 3. steps > 0 or hard_fail == true must fail closed even when stamp == pre.
+  let (k_st, _, _) = file_stamp_finish_wave(base, 1, true, EXT_REASON_FAILED, false, false, Some(pre), same)
+  expect(!k_st, "steps > 0 must not be rescued by B2")
+  let (k_hf, _, r_hf) = file_stamp_finish_wave(base, 0, true, EXT_REASON_UNTRACKED, true, false, Some(pre), same)
+  expect(!k_hf && r_hf == EXT_REASON_FAILED, "hard_fail must fail closed and count failed")
+}
+
+test "file_stamp_forget_path is idempotent when no stamp or in-flight wave remains" {
+  clear_file_stamp_cache()
+  let path = "/tmp/forget-idempotent.db"
+  let key = "file:9:1\u{0}" + path
+  let g0 = next_file_stamp_ext_gen()
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    m.set(
+      key,
+      FileStampState::{
+        seq: FILE_STAMPS_SEQ.fetch_add(1),
+        ext_gen: g0,
+        has_stamp: true,
+        w0: 1L, w1: 2L, w2: 3L, w3: 4L,
+        in_flight: 0,
+        wave_has_pre: false,
+        wave_pre: file_stamp_zero(),
+        wave_expected_steps: 0,
+        wave_dirty: false,
+        wave_dirty_reason: EXT_REASON_NONE,
+        wave_had_overlap: false,
+        wave_had_truncate: false,
+        wave_hard_fail: false,
+        wave_untracked: false,
+        post_truncate_salt_fresh: false,
+        verify_pre_on_next_wave: false,
+        wal_dms_lost: false,
+        closing_conns: 0,
+      },
+    )
+    FILE_STAMPS_ACTIVE.store(1)
+  })
+  let f0 = ext_gen_bump_counts().forget
+  file_stamp_forget_path(path)
+  let mut g1 = 0
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit { g1 = m[key].ext_gen })
+  expect(g1 > g0 && ext_gen_bump_counts().forget == f0 + 1, "first forget bumps ext_gen and bucket")
+  file_stamp_forget_path(path)
+  let mut g2 = 0
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit { g2 = m[key].ext_gen })
+  expect(g2 == g1 && ext_gen_bump_counts().forget == f0 + 1, "second forget is a no-op")
+  clear_file_stamp_cache()
+}
+
+test "file_open_conns_begin_close and end_close bracket closing_conns and dirty in-flight waves" {
+  clear_file_stamp_cache()
+  let key = "file:42:1\u{0}/tmp/closing-conns-wave.db"
+  let pre = FileStamp::{ w0: (2L << 32L) | 10L, w1: (3L << 32L) | 12L, w2: 0x1234L, w3: 0x5678L }
+  let after = FileStamp::{ w0: (2L << 32L) | 11L, w1: (4L << 32L) | 12L, w2: 0x1235L, w3: 0x5678L }
+  file_open_conns_inc(key)
+  file_open_conns_inc(key)
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    m.set(
+      key,
+      FileStampState::{
+        seq: FILE_STAMPS_SEQ.fetch_add(1),
+        ext_gen: next_file_stamp_ext_gen(),
+        has_stamp: true,
+        w0: pre.w0, w1: pre.w1, w2: pre.w2, w3: pre.w3,
+        in_flight: 1,
+        wave_has_pre: true,
+        wave_pre: pre,
+        wave_expected_steps: 1,
+        wave_dirty: false,
+        wave_dirty_reason: EXT_REASON_NONE,
+        wave_had_overlap: false,
+        wave_had_truncate: false,
+        wave_hard_fail: false,
+        wave_untracked: false,
+        post_truncate_salt_fresh: true,
+        verify_pre_on_next_wave: false,
+        wal_dms_lost: false,
+        closing_conns: 0,
+      },
+    )
+    FILE_STAMPS_ACTIVE.store(1)
+  })
+  // Non-risk close (remaining > 0 and !no_ckpt_on_close): clears fresh and sets verify, without
+  // incrementing closing_conns, setting wal_dms_lost, or dirtying the in-flight wave.
+  let lost0 = file_open_conns_begin_close(key, no_ckpt_on_close=false)
+  expect(!lost0, "remaining > 0 and !no_ckpt_on_close yields lost_dms == false")
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    let st = m[key]
+    expect(st.closing_conns == 0 && !st.wave_dirty && !st.wal_dms_lost, "non-risk begin_close leaves closing_conns, wave_dirty, and wal_dms_lost clean")
+    expect(st.verify_pre_on_next_wave && !st.post_truncate_salt_fresh, "non-risk begin_close sets verify and clears fresh")
+    let (keep0, _, _) = file_stamp_finish_wave(st, 1, st.wave_dirty, st.wave_dirty_reason, false, false, Some(after), fn() -> Option[FileStamp] { Some(after) })
+    expect(keep0, "in-flight wave still keeps ext_gen across non-risk close")
+  })
+  file_open_conns_end_close(key, lost0)
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    let st = m[key]
+    expect(st.closing_conns == 0 && !st.wave_dirty && !st.wal_dms_lost && st.verify_pre_on_next_wave && !st.post_truncate_salt_fresh, "non-risk end_close stays clean while preserving verify")
+  })
+  file_open_conns_inc(key)
+  let lost1 = file_open_conns_begin_close(key, no_ckpt_on_close=true)
+  expect(lost1, "no_ckpt_on_close sets lost_dms")
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    let st = m[key]
+    expect(st.closing_conns == 1, "begin_close increments closing_conns")
+    expect(st.wave_dirty, "begin_close dirties in-flight wave")
+    expect(st.wal_dms_lost && st.verify_pre_on_next_wave && !st.post_truncate_salt_fresh, "begin_close sets dms_lost and verify and clears fresh")
+    let (keep, _, _) = file_stamp_finish_wave(st, 1, st.wave_dirty, st.wave_dirty_reason, false, false, Some(after), fn() -> Option[FileStamp] { Some(after) })
+    expect(!keep, "in-flight wave dirtied by begin_close must not keep ext_gen")
+    // Wave finishing while closing_conns > 0 (even a 0-step B2-rescued wave) preserves closing_conns, wal_dms_lost, and verify.
+    let next_fresh = true && st.closing_conns == 0 && st.post_truncate_salt_fresh
+    let next_verify = st.closing_conns > 0
+    let next_lost = st.closing_conns > 0
+    let fin = stamp_finished(st, Some(pre), true, post_truncate_salt_fresh=next_fresh, verify_pre_on_next_wave=next_verify, wal_dms_lost=next_lost)
+    expect(fin.closing_conns == 1 && fin.wal_dms_lost && fin.verify_pre_on_next_wave && !fin.post_truncate_salt_fresh, "wave finishing during close preserves closing_conns, wal_dms_lost, and verify")
+    m.set(key, FileStampState::{ ..fin, in_flight: 1 })
+  })
+  file_open_conns_end_close(key, lost1)
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    let st = m[key]
+    expect(st.closing_conns == 0, "end_close decrements closing_conns to 0")
+    expect(st.wave_dirty && st.wal_dms_lost && st.verify_pre_on_next_wave && !st.post_truncate_salt_fresh, "end_close keeps dirty, dms_lost, verify, and clears fresh")
+  })
+  file_open_conns_end_close(key, true)
+  FILE_STAMPS.with_lock(fn(m : Map[String, FileStampState]) -> Unit {
+    expect(m[key].closing_conns == 0, "closing_conns clamps at 0")
+  })
+  let _ = file_open_conns_begin_close(key)
+  clear_file_stamp_cache()
 }

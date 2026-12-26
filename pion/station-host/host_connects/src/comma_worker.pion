@@ -33,14 +33,14 @@ struct QueuedOutbound {
 // Returns real `fstat` file size on success.
 fn write_chunk_at(path : String, offset : Int64, data : Bytes, create_excl : Bool) -> Option[Int64] {
   let len = data.length()
-  let buf = ptr_alloc(if len > 0 { len.to_int64() } else { 1L })
-  for i in 0..<len { ptr_write_u8(buf, i.to_int64(), data[i].to_int()) }
-  let out_sz = ptr_alloc(8L)
-  ptr_write_i64(out_sz, 0L, -1L)
-  let rc = hc_path_write_at(path.as_cstr(), offset, buf, len, if create_excl { 2 } else { 0 }, out_sz)
-  let real_sz = ptr_read_i64(out_sz, 0L)
-  ptr_free(out_sz)
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(if len > 0 { len.to_int64() } else { 1L }) }
+  for i in 0..<len { unsafe { ptr_write_u8(buf, i.to_int64(), data[i].to_int()) } }
+  let out_sz = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_sz, 0L, -1L) }
+  let rc = unsafe { hc_path_write_at(path.as_cstr(), offset, buf, len, if create_excl { 2 } else { 0 }, out_sz) }
+  let real_sz = unsafe { ptr_read_i64(out_sz, 0L) }
+  unsafe { ptr_free(out_sz) }
+  unsafe { ptr_free(buf) }
   if rc == 0 { Some(real_sz) } else { None }
 }
 
@@ -154,7 +154,7 @@ fn fail_all_pending(pending : Map[String, PendingAsk], posting : Map[String, Pos
           let _ = ch.send(Err(reason))
         }
         FileChunk(_, _, _, _, _, _, _, tmp_path, _, ch) => {
-          let _ = hc_path_unlink(tmp_path.as_cstr())
+          let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
           let _ = ch.send(Err(reason))
         }
         Raw(ch) => { let _ = ch.send(Err(reason)) }
@@ -183,7 +183,7 @@ fn expire_pending(now_ms : Int64, pending : Map[String, PendingAsk], posting : M
           let _ = ch.send(Err("comma request timed out"))
         }
         FileChunk(_, _, _, _, _, _, _, tmp_path, _, ch) => {
-          let _ = hc_path_unlink(tmp_path.as_cstr())
+          let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
           let _ = ch.send(Err("comma file download timed out"))
         }
         Raw(ch) => { let _ = ch.send(Err("comma request timed out")) }
@@ -394,7 +394,7 @@ fn handle_pending_reply(
     }
     FileChunk(task, session, seq, msg_id_opt, index, expected_size, dest_path, tmp_path, offset, ch) => {
       if mtype == "error" {
-        let _ = hc_path_unlink(tmp_path.as_cstr())
+        let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
         let err = j_str(msg, "error")
         let _ = ch.send(Err(if err != "" { err } else { "comma task.file failed" }))
         return (next_req_id, false)
@@ -402,7 +402,7 @@ fn handle_pending_reply(
       let res = base_codec::json_get(msg, "result").unwrap_or(base_codec::json_obj([]))
       let missing = j_str(res, "missing")
       if missing != "" {
-        let _ = hc_path_unlink(tmp_path.as_cstr())
+        let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
         let _ = ch.send(Err(missing))
         return (next_req_id, false)
       }
@@ -410,20 +410,20 @@ fn handle_pending_reply(
       let chunk = match base_codec::base64_decode(j_str(res, "data")) {
         Some(b) => b
         None => {
-          let _ = hc_path_unlink(tmp_path.as_cstr())
+          let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
           let _ = ch.send(Err("invalid base64 in task.file"))
           return (next_req_id, false)
         }
       }
       if got_off != Some(offset) || chunk.length() == 0 || offset + chunk.length().to_int64() > expected_size {
-        let _ = hc_path_unlink(tmp_path.as_cstr())
+        let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
         let _ = ch.send(Err("Comma gave a wrong part of file at " + offset.to_string()))
         return (next_req_id, false)
       }
       let real_sz = match write_chunk_at(tmp_path, offset, chunk, offset == 0L) {
         Some(sz) => sz
         None => {
-          let _ = hc_path_unlink(tmp_path.as_cstr())
+          let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
           let _ = ch.send(Err("cannot write downloaded comma temp file"))
           return (next_req_id, false)
         }
@@ -438,7 +438,7 @@ fn handle_pending_reply(
           ("params", build_file_req_params(task, session, seq, msg_id_opt, index, next_off)),
         ])
         if !ws_send_json(ws, frame) {
-          let _ = hc_path_unlink(tmp_path.as_cstr())
+          let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
           let _ = ch.send(Err("comma websocket write failed"))
           return (next_req_id + 1, true)
         }
@@ -448,8 +448,8 @@ fn handle_pending_reply(
         })
         return (next_req_id + 1, false)
       }
-      if next_off != expected_size || real_sz != expected_size || hc_path_rename(tmp_path.as_cstr(), dest_path.as_cstr()) < 0 {
-        let _ = hc_path_unlink(tmp_path.as_cstr())
+      if next_off != expected_size || real_sz != expected_size || (unsafe { hc_path_rename(tmp_path.as_cstr(), dest_path.as_cstr()) }) < 0 {
+        let _ = unsafe { hc_path_unlink(tmp_path.as_cstr()) }
         let _ = ch.send(Err("cannot publish downloaded comma file"))
         return (next_req_id, false)
       }
@@ -771,7 +771,7 @@ pub fn run_comma_worker(
     if !bridge.notify_rpc(cfg.id, CommaRpcKind::SetConnectMcp(eff_ws, cfg.comma_server, cfg.comma_token, None)) {
       io_eprintln(w, "comma: dropped SetConnectMcp(clear) connect=" + cfg.id + " (rpc_in full or closed)")
     }
-    hc_ws_close(ws)
+    unsafe { hc_ws_close(ws) }
     fail_all_pending(pending, posting, "comma websocket disconnected")
     conn_gen = conn_gen + 1L
     if should_stop || host_runtime::cancelled(stop) {

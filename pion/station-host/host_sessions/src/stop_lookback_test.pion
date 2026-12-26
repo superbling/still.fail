@@ -1,0 +1,320 @@
+import "base_codec"
+import "sql_db"
+import "station_sys"
+
+// The next process looks back at the turns that failed just before the stop (stop_lookback.pion). The same through real
+// processes: tests/hub_rig/src/stop_window_suite.pion.
+
+let SLB_TERM : String = "claude exited (code 143) during the turn"
+let SLB_QUIET : String = "Codex app-server disconnected"
+let SLB_KILLED : String = "claude exited (signal KILL) during the turn"
+
+fn slb_must(cond : Bool, what : String) -> Unit { if !cond { panic("stop look back: " + what) } }
+
+// The agent of `key` gone at 2000, as its runner (`run`: what it said it is) and its driver say it.
+fn StopWindowRig::fails(self : StopWindowRig, key : String, error : String, run : Option[String]) -> Unit {
+  match run { Some(r) => self.owner.failover.turn_ends.failed_on.set(key, ("t-" + key, r)); None => () }
+  self.ends(key, Some(error), fail_kind=if error.contains(" exited (") { TurnFailKind::Exited } else { TurnFailKind::Other })
+  slb_must(self.told(key).starts_with("failed "), key + " failed: " + self.told(key))
+}
+
+// The next process, after a stop at `at`, whether it was kept or one before it stands: whose turns go on, by name.
+fn StopWindowRig::next(self : StopWindowRig, at : Int64, runs~ : Array[String] = [], stopped~ : Map[String, String] = Map::new(), kept~ : Bool = true) -> String {
+  slb_must(!kept || station_stop_kept(self.db, at, updated=false).is_ok(), "the stop kept")
+  let stop = match station_stopped(self.db) { Ok(Some(s)) => s; _ => panic("no stop") }
+  let _ = stop_turns_back(self.db, stop, runs, stopped, failover_words_for(None, self.dir), at + 1000L, fn(why : String) -> Unit { panic(why) })
+  slb_must(stopped_back_read(self.db, self.owner).is_ok(), "read")
+  let went : Array[String] = []
+  adopt_cut_off_turns_with_bare(
+    self.w, self.engine, self.db, self.owner, Map::new(), false, at + 1000L,
+    fn(key : String, turn : String, _ : Int64) -> Unit { crash_resume_untold(self.owner, key, turn); went.push(key) },
+    fn(key : String, _ : String) -> Unit { panic(key + " left to a person") },
+    fn(why : String) -> Unit { panic(why) },
+    crash_resume=true, by_stop=true,
+  )
+  slb_must(stop_looked_back(self.db, [], under_way=true).is_ok(), "let go of")
+  went.sort()
+  let mut said = ""
+  for key in went { said = said + " " + key }
+  said
+}
+
+// `f` while another process holds the store of `rig`: what asks for its lock is refused at once.
+fn StopWindowRig::held(self : StopWindowRig, f : () -> Unit) -> Unit {
+  let other = match sql_db::Db::attach(self.dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  slb_must(self.db.set_busy_timeout_ms(0).is_ok(), "no waiting")
+  slb_must(other.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] { f(); Ok(()) }).is_ok(), "held")
+  other.close()
+}
+
+fn slb_locked(r : Result[Unit, sql_db::SqlError]) -> Bool { match r { Err(e) => sql_db::is_busy(e); Ok(_) => false } }
+
+// When the stop kept began.
+fn StopWindowRig::stop_at(self : StopWindowRig) -> Int64 { match station_stopped(self.db) { Ok(Some(s)) => s.mono; _ => -1L } }
+
+test "stop look back: a turn its stop ended goes on, one that failed of itself stands" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-table", ["term", "marked", "older", "killed", "unmarked", "stale", "unknown", "model"])
+  rig.fails("term", SLB_TERM, Some("11 1"))
+  rig.fails("marked", SLB_QUIET, Some("12 1"))
+  rig.fails("older", SLB_QUIET, Some(""))
+  rig.fails("killed", SLB_KILLED, Some("14 1"))
+  rig.fails("unmarked", SLB_QUIET, Some("15 1"))
+  // (its mark is another run's)
+  rig.fails("stale", SLB_QUIET, Some("16 2"))
+  rig.fails("unknown", SLB_QUIET, None)
+  rig.fails("model", "the model refused the request", Some(""))
+  let before = rig.told("killed")
+  let went = rig.next(2005L, runs=["12 1", "14 1", "16 1", "18 1"])
+  slb_must(went == " marked older term", "those the stop ended:" + went)
+  slb_must(rig.told("killed") == before, "a crash stands as it was told")
+  // (what the chat reads now: the failure's own line changed, none added)
+  slb_must(rig.told("term").starts_with("aborted ") && rig.told("term").ends_with(" station.notice.resumedRestart"), rig.told("term"))
+  let lines = match rig.db.first("SELECT COUNT(*) n FROM entries WHERE thread=1 AND kind='message'", []) { Ok(Some(r)) => int_column(r, "n"); _ => -1L }
+  slb_must(lines == 1L, "one line in its chat")
+  slb_must(rig.next(2005L, runs=["15 1"]) == "", "nothing is looked at twice")
+  rig.close()
+}
+
+test "stop look back: five seconds before the stop and no more" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-late", ["a"])
+  rig.fails("a", SLB_TERM, None)
+  slb_must(rig.next(2000L + STOP_LOOK_BACK_MS + 1L) == "", "too long before")
+  rig.close()
+  let rig = sw_rig(w, "slb-in-time", ["a"])
+  rig.fails("a", SLB_TERM, None)
+  slb_must(rig.next(2000L + STOP_LOOK_BACK_MS) == " a", "in time")
+  rig.close()
+}
+
+test "stop look back: what was done about the failure since stands" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-since", ["person", "letter", "newer", "archived", "asks", "free"])
+  for key in ["person", "letter", "newer", "archived", "asks", "free"] { rig.fails(key, SLB_TERM, None) }
+  let run = fn(sql : String) -> Unit { match rig.db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message) } }
+  run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,90,'message','9.1','person','U1','go on',2100)")
+  run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(2,91,'9.2','agent','lead','stop here',2100,'{}');INSERT INTO letter_deliveries(thread,n,session) VALUES(2,91,'letter')")
+  run("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','newer',3,'message',2004)")
+  run("UPDATE sessions SET archived_at=2100 WHERE key='archived'")
+  run("UPDATE turns SET declared='need_human' WHERE id='t-asks'")
+  slb_must(rig.next(2200L) == " free", "only the one nobody saw to")
+  rig.close()
+}
+
+test "stop look back: a process killed as it takes them back leaves each failed or going on" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-killed", ["a"])
+  rig.fails("a", SLB_TERM, None)
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "kept")
+  let stop = StationStop::{ mono: 2005L, updated: false }
+  slb_must(stop_turns_back(rig.db, stop, [], Map::new(), failover_words_for(None, rig.dir), 3000L, fn(why : String) -> Unit { panic(why) }) == 1, "taken back")
+  slb_must(rig.told("a").starts_with("open"), "under way")
+  // (killed here: the next takes it up as any other)
+  slb_must(rig.next(2005L) == " a", "goes on, once")
+  rig.close()
+}
+
+test "stop look back: the fourth stop in a row leaves the failure to a person" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-row", ["a"])
+  slb_must(rig.db.exec(STOP_RESUMES_DDL + ";INSERT INTO stop_resumes(session,count,at) VALUES('a',3,1500);INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome,detail) VALUES('t-0','a',1,'message',900,950,'aborted','other: cut off by restart');UPDATE turns SET kind='resume' WHERE id='t-a'").is_ok(), "three before")
+  rig.fails("a", SLB_TERM, None)
+  let told = rig.told("a")
+  slb_must(rig.next(2005L) == "" && rig.told("a") == told, "stands")
+  rig.close()
+}
+
+test "stop look back: a stop is known by the next process alone, an update's as one" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-stop", ["a"])
+  slb_must(station_stopped(rig.db) is Ok(None), "a crash before")
+  slb_must(station_stop_kept(rig.db, 2005L, updated=true).is_ok(), "kept")
+  slb_must(match station_stopped(rig.db) { Ok(Some(s)) => s.updated; _ => false }, "an update")
+  // (a station from before, which keeps none, ran since)
+  slb_must(rig.db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','a',1,'message',2006)").is_ok(), "since")
+  slb_must(station_stopped(rig.db) is Ok(None), "of another process")
+  rig.close()
+}
+
+test "stop look back: its chat and who opened it are told that it goes on, each once" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-told", ["a"])
+  let mut heard = ""
+  let owner = TurnOwner::{ ..rig.owner, opener: Some(fn(turn : String, key : String, state : String, _ : String) -> Unit { heard = heard + " " + turn + ":" + key + ":" + state }) }
+  let rig = StopWindowRig::{ ..rig, owner }
+  rig.fails("a", SLB_TERM, None)
+  slb_must(heard == " t-a:a:failed", "told it failed:" + heard)
+  let _ = rig.next(2005L)
+  let told = rig.told("a")
+  for _ in 0..<2 { crash_resumed_said(None, rig.db, rig.owner, "a", "t-a", 3000L) }
+  slb_must(heard == " t-a:a:failed t-a:a:goes_on", heard)
+  slb_must(rig.told("a") == told, "its line says so already: " + rig.told("a"))
+  slb_must(opened_state(OPENER_GOES_ON) == "running" && opened_state("failed") == "failed", "at work")
+  rig.close()
+}
+
+test "stop look back: words its agent never answered are told so, through a process killed in between too" (w : World) {
+  station_sys::set_world(w)
+  for killed in [false, true] {
+    let rig = sw_rig(w, "slb-unread-" + killed.to_string(), ["unread", "read"])
+    rig.owner.failover.words_out.set("unread", "t-unread")
+    for key in ["unread", "read"] { rig.fails(key, SLB_QUIET, Some("1 1")) }
+    slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "kept")
+    if killed { slb_must(stop_turns_back(rig.db, StationStop::{ mono: 2005L, updated: false }, ["1 1"], Map::new(), failover_words_for(None, rig.dir), 2500L, fn(why : String) -> Unit { panic(why) }) == 2, "taken back") }
+    // (a process of its own: it knows what the store says alone)
+    let next = StopWindowRig::{ ..rig, owner: wt_test_owner(rig.dir) }
+    slb_must(next.next(2005L, runs=["1 1"]) == " read unread", "both go on")
+    for key in ["unread", "read"] {
+      let words = cut_off_words(rig.db, next.owner, key)
+      slb_must(words.contains("The station restarted") && words.contains(READ_CHAT_FIRST) == (key == "unread"), key + ": " + words)
+    }
+    rig.close()
+  }
+}
+
+test "stop look back: what an agent wrote stays as it wrote it, and its chat is told after" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-own-words", ["a"])
+  rig.fails("a", SLB_TERM, None)
+  // (its failure never reached the chat: the turn is still about what its agent said it waits for)
+  slb_must(rig.db.exec("UPDATE entries SET author_kind='agent',author='a',text='waiting for the build',ts='1.5',notice=NULL WHERE thread=1;UPDATE turns SET about_ts='1.5',declared='waiting' WHERE id='t-a'").is_ok(), "its own words")
+  slb_must(rig.next(2005L) == " a", "goes on")
+  let entries = fn() -> String {
+    let mut said = ""
+    match rig.db.all("SELECT kind,author_kind,text,notice FROM entries WHERE thread=1 ORDER BY n", []) {
+      Ok(rows) => { for r in rows { said = said + "|" + text_column(r, "kind") + " " + text_column(r, "author_kind") + " " + (if text_column(r, "author_kind") == "agent" { text_column(r, "text") } else { failure_notice_key(text_column(r, "notice")) }) } }
+      Err(e) => panic(e.message)
+    }
+    said
+  }
+  slb_must(entries() == "|message agent waiting for the build", "not edited: " + entries())
+  crash_resumed_said(None, rig.db, rig.owner, "a", "t-a", 3000L)
+  slb_must(entries() == "|message agent waiting for the build|message station " + CRASH_RESUMED, "told after: " + entries())
+  rig.close()
+}
+
+test "stop look back: one a person stopped stands, whoever else goes on" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-stopped", ["a", "b"])
+  for key in ["a", "b"] { rig.fails(key, SLB_TERM, None) }
+  let before = rig.told("a")
+  let stopped : Map[String, String] = Map::new()
+  stopped.set("a", "t-a")
+  slb_must(rig.next(2005L, stopped~) == " b" && rig.told("a") == before, "stands as it was told: " + rig.told("a"))
+  let edits = match rig.db.first("SELECT COUNT(*) n FROM entries WHERE thread=1 AND kind='edit'", []) { Ok(Some(r)) => int_column(r, "n"); _ => -1L }
+  slb_must(edits == 0L, "its line as it was")
+  rig.close()
+}
+
+// (each time told by the wall clock is of one set forward or back since)
+test "stop look back: a clock set meanwhile, or a turn begun as the stop did, changes nothing" (w : World) {
+  station_sys::set_world(w)
+  for moved in [-600000L, 600000L] {
+    let rig = sw_rig(w, "slb-clock-" + moved.to_string(), ["a", "late"])
+    let _ = actor_handle_ended_with(None, None, rig.engine, rig.db, rig.owner, "a", "t-a", Some(SLB_TERM), rig.dir, 2000000L + moved, 2000L, fail_kind=TurnFailKind::Exited)
+    slb_must(rig.db.exec("UPDATE turns SET started_at=3000 WHERE id='t-late'").is_ok(), "begun after the stop did")
+    let next = StopWindowRig::{ ..rig, owner: wt_test_owner(rig.dir) }
+    slb_must(next.next(2005L) == " a late", "both go on")
+    rig.close()
+  }
+}
+
+test "stop look back: a process killed before it told anyone leaves that to the next, told once" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-told-next", ["a"])
+  let mut heard = ""
+  let hears = fn() -> StopWindowRig { StopWindowRig::{ ..rig, owner: TurnOwner::{ ..wt_test_owner(rig.dir), opener: Some(fn(turn : String, key : String, state : String, _ : String) -> Unit { heard = heard + " " + turn + ":" + key + ":" + state }) } } }
+  rig.fails("a", SLB_TERM, None)
+  slb_must(rig.next(2005L) == " a", "goes on")
+  let told = rig.told("a")
+  // (killed here: the next one knows what the store says alone)
+  for _ in 0..<2 {
+    let next = hears()
+    slb_must(stopped_back_read(next.db, next.owner).is_ok(), "read")
+    if next.owner.failover.crash_resumes.back.contains("a") {
+      crash_resume_untold(next.owner, "a", "t-a")
+      crash_resumed_said(None, next.db, next.owner, "a", "t-a", 3000L)
+    }
+  }
+  slb_must(heard == " t-a:a:goes_on", "who opened it, once:" + heard)
+  slb_must(rig.told("a") == told, "its line says so already: " + rig.told("a"))
+  // (nor of one whose chat is at another turn by now)
+  slb_must(rig.db.exec("INSERT INTO stopped_back(session,turn,restated) VALUES('a','t-a',1);INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','a',1,'message',4000)").is_ok(), "at another")
+  let next = hears()
+  slb_must(stopped_back_read(next.db, next.owner).is_ok() && !next.owner.failover.crash_resumes.back.contains("a"), "let go of")
+  rig.close()
+}
+
+test "stop look back: what is said in a chat its agent left counts for nothing" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-left", ["a", "other"])
+  rig.fails("a", SLB_TERM, None)
+  slb_must(rig.db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(2,'a','chat',1000,1500);INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,90,'message','9.1','person','lin@example.com','hello',2100);UPDATE turns SET ended_at=1900,outcome='completed' WHERE id='t-other'").is_ok(), "left")
+  slb_must(rig.next(2200L) == " a", "goes on")
+  rig.close()
+}
+
+test "stop look back: a start with nothing to look back at asks for no lock" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-idle", ["a"])
+  rig.says("a", "all_done")
+  rig.ends("a", None)
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "a clean stop")
+  let mark = rig.dir + "/left.told"
+  slb_must(station_sys::write_file_atomic(mark, "9 9".to_bytes()), "mark")
+  slb_must(rig.db.exec(CRASH_WAITS_DDL).is_ok(), "a crash was gone on after here once")
+  rig.held(fn() -> Unit {
+    slb_must(crash_waits_left(rig.db).is_ok(), "no turn waits to go on")
+    slb_must(stopped_back_read(rig.db, rig.owner).is_ok(), "no chat to tell")
+    slb_must(stop_looked_back(rig.db, [(mark, "9 9")], under_way=false).is_ok() && station_sys::lstat_raw(mark).is_none(), "nothing to let go of but the marks")
+    // (a turn under way may still end under this process, no stop of its: the one before is let go of then)
+    slb_must(slb_locked(stop_looked_back(rig.db, [], under_way=true)), "let go of in a write")
+  })
+  slb_must(rig.stop_at() == 2005L, "says the same till a turn begins")
+  slb_must(rig.db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','a',1,'message',4000)").is_ok(), "begun")
+  slb_must(station_stopped(rig.db) is Ok(None), "and nothing after")
+  rig.close()
+}
+
+test "stop look back: a process told to stop before it was through leaves it whole to the next" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-again", ["a", "b"])
+  for key in ["a", "b"] { rig.fails(key, SLB_QUIET, Some("1 1")) }
+  let mark = rig.dir + "/left.told"
+  slb_must(station_sys::write_file_atomic(mark, "1 1".to_bytes()), "mark")
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "kept")
+  let word = sql_db::stop_word()
+  let id = Some(unsafe { sql_db::stop_word_id(word) })
+  unsafe { sql_db::stop_word_say(word) }
+  let mut left = ""
+  till_stopped(rig.db, id, fn() -> Unit {
+    let _ = stop_turns_back(rig.db, StationStop::{ mono: 2005L, updated: false }, ["1 1"], Map::new(), failover_words_for(None, rig.dir), 2500L, fn(_ : String) -> Unit { left = left + " turns" })
+    if stopped_back_read(rig.db, rig.owner).is_err() { left = left + " told" }
+    if stop_looked_back(rig.db, [(mark, "1 1")], under_way=true).is_err() { left = left + " kept" }
+  })
+  slb_must(left == " turns told kept", "each given up:" + left)
+  slb_must(station_sys::lstat_raw(mark).is_some() && rig.told("a").starts_with("failed "), "as it was: " + rig.told("a"))
+  // (its own stop, long after: by that one no turn failed just before)
+  slb_must(station_stop_kept(rig.db, 90000L, updated=false, unseen=true).is_ok() && rig.stop_at() == 2005L, "the stop before stands")
+  let next = StopWindowRig::{ ..rig, owner: wt_test_owner(rig.dir) }
+  slb_must(next.next(90000L, runs=["1 1"], kept=false) == " a b", "both go on")
+  // (nor does one before stand once a turn began after it)
+  slb_must(station_stop_kept(rig.db, 91000L, updated=false).is_ok(), "kept")
+  slb_must(rig.db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','a',1,'message',4000)").is_ok(), "begun")
+  slb_must(station_stop_kept(rig.db, 92000L, updated=false, unseen=true).is_ok() && rig.stop_at() == 92000L, "its own")
+  rig.close()
+}
+
+test "stop look back: a stop goes without its record where another process holds the store" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-held", ["a"])
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "kept")
+  rig.held(fn() -> Unit {
+    slb_must(rig.db.set_busy_timeout_ms(5000).is_ok(), "waits as the actor does")
+    slb_must(slb_locked(station_stop_kept(rig.db, 3000L, updated=false, wait_ms=0)), "not kept")
+    slb_must(match rig.db.first("PRAGMA busy_timeout", []) { Ok(Some(r)) => int_column(r, "timeout") == 5000L; _ => false }, "and waits so after")
+  })
+  slb_must(rig.stop_at() == 2005L, "the one before says what it said")
+  rig.close()
+}

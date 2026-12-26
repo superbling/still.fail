@@ -12,13 +12,14 @@ import "station_common"
 let PORTAL_CONSENT_WAIT_MS : Int = 4000
 let PORTAL_CLOSE_GRACE_MS : Int = 2000
 
+// A helper asked for consent and not yet handed to a view. Never changed once made: what is read of it meanwhile makes
+// the next one, so what is taken from under the state's lock is no one else's.
 struct PendingLinuxPortal {
   child : proc::Child
-  mut carry : Bytes
-  mut ready_pkt : Option[Bytes]
-  mut ready_rest : Bytes
-  mut width : Int
-  mut height : Int
+  // Bytes read that make no whole packet yet.
+  carry : ImmBytes
+  // The `ready` packet, with what came after it.
+  ready : Option[ImmBytes]
 }
 
 struct LinuxPortalState {
@@ -72,14 +73,13 @@ fn linux_portal_watcher_run(w : World, data : String, stop_flag : AtomicInt, wak
     }
     let _ = watcher.io_lock.lock()
     let mut ended = false
-    // (the carry is copied out: the pending's own bytes stay under the lock)
-    let mut target : Option[(proc::Child, Bytes)] = None
+    let mut target : Option[(proc::Child, ImmBytes)] = None
     watcher.state.with_lock(fn(st) {
       if st.closed || stop_flag.load() != 0 {
         ended = true
       } else {
         target = match st.pending {
-          Some(p) if p.ready_pkt.is_none() => Some((p.child, p.carry.slice(0, p.carry.length())))
+          Some(p) if p.ready.is_none() => Some((p.child, p.carry))
           _ => None
         }
       }
@@ -96,22 +96,18 @@ fn linux_portal_watcher_run(w : World, data : String, stop_flag : AtomicInt, wak
         let mut failed_child : Option[proc::Child] = None
         watcher.state.with_lock(fn(st2) {
           if let Some(p) = st2.pending {
-            if p.ready_pkt.is_none() {
+            if p.ready.is_none() {
               match read_res {
                 Ok(Data(chunk)) => {
-                  let merged = portal_concat(carry, chunk)
+                  let merged = portal_concat(carry.to_bytes(), chunk)
                   match portal_parse_ready_buf(merged) {
                     Ok((Some((pkt, rest, rw, rh)), _)) => {
-                      p.ready_pkt = Some(pkt)
-                      p.ready_rest = rest
-                      p.carry = Bytes::new(0)
-                      p.width = rw
-                      p.height = rh
+                      st2.pending = Some(PendingLinuxPortal::{ child: p.child, carry: ImmBytes::new(), ready: Some(portal_concat(pkt, rest).to_imm()) })
                       st2.asking = false
                       if rw > 0 && rh > 0 { st2.width = rw; st2.height = rh }
                       notify = true
                     }
-                    Ok((None, rem)) => p.carry = rem
+                    Ok((None, rem)) => st2.pending = Some(PendingLinuxPortal::{ child: p.child, carry: rem.to_imm(), ready: None })
                     Err(e) => {
                       failed_child = Some(p.child)
                       st2.pending = None
@@ -211,7 +207,6 @@ fn take_pending_linux_portal(key : String) -> (Option[PendingLinuxPortal], Optio
   match linux_portal_watcher_get(key) {
     Some(watcher) => {
       let _ = watcher.io_lock.lock()
-      // (the pending is taken out of the state, so nothing under the lock keeps it)
       let mut existing : Option[PendingLinuxPortal] = None
       let had_err = watcher.state.with_lock(fn(st) {
         existing = st.pending
@@ -237,9 +232,9 @@ fn park_pending_linux_portal(w : World, key : String, child : proc::Child, carry
       return
     }
   }
+  let kept_carry = carry.to_imm()
   let _ = watcher.io_lock.lock()
   let mut ended = false
-  // (the one replaced is taken out of the state, so nothing under the lock keeps it)
   let mut replaced : Option[PendingLinuxPortal] = None
   watcher.state.with_lock(fn(st) {
     if st.closed || watcher.stop_flag.load() != 0 {
@@ -247,7 +242,7 @@ fn park_pending_linux_portal(w : World, key : String, child : proc::Child, carry
     } else {
       replaced = st.pending
       st.pending = Some(PendingLinuxPortal::{
-        child, carry, ready_pkt: None, ready_rest: Bytes::new(0), width: 0, height: 0,
+        child, carry: kept_carry, ready: None,
       })
       st.last_error = None
       st.asking = true
@@ -413,10 +408,10 @@ fn[T] run_linux_portal_frames(
   let (pending_opt, _) = take_pending_linux_portal(park_key)
   let (child, ready_head) = match pending_opt {
     Some(p) => {
-      if let Some(pkt) = p.ready_pkt {
-        (p.child, portal_concat(pkt, p.ready_rest))
+      if let Some(ready) = p.ready {
+        (p.child, ready.to_bytes())
       } else {
-        match wait_linux_portal_ready(w, stop, p.child, p.carry, PORTAL_CONSENT_WAIT_MS) {
+        match wait_linux_portal_ready(w, stop, p.child, p.carry.to_bytes(), PORTAL_CONSENT_WAIT_MS) {
           Ok(PortalReady(pkt, rest, rw, rh)) => {
             portal_record_size(park_key, rw, rh)
             (p.child, portal_concat(pkt, rest))

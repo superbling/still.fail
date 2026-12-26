@@ -286,7 +286,7 @@ fn Copies::live_stamps(self : Copies, wait_ms : Int, refused : (String,String) -
   if self.backup.s3.length() == 0 { return Ok(base_codec::json_null()) }
   let db = match sql_db::Db::attach(self.real+"/stillfail.db",wait_ms=wait_ms) { Ok(d) => d; Err(e) => return Err(e.message) }
   // (a deletion's last export, begun as the station stops, reads with no wait and is not cut)
-  if self.stop.load() == 0 && !db.stop_on(gc_stop_word_at(self.handle.store_stop.word)) {
+  if self.stop.load() == 0 && !(unsafe { db.stop_on(gc_stop_word_at(self.handle.store_stop.word)) }) {
     db.close()
     return Err("the connection could not be given its stop word")
   }
@@ -407,6 +407,18 @@ fn Copies::close_ledger_progress(
   Ok(CloseLedger::{ slots, pending })
 }
 
+fn s3_probe_unlocked(sink : station_replica::ReplicaSink, ws : String, origin : String) -> Result[Unit, S3Failure] {
+  match station_replica::S3Fence::from_sink(sink, ws, origin, ca_nonce) {
+    Ok(fence) => match fence.ensure_conditions_probed() {
+      Ok(()) => Ok(())
+      Err(station_replica::S3ErrorKind::Offline) => Err(S3Failure::{ why: s3_error_text(station_replica::S3ErrorKind::Offline), reason: "offline" })
+      Err(station_replica::S3ErrorKind::Cancelled) => Err(s3_failed(S3_STOPPED))
+      Err(e) => Err(s3_failed(s3_error_text(e)))
+    }
+    Err(e) => Err(s3_failed(s3_error_text(e)))
+  }
+}
+
 fn live_sync(
   w : World, real : String, level : S3Level, head : station_replica::Head, stamp : String, exports : host_runtime::BoundedChan[ExportAsk],
   published : (Int64) -> Unit, refresh : (Int64) -> Unit,
@@ -417,7 +429,9 @@ fn live_sync(
   step_staged : Int64 = LIVE_STEP_STAGED,
   verified_packs : Option[LiveVerifiedPacks] = None,
   now_mono_ms : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  log_err : Option[(String) -> Unit] = None,
 ) -> Result[Int,S3Failure] {
+  let emit = match log_err { Some(f) => f; None => fn(why) { io_eprintln(w, why) } }
   let db = match s3_step("store",fn() { sql_db::Db::attach(real+"/stillfail.db",wait_ms=5000) }) { Ok(d) => d; Err(e) => return Err(s3_failed(e.message)) }
   // (the sessions actor writes this store: a wait for it, a statement and a transaction here end with the stop)
   if !store.stops(db) {
@@ -427,11 +441,23 @@ fn live_sync(
   let backup = fn() -> station_replica::NormalizedBackupConfig {
     s3_step("config",fn() { backup_config(w, real) })
   }
+  let last_misses : Map[String, (String, String)] = Map::new()
+  let on_chunk_miss = fn(branch : String, hash : String, local_reason : String, local_ext : String) -> Unit {
+    let (remade_reason, remade_ext) = last_misses.get(hash).unwrap_or(("", ""))
+    let reason = if local_reason != "" { local_reason } else if remade_reason != "" { remade_reason } else { "unknown" }
+    let ext = if local_ext != "" && local_ext != "other" && local_ext != "none" { local_ext } else if remade_ext != "" { remade_ext } else if local_ext != "" { local_ext } else { "none" }
+    emit(s3_chunk_miss_line(level.client.target.id, branch, hash, reason, ext))
+  }
   let result = live_sync_with(db,real,level,head,stamp,backup,fn(hashes) {
-    s3_step("export",fn() { export_sources(exports,fn() -> Bool { host_runtime::cancelled(level.stop) },hashes) })
-  },published,refresh,prior,remember,log_warn=fn(why) { io_eprintln(w,why) },settled=fn(f) {
+    s3_step("export",fn() {
+      let (paths, misses) = export_sources_with_misses(exports,fn() -> Bool { host_runtime::cancelled(level.stop) },hashes)?
+      for h in hashes { let _ = last_misses.remove(h) }
+      for h in misses.keys() { last_misses.set(h, misses[h]) }
+      Ok(paths)
+    })
+  },published,refresh,prior,remember,log_warn=emit,settled=fn(f) {
     match store.held(f) { Some(r) => r; None => Err(S3_STOPPED) }
-  },retained_logs=retained_logs,has_newer_head=has_newer_head,step_ms=step_ms,step_staged=step_staged,verified_packs=verified_packs,now_mono_ms=now_mono_ms)
+  },retained_logs=retained_logs,has_newer_head=has_newer_head,step_ms=step_ms,step_staged=step_staged,verified_packs=verified_packs,now_mono_ms=now_mono_ms,on_chunk_miss=on_chunk_miss)
   db.close()
   result
 }
@@ -448,6 +474,7 @@ fn live_sync_with(
   step_staged : Int64 = LIVE_STEP_STAGED,
   verified_packs : Option[LiveVerifiedPacks] = None,
   now_mono_ms : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  on_chunk_miss : (String, String, String, String) -> Unit = fn(_, _, _, _) {},
 ) -> Result[Int,S3Failure] {
   let ws = head.workspace
   let target = level.client.target
@@ -494,7 +521,7 @@ fn live_sync_with(
           Err(_) if host_runtime::cancelled(level.stop) => ()
           Err(e) => log_warn("copies: former Live backup cleanup deferred: "+e)
         }
-      },settled=settled,step_ms=step_ms,step_staged=step_staged,retained_logs=retained_logs,has_newer_head=has_newer_head,verified_packs=verified_packs,now_mono_ms=now_mono_ms)?
+      },settled=settled,step_ms=step_ms,step_staged=step_staged,retained_logs=retained_logs,has_newer_head=has_newer_head,verified_packs=verified_packs,now_mono_ms=now_mono_ms,on_chunk_miss=on_chunk_miss)?
     if watermark > 0L && !head.partial && missing == 0 {
       match s3_step("store",fn() { station_store::clear_retire_old_gens(db,ws,target.id,watermark) }) { Ok(_) => wake_manual_compaction(); Err(e) => return Err(e.message) }
     }

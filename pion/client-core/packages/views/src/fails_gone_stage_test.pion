@@ -1,12 +1,12 @@
-// `failsGone` stage projection (`listed_row_stood`, `project_chats`, `project_chat_row_of_record`,
+// `failsGone` stage and tone projection (`listed_row_stood`, `project_chats`, `project_chat_row_of_record`,
 // `project_chat_peek_raw`) and 3-layer cache invalidation (`whole_sig`, `rfp`, `kept_chat_rows`),
-// 1:1 with `client/core-ts/src/views/views.ts` (`goneIn`, `#listKeyOf`, `#wholeOf`, `#listRow`)
-// and `client/core-ts/test/chat-stage.test.ts`.
+// including the stage rules from `client/core-ts/test/chat-stage.test.ts`.
 
 import "base_codec"
 import "effect"
 import "shell"
 import "sql"
+import "store"
 
 fn fg_brief(address : String) -> StationBrief {
   StationBrief::{ address, id: address, name: address, emoji: None, icon: None, online: true, updating: false, late: false, offline_text: None, reconnecting_text: None, running: 0 }
@@ -67,16 +67,24 @@ test "fails_gone: listed_row_stood, project_chats, chat_row and chat_peek match 
 
   // 1. Direct `listed_row_stood`
   let stood_wait = listed_row_stood(raw_100, Some(10), false, false, me, marks.member_index, "done", "zh", station~)
+  assert_opt_eq(stood_wait.tone, Some("alert"))
   assert_opt_eq(stood_wait.stage, Some("wait"))
   assert(stood_wait.archive_read.is_none())
 
   let stood_gone = listed_row_stood(raw_100, Some(10), false, false, me, marks.member_index, "done", "zh", station~, fails_gone=gone_100)
+  if stood_gone.tone.is_some() { panic("dismissed failure still marked " + stood_gone.tone.unwrap_or("")) }
+  assert_opt_eq(stood_gone.state, Some("failed"))
+  assert(stood_gone.state_text.is_some() && stood_gone.state_text == stood_wait.state_text)
   assert_opt_eq(stood_gone.stage, None)
   assert(stood_gone.archive_read.is_none())
 
   let stood_newer = listed_row_stood(raw_200, Some(10), false, false, me, marks.member_index, "done", "zh", station~, fails_gone=gone_100)
+  assert_opt_eq(stood_newer.tone, Some("alert"))
   assert_opt_eq(stood_newer.stage, Some("wait"))
   assert(stood_newer.archive_read.is_none())
+  let other = listed_row_stood(fg_failed_raw("c-1", 11, 100L), Some(11), false, false, me, marks.member_index, "done", "zh", station~, fails_gone=gone_100)
+  assert_opt_eq(other.tone, Some("alert"))
+  assert_opt_eq(other.stage, Some("wait"))
 
   // 2. `project_chats` across the same `RowsMemo`: initial -> dismissed -> cleared -> dismissed -> newer failure
   let fake = ViewsFakeDb::new()
@@ -105,6 +113,8 @@ test "fails_gone: listed_row_stood, project_chats, chat_row and chat_peek match 
     sql::SqlResult::Err(e) => panic(e.message)
   }
   let r_gone = fg_first_item(v_gone)
+  assert_eq(j_bool(r_gone, "unread"), j_bool(r_init, "unread"))
+  assert_opt_eq(j_opt_str(r_gone, "tone"), if j_bool(r_init, "unread") { Some("done") } else { None })
   assert_opt_eq(fg_stage_of(r_gone), None)
   assert(!fg_has_archive_read(r_gone))
 
@@ -114,6 +124,7 @@ test "fails_gone: listed_row_stood, project_chats, chat_row and chat_peek match 
     sql::SqlResult::Err(e) => panic(e.message)
   }
   assert_opt_eq(fg_stage_of(fg_first_item(v_cleared)), Some("wait"))
+  assert_opt_eq(j_opt_str(fg_first_item(v_cleared), "tone"), Some("alert"))
 
   // Re-dismissing, then arriving with a newer failure (`endedAt = 200`) returns to `wait`
   let v_gone2 = match project_chats(db, "ws", briefs, now, memo, marks, lang="zh", fails_gone_by_station=by_st) {
@@ -128,6 +139,7 @@ test "fails_gone: listed_row_stood, project_chats, chat_row and chat_peek match 
     sql::SqlResult::Err(e) => panic(e.message)
   }
   let r_newer = fg_first_item(v_newer)
+  assert_opt_eq(j_opt_str(r_newer, "tone"), Some("alert"))
   assert_opt_eq(fg_stage_of(r_newer), Some("wait"))
   assert(!fg_has_archive_read(r_newer))
 
@@ -143,13 +155,36 @@ test "fails_gone: listed_row_stood, project_chats, chat_row and chat_peek match 
     sql::SqlResult::Err(e) => panic(e.message)
   }
   assert_opt_eq(match cr_gone { Some(r) => r.stage; None => None }, None)
+  assert(match cr_gone { Some(r) => r.tone.is_none() && r.state == Some("failed"); None => false })
   assert(match cr_gone { Some(r) => r.archive_read.is_none(); None => true })
 
   let show = project_chat_peek_raw(station, "c-0", NormalizedChatRow::kept(raw_100), briefs, marks, now, lang="zh")
   assert_opt_eq(show.stage, Some("wait"))
   let peek_gone = project_chat_peek_raw(station, "c-0", NormalizedChatRow::kept(raw_100), briefs, marks, now, lang="zh", fails_gone=gone_100)
   assert_opt_eq(peek_gone.stage, None)
+  assert_opt_eq(peek_gone.tone, None)
   assert(peek_gone.archive_read.is_none())
+}
+
+test "fails_gone: an unread message, an open need and a failed send keep their own marks" {
+  let station = "ws/st-1"
+  let marks = ViewerMarks::new("lin@example.com")
+  let me = base_codec::json_obj([("email", base_codec::json_str(marks.me))])
+  let raw = fg_failed_raw("c-0", 10, 100L)
+  let fails_gone = [station + "/c-0@100"]
+  let unread = listed_row_stood(raw, Some(10), true, false, me, marks.member_index, "done", "en", station~, fails_gone~)
+  if unread.tone != Some("done") { panic("expected unread after dismissal, got " + unread.tone.unwrap_or("none")) }
+  for example in [(marks.me, "wait", "wait"), ("lee@example.com", "busy", "run")] {
+    let (assignee, tone, stage) = example
+    let need = base_codec::json_obj([("seq", base_codec::json_int(7)), ("message", base_codec::json_obj([])), ("decider", base_codec::json_str(assignee))])
+    let asked = listed_row_stood(nv_set(raw, "need", need), Some(10), true, false, me, marks.member_index, "done", "en", station~, fails_gone~)
+    assert_opt_eq(asked.tone, Some(tone))
+    assert_opt_eq(asked.stage, Some(stage))
+  }
+  let row = listed_chat_row(fg_brief(station), false, "c-0", raw, None, 100L, marks, None, "done", "en", fails_gone~)
+  let unsent = chat_row_failed_send(row, "draft", "en")
+  assert_opt_eq(unsent.tone, Some("alert"))
+  assert_opt_eq(unsent.stage, Some("wait"))
 }
 
 test "fails_gone: listed_key_prefix omits failsGone when empty and rewrite_kept_chat preserves dismissed state" {
@@ -204,8 +239,16 @@ test "fails_gone: listed_key_prefix omits failsGone when empty and rewrite_kept_
   }
   assert_eq(written_sent.length(), 1)
   let rewritten_gone = parse_json_or_null(written_sent[0])
+  if j_opt_str(rewritten_gone, "tone").is_some() { panic("cached row kept the dismissed alert") }
   assert_opt_eq(fg_stage_of(rewritten_gone), None)
   assert(!fg_has_archive_read(rewritten_gone))
+
+  // A row written by the old maker can have no wait stage and still carry the dismissed alert.
+  let old_key = "pion/4/" + key_gone.slice(store::LISTED_CHAT_KEY_PREFIX.length(), key_gone.length())
+  match rewrite_kept_chat_checked(db, station, "c-0", old_key, raw_100, None, 100L, None, fn(_ws : String) -> Members { marks.member_index }) {
+    sql::SqlResult::Ok(v) => assert(v.is_none())
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
 
   // Without `failsGone` in the key, `rewrite_kept_chat` keeps `stage: "wait"`
   let key_empty = empty_prefix + ",\"thread\":10}"
@@ -215,5 +258,6 @@ test "fails_gone: listed_key_prefix omits failsGone when empty and rewrite_kept_
   }
   assert_eq(written_sent.length(), 2)
   let rewritten_wait = parse_json_or_null(written_sent[1])
+  assert_opt_eq(j_opt_str(rewritten_wait, "tone"), Some("alert"))
   assert_opt_eq(fg_stage_of(rewritten_wait), Some("wait"))
 }

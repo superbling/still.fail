@@ -53,14 +53,14 @@ pub enum MaintJob {
   UsageRollup
 }
 
-/// A task registered: its name (its spec's, or a family's `index:<name>`), what it is, and what it carries: the `rowid`
-/// the jobs let go of reached (`after`), the room's keeping (`keep`), the least free pages worth trimming (`least`),
+/// A task registered: its name (its spec's, or a family's `index:<name>`), what it is, and what it carries: the
+/// `jobs.prune` state machine (`prune`), the room's keeping (`keep`), the least free pages worth trimming (`least`),
 /// and not before when it may go again (`not_before`: the Markdown read again waits for the app's first pages; one stuck
 /// at its least waits out its backoff), and how often in a row it was out of its budget at its least (`stuck_outs`).
 pub struct MaintTask {
   name : String
   job : MaintJob
-  mut after : Int64
+  prune : store::JobPruneState
   mut begun : Bool
   least : Int64
   mut not_before : Int64
@@ -171,7 +171,7 @@ pub fn MaintState::new() -> MaintState {
 }
 
 fn maint_task(name : String, job : MaintJob, least : Int64 = 0L) -> MaintTask {
-  MaintTask::{ name, job, after: 0L, begun: false, least, not_before: 0L, stuck_outs: 0 }
+  MaintTask::{ name, job, prune: store::JobPruneState::new(), begun: false, least, not_before: 0L, stuck_outs: 0 }
 }
 
 /// A task registered (one of a name at a time: one pending already of it stays).
@@ -211,7 +211,7 @@ pub fn ClientCore::maint_has(self : ClientCore, name : String) -> Bool {
 /// and `chat_tag` made again, the large tables' indexes, the `slack_said` backfill), the jobs over let go of, the room
 /// given back. A database only read keeps nothing up.
 pub fn ClientCore::maint_open(self : ClientCore) -> Unit {
-  self.maint.pending = []
+  self.maint_clear_pending()
   self.maint.sizes.clear()
   self.maint.kept.clear()
   self.maint.saved.clear()
@@ -465,6 +465,8 @@ pub fn ClientCore::maint_only(self : ClientCore, name : String) -> Unit {
   for p in self.maint.pending {
     if p.name == name {
       left.push(p)
+    } else {
+      p.prune.release_watch()
     }
   }
   self.maint.pending = left
@@ -548,13 +550,23 @@ fn ClientCore::maint_cooling(self : ClientCore, name : String, quiet : Option[st
   }
 }
 
+fn ClientCore::maint_clear_pending(self : ClientCore) -> Unit {
+  for p in self.maint.pending {
+    p.prune.release_watch()
+  }
+  self.maint.pending = []
+}
+
 fn ClientCore::maint_drop(self : ClientCore, t : MaintTask) -> Unit {
   let left : Array[MaintTask] = []
   for p in self.maint.pending {
     if p.name != t.name {
       left.push(p)
+    } else {
+      p.prune.release_watch()
     }
   }
+  t.prune.release_watch()
   self.maint.pending = left
   self.maint.sizes.remove(t.name)
   if t.job is MaintJob::Prune { self.jobs_kept.pruning = false }
@@ -667,7 +679,7 @@ pub fn ClientCore::maint_turn(self : ClientCore, now : Int64, quiet : Option[sto
     return None
   }
   if self.db.is_closed() || self.db.is_read_only() || self.membership.is_unauthenticated() {
-    self.maint.pending = []
+    self.maint_clear_pending()
     return None
   }
   // (a database within its room runs no `room.keep`: the chats' messages an older core let go of are kept again here,
@@ -710,7 +722,19 @@ pub fn ClientCore::maint_turn(self : ClientCore, now : Int64, quiet : Option[sto
           at = Some(match at { Some(a) => if a < when { a } else { when }; None => when })
           continue
         }
-        // room.trim ends with wal_checkpoint(TRUNCATE), pausing the WAL worker and syncing on the core thread.
+        // A downgrade-recreated `letter_n` on an already-rowid `letter` drops in one uninterruptible OP_Destroy, so
+        // defer it until the app is hidden and idle.
+        (MaintJob::LetterLayout, Some(q)) if !q.hidden && store::letter_layout_only_index_drop(self.db) => {
+          skip.set(t.name, true)
+          continue
+        }
+        (MaintJob::LetterLayout, Some(q)) if q.hidden && now - q.since < store::MAINT_IDLE_HIDDEN_MS && store::letter_layout_only_index_drop(self.db) => {
+          let when = q.since + store::MAINT_IDLE_HIDDEN_MS
+          skip.set(t.name, true)
+          at = Some(match at { Some(a) => if a < when { a } else { when }; None => when })
+          continue
+        }
+        // room.trim commits incremental_vacuum pages (WAL draining runs on the WAL worker and quiet PASSIVE checkpoint).
         // jobs.prune can scan the entire job table (NOT INDEXED). opened.layout and letter.layout change two tables'
         // names in one step, each reading the whole schema. All wait for foreground quiet.
         (job, Some(q)) if (job is MaintJob::Trim || job is MaintJob::Prune || job is MaintJob::OpenedLayout || job is MaintJob::LetterLayout) && !q.hidden && now - q.since < store::MAINT_IDLE_MS => {
@@ -802,6 +826,7 @@ pub fn ClientCore::maint_turn(self : ClientCore, now : Int64, quiet : Option[sto
   let stepped = self.maint_step(t, b, size.n)
   let keep_least = match t.job {
     MaintJob::ChatFind => self.chat_find_at_least()
+    MaintJob::Prune => t.prune.at_least()
     _ => keep_least_before
   }
   self.maint.last = self.rt.now()
@@ -993,12 +1018,9 @@ fn ClientCore::maint_step(self : ClientCore, t : MaintTask, b : Option[sql::Budg
         t.begun = true
         let _ = self.jobs_kept.count.count(true)
       }
-      let (s, at) = store::maint_prune(db, b, t.after, n, fn(st : String, id : String) -> Bool { self.job_shown(st, id) })
+      let s = store::maint_prune_step(db, b, t.prune, n, fn(st : String, id : String) -> Bool { self.job_shown(st, id) })
       match s {
-        store::MaintStepped::More(true) => {
-          t.after = at
-          self.jobs_kept.steps += 1
-        }
+        store::MaintStepped::More(true) => self.jobs_kept.steps += 1
         _ => ()
       }
       s

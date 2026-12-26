@@ -1,19 +1,55 @@
 import "sf"
+import "dmath"
 import "signals"
 import "ui"
 import "view"
 
-// The cards and bottom overlays with something to press that a window's toast stands over, never on: a chat's failed
-// move, a move under way at its foot, a turn to try again, a viewer's 查看原图 offer. Each says where it is laid out
-// while it is visible (toast_keeps_off); the toast's place reads them (toast_over_cards).
+// What a window's toast stands over, never on: the box a person writes in with what stands over it (a chat's composer
+// and its capsules, a new chat's), and the cards and bottom overlays with something to press: a chat's failed move, a
+// move under way at its foot, a turn to try again, a viewer's 查看原图 offer. Each says where it is laid out while it is
+// visible (toast_keeps_off); the toast's place reads them (toast_over_cards).
+
+///|
+/// The layer of its window a card is on, by which a toast knows what covers it.
+pub enum ToastLayer {
+  // In a page: covered by a tab over the whole window, a sheet or a dialog.
+  InPage
+  // In a tab over the whole window (tab_full): covered by a sheet or a dialog.
+  InFullTab
+  // In a sheet or a dialog itself.
+  InSheet
+}
+
+///|
+/// Lent by the tab over the whole window to what is made in it.
+pub let toast_full_tab_lent : view::Lent[Bool] = view::Lent::new()
+
+///|
+/// What a card is a piece of where a person writes in it: its composer (a node all its pieces name, its box and what stands
+/// over it), and whether that one's page is in front (reactive).
+pub struct ToastWriting {
+  of : view::NodeId
+  shows : () -> Bool
+}
 
 ///|
 struct ToastCard {
   tree : Int
   // Which chat owns this card; None for non-chat cards always considered in the same window tree.
   chat : Option[(String, String)]
-  // Its visible top and foot in the window; None while hidden, scrolled out, parked, or not yet laid out.
-  at : signals::Signal[Option[(Double, Double)]]
+  layer : ToastLayer
+  // The composer it is a piece of, if it is one's.
+  writes : Option[ToastWriting]
+  // Its visible part in the window (x, y, width, height); None while hidden, scrolled out, parked, or not yet laid out.
+  at : signals::Signal[Option[(Double, Double, Double, Double)]]
+  // Its last step, if up or down while visible: when (its tree's clock) and how far up.
+  mut moved : (Double, Double)
+}
+
+///|
+/// What has not moved (ToastCard's `moved`).
+pub fn toast_unmoved() -> (Double, Double) {
+  (dmath::neg_inf(), 0.0)
 }
 
 ///|
@@ -33,9 +69,10 @@ fn toast_keeps_off_reset() -> Unit {
 
 ///|
 /// Card `v` is one its window's toast keeps off, as long as it is visible in the window.
-/// Pass `chat=Some((station, session))` for cards inside a chat page so obscured pages on the nav stack do not lift toasts.
-pub fn toast_keeps_off(v : view::View, chat~ : Option[(String, String)] = Option::None) -> Unit {
-  let card = ToastCard::{ tree: v.tree_id(), chat, at: signals::signal(Option::None, same=fn(a, b) { a == b }) }
+/// Pass `chat=Some((station, session))` for cards inside a chat page so obscured pages on the nav stack do not lift toasts;
+/// `writes` for a piece of a composer. `layer`: where in its window it is made.
+pub fn toast_keeps_off(v : view::View, chat~ : Option[(String, String)] = Option::None, writes~ : Option[ToastWriting] = Option::None, layer~ : ToastLayer = .InPage) -> Unit {
+  let card = ToastCard::{ tree: v.tree_id(), chat, layer, writes, at: signals::signal(Option::None, same=fn(a, b) { a == b }), moved: toast_unmoved() }
   toast_cards.push(card)
   toast_cards_told.set(toast_cards_told.untracked() + 1)
   v.owns_while(fn() {
@@ -48,24 +85,37 @@ pub fn toast_keeps_off(v : view::View, chat~ : Option[(String, String)] = Option
   }) |> ignore
   // Track visibility (not just layout) so parked pages and scrolled-out cards clear their bounds.
   v.on_visibility(fn(visible, part) {
-    card.at.set(match (visible, part) {
-      (true, Some((_, y, _, h))) if h > 0.0 => Some((y, y + h))
+    let now = match (visible, part) {
+      (true, Some((_, _, w, h))) if w > 0.0 && h > 0.0 => part
       _ => Option::None
-    })
+    }
+    // (its last step alone: the toasts' place is told after each)
+    card.moved = match (card.at.untracked(), now) {
+      (Some(before), Some(after)) if before.1 != after.1 => (v.cause_at(), before.1 - after.1)
+      _ => toast_unmoved()
+    }
+    card.at.set(now)
   }, every_rect=true) |> ignore
 }
 
 ///|
-/// Where the foot of tree `tree`'s toast, `tall` high, stands in its window: at `line`, or over the cards it would lie on there,
-/// never with its top higher than `top_min` (then where it was: a card leaving no room over it under the safe area).
-pub fn toast_over_cards(tree : Int, line : Double, tall : Double, top_min : Double) -> Double {
-  toast_cards_told.get() |> ignore
-  let wid = ui::reactive_window_id()
-  let here_page = window_here_page(wid)
-  let top_page = match here_page {
-    Some(p) => Some(p)
-    Option::None => Some(app.nav.top())
+/// The page in front in this window (reactive): a window's own of its own, else the top of the stack.
+pub fn toast_top_page() -> Page {
+  match window_here_page(ui::reactive_window_id()) {
+    Some(p) => p
+    Option::None => app.nav.top()
   }
+}
+
+///|
+/// Where the foot of tree `tree`'s toast, `tall` high, stands in its window: at `line`, or over the cards it would lie on there,
+/// never with its top higher than `top_min` (then over the composer alone, or where it was: no room over them under the safe area).
+/// `band`: from where to where across the window a toast may stand, a card beside it (a side chat's composer) none.
+/// With it, when the card it stands over there last moved and how far up (toast_unmoved at `line`).
+pub fn toast_over_cards(tree : Int, line : Double, tall : Double, top_min : Double, band : (Double, Double)) -> (Double, (Double, Double)) {
+  toast_cards_told.get() |> ignore
+  let here_page = window_here_page(ui::reactive_window_id())
+  let top_page = toast_top_page()
   // Only count overlays actually mounted in this window: `full_layers_node` mounts in shell windows and detached chat
   // windows (`app_tree` / `lone_window_tree`), while `tab_full_layer_node` mounts in wide shell windows alone
   // (`taped_shell` / `paned_shell`) even though `tab_full` lives in shared `navigation`.
@@ -74,29 +124,63 @@ pub fn toast_over_cards(tree : Int, line : Double, tall : Double, top_min : Doub
     _ => false
   }
   let tab_full_here = here_page is Option::None && tab_full.get() is Some(_)
-  let chat_covered = (full_layers_here && (preview_open() || viz_full.get() is Some(_))) || tab_full_here || sf::opaque_layer_open() || sf::presenting_modal()
+  let viewer_open = full_layers_here && (preview_open() || viz_full.get() is Some(_))
+  let modal_open = sf::opaque_layer_open() || sf::presenting_modal()
+  let covered = fn(layer : ToastLayer) {
+    viewer_open || (match layer {
+      InPage => tab_full_here || modal_open
+      InFullTab => modal_open
+      InSheet => false
+    })
+  }
   let gap = ui::Space::px(.S2)
+  let fits = fn(at : Double) { at - tall >= top_min }
+  let all = toast_clear_of(tree, line, tall, band, gap, top_page, covered, false)
+  if fits(all.0) { return all }
+  let writing = toast_clear_of(tree, line, tall, band, gap, top_page, covered, true)
+  if fits(writing.0) { writing } else { (line, toast_unmoved()) }
+}
+
+///|
+/// The foot of a toast clear of every card of tree `tree` it would lie on from `line` up (toast_over_cards), or of its
+/// composers alone (`writing`). What is written in keeps `gap` from it even where the two only come near, and is one from
+/// its topmost piece to its foot: no toast goes in between its box and what stands over that, which come apart as the box
+/// gets lower at once and the rest follows.
+fn toast_clear_of(tree : Int, line : Double, tall : Double, band : (Double, Double), gap : Double, top_page : Page, covered : (ToastLayer) -> Bool, writing : Bool) -> (Double, (Double, Double)) {
   let mut at = line
+  let mut moved = toast_unmoved()
   for _ in toast_cards {
     let from = at
     for c in toast_cards {
-      if c.tree != tree { continue }
+      if c.tree != tree || (writing && c.writes is Option::None) { continue }
       match c.chat {
         Some((st, sess)) =>
-        if chat_covered {
+        if covered(c.layer) {
           continue
         } else {
           match top_page {
-            Some(Page::Chat(open)) if open.station == st && open.session == sess => ()
+            Page::Chat(open) if open.station == st && open.session == sess => ()
             _ => continue
           }
         }
         None => ()
       }
-      guard c.at.get() is Some((top, foot)) && foot > 0.0 && top < line && top < at && foot + gap > at - tall else { continue }
+      if c.writes is Some(own) && (covered(c.layer) || !(own.shows)()) { continue }
+      guard c.at.get() is Some((x, top, w, h)) else { continue }
+      let mut foot = top + h
+      let mut near = 0.0
+      if c.writes is Some(own) {
+        near = gap
+        for d in toast_cards {
+          guard d.tree == tree && d.writes is Some(other) && other.of == own.of && d.at.get() is Some((dx, dy, dw, dh)) else { continue }
+          if dx < band.1 && dx + dw > band.0 { foot = dmath::max(foot, dy + dh) }
+        }
+      }
+      guard x < band.1 && x + w > band.0 && foot > 0.0 && top < line + near && top < at + near && foot + gap > at - tall else { continue }
       at = top - gap
+      moved = c.moved
     }
     if at == from { break }
   }
-  if at - tall < top_min { line } else { at }
+  (at, moved)
 }

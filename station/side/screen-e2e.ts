@@ -4,7 +4,8 @@
 // up on this Mac; this waits (WAIT seconds, default 1800) for a person to grant it there, then measures a still and a
 // moving screen (the pointer driven over the view), and keeps the first decoded frame of each as a PNG.
 //
-//   node station/side/screen-e2e.ts    (a worktree with `pnpm run build:node` done in station/ and `pnpm run build:cloud`
+//   node scripts/native.ts run station-pion -- node station/side/screen-e2e.ts
+//                                      (a worktree with `pnpm run build` done in station/ and `pnpm run build:cloud`
 //                                       at the top, the iroh dev relay on :3340; PORT, default 8897, and PORT+1..+4
 //                                       free; run where the person is logged in: the job goes in their GUI session)
 //
@@ -21,11 +22,11 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Connection, type Endpoint, loadMesh } from "../src/mesh/native.ts";
-import { FrameIn, KIND, frame } from "../src/mesh/screens.ts";
-import { ALPN, Reader, writeLine } from "../src/mesh/serve.ts";
-import { HELPER_APP } from "../src/helper/app.ts";
 import { stationProgram } from "../test/node-engine.ts";
+import { ADMIN_ALPN } from "../test/support/mesh/alpns.ts";
+import { type Connection, type Endpoint, loadMesh } from "../test/support/mesh/native.ts";
+import { FrameIn, KIND, frame } from "../test/support/mesh/screen-frames.ts";
+import { Reader, writeLine } from "../test/support/mesh/wire.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const PORT = Number(process.env.PORT ?? 8897);
@@ -35,6 +36,8 @@ const WORK = process.env.WORK ?? "/tmp/screen-e2e";
 const WAIT = Number(process.env.WAIT ?? 1800);
 const SECONDS = Number(process.env.SCREEN_SECONDS ?? 5);
 const LABEL = "dev.stillfail.screen-e2e";
+/// The helper's name in a release.
+const HELPER_APP = "still.fail Helper.app";
 const native = (what: string) => execFileSync(process.execPath, [join(ROOT, "scripts/native.ts"), "file", what], { encoding: "utf8" }).trim();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const say = (s: string) => console.log(`\n== ${s}`);
@@ -130,7 +133,7 @@ async function readLine(stream: { read(): Promise<Buffer | null> }): Promise<any
   }
 }
 async function member(device: Endpoint, station: string, credential: string): Promise<Connection> {
-  const conn = await device.connect({ id: station, relays: [RELAY] }, ALPN);
+  const conn = await device.connect({ id: station, relays: [RELAY] }, ADMIN_ALPN);
   const first = await conn.openBi();
   await first.write(Buffer.from(JSON.stringify({ credential, protocol: 2 }) + "\n"));
   const hello = await readLine(first);
@@ -347,7 +350,7 @@ async function main() {
   // Downloads would put a privacy prompt up for the station's node, a grant this script does not ask for).
   const home = join(WORK, "home");
   mkdirSync(join(home, "Downloads"), { recursive: true });
-  const env = { HOME: home, PATH: `${join(ROOT, "station/test/fake")}:/usr/bin:/bin:/usr/sbin:/sbin`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), STILLFAIL_HELPER: release };
+  const env = { HOME: home, PATH: `${join(ROOT, "station/test/fake")}:/usr/bin:/bin:/usr/sbin:/sbin`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), STILLFAIL_HELPER: release };
   const command = (await api(alice, "POST", `/v1/workspaces/${dev}/enrollments`, { name: "screen-e2e" })).command as string;
   execFileSync(launcher, ["enroll", ...command.split(" ").slice(3), "--app", app, "--data", data], { env: { ...process.env, ...env } });
   writeFileSync(join(data, "config.json"), JSON.stringify({ autoUpdate: false, maxNudges: 0, autoArchiveDays: 0, profiles: [{ id: "fake", runtime: "claude", home: "homes/fake", models: ["claude-opus-4-1"] }] }));
@@ -357,7 +360,7 @@ async function main() {
   await until(async () => online(), "station online");
 
   say("alice's device asks for the desktop");
-  const device = await mesh.bind({ secretKey: randomBytes(32), alpns: [ALPN], relayUrls: [RELAY], discovery: false });
+  const device = await mesh.bind({ secretKey: randomBytes(32), alpns: [ADMIN_ALPN], relayUrls: [RELAY], discovery: false });
   await device.online();
   const credential = (await api(alice, "POST", `/v1/workspaces/${dev}/credential`, { device: device.id() })).credential as string;
   let conn = await member(device, station, credential);

@@ -19,9 +19,13 @@ pub let idle_hot_relays_default : Int = 1
 pub let hot_settle_ms : Int = 30000
 /// How often a settled idle station's healthy main link is pinged while nothing shows it (`IDLE_TICK_MS`).
 pub let idle_tick_ms : Int = 30000
+/// How long a station narrowed to fewer relays than its budget waits before the rest are measured again.
+let hot_partial_look_ms : Int = 600000
 /// Sustained packet loss on the chosen hot path that relaxes the narrowing before a ping is missed
-/// (`HOT_LOSS_RELAX_RATE`).
+/// (`HOT_LOSS_RELAX_RATE`). Moderate loss (5–20%) requires two consecutive ticks on active links and does not
+/// relax healthy idle links; severe loss (>= 20%) relaxes active links immediately.
 pub let hot_loss_relax_rate : Double = 0.05
+pub let hot_severe_loss_relax_rate : Double = 0.20
 let hot_loss_min_tx : Int64 = 10L
 /// Official relays put back on the main endpoint before a main dial waits on them (`MAIN_DIAL_SYNC_RELAYS`).
 let main_dial_sync_relays : Int = 2
@@ -32,13 +36,19 @@ struct PathLoss {
   lost : Int64
   rate : Double
   delta_tx : Int64
+  streak : Int
 }
 
 struct Hot {
   // by station id: the logical relay keys it is narrowed to; none where relaxed
   hot : Map[String, Array[String]]
+  // by station id: the budget active when `hot` was picked (so a station with fewer reachable relays than `budget`
+  // stays narrowed until its budget actually grows)
+  picked_budget : Map[String, Int]
   // by station id: when it was last relaxed
   relaxed_at : Map[String, Int64]
+  // by station id: when it was narrowed to fewer relays than its budget
+  partial_at : Map[String, Int64]
   // by station id: the disabled relays last given the endpoint (their keys, sorted, joined)
   applied : Map[String, String]
   // relay keys taken off the main endpoint
@@ -56,6 +66,8 @@ struct Hot {
   loss : Map[Int, Map[String, PathLoss]]
   // by place: wakes an idle steer's long sleep (its sleep's number, the wake)
   wakes : Map[String, (Int, effect::Deferred[Unit])]
+  // by place: wakes an idle ways-steer's long sleep
+  ways_wakes : Map[String, (Int, effect::Deferred[Unit])]
   mut sleeps : Int
   // main dials under way (`#mainDialing`)
   mut main_dialing : Int
@@ -64,7 +76,9 @@ struct Hot {
 fn Hot::new() -> Hot {
   Hot::{
     hot: Map::new(),
+    picked_budget: Map::new(),
     relaxed_at: Map::new(),
+    partial_at: Map::new(),
     applied: Map::new(),
     removed: Map::new(),
     relay_token_applied: Map::new(),
@@ -77,6 +91,7 @@ fn Hot::new() -> Hot {
     scheduled: false,
     loss: Map::new(),
     wakes: Map::new(),
+    ways_wakes: Map::new(),
     sleeps: 0,
     main_dialing: 0,
   }
@@ -215,6 +230,13 @@ fn Mesh::wake_steer(self : Mesh, place : Place) -> Unit {
     }
     None => ()
   }
+  match self.hot.ways_wakes.get(pk) {
+    Some((_, d)) => {
+      self.hot.ways_wakes.remove(pk)
+      let _ = d.succeed(())
+    }
+    None => ()
+  }
 }
 
 /// Idle looked at again for the station at `address` (`link_scope/peer`; none: every linked one): one active again has
@@ -245,7 +267,8 @@ pub fn Mesh::refresh_idle(self : Mesh, address : Option[String] = None) -> Unit 
     match self.hot.hot.get(id) {
       Some(keys) => {
         let budget = self.hot_budget(id)
-        if budget <= 0 || keys.length() < budget {
+        let picked = self.hot.picked_budget.get(id).unwrap_or(keys.length())
+        if budget <= 0 || budget > picked {
           self.relax_station(id)
         }
       }
@@ -980,6 +1003,8 @@ fn Mesh::relax_station_state(self : Mesh, id : String) -> Unit {
     return
   }
   self.hot.hot.remove(id)
+  self.hot.picked_budget.remove(id)
+  self.hot.partial_at.remove(id)
   if self.has_station_links(id) {
     self.hot.relaxed_at.set(id, self.now_ms())
   } else {
@@ -1012,6 +1037,8 @@ fn Mesh::relax_all_state(self : Mesh) -> Unit {
   }
   let now = self.now_ms()
   self.hot.hot.clear()
+  self.hot.picked_budget.clear()
+  self.hot.partial_at.clear()
   self.hot.relaxed_at.clear()
   let ids = self.active_station_ids()
   for i in 0..<ids.length() {
@@ -1035,6 +1062,8 @@ fn Mesh::hot_endpoint_replaced(self : Mesh) -> Unit {
   self.hot.relay_token_applied.clear()
   self.hot.applied.clear()
   self.hot.hot.clear()
+  self.hot.picked_budget.clear()
+  self.hot.partial_at.clear()
   self.hot.relaxed_at.clear()
   self.hot.dirty = false
 }

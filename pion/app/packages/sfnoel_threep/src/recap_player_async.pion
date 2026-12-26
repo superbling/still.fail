@@ -18,7 +18,8 @@ pub enum RecapWorkerCmd {
 
 ///| Events emitted from the background GPU worker back to the UI render thread (`Send`).
 pub enum RecapWorkerEv {
-  Frame(Int, Int, Int, Bytes)
+  // (its pixels in a cell of their own: `Bytes` crosses threads only in one, and is taken out there)
+  Frame(Int, Int, Int, Mutex[Bytes])
   Unavailable(Int)
   Failed(Int)
 }
@@ -77,7 +78,11 @@ pub fn recap_worker_run(ctx : ui::WorkerCtx[RecapWorkerCmd, RecapWorkerEv]) -> U
               match s.read_rgba() {
                 Ok(px) => {
                   let (bw, bh) = s.drawing_buffer_size()
-                  emit(.Frame(gen, bw, bh, px))
+                  // A copy of the frame, until gpu's `read_rgba8_into` (`gpu-v0.9.3`) reads into bytes made here. It is made before the
+                  // cell is, so the UI thread never waits for it.
+                  let own = Bytes::new(px.length())
+                  px.blit_to(own, 0, 0, px.length())
+                  emit(.Frame(gen, bw, bh, Mutex::new(move own)))
                 }
                 Err(_) => emit(.Failed(gen))
               }
@@ -163,7 +168,7 @@ fn AsyncRecapState::drain_events(
       .Frame(ev_gen, bw, bh, px) => {
         if ev_gen == self.active_gen {
           self.in_flight = false
-          self.ready_frame = Some((bw, bh, px))
+          self.ready_frame = Some((bw, bh, px.replace(Bytes::new(0))))
         }
       }
       .Unavailable(ev_gen) => {

@@ -408,7 +408,7 @@ fn screen_prefetch_one(pipe : ScreenCapture, over : Option[() -> Unit] = None) -
   }
 }
 
-fn run_screen_stream(w : World, link : SocketStream, views : ScreenViews, view : Option[ScreenView], pipe : ScreenCapture, first : ScreenVideo, options : DesktopVideoOptions, ms : Int, words : host_upkeep::Words, stats : ScreenLinkStats, curtain : Option[ScreenCurtain] = None, resolution : Option[ScreenResolution] = None, drop_folder : Option[() -> String] = None, writer_failed : Option[AtomicInt] = None, stats_obs : Option[ScreenStreamStats] = None, over : Option[() -> Unit] = None) -> Result[Unit,String] {
+fn run_screen_stream(w : World, link : SocketStream, views : ScreenViews, view : Option[ScreenView], pipe : ScreenCapture, first : ScreenVideo, options : DesktopVideoOptions, ms : Int, words : host_upkeep::Words, stats : ScreenLinkStats, curtain : Option[ScreenCurtain] = None, resolution : Option[ScreenResolution] = None, drop_folder : Option[() -> String] = None, writer_failed : Option[AtomicInt] = None, stats_obs : Option[ScreenStreamStats] = None, over : Option[() -> Unit] = None, mic_scope : Option[Scope] = None) -> Result[Unit,String] {
   let resolve_drop = match drop_folder {
     Some(f) => f
     None => fn() -> String { screen_drop_folder(screen_home_dir(w)) }
@@ -436,12 +436,12 @@ fn run_screen_stream(w : World, link : SocketStream, views : ScreenViews, view :
   let mut result : Result[Unit,String] = Ok(())
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit { run_screen_writer(w,fd_out,stop_out,writer) })
-    result = (fn() -> Result[Unit,String] {
+    result = (fn(mic : Option[Scope]) -> Result[Unit,String] {
       // Hand `first` to the 1-slot background writer immediately: returns without waiting on slow
       // client socket writability AND guarantees `first` is written even if frame 2 capture blocks/errors.
       screen_write(writer,screen_state(views,pipe,view)+screen_packet(1,first.config)+screen_packet(2,first.payload),stall)?
       if let Some(audio) = pipe.audio() { audio.note_video(first.payload) }
-      pipe.desktop_control(driving && !screen_view_ended(view))
+      pipe.desktop_control(driving && !screen_view_ended(view),mic_scope=mic)
       if driving {
         if let Some(volume) = pipe.volume {
           let value = volume(None)
@@ -465,8 +465,8 @@ fn run_screen_stream(w : World, link : SocketStream, views : ScreenViews, view :
       } else {
         ScreenPrefetch::Idle
       }
-      screen_frames_loop(w,link,writer,views,view,pipe,input,(version,downs,gone),driving,first.config,options,pace,stats,stall,ms,words,curtain,resolution,resolve_drop,initial_pending,watch,stats_obs,over)
-    })()
+      screen_frames_loop(w,link,writer,views,view,pipe,input,(version,downs,gone),driving,first.config,options,pace,stats,stall,ms,words,curtain,resolution,resolve_drop,initial_pending,watch,stats_obs,over,mic)
+    })(mic_scope)
     if let Some(f) = over { f() }
     watch.detach(w,link.reactor,stats_obs)
     gone_watch.detach(w,link.reactor)
@@ -484,7 +484,7 @@ fn screen_exit_release(pipe : ScreenCapture, input : ScreenInput) -> Unit {
   } else { input.release(pipe) }
 }
 
-fn screen_frames_loop(w : World, link : SocketStream, writer : ScreenWriter, views : ScreenViews, view : Option[ScreenView], pipe : ScreenCapture, input : ScreenInput, first : (Int,Int,Int), first_driving : Bool, first_config : String, options : DesktopVideoOptions, pace : ScreenPacer, stats : ScreenLinkStats, stall : ScreenLoopStall, ms : Int, words : host_upkeep::Words, curtain : Option[ScreenCurtain], resolution : Option[ScreenResolution], drop_folder : () -> String, initial_pending : ScreenPrefetch, watch : ScreenSourceWatch, stats_obs : Option[ScreenStreamStats], over : Option[() -> Unit]) -> Result[Unit,String] {
+fn screen_frames_loop(w : World, link : SocketStream, writer : ScreenWriter, views : ScreenViews, view : Option[ScreenView], pipe : ScreenCapture, input : ScreenInput, first : (Int,Int,Int), first_driving : Bool, first_config : String, options : DesktopVideoOptions, pace : ScreenPacer, stats : ScreenLinkStats, stall : ScreenLoopStall, ms : Int, words : host_upkeep::Words, curtain : Option[ScreenCurtain], resolution : Option[ScreenResolution], drop_folder : () -> String, initial_pending : ScreenPrefetch, watch : ScreenSourceWatch, stats_obs : Option[ScreenStreamStats], over : Option[() -> Unit], mic_scope : Option[Scope]) -> Result[Unit,String] {
   let (first_version,first_downs,first_gone) = first
   let mut version = first_version
   let mut curtain_seen = first_gone
@@ -544,7 +544,7 @@ fn screen_frames_loop(w : World, link : SocketStream, writer : ScreenWriter, vie
         }
       }
       let control = screen_control(view)
-      pipe.desktop_control(control && !screen_view_ended(view))
+      pipe.desktop_control(control && !screen_view_ended(view),mic_scope=mic_scope)
       if driving && !control {
         input.release(pipe)
         if pipe.browser_mic.is_some() || (pipe.desktop is Some(desktop) && (desktop.mic.is_some() || desktop.linux_mic.is_some())) {
@@ -732,14 +732,14 @@ fn desktop_screen_link(w : World, link : SocketStream, data : String, assets : S
   let drop_folder = fn() -> String { screen_drop_folder(screen_home_dir(w)) }
   let timing = ViewTiming::new()
   let words = host_upkeep::config_lang(w,data).in_lang(lang)
-  let run_view = fn(desktop : DesktopFrames) -> Result[Unit,String] {
+  let run_view = fn(desktop : DesktopFrames, mic_scope : Option[Scope]) -> Result[Unit,String] {
     let access = match helper { Some(h) if simulator == "" => match h.cached_status() { Some(at) => mac_access(at,words,h.screen_unshown.load() == 1); None => None }; _ => None }
     let desktop_pipe = ScreenCapture::{..desktop_screen_capture(desktop,title),access}
     let pipe = if simulator == "" { desktop_pipe } else { ScreenCapture::{..desktop_pipe,screen:simulator,gone:match entry { Some(sim) => Some(sim.stop); None => None }} }
     let first = pipe.first_picture()?
     // (joined, and its curtain had, before its client is answered: one it replaces, closed as soon as this one is
     // answered, finds it to hand its curtain on to)
-    let view = if preview { None } else { Some(views.join(pipe.screen,reader,allowed,taken,hc_wall_ms())) }
+    let view = if preview { None } else { Some(views.join(pipe.screen,reader,allowed,taken,unsafe { hc_wall_ms() })) }
     let ms = if preview { 500 } else if options.fps > 0 { 1000/options.fps } else { 67 }
     // (the Mac's curtain where its helper has one, and the display's resolution and scale, to a view that may drive it)
     let mac = match helper {
@@ -759,7 +759,7 @@ fn desktop_screen_link(w : World, link : SocketStream, data : String, assets : S
     let resolution = if allowed { sizing } else { None }
     if let (Some(v),Some(_)) = (view,curtain) { v.curtain_ready.store(1) }
     let run = match screen_reply(link,w,datagrams) {
-      Ok(_) => { timing.begin(); run_screen_stream(w,link,views,view,pipe,first,options,if pipe.audio().is_some() && ms > 20 { 20 } else { ms },words,ScreenLinkStats::new(paths),curtain=curtain,resolution=resolution,drop_folder=Some(drop_folder),writer_failed=Some(timing.writer_failed),over=if entry.is_some() { Some(fn() -> Unit { timing.note_end() }) } else { None }) }
+      Ok(_) => { timing.begin(); run_screen_stream(w,link,views,view,pipe,first,options,if pipe.audio().is_some() && ms > 20 { 20 } else { ms },words,ScreenLinkStats::new(paths),curtain=curtain,resolution=resolution,drop_folder=Some(drop_folder),writer_failed=Some(timing.writer_failed),over=if entry.is_some() { Some(fn() -> Unit { timing.note_end() }) } else { None },mic_scope=mic_scope) }
       Err(e) => Err(e)
     }
     screen_view_left(views,view,curtain)
@@ -768,13 +768,13 @@ fn desktop_screen_link(w : World, link : SocketStream, data : String, assets : S
     run
   }
   let use = fn(desktop : DesktopFrames) -> Result[Unit,String] {
-    if preview || !allowed || !(desktop.wire is LinuxNative || desktop.wire is LinuxPortal) { return run_view(desktop) }
+    if preview || !allowed || !(desktop.wire is LinuxNative || desktop.wire is LinuxPortal) { return run_view(desktop,None) }
     let mut result : Result[Unit,String] = Err("the microphone scope did not start")
     scope(w,fn(children : Scope) -> Unit {
-      let mic = linux_mic_port(w,children,views.linux_mic)
-      result = run_view(DesktopFrames::{..desktop,linux_mic:Some(mic)})
+      let mic = linux_mic_port(w,views.linux_mic)
+      result = run_view(DesktopFrames::{..desktop,linux_mic:Some(mic)},Some(children))
       let stop_mic = mic.watch
-      stop_mic(false)
+      stop_mic(None,false)
     })
     result
   }

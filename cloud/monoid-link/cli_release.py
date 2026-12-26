@@ -418,7 +418,7 @@ def run_program(programs: Path, version: str, report: Path) -> None:
         code, said = quiet([path, "--version"], report / f"{name}.run.log", env=env)
         if code or version not in said.split():
             fail(f"{name}: does not run, or says another version")
-        code, said = quiet([path, "room", "join", "--server", "https://monoid.link", "--name", "check"], report / f"{name}.run.log",
+        code, said = quiet([path, "--server", "https://monoid.link", "room", "join", "--name", "check"], report / f"{name}.run.log",
                            env=env, given=b"mlk1_AAAA\n")
         if code <= 0 or "invalid_token" not in said:
             fail(f"{name}: does not refuse a wrong invite as it should")

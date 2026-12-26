@@ -139,13 +139,18 @@ fn es_i54(n : Int64) -> Option[Int64] {
   if n >= 0L && n <= 9007199254740991L { Some(n) } else { None }
 }
 
+/// A JS safe integer as `Int64`, rejecting fractions, non-finite values, and values outside ±(2^53 - 1).
+fn es_whole_i64(n : Double) -> Option[Int64] {
+  if n == n.floor() && n >= -9007199254740991.0 && n <= 9007199254740991.0 { Some(n.to_int64()) } else { None }
+}
+
 fn es_slack_id(user : String) -> String {
   if user.length() > 3 && user.starts_with("<@") && user.ends_with(">") { user.slice(2, user.length() - 1) } else { user }
 }
 
 /// A post to a channel may have no thread timestamp yet.
-pub fn ThreadPlaces::elsewhere(self : ThreadPlaces, to : String, lang : String) -> base_codec::Json {
-  if to == "" { return base_codec::Json::Null }
+pub fn ThreadPlaces::elsewhere(self : ThreadPlaces, to : String, lang : String) -> Option[core_bus::TypedPlace] {
+  if to == "" { return None }
   match self.place(to, None, lang) {
     None => {
       let slash = to.index_of("/")
@@ -153,22 +158,16 @@ pub fn ThreadPlaces::elsewhere(self : ThreadPlaces, to : String, lang : String) 
       let named = self.find(channel, None)
       let surface = cj_text(named, "surface").unwrap_or("slack")
       let name = place_name(surface, channel, hw_str(named, "channelName").unwrap_or(""), lang).unwrap_or("#" + channel)
-      base_codec::json_obj([("name", base_codec::json_str(name)), ("surface", base_codec::json_str(es_place_kind(surface, channel)))])
+      Some(core_bus::TypedPlace::{ name, surface: es_place_kind(surface, channel), session: None, url: None, app: None })
     }
-    Some(p) => {
-      let fs : Array[(String, base_codec::Json)] = [("name", base_codec::json_str(p.name)), ("surface", base_codec::json_str(p.surface))]
-      if p.session is Some(s) { fs.push(("session", base_codec::json_str(s))) }
-      if p.url is Some(u) { fs.push(("url", base_codec::json_str(u))) }
-      if p.app is Some(a) { fs.push(("app", base_codec::json_str(a))) }
-      base_codec::json_obj(fs)
-    }
+    Some(p) => Some(p)
   }
 }
 
 /// `#sentElsewhere`: what a chat's agents said in Slack and were given from it (not this chat's own thread), each after
 /// the message it followed (`after`, its seq; 0 before the first), in the window shown, sorted by time.
-pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> Array[base_codec::Json] {
-  let out : Array[(Double, base_codec::Json)] = []
+pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> Array[core_bus::TypedChatSentElsewhere] {
+  let out : Array[(Double, core_bus::TypedChatSentElsewhere)] = []
   let mut first : Option[Int64] = None
   let mut last : Option[Int64] = None
   for m in cx.messages {
@@ -286,16 +285,23 @@ pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> 
     let a = pair.0
     let said = pair.1
     let key = a.key
-    let agent = base_codec::json_obj([
-      ("name", base_codec::json_str(hw_str(a.session, "agentText").unwrap_or("agent"))),
-      ("agent", base_codec::json_str(key)),
-      ("maker", match base_codec::json_get(a.session, "maker") { Some(v) => v; None => base_codec::Json::Null }),
-      ("runtime", match base_codec::json_get(a.session, "runtime") { Some(v) => v; None => base_codec::Json::Null }),
-    ])
+    let agent_maker = match hw_str(cj_at(a.session, "maker"), "id") {
+      Some(id) => Some(core_bus::TypedMaker::{ id })
+      None => None
+    }
+    let agent_runtime = hw_str(a.session, "runtime")
+    let agent = core_bus::TypedMessageBy::{
+      name: hw_str(a.session, "agentText").unwrap_or("agent"),
+      agent: Some(key),
+      maker: agent_maker,
+      runtime: agent_runtime,
+      picture: None,
+      from: None,
+    }
     let pic_map = es_pictures(a.session, a.threads, connects)
     let mut name_map : Option[HistNames] = None
     let places = hp_places(a.threads, workspaces, PlaceNames::Elsewhere, single=said.length() == 1)
-    let place_cache : Map[String, base_codec::Json] = Map::new()
+    let place_cache : Map[String, Option[core_bus::TypedPlace]] = Map::new()
     let mut thread_keys : Option[Map[String, Bool]] = None
     for s in said {
       // Another chat's agent's letter kept by a core before they were left out: never said in Slack.
@@ -322,8 +328,9 @@ pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> 
           continue
         }
       }
+      let at_i64 = match es_whole_i64(s.at) { Some(v) => v; None => continue }
       if !s.out {
-        let id = s.user.unwrap_or("") + " " + s.to + " " + base_codec::json_stringify(el_whole(s.at))
+        let id = s.user.unwrap_or("") + " " + s.to + " " + at_i64.to_string()
         if heard.contains(id) {
           continue
         }
@@ -331,7 +338,7 @@ pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> 
       }
       let after = after_of(s.at)
       let place = if s.to == "" {
-        base_codec::Json::Null
+        None
       } else {
         match place_cache.get(s.to) {
           Some(cached) => cached
@@ -348,16 +355,22 @@ pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> 
         match s.agent_identity {
           Some(identity) => {
             let model = cj_text(identity, "model")
-            let runtime = match cj_text(identity, "runtime") {
-              Some(r) => base_codec::json_str(r)
-              None => match base_codec::json_get(a.session, "runtime") { Some(v) => v; None => base_codec::Json::Null }
+            let maker = match model {
+              Some(m) => match views::maker_of_model(m, lang=cx.lang) {
+                Some((id, _)) => Some(core_bus::TypedMaker::{ id })
+                None => None
+              }
+              None => None
             }
-            base_codec::json_obj([
-              ("name", base_codec::json_str(agent_label(model, cj_text(identity, "effort"), cx.lang))),
-              ("agent", base_codec::json_str(key)),
-              ("maker", cp_maker(model, cx.lang)),
-              ("runtime", runtime),
-            ])
+            let runtime = match cj_text(identity, "runtime") { Some(r) => Some(r); None => agent_runtime }
+            core_bus::TypedMessageBy::{
+              name: agent_label(model, cj_text(identity, "effort"), cx.lang),
+              agent: Some(key),
+              maker,
+              runtime,
+              picture: None,
+              from: None,
+            }
           }
           None => agent
         }
@@ -381,38 +394,34 @@ pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> 
           Some(n) => mentions(n, cx.bots, cx.members)
           None => elsewhere_sender_name(s, cx.bots, cx.members)
         }
-        let fields : Array[(String, base_codec::Json)] = [("name", base_codec::json_str(sender_name))]
-        match picture {
-          Some(p) => fields.push(("picture", base_codec::json_str(p)))
-          None => ()
-        }
-        base_codec::json_obj(fields)
+        core_bus::TypedMessageBy::{ name: sender_name, agent: None, maker: None, runtime: None, picture, from: None }
       }
       // A person's files are listed after their words, as the agent was given them: drawn as files, kept in the
       // workspace that holds them.
       let (words, files) = if s.out { (s.text, []) } else { heard_files(s.text) }
-      let item : Array[(String, base_codec::Json)] = [
-        ("key", base_codec::json_str(key + "/" + s.i.to_string() + "/" + s.k.to_string())),
-        ("after", base_codec::json_int64(after)),
-        ("createdAt", el_whole(s.at)),
-        ("text", base_codec::json_str(mentions(words, cx.bots, cx.members))),
-        ("place", place),
-        ("failed", base_codec::json_bool(s.failed)),
-        ("by", by),
-      ]
-      if files.length() > 0 {
-        let atts : Array[base_codec::Json] = []
-        for f in files {
-          let fields = heard_json(f)
-          fields.push(("owner", base_codec::json_str(keeper(f.path, a))))
-          atts.push(base_codec::json_obj(fields))
-        }
-        item.push(("attachments", base_codec::json_arr(atts)))
+      let atts : Array[core_bus::TypedChatAttachment] = []
+      let mut bad_size = false
+      for f in files {
+        let size = match es_whole_i64(f.size) { Some(v) => v; None => { bad_size = true; break } }
+        atts.push(core_bus::TypedChatAttachment::{
+          name: f.name, path: f.path, size, width: None, height: None, thumbhash: None,
+          duration: None, frames: None, owner: Some(keeper(f.path, a)), upload: None,
+          sub: None, unsigned: None, join: None, old_station: None, held: None, pv: None,
+        })
       }
-      if !s.out {
-        item.push(("received", base_codec::json_bool(true)))
-      }
-      out.push((s.at, base_codec::json_obj(item)))
+      if bad_size { continue }
+      out.push((s.at, core_bus::TypedChatSentElsewhere::{
+        key: key + "/" + s.i.to_string() + "/" + s.k.to_string(),
+        after,
+        created_at: at_i64,
+        text: mentions(words, cx.bots, cx.members),
+        place,
+        failed: s.failed,
+        received: if s.out { None } else { Some(true) },
+        attachments: core_bus::Rows::of(atts),
+        by,
+        time: None,
+      }))
     }
   }
   // (sorted by time, those said at once as they came)
@@ -426,7 +435,7 @@ pub fn sent_elsewhere(agents : Array[ElsewhereAgent], cx : ElsewhereContext) -> 
     }
     out[j] = it
   }
-  let shown : Array[base_codec::Json] = []
+  let shown : Array[core_bus::TypedChatSentElsewhere] = []
   for p in out {
     shown.push(p.1)
   }

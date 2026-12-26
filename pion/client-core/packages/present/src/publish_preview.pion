@@ -4,6 +4,7 @@
 // messages as its page draws them, made by `sync` of the entries given). Made only of what it is given.
 
 import "base_codec"
+import "core_bus"
 import "i18n"
 import "views"
 
@@ -175,9 +176,36 @@ struct PpCount {
   mut text : String
 }
 
-/// `heldPreview`: what a picture of a chat holds of `held` (its entries as this device holds them, objects alone),
-/// shaped as a station answers a preview; `title`: the chat's as its list says it.
-pub fn held_preview_of(held0 : Array[base_codec::Json], title : String, mark : String, turn~ : Option[Double] = None) -> base_codec::Json {
+/// Max items processed in a single cooperative step of `HeldPreviewStepper` / `PreviewShownStepper`.
+let PP_STEP_BATCH : Int = 32
+
+/// Stepped builder for `held_preview_of`, yielding between batches of at most `PP_STEP_BATCH` entries while always
+/// advancing at least one item per `step` call so even `yield_now == true` terminates cleanly.
+pub struct HeldPreviewStepper {
+  title : String
+  mark : String
+  held : Array[base_codec::Json]
+  kept : Array[base_codec::Json]
+  skip : Int
+  from : Double
+  upto : Double
+  window : Option[(Double, Double)]
+  counts : Array[PpCount]
+  by_n : Map[String, PpCount]
+  views_out : Array[base_codec::Json]
+  texts : Array[String]
+  hidden : Array[base_codec::Json]
+  files : Array[base_codec::Json]
+  entries : Array[base_codec::Json]
+  mut stage : Int
+  mut held_idx : Int
+  mut msg_ix : Int
+  mut kept_idx : Int
+  mut file_idx : Int
+  mut early : Option[base_codec::Json]
+}
+
+pub fn HeldPreviewStepper::new(held0 : Array[base_codec::Json], title : String, mark : String, turn~ : Option[Double] = None) -> HeldPreviewStepper {
   let objs : Array[base_codec::Json] = []
   for e in held0 {
     if pp_is_obj(e) {
@@ -198,120 +226,179 @@ pub fn held_preview_of(held0 : Array[base_codec::Json], title : String, mark : S
   }
   let from = if kept.length() > 0 { pp_n(kept[0], "n") } else { 0.0 }
   let whole_upto = if kept.length() > 0 { pp_n(kept[kept.length() - 1], "n") } else { 0.0 }
-  let window = match turn {
+  let (window, early) = match turn {
     Some(t) => match turn_of(kept, t) {
-      Some(bounds) => Some(bounds)
-      None => return pp_answer(whole_upto, title, mark, [], [], [], [])
+      Some(bounds) => (Some(bounds), None)
+      None => (None, Some(pp_answer(whole_upto, title, mark, [], [], [], [])))
     }
-    None => None
+    None => (None, None)
   }
   let upto = match window { Some((_, b)) => b; None => whole_upto }
-  let counts : Array[PpCount] = []
-  let by_n : Map[String, PpCount] = Map::new()
-  let find = fn(n : Double) -> Option[PpCount] { by_n.get(pp_key(n)) }
-  let views_out : Array[base_codec::Json] = []
-  let mut msg_ix = 0
-  let texts : Array[String] = Array::with_capacity(kept.length())
-  for raw in held {
-    let message = pp_kind(raw) == "message"
-    // Count before filtering. Equal sequence numbers can straddle the retention limit.
-    let pos = msg_ix - skip
-    if message {
-      msg_ix += 1
-      if pos >= 0 { texts.push("") }
-    }
-    let target = pp_of(raw)
-    match window {
-      Some((a, b)) => if target < a || target > b { continue }
-      None => if target < from || (message && target > upto) { continue }
-    }
-    let e = public_entry(raw)
-    let card_given = base_codec::json_get(e, "card")
-    let (text, tn) = match base_codec::json_get(e, "text") { Some(t) => { let (v, k) = hidden_in(t, mark); (Some(v), k) }; None => (None, 0) }
-    let (quotes, qn) = match base_codec::json_get(e, "quotes") { Some(q) => { let (v, k) = hidden_in(q, mark); (Some(v), k) }; None => (None, 0) }
-    let (card, cn) = match card_given { Some(c) => { let (v, k) = hidden_in(c, mark); (Some(v), k) }; None => (None, 0) }
-    let v = pp_copy(e)
-    match text { Some(t) => pp_set(v, "text", t); None => () }
-    match quotes { Some(q) => pp_set(v, "quotes", q); None => () }
-    match card { Some(c) => pp_set(v, "card", c); None => () }
-    let vj = base_codec::json_obj(v)
-    let words = tn + qn
-    let n = pp_of(vj)
-    let now_text = pp_str(vj, "text").unwrap_or("")
-    if message && pos >= 0 { texts[pos] = now_text }
-    match find(n) {
-      Some(was) =>
-      if message {
-        was.words = words
-        was.card = cn
-        was.text = now_text
-      } else {
-        if card.is_some() {
-          was.card = cn
-        }
-        if card.is_none() || now_text != was.text {
-          was.words = words
-          was.text = now_text
-        }
-      }
-      None =>
-      if message {
-        let c = PpCount::{ n, words, card: cn, text: now_text }
-        counts.push(c)
-        by_n.set(pp_key(n), c)
-      }
-    }
-    views_out.push(vj)
+  HeldPreviewStepper::{
+    title,
+    mark,
+    held,
+    kept,
+    skip,
+    from,
+    upto,
+    window,
+    counts: [],
+    by_n: Map::new(),
+    views_out: [],
+    texts: Array::with_capacity(kept.length()),
+    hidden: [],
+    files: [],
+    entries: [],
+    stage: 0,
+    held_idx: 0,
+    msg_ix: 0,
+    kept_idx: 0,
+    file_idx: 0,
+    early,
   }
-  let hidden : Array[base_codec::Json] = []
-  for c in counts {
-    if c.words + c.card > 0 {
-      hidden.push(base_codec::json_obj([("n", pp_num_json(c.n)), ("count", base_codec::json_int(c.words + c.card))]))
+}
+
+pub fn HeldPreviewStepper::step(self : HeldPreviewStepper, yield_now : () -> Bool) -> Option[base_codec::Json] {
+  match self.early {
+    Some(v) => return Some(v)
+    None => ()
+  }
+  if self.stage == 0 {
+    let mut did = 0
+    while self.held_idx < self.held.length() {
+      let raw = self.held[self.held_idx]
+      self.held_idx += 1
+      did += 1
+      let message = pp_kind(raw) == "message"
+      // Count before filtering. Equal sequence numbers can straddle the retention limit.
+      let pos = self.msg_ix - self.skip
+      if message {
+        self.msg_ix += 1
+        if pos >= 0 { self.texts.push("") }
+      }
+      let target = pp_of(raw)
+      let keep_row = match self.window {
+        Some((a, b)) => !(target < a || target > b)
+        None => !(target < self.from || (message && target > self.upto))
+      }
+      if keep_row {
+        let e = public_entry(raw)
+        let card_given = base_codec::json_get(e, "card")
+        let (text, tn) = match base_codec::json_get(e, "text") { Some(t) => { let (v, k) = hidden_in(t, self.mark); (Some(v), k) }; None => (None, 0) }
+        let (quotes, qn) = match base_codec::json_get(e, "quotes") { Some(q) => { let (v, k) = hidden_in(q, self.mark); (Some(v), k) }; None => (None, 0) }
+        let (card, cn) = match card_given { Some(c) => { let (v, k) = hidden_in(c, self.mark); (Some(v), k) }; None => (None, 0) }
+        let v = pp_copy(e)
+        match text { Some(t) => pp_set(v, "text", t); None => () }
+        match quotes { Some(q) => pp_set(v, "quotes", q); None => () }
+        match card { Some(c) => pp_set(v, "card", c); None => () }
+        let vj = base_codec::json_obj(v)
+        let words = tn + qn
+        let n = pp_of(vj)
+        let now_text = pp_str(vj, "text").unwrap_or("")
+        if message && pos >= 0 { self.texts[pos] = now_text }
+        match self.by_n.get(pp_key(n)) {
+          Some(was) =>
+          if message {
+            was.words = words
+            was.card = cn
+            was.text = now_text
+          } else {
+            if card.is_some() {
+              was.card = cn
+            }
+            if card.is_none() || now_text != was.text {
+              was.words = words
+              was.text = now_text
+            }
+          }
+          None =>
+          if message {
+            let c = PpCount::{ n, words, card: cn, text: now_text }
+            self.counts.push(c)
+            self.by_n.set(pp_key(n), c)
+          }
+        }
+        self.views_out.push(vj)
+      }
+      if self.held_idx < self.held.length() && (did >= PP_STEP_BATCH || yield_now()) {
+        return None
+      }
+    }
+    for c in self.counts {
+      if c.words + c.card > 0 {
+        self.hidden.push(base_codec::json_obj([("n", pp_num_json(c.n)), ("count", base_codec::json_int(c.words + c.card))]))
+      }
+    }
+    self.stage = 1
+    if self.kept.length() > 0 && yield_now() {
+      return None
     }
   }
-  let files : Array[base_codec::Json] = []
-  let entries : Array[base_codec::Json] = []
-  let mut file_idx = 0
-  for i in 0..<kept.length() {
-    if window is Some((a, b)) {
-      let n = pp_n(kept[i], "n")
+  let mut did = 0
+  while self.kept_idx < self.kept.length() {
+    let i = self.kept_idx
+    self.kept_idx += 1
+    did += 1
+    let mut skip_item = false
+    if self.window is Some((a, b)) {
+      let n = pp_n(self.kept[i], "n")
       if n < a || n > b {
-        for f in pp_arr(kept[i], "attachments") { if pp_is_obj(f) { file_idx += 1 } }
-        continue
+        for f in pp_arr(self.kept[i], "attachments") { if pp_is_obj(f) { self.file_idx += 1 } }
+        skip_item = true
       }
     }
-    let e = public_entry(kept[i])
-    let own : Array[base_codec::Json] = []
-    for f in pp_arr(e, "attachments") {
-      if !pp_is_obj(f) {
-        continue
+    if !skip_item {
+      let e = public_entry(self.kept[i])
+      let own : Array[base_codec::Json] = []
+      for f in pp_arr(e, "attachments") {
+        if !pp_is_obj(f) {
+          continue
+        }
+        let k = "f" + self.file_idx.to_string()
+        self.file_idx += 1
+        let fv = pp_copy(f)
+        pp_set(fv, "k", base_codec::json_str(k))
+        pp_set(fv, "n", pp_num_json(pp_n(e, "n")))
+        pp_set(fv, "type", base_codec::json_str(""))
+        self.files.push(base_codec::json_obj(fv))
+        own.push(base_codec::json_str(k))
       }
-      let k = "f" + file_idx.to_string()
-      file_idx += 1
-      let fv = pp_copy(f)
-      pp_set(fv, "k", base_codec::json_str(k))
-      pp_set(fv, "n", pp_num_json(pp_n(e, "n")))
-      pp_set(fv, "type", base_codec::json_str(""))
-      files.push(base_codec::json_obj(fv))
-      own.push(base_codec::json_str(k))
+      let out : Array[(String, base_codec::Json)] = [
+        ("n", pp_num_json(pp_n(e, "n"))),
+        ("at", pp_num_json(pp_n(e, "at"))),
+      ]
+      match base_codec::json_get(e, "authorKind") { Some(v) => out.push(("authorKind", v)); None => () }
+      let author = match pp_str(e, "authorName") { Some(a) => a; None => pp_str(e, "author").unwrap_or("") }
+      out.push(("author", base_codec::json_str(author)))
+      out.push(("text", base_codec::json_str(self.texts[i])))
+      out.push(("files", base_codec::json_arr(own)))
+      match base_codec::json_get(e, "authorModel") { Some(v) => out.push(("model", v)); None => () }
+      match base_codec::json_get(e, "authorRuntime") { Some(v) => out.push(("runtime", v)); None => () }
+      if pp_str(e, "authorKind") == Some("person") && pp_str(e, "author").unwrap_or("").contains("@") {
+        match base_codec::json_get(e, "author") { Some(v) => out.push(("person", v)); None => () }
+      }
+      self.entries.push(base_codec::json_obj(out))
     }
-    let out : Array[(String, base_codec::Json)] = [
-      ("n", pp_num_json(pp_n(e, "n"))),
-      ("at", pp_num_json(pp_n(e, "at"))),
-    ]
-    match base_codec::json_get(e, "authorKind") { Some(v) => out.push(("authorKind", v)); None => () }
-    let author = match pp_str(e, "authorName") { Some(a) => a; None => pp_str(e, "author").unwrap_or("") }
-    out.push(("author", base_codec::json_str(author)))
-    out.push(("text", base_codec::json_str(texts[i])))
-    out.push(("files", base_codec::json_arr(own)))
-    match base_codec::json_get(e, "authorModel") { Some(v) => out.push(("model", v)); None => () }
-    match base_codec::json_get(e, "authorRuntime") { Some(v) => out.push(("runtime", v)); None => () }
-    if pp_str(e, "authorKind") == Some("person") && pp_str(e, "author").unwrap_or("").contains("@") {
-      match base_codec::json_get(e, "author") { Some(v) => out.push(("person", v)); None => () }
+    if self.kept_idx < self.kept.length() && (did >= PP_STEP_BATCH || yield_now()) {
+      return None
     }
-    entries.push(base_codec::json_obj(out))
   }
-  pp_answer(upto, title, mark, entries, hidden, files, views_out)
+  Some(pp_answer(self.upto, self.title, self.mark, self.entries, self.hidden, self.files, self.views_out))
+}
+
+/// `heldPreview`: what a picture of a chat holds of `held` (its entries as this device holds them, objects alone),
+/// shaped as a station answers a preview; `title`: the chat's as its list says it.
+pub fn held_preview_of(held0 : Array[base_codec::Json], title : String, mark : String, turn~ : Option[Double] = None) -> base_codec::Json {
+  let stepper = HeldPreviewStepper::new(held0, title, mark, turn=turn)
+  let never = fn() -> Bool { false }
+  while true {
+    match stepper.step(never) {
+      Some(v) => return v
+      None => ()
+    }
+  }
+  pp_answer(0.0, title, mark, [], [], [], [])
 }
 
 fn pp_answer(upto : Double, title : String, mark : String, entries : Array[base_codec::Json], hidden : Array[base_codec::Json], files : Array[base_codec::Json], views_out : Array[base_codec::Json]) -> base_codec::Json {
@@ -399,30 +486,64 @@ pub fn preview_list_entries(answer : base_codec::Json) -> Array[base_codec::Json
   }
 }
 
-/// `pictureOf`: a member's picture by their address, as the workspace has it.
-fn pp_picture(members : Array[base_codec::Json], email : Option[String]) -> Option[String] {
-  let e = match email {
-    Some(e) => tp_lower_ascii(e)
-    None => return None
-  }
+/// Build a first-match email -> picture map ("" marks a first match with no picture, matching `pp_picture`).
+fn pp_member_pictures(members : Array[base_codec::Json]) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
   for m in members {
     match pp_str(m, "email") {
-      Some(me) =>
-      if tp_lower_ascii(me) == e {
-        return match pp_str(m, "picture") {
-          Some(p) => if p.length() > 0 { Some(p) } else { None }
-          None => None
+      Some(me) => {
+        let key = tp_lower_ascii(me)
+        if !out.contains(key) {
+          let pic = match pp_str(m, "picture") {
+            Some(p) => p
+            None => ""
+          }
+          out.set(key, pic)
         }
       }
       None => ()
     }
   }
-  None
+  out
 }
 
-/// `previewShown`: what the panel that publishes a picture draws of a preview's answer, its messages' `list` given.
-pub fn preview_shown(answer : base_codec::Json, c : PresentClock, members : Array[base_codec::Json], list : Array[base_codec::Json], origin~ : String = "", md_of~ : Option[(String) -> base_codec::Json] = None) -> base_codec::Json {
-  let lang = c.lang
+/// Convert a bounded slice of `view.messages` to JSON without serializing the rest of `TypedChatView`.
+pub fn typed_chat_messages_json_range(view : core_bus::TypedChatView, from : Int, limit : Int) -> Array[base_codec::Json] {
+  let items = view.messages.items
+  let start = if from < 0 { 0 } else { from }
+  let end = if start + limit < items.length() { start + limit } else { items.length() }
+  let out : Array[base_codec::Json] = Array::with_capacity(if end > start { end - start } else { 0 })
+  for i in start..<end {
+    out.push(typed_to_json(items[i]))
+  }
+  out
+}
+
+/// Stepped builder for `preview_shown`, pre-indexing member pictures (O(M + E) instead of O(M * E)) and advancing at
+/// most `PP_STEP_BATCH` entries per `step` (always at least one item before yielding).
+pub struct PreviewShownStepper {
+  upto : Double
+  title : String
+  clock : PresentClock
+  origin : String
+  mut md_of : Option[(String) -> base_codec::Json]
+  member_pics : Map[String, String]
+  files : Array[base_codec::Json]
+  files_by_k : Map[String, Array[base_codec::Json]]
+  hidden_ix : Map[String, Int]
+  hidden_at : Array[(Double, Double)]
+  raw_entries : Array[base_codec::Json]
+  raw_list : Array[base_codec::Json]
+  messages : Array[base_codec::Json]
+  list_out : Array[base_codec::Json]
+  made : PtMade
+  int_map : Map[Int64, base_codec::Json]
+  mut stage : Int
+  mut entry_idx : Int
+  mut list_idx : Int
+}
+
+pub fn PreviewShownStepper::new(answer : base_codec::Json, c : PresentClock, members : Array[base_codec::Json], list : Array[base_codec::Json], origin~ : String = "", md_of~ : Option[(String) -> base_codec::Json] = None) -> PreviewShownStepper {
   let hidden_at : Array[(Double, Double)] = []
   let hidden_ix : Map[String, Int] = Map::new()
   let given = match base_codec::json_get(answer, "views") {
@@ -470,82 +591,160 @@ pub fn preview_shown(answer : base_codec::Json, c : PresentClock, members : Arra
       None => files_by_k.set(k, [fj])
     }
   }
-  let hidden_of = fn(n : Double) -> Double {
-    match hidden_ix.get(pp_key(n)) {
-      Some(i) => hidden_at[i].1
-      None => 0.0
-    }
+  let raw_entries = pp_arr(answer, "entries").copy()
+  PreviewShownStepper::{
+    upto: pp_n(answer, "upto"),
+    title: pp_str(answer, "title").unwrap_or(""),
+    clock: c,
+    origin,
+    md_of,
+    member_pics: pp_member_pictures(members),
+    files,
+    files_by_k,
+    hidden_ix,
+    hidden_at,
+    raw_entries,
+    raw_list: list.copy(),
+    messages: Array::with_capacity(raw_entries.length()),
+    list_out: Array::with_capacity(list.length()),
+    made: pt_made_new(),
+    int_map: Map::new(),
+    stage: 0,
+    entry_idx: 0,
+    list_idx: 0,
   }
-  let messages : Array[base_codec::Json] = []
-  for e in pp_arr(answer, "entries") {
-    let hidden = hidden_of(pp_n(e, "n"))
-    let agent = pp_str(e, "authorKind") == Some("agent")
-    let text = pp_str(e, "text").unwrap_or("")
-    let own : Array[base_codec::Json] = []
-    for k in pp_arr(e, "files") {
-      match k {
-        base_codec::Json::Str(ks) => match files_by_k.get(ks) {
-          Some(fs) => {
-            for f in fs {
-              own.push(f)
+}
+
+pub fn PreviewShownStepper::step(self : PreviewShownStepper, yield_now : () -> Bool) -> Option[base_codec::Json] {
+  let lang = self.clock.lang
+  if self.stage == 0 {
+    let mut did = 0
+    while self.entry_idx < self.raw_entries.length() {
+      let e = self.raw_entries[self.entry_idx]
+      self.raw_entries[self.entry_idx] = base_codec::Json::Null
+      self.entry_idx += 1
+      did += 1
+      let hidden = match self.hidden_ix.get(pp_key(pp_n(e, "n"))) {
+        Some(i) => self.hidden_at[i].1
+        None => 0.0
+      }
+      let agent = pp_str(e, "authorKind") == Some("agent")
+      let text = pp_str(e, "text").unwrap_or("")
+      let own : Array[base_codec::Json] = []
+      for k in pp_arr(e, "files") {
+        match k {
+          base_codec::Json::Str(ks) => match self.files_by_k.get(ks) {
+            Some(fs) => {
+              for f in fs {
+                own.push(f)
+              }
             }
+            None => ()
           }
-          None => ()
-        }
-        _ => ()
-      }
-    }
-    let placed = if agent { placed_names(text, own) } else { [] }
-    let out : Array[(String, base_codec::Json)] = [
-      ("n", pp_num_json(pp_n(e, "n"))),
-      ("author", base_codec::json_str(pp_str(e, "author").unwrap_or(""))),
-      ("agent", base_codec::json_bool(agent)),
-    ]
-    match pp_str(e, "model") {
-      Some(m) => if m.length() > 0 {
-        match views::maker_of_model(m, lang=lang) {
-          Some((id, name)) => out.push(("maker", base_codec::json_obj([("id", base_codec::json_str(id)), ("name", base_codec::json_str(name))])))
-          None => ()
+          _ => ()
         }
       }
-      None => ()
-    }
-    match pp_str(e, "runtime") { Some(r) => out.push(("runtime", base_codec::json_str(r))); None => () }
-    match pp_picture(members, pp_str(e, "person")) { Some(p) => out.push(("picture", base_codec::json_str(p))); None => () }
-    out.push(("text", base_codec::json_str(text)))
-    if agent {
-      let md = match md_of { Some(f) => f(text); None => views::md_for_origin(views::parse_md_ast(text), origin) }
-      out.push(("md", md))
-    }
-    out.push(("files", base_codec::json_arr(own)))
-    if placed.length() > 0 {
-      let names : Array[base_codec::Json] = []
-      for s in placed {
-        names.push(base_codec::json_str(s))
+      let placed = if agent { placed_names(text, own) } else { [] }
+      let out : Array[(String, base_codec::Json)] = [
+        ("n", pp_num_json(pp_n(e, "n"))),
+        ("author", base_codec::json_str(pp_str(e, "author").unwrap_or(""))),
+        ("agent", base_codec::json_bool(agent)),
+      ]
+      match pp_str(e, "model") {
+        Some(m) => if m.length() > 0 {
+          match views::maker_of_model(m, lang=lang) {
+            Some((id, name)) => out.push(("maker", base_codec::json_obj([("id", base_codec::json_str(id)), ("name", base_codec::json_str(name))])))
+            None => ()
+          }
+        }
+        None => ()
       }
-      out.push(("placed", base_codec::json_arr(names)))
+      match pp_str(e, "runtime") { Some(r) => out.push(("runtime", base_codec::json_str(r))); None => () }
+      match pp_str(e, "person") {
+        Some(email) => match self.member_pics.get(tp_lower_ascii(email)) {
+          Some(p) if p.length() > 0 => out.push(("picture", base_codec::json_str(p)))
+          _ => ()
+        }
+        None => ()
+      }
+      out.push(("text", base_codec::json_str(text)))
+      if agent {
+        let md = match self.md_of { Some(f) => f(text); None => views::md_for_origin(views::parse_md_ast(text), self.origin) }
+        out.push(("md", md))
+      }
+      out.push(("files", base_codec::json_arr(own)))
+      if placed.length() > 0 {
+        let names : Array[base_codec::Json] = []
+        for s in placed {
+          names.push(base_codec::json_str(s))
+        }
+        out.push(("placed", base_codec::json_arr(names)))
+      }
+      out.push(("hidden", pp_num_json(hidden)))
+      if hidden > 0.0 {
+        out.push(("hiddenText", base_codec::json_str(i18n::tr(lang, "core-views.publish.hidden", [("n", hw_int(hidden))]))))
+      }
+      out.push(("createdAt", pp_num_json(pp_n(e, "at"))))
+      self.messages.push(present_preview_msg_row(base_codec::json_obj(out), self.clock, self.made, int_map=Some(self.int_map)))
+      if self.entry_idx < self.raw_entries.length() && (did >= PP_STEP_BATCH || yield_now()) {
+        return None
+      }
     }
-    out.push(("hidden", pp_num_json(hidden)))
-    if hidden > 0.0 {
-      out.push(("hiddenText", base_codec::json_str(i18n::tr(lang, "core-views.publish.hidden", [("n", hw_int(hidden))]))))
+    self.raw_entries.clear()
+    self.files_by_k.clear()
+    self.member_pics.clear()
+    self.hidden_ix.clear()
+    self.md_of = None
+    self.stage = 1
+    if self.raw_list.length() > 0 && yield_now() {
+      return None
     }
-    out.push(("createdAt", pp_num_json(pp_n(e, "at"))))
-    messages.push(base_codec::json_obj(out))
   }
+  let mut did = 0
+  while self.list_idx < self.raw_list.length() {
+    let row = self.raw_list[self.list_idx]
+    self.raw_list[self.list_idx] = base_codec::Json::Null
+    self.list_idx += 1
+    did += 1
+    self.list_out.push(present_preview_list_row(row, self.clock, self.made, int_map=Some(self.int_map)))
+    if self.list_idx < self.raw_list.length() && (did >= PP_STEP_BATCH || yield_now()) {
+      return None
+    }
+  }
+  self.raw_list.clear()
+  self.int_map.clear()
   let mut total = 0.0
-  for h in hidden_at {
+  for h in self.hidden_at {
     total += h.1
   }
   let whole : Array[(String, base_codec::Json)] = [
-    ("upto", pp_num_json(pp_n(answer, "upto"))),
-    ("title", base_codec::json_str(pp_str(answer, "title").unwrap_or(""))),
-    ("list", base_codec::json_arr(list)),
-    ("messages", base_codec::json_arr(messages)),
-    ("files", base_codec::json_arr(files)),
-    ("hidden", pp_num_json(total)),
+    ("upto", pt_times(pp_num_json(self.upto), self.clock, self.made, 0)),
+    ("title", pt_times(base_codec::json_str(self.title), self.clock, self.made, 0)),
+    ("list", base_codec::json_arr(self.list_out)),
+    ("messages", base_codec::json_arr(self.messages)),
+    ("files", base_codec::json_arr(self.files)),
+    ("hidden", pt_times(pp_num_json(total), self.clock, self.made, 0)),
   ]
   if total > 0.0 {
-    whole.push(("hiddenText", base_codec::json_str(i18n::tr(lang, "core-views.publish.hiddenAll", [("n", hw_int(total))]))))
+    whole.push(("hiddenText", pt_times(base_codec::json_str(i18n::tr(lang, "core-views.publish.hiddenAll", [("n", hw_int(total))])), self.clock, self.made, 0)))
   }
-  present_preview_times(base_codec::json_obj(whole), c)
+  Some(base_codec::json_obj(whole))
+}
+
+/// Whether all `answer.entries` messages (and therefore `md_of` calls) have finished.
+pub fn PreviewShownStepper::entries_done(self : PreviewShownStepper) -> Bool {
+  self.stage > 0
+}
+
+/// `previewShown`: what the panel that publishes a picture draws of a preview's answer, its messages' `list` given.
+pub fn preview_shown(answer : base_codec::Json, c : PresentClock, members : Array[base_codec::Json], list : Array[base_codec::Json], origin~ : String = "", md_of~ : Option[(String) -> base_codec::Json] = None) -> base_codec::Json {
+  let stepper = PreviewShownStepper::new(answer, c, members, list, origin=origin, md_of=md_of)
+  let never = fn() -> Bool { false }
+  while true {
+    match stepper.step(never) {
+      Some(v) => return v
+      None => ()
+    }
+  }
+  base_codec::json_obj([])
 }

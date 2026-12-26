@@ -34,16 +34,13 @@
 //   9 single-chat moves A→B, one turn each with no pause: one batch while both stations are handed to their next
 //     process again and again (the invariant), then (9p) one handover a batch, of A or of B, at each phase of a turn,
 //     and (9a) an agent's station_move calls: every chat in sight on one station, what A says went in sight on B,
-//     failed moves told in words and moved on a second ask, the window counted as met; the moves tallied;
-//   9m the real run's limbo (A says it went, its hand-over failed and never shown, B dropped it) made on a build of
-//     main held at its hand-over's test hook (e2e/move-drill-hold.patch, E2E_MOVE_LIMBO_DIST, E2E_DRILL_HOLD; skipped
-//     without), then A's own build started on it: in sight on A again, once, nothing on B, and it moves.
+//     failed moves told in words and moved on a second ask, the window counted as met; the moves tallied.
 // Each check says PASS or FAIL with what was seen; a failed one does not stop the next where that can go on alone.
 // E2E_SF_SRC, E2E_ORIGIN, E2E_PEER_DATA as peer.ts; E2E_WORK, E2E_STATION as e2e-local.sh's. E2E_MOVE_ONLY: the
 // parts to run (e.g. "1 2 3a 5"; all of them where unset).
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, statfsSync, unlinkSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, statfsSync, unlinkSync, unwatchFile, watch, watchFile, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { check as checked, deadline, Device, dir, fail, failures, heldProbe, type J, log, whenChanged, within } from "./device.ts";
 import { mountMoveVolume } from "./move-volume.ts";
@@ -391,31 +388,40 @@ function launcherOf(n: Name): number | undefined {
   }
   return undefined;
 }
+/// A handover of a station: its launcher's log (each station's `<name>.log`) from `from` on, and the file the launcher
+/// says in why it failed one.
+type Handover = { from: number; log: string; failed: string };
+/// Why its launcher failed handover `h`, if it did: what `run/handoff-failed` says, which `handOver` takes away first.
+const whyFailed = (h: Handover) => (existsSync(h.failed) ? readFileSync(h.failed, "utf8").trim() : "") || undefined;
 /// (Both looked at every 200 ms besides the run directory's events: on the Studio the launcher's lines written by
 /// waitfor's tee went untold for whole seconds, a handover seen only at its 10 s deadline, parts 7h and 9, 2026-11-16.)
-/// Station `n` sent SIGUSR2 by its launcher's pid, as an update does, and the launcher's word on it from its log (each
-/// station's `<name>.log`): it began a handover (a Node started beside the one serving), or the error at once where it
-/// said nothing of one in 10 s.
-async function handOver(n: Name): Promise<{ from: number; log: string }> {
+/// Station `n` sent SIGUSR2 by its launcher's pid, as an update does, and the launcher's word on it: it began a handover
+/// (the next station started beside the one serving, its log says) or failed it, or the error at once where it said
+/// nothing of one in 10 s.
+async function handOver(n: Name): Promise<Handover> {
   const file = `${RUN}/${SHELL_NAME[n]}.log`;
   const from = statSync(file).size;
+  const h = { from, log: file, failed: `${DATA[n]}/run/handoff-failed` };
   const pid = launcherOf(n);
   if (pid === undefined) {
     const mine = spawnSync("ps", ["-axww", "-o", "pid=,comm=,args="], { encoding: "utf8" }).stdout.split("\n").filter((l) => l.includes(dirname(DATA[n]))).map((l) => l.trim().slice(0, 240));
     throw new Error(`${n}'s launcher not found among: ${mine.join(" | ") || "nothing under " + dirname(DATA[n])}`);
   }
+  rmSync(h.failed, { force: true });
   process.kill(pid, "SIGUSR2");
   log(`  SIGUSR2 to ${n}'s launcher ${pid}; waiting for it to begin a handover`);
-  await whenChanged([RUN], () => /handover: (?:Node|Pion) [0-9]+ started beside|not handed over; going on as before/.test(since(file, from)), 10_000,
+  await whenChanged([RUN, dirname(h.failed)], () => /handover: (?:Node|Pion) [0-9]+ started beside/.test(since(file, from)) || whyFailed(h), 10_000,
     () => `${n}'s launcher said nothing of a handover in 10 s: ${since(file, from).split("\n").slice(-5).join(" | ")}`, 200);
-  return { from, log: file };
+  return h;
 }
-/// What `n`'s launcher said since `from` once it said how the handover ended: taken over, or not handed over (its own
-/// words: the station's "a chat was not handed over" in the same log is a chat's, drill 19 took it for the launcher's).
-function handoverEnd(h: { from: number; log: string }, ms = 120_000): Promise<string> {
-  log("  waiting for the handover's end in the launcher's log");
-  return whenChanged([RUN], () => /(?:Node|Pion) [0-9]+ has taken over|not handed over; going on as before[^\n]*|(?:Node|Pion) [0-9]+ did not take over[^\n]*/.exec(since(h.log, h.from))?.[0], ms,
-    () => `no end of the handover said: ${since(h.log, h.from).split("\n").slice(-6).join(" | ")}`, 200);
+/// How the launcher says handover `h` ended: `Pion <pid> has taken over` in its log, or `not handed over: <why>`, the
+/// why of `run/handoff-failed` (its log says nothing of a failed one).
+function handoverEnd(h: Handover, ms = 120_000): Promise<string> {
+  log("  waiting for the handover's end: taken over in the launcher's log, or why not in its run/handoff-failed");
+  return whenChanged([RUN, dirname(h.failed)], () => {
+    const why = whyFailed(h);
+    return /(?:Node|Pion) [0-9]+ has taken over/.exec(since(h.log, h.from))?.[0] ?? (why && `not handed over: ${why}`);
+  }, ms, () => `no end of the handover said: ${since(h.log, h.from).split("\n").slice(-6).join(" | ")}`, 200);
 }
 
 /// A room filled with `count` files of `bytes` bytes each, each its own random bytes (two the same would be sent once).
@@ -826,6 +832,8 @@ try {
     log(`  item ${item}: A keeps ${brief(rows)}`);
     mkdirSync(`${DATA.A}/agent/skills/drill-skill`, { recursive: true });
     writeFileSync(`${DATA.A}/agent/skills/drill-skill/SKILL.md`, `---\nname: drill-skill\ndescription: the move drill's\n---\n${tag}\n`);
+    // (a file its owner alone may read is this machine's, never shared: not one by the umask this runs under)
+    chmodSync(`${DATA.A}/agent/skills/drill-skill/SKILL.md`, 0o644);
   });
   const enroll = async (n: "B" | "C", name: string) => {
     const before = new Set<string>(((await a.until({ topic: "workspace", workspace: ws }, (v) => v?.stations && v)).stations as J[]).map((s) => s.id));
@@ -2676,14 +2684,14 @@ try {
     /// often that page was read, and how long each read took. The drill adds no read of its own: drill 27's
     /// timed reads, each a page of another size, stayed live a minute each (the core's grace) and were read again at
     /// every telling, 35 of the 36 reads a second.
-    /// Each station's processes (its Node, its MoonBit programs, whatever runs on its data directory) as `ps` sees them:
+    /// Each station's processes (its station, its readers, whatever runs on its data directory) as `ps` sees them:
     /// pid, %CPU, RSS (MB) and what it is, by station.
     const procs = () => {
       const lines = spawnSync("ps", ["-axww", "-o", "pid=,%cpu=,rss=,args="], { encoding: "utf8" }).stdout.split("\n");
       return (["A", "B"] as Name[]).map((n) => `${n}: ${lines.filter((l) => l.includes(`${dirname(DATA[n])}/`) && !/\bps\b/.test(l)).map((l) => {
         const m = /^\s*(\d+)\s+([\d.]+)\s+(\d+)\s+(.*)$/.exec(l);
         if (m === null) return "";
-        const what = m[4]!.includes("main.js") ? "node" : (/\/([^/\s]+)(?:\s|$)/.exec(m[4]!.split(" --")[0]!)?.[1] ?? m[4]!.slice(0, 30));
+        const what = /\/([^/\s]+)(?:\s|$)/.exec(m[4]!.split(" --")[0]!)?.[1] ?? m[4]!.slice(0, 30);
         const flag = /--(sessions|serve|data|builder|replica|front)\b/.exec(m[4]!)?.[1];
         return `${what}${flag ? `:${flag}` : ""} ${m[2]}% ${(Number(m[3]) / 1024).toFixed(0)}MB`;
       }).filter((x) => x !== "").join(", ")}`).join(" | ") + ` | machine: ${spawnSync("ps", ["-axr", "-o", "%cpu=,comm="], { encoding: "utf8" }).stdout.split("\n").slice(0, 5).map((l) => l.trim().replace(/\s+\S*\//, " ")).filter((l) => l !== "").join(", ")}`;
@@ -3030,44 +3038,44 @@ try {
     if (handovers === 0) await check("7c: A's new process dies at start beside the serving one (not handed over; going on as before), then B asks A and A asks B: no ask over 2 s, every one answered", async () => {
       log("  waiting for A online on alice's device's link (7b stopped it)");
       await a.stationState(ws, (s) => s.state === "online", 120_000, aId);
-      // (the next Node made to die by the harness alone: A's app/station, a link to the station's build, pointed for that
-      // one start at a main.js that exits 1, then put back)
-      const link = `${ST}/app/station`;
+      // (the next station made to die by the harness alone: the run's own link to the station program, what its launchers
+      // start, pointed for that one start at one that answers the launcher's `--version` and then exits 1, then put back)
+      const link = `${RUN}/stillfail-station-pion`;
       const target = execFileSync("readlink", [link], { encoding: "utf8" }).trim();
       const broken = `${WORK}/broken-station`;
-      mkdirSync(broken, { recursive: true });
-      writeFileSync(join(broken, "main.js"), "process.exit(1);\n");
-      const failed = `${DATA.A}/run/handoff-failed`;
-      rmSync(failed, { force: true });
+      const version = execFileSync(target, ["--version"], { encoding: "utf8" }).trim();
+      writeFileSync(broken, `#!/bin/sh\n[ "$1" != --version ] || { echo '${version}'; exit 0; }\nexit 1\n`, { mode: 0o755 });
       try {
         rmSync(link);
         execFileSync("ln", ["-s", broken, link]);
-        log("  A's next Node broken (app/station pointed at a main.js that exits 1)");
+        log("  A's next station broken (its program one that exits 1)");
+        const from = Date.now();
         const end = await handoverEnd(await handOver("A"));
-        log(`  ${end}; handoff-failed: ${existsSync(failed) ? readFileSync(failed, "utf8").trim() : "none"}`);
-        if (!/not handed over/.test(end)) throw new Error(`the broken Node did not fail its handover: ${end}`);
+        log(`  ${end}`);
+        const why = "next Pion exited before it was ready";
+        if (end !== `not handed over: ${why}`) throw new Error(`the broken station did not fail its handover as it died: ${end}`);
+        // (and its launcher's record of it, which it writes just after the file `end` was read of)
+        const events = `${DATA.A}/run/launcher-events.jsonl`;
+        const failed = () => (existsSync(events) ? readFileSync(events, "utf8") : "").split("\n").filter(Boolean).map((l) => JSON.parse(l) as J).filter((e) => e.kind === "handoff_failed" && e.at >= from);
+        const kept = await whenChanged([dirname(events)], () => failed().length > 0 && failed(), 10_000, () => "nothing of the failed handover in its launcher's events", 200);
+        if (kept.length !== 1 || kept[0].reason !== why) throw new Error(`its launcher's events do not say once why it was not handed over: ${brief(kept)}`);
       } finally {
         rmSync(link, { force: true });
         execFileSync("ln", ["-s", target, link]);
       }
-      const t0 = Date.now();
-      const b = asking("B", "A");
-      const ab = asking("A", "B");
-      log("  15 asks answered each way");
-      await Promise.all([b.answered(15), ab.answered(15)]);
-      await Promise.all([b.stop(), ab.stop()]);
+      // (one way after the other: an ask is a turn of moves on both stations, and a station runs one at a time, so two
+      // that ask each other at once refuse each other in words, 「正在进行另一项迁移」)
       const errs: string[] = [];
-      try {
-        log("  B asking A:");
-        judge(b.asks, t0, t0, null);
-      } catch (e) {
-        errs.push(`B asking A: ${(e as Error).message}`);
-      }
-      try {
-        log("  A asking B:");
-        judge(ab.asks, t0, t0, null);
-      } catch (e) {
-        errs.push(`A asking B: ${(e as Error).message}`);
+      for (const [asker, other] of [["B", "A"], ["A", "B"]] as const) {
+        const t0 = Date.now();
+        const x = asking(asker, other);
+        log(`  15 asks of ${other} by ${asker} answered`);
+        await x.answered(15).finally(() => x.stop());
+        try {
+          judge(x.asks, t0, t0, null);
+        } catch (e) {
+          errs.push(`${asker} asking ${other}: ${(e as Error).message}`);
+        }
       }
       if (errs.length > 0) throw new Error(errs.join(" | "));
     });
@@ -3185,8 +3193,7 @@ try {
   // again; 9p: one handover a batch, of A then of B, begun at each phase of the third chat's turn in turn (before its
   // ask, its first pass, held, its rows, gone, between two turns), tallied: moved at the first ask, failed in words
   // and moved on a second ask, refused (409); 9a: an agent's station_move calls, one at a time, A handed over once in
-  // each turn at each phase. 9m: E2E_MOVE_LIMBO_DIST, the build A runs while the limbo is made (main's with the
-  // drill's hold, STILLFAIL_DRILL_HOLD), where unset A's own.
+  // each turn at each phase.
   /// Station `n`'s launcher's handovers since `t0`, from its log: when the next Node started beside the one serving,
   /// when it began handing over, when it had taken over.
   const handoverWindows = (n: Name, t0: number) => {
@@ -3461,73 +3468,6 @@ try {
       if (met9 === 0) throw new Error("no hand-over of any batch began on a process with its next one started: the part tested nothing");
       log(`  ${met9} in all`);
     });
-  }
-
-  // ── 9m: the real run's limbo (A says its chat went, its hand-over failed and never shown, B dropped it), made on the
-  // build before the fix by its own steps, held at the hand-over's own test hook; then A's own build started on that
-  // data: the chat in sight on A again, once, nothing of it on B, and it moves as any. It needs a build of main with
-  // the drill's hold (e2e/move-drill-hold.patch, applied to a copy of the tree, never the product; its header says
-  // how): E2E_MOVE_LIMBO_DIST, that copy's station/dist, and E2E_DRILL_HOLD=counts:<path>; without them it is skipped ──
-  const limboGiven = process.env.E2E_MOVE_LIMBO_DIST !== undefined && /^counts:/.test(process.env.E2E_DRILL_HOLD ?? "");
-  if (part("9m") && !limboGiven) log("SKIP 9m: the limbo needs a build of main with the drill's hold, not built: apply e2e/move-drill-hold.patch to a copy of main from before the fix, build its station, and give E2E_MOVE_LIMBO_DIST=<copy>/station/dist and E2E_DRILL_HOLD=counts:<path>");
-  if (part("9m") && limboGiven && (limit("9m", 1800), await clean("9m"))) {
-    const link = `${ST}/app/station`;
-    const own = execFileSync("readlink", [link], { encoding: "utf8" }).trim();
-    const limboDist = process.env.E2E_MOVE_LIMBO_DIST ?? own;
-    const holdAt = process.env.STILLFAIL_DRILL_HOLD ?? process.env.E2E_DRILL_HOLD ?? "";
-    const hold = holdAt.split(":")[1] ?? "";
-    /// A's next process run from `dist` (its app/station pointed there, then a handover).
-    const runA = async (dist: string) => {
-      rmSync(link, { force: true });
-      execFileSync("ln", ["-s", dist, link]);
-      const end = await handoverEnd(await handOver("A"));
-      if (!/has taken over/.test(end)) throw new Error(`A not handed over to ${dist}: ${end}`);
-      log(`  A runs ${dist}`);
-    };
-    let key = "";
-    await check(`9m: the limbo made on ${limboDist === own ? "A's own build" : limboDist}: a chat's hand-over held after its counts, A handed to its next process (which fails it and has B drop it), then let go (it writes gone)`, async () => {
-      key = (await seedA(1))[0]!;
-      // (A handed to a process of the limbo's build in any case: on main's tree a process the harness started itself
-      // never took the hold, nine-5 and nine-7, one the launcher started for a handover did)
-      await runA(limboDist);
-      roomsOf([key], 1);
-      rmSync(`${hold}.held`, { force: true });
-      rmSync(`${hold}.go`, { force: true });
-      writeFileSync(`${hold}.arm`, "");
-      const t0 = Date.now();
-      await a.call("move.start", { station: A, to: bId, module: "chats", item: key, withNeeds: true });
-      await whenChanged([dirname(hold)], () => existsSync(`${hold}.held`), 120_000, () => `the hand-over never came to its hold: ${brief(outOn("A", key))}`, 100);
-      log(`  held after its counts in ${readFileSync(`${hold}.held`, "utf8")}: ${brief(outOn("A", key))}`);
-      const h = await handOver("A");
-      // (the next process's start fails it, as at 12:20:13.294; the process before let go at once, so that it writes gone
-      // while the drop it asked of B is on its way, as 6 ms later there)
-      await whenChanged([DATA.A], () => outOn("A", key)?.step === "failed", 120_000, () => `the next process did not fail it: A ${brief(outOn("A", key))}`, 5);
-      writeFileSync(`${hold}.go`, "");
-      log(`  the next process failed it; the process before let go: ${brief(outOn("A", key))}`);
-      await whenChanged([DATA.B], () => handovers("B", "in").some((i) => (i.keys ?? []).includes(key) && i.step === "dropped"), 120_000, () => `B did not drop it: ${brief(handovers("B", "in").filter((i) => (i.keys ?? []).includes(key)))}`, 100);
-      const end = await handoverEnd(h);
-      log(`  ${end}`);
-      await turnEnds("A", t0, 120_000).catch(() => undefined);
-      // (gone as the process before wrote it: A's handed_over naming B, store.goneTo, the row's ws as that leaves it)
-      const said = () => sql("A", `select station from handed_over where session = ${lit(key)}`).some((r) => String(r.station) === bId);
-      await whenChanged([DATA.A], said, 60_000, () => `the process before never wrote it gone: ${standings(key)}`, 200);
-      log(`  the limbo: ${standings(key)}\n    ${heldOf2(key)}`);
-      if (standing("B", key) !== "none") throw new Error(`not the limbo: B has it, ${standings(key)}`);
-      // (out of A's lists as it says it went: alice's list shows it on neither)
-      let seen: J[] = [];
-      await a.until(chatsT(), (v) => { seen = rowsOf(v).filter((r) => r.session === key); return v?.days && seen.length === 0; }, 60_000).then(() => log("  alice's list shows it on neither station"), () => log(`  alice's list still shows it: ${brief(seen.map((r) => ({ station: r.station, title: r.title })))}`));
-    });
-    if (key !== "" && standing("B", key) === "none" && sql("A", `select station from handed_over where session = ${lit(key)}`).length > 0) {
-      await check("9m: A's own build started on it: the chat in sight on A again, once, nothing of it on B; it then moves to B as any", async () => {
-        await runA(own);
-        await whenChanged([DATA.A], () => standing("A", key) === "live" && sql("A", `select station from handed_over where session = ${lit(key)}`).length === 0, 120_000, () => `still not in sight on A: ${standings(key)}\n    ${heldOf2(key)}`, 1000);
-        if (standing("B", key) !== "none") throw new Error(`B holds it: ${standings(key)}`);
-        await listedOnceOn(key, "A");
-        const l = await moveChat(key, "B");
-        if (standing("B", key) !== "live") throw new Error(`it did not move: ${outcome(l)}; ${standings(key)}`);
-        await listedOnceOn(key, "B");
-      });
-    } else await runA(own).catch((e) => log(`  A not back on its own build: ${e.message}`));
   }
 } catch (e) {
   fail("the run", e);

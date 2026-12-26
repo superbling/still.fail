@@ -698,15 +698,21 @@ test "patience: a session not open in time is started again three times, then le
   for wait in [(1, 30L), (2, 60L), (3, 120L)] {
     let (i, secs) = wait
     debug_assert(fails("s1", "t" + i.to_string(), at, TurnFailKind::OpenTimeout, true, true), "try " + i.to_string() + " is made again by itself")
-    debug_assert(net_redeliver_delay_ms(owner, mono + at) == secs * 1000L, "in " + secs.to_string() + " s, not " + net_redeliver_delay_ms(owner, mono + at).to_string())
+    let left = owner.waiting["s1"].due_mono_ms - mono - at
+    debug_assert(left == secs * 1000L, "in " + secs.to_string() + " s, not " + left.to_string())
+    debug_assert(owner.failed_input.get("s1") == Some("m-1"), "its message held till then")
+    let _ = owner.waiting.remove("s1")
+    clear_failed_input(owner, "s1")
     at = at + secs * 1000L
-    debug_assert(net_redeliver_due(owner, mono + at) == ["s1"], "its message is handed again")
     at = at + 121_000L
   }
   debug_assert(cp_notices(db, "s1", "station.notice.openTimedOutRetrying") == 1, "its chat told once")
   // a chat beside it has a count of its own
   fo_seed_session(db, "s2", "codex", "a", 0, "NULL", "gpt-5")
-  debug_assert(fails("s2", "u1", at, TurnFailKind::OpenTimeout, true, true) && net_redeliver_delay_ms(owner, mono + at) == 30_000L, "its first wait is 30 s")
+  debug_assert(fails("s2", "u1", at, TurnFailKind::OpenTimeout, true, true) && owner.waiting["s2"].due_mono_ms == mono + at + 30_000L, "its first wait is 30 s")
+  // (none below is to be 2 s from its try)
+  cancel_waiting(owner, "s2")
+  net_forget(owner, "s2")
   debug_assert(!fails("s1", "t4", at, TurnFailKind::OpenTimeout, true, true), "then left for a person")
   debug_assert(cp_notices(db, "s1", "station.notice.openTimedOut") >= 1, "who is told to reply")
 
@@ -747,17 +753,17 @@ fn cp_held(w : World, name : String, texts : Array[String], told : Array[String]
   let started : Array[String] = []
   for i in 0..<texts.length() {
     dreg_insert_incoming(db, key, false, 100 + i, texts[i], 2000L + i.to_int64())
-    debug_assert(pt_deliver(db, owner, key, [], started, 2050L).is_ok(), "deliver")
+    debug_assert(pt_deliver(w, db, owner, key, [], started, 2050L).is_ok(), "deliver")
   }
   for text in told { debug_assert(owner.notices.push(db, key, text, 2060L) is Ok(true), "told") }
   let _ = actor_handle_ended_with(None, None, engine, db, owner, key, "t1", Some("Codex did not answer turn/start"), dir, 2200L, 2200L, fail_kind=TurnFailKind::Unanswered)
   debug_assert(!owner.active.contains(key), "ended")
-  debug_assert(pt_deliver(db, owner, key, [], started, 2300L).is_ok() && started.length() == 0, name + ": nothing starts by itself")
+  debug_assert(pt_deliver(w, db, owner, key, [], started, 2300L).is_ok() && started.length() == 0, name + ": nothing starts by itself")
   // (nor for a job that ends after it)
   debug_assert(owner.notices.push(db, key, "the late job ended", 2350L) is Ok(true), "told")
-  debug_assert(pt_deliver(db, owner, key, [], started, 2360L).is_ok() && started.length() == 0 && held_unanswered(owner, key), name + ": a notice lets nothing go")
+  debug_assert(pt_deliver(w, db, owner, key, [], started, 2360L).is_ok() && started.length() == 0 && held_unanswered(owner, key), name + ": a notice lets nothing go")
   dreg_insert_incoming(db, key, false, 120, "go on then", 2400L)
-  debug_assert(pt_deliver(db, owner, key, [], started, 2450L).is_ok() && started.length() == 1, name + ": handed as they say more")
+  debug_assert(pt_deliver(w, db, owner, key, [], started, 2450L).is_ok() && started.length() == 1, name + ": handed as they say more")
   let mut rest = started[0]
   let said = texts.copy()
   said.push("go on then")
@@ -820,7 +826,7 @@ test "patience: a notice is held only while the turn given up on may be at work,
       let (dir, db, owner, engine) = cp_given_up(name, key, said)
       let started : Array[String] = []
       let tell = fn() -> Unit { debug_assert(owner.notices.push(db, key, "the late job ended", 2350L) is Ok(true), "told") }
-      let nothing = fn(why : String) -> Unit { debug_assert(pt_deliver(db, owner, key, [], started, 2360L).is_ok() && started.length() == 0, name + ": " + why) }
+      let nothing = fn(why : String) -> Unit { debug_assert(pt_deliver(w, db, owner, key, [], started, 2360L).is_ok() && started.length() == 0, name + ": " + why) }
       debug_assert(!turn_gone(owner, key, "another"), "another turn's end is not its own")
       nothing("nothing starts by itself")
       if before {
@@ -832,7 +838,7 @@ test "patience: a notice is held only while the turn given up on may be at work,
         nothing("nor starts anything")
         tell()
       }
-      debug_assert(pt_deliver(db, owner, key, [], started, 2450L).is_ok() && started.length() == 1, name + ": a turn starts")
+      debug_assert(pt_deliver(w, db, owner, key, [], started, 2450L).is_ok() && started.length() == 1, name + ": a turn starts")
       for text in ["still there?", "the late job ended"] {
         debug_assert(started[0].split(text).length() == (if text == "still there?" && !said { 1 } else { 2 }), name + ": " + text + ": " + started[0])
       }
@@ -864,7 +870,7 @@ test "patience: what the turn given up on may have read waits for a person, a no
       owner.active.set(key, run)
       let _ = actor_handle_ended_with(None, None, engine, db, owner, key, "t1", Some("Codex did not confirm"), dir, 2200L, 2200L, fail_kind=TurnFailKind::Unanswered)
       let started : Array[String] = []
-      let deliver = fn(at : Int64) -> Unit { debug_assert(pt_deliver(db, owner, key, [], started, at).is_ok(), name + ": looked at") }
+      let deliver = fn(at : Int64) -> Unit { debug_assert(pt_deliver(w, db, owner, key, [], started, at).is_ok(), name + ": looked at") }
       let tell = fn(words : String) -> Unit { debug_assert(owner.notices.push(db, key, words, 2350L) is Ok(true), "told") }
       deliver(2300L)
       if before { tell("the late job ended"); deliver(2310L) }
@@ -900,16 +906,16 @@ test "patience: 重试 of a notice's own turn has what the turn before it may ha
     debug_assert(pending_newest_for(db, owner, "s1", said~) is Ok(Some(_)), "it waits")
     owner.failover.held_said.set("s1", said[0])
     let started : Array[String] = []
-    debug_assert(pt_deliver(db, owner, "s1", [], started, 2900L).is_ok() && started.length() == 0, "it waits still")
+    debug_assert(pt_deliver(w, db, owner, "s1", [], started, 2900L).is_ok() && started.length() == 0, "it waits still")
     match retry_failed(w, s, engine, db, owner, "s1", bpr_body(1L)) { Ok(_) => (); Err((c, why)) => panic("refused: " + c.to_string() + " " + why) }
     bpr_answered(w, s, engine, db, owner, Ok(""))
     debug_assert(bpr_launched(told).length() == 1, "taken up again")
     let run = match owner.active.get("s1") { Some(r) => r; None => panic("no turn") }
     debug_assert(handle_turn_written(db, owner, "s1", run.turn, 3100L) is Ok(true), "what was held is handed now")
-    debug_assert(pt_deliver(db, owner, "s1", [], started, 3200L).is_ok() && started.length() == 0, "in the turn under way")
+    debug_assert(pt_deliver(w, db, owner, "s1", [], started, 3200L).is_ok() && started.length() == 0, "in the turn under way")
     match run.input.try_recv() { Ok(Some(line)) => debug_assert(line.split("add this too").length() == 2, line); _ => panic("not handed") }
     debug_assert(handle_turn_written(db, owner, "s1", run.turn, 3300L).is_ok() && handle_turn_read(db, owner, "s1", run.turn, at_ms=3400L).is_ok(), "read")
-    debug_assert(pt_deliver(db, owner, "s1", [], started, 3500L).is_ok() && started.length() == 0 && run.input.try_recv() is Err(_), "once")
+    debug_assert(pt_deliver(w, db, owner, "s1", [], started, 3500L).is_ok() && started.length() == 0 && run.input.try_recv() is Err(_), "once")
   })
 }
 
@@ -921,10 +927,10 @@ test "patience: what is held is handed once by the next station after a restart"
   let (dir, db, owner, engine) = cp_given_up("restart", key, true)
   let started : Array[String] = []
   debug_assert(owner.notices.push(db, key, "the late job ended", 2350L) is Ok(true), "told")
-  debug_assert(pt_deliver(db, owner, key, [], started, 2360L).is_ok() && started.length() == 0, "held")
+  debug_assert(pt_deliver(w, db, owner, key, [], started, 2360L).is_ok() && started.length() == 0, "held")
   let next = wt_test_owner(dir)
   take_up_notices(db, next, pending_notices(owner.notices), 2500L)
-  debug_assert(pt_deliver(db, next, key, [], started, 2550L).is_ok() && started.length() == 1, "handed by the next")
+  debug_assert(pt_deliver(w, db, next, key, [], started, 2550L).is_ok() && started.length() == 1, "handed by the next")
   for text in ["still there?", "the late job ended"] { debug_assert(started[0].split(text).length() == 2, text + " once: " + started[0]) }
   engine.close()
   db.close()
@@ -948,18 +954,18 @@ test "patience: 重试 takes a turn given up on up again, what was held handed i
     let about = match db.first("SELECT about_thread,about_n FROM turns WHERE id=?1", [base_codec::json_str(first)]) { Ok(Some(r)) => "{\"thread\":" + int_column(r, "about_thread").to_string() + ",\"seq\":" + int_column(r, "about_n").to_string() + "}"; _ => panic("no notice") }
     debug_assert(owner.notices.push(db, "s1", "the late job ended", 2950L) is Ok(true), "told")
     let early : Array[String] = []
-    debug_assert(pt_deliver(db, owner, "s1", [], early, 2960L).is_ok() && early.length() == 0, "a notice lets nothing go")
+    debug_assert(pt_deliver(w, db, owner, "s1", [], early, 2960L).is_ok() && early.length() == 0, "a notice lets nothing go")
     match retry_failed(w, s, engine, db, owner, "s1", about) { Ok(_) => (); Err((c, why)) => panic("refused: " + c.to_string() + " " + why) }
     bpr_answered(w, s, engine, db, owner, Ok(""))
     let launched = bpr_launched(told)
     debug_assert(launched.length() == 1 && launched[0].contains(station_drivers::GO_ON_AFTER_FAILED) && !launched[0].contains("still there?"), "taken up again: " + launched.join("|"))
     let run = match owner.active.get("s1") { Some(r) => r; None => panic("no turn") }
     let started : Array[String] = []
-    debug_assert(pt_deliver(db, owner, "s1", [], started, 3000L).is_ok() && started.length() == 0, "no turn beside it")
+    debug_assert(pt_deliver(w, db, owner, "s1", [], started, 3000L).is_ok() && started.length() == 0, "no turn beside it")
     // (empty: `Err`)
     debug_assert(run.input.try_recv() is Err(_), "not before its prompt is written")
     debug_assert(handle_turn_written(db, owner, "s1", run.turn, 3100L) is Ok(true), "what was held is handed now")
-    debug_assert(pt_deliver(db, owner, "s1", [], started, 3200L).is_ok() && started.length() == 0, "in the turn under way")
+    debug_assert(pt_deliver(w, db, owner, "s1", [], started, 3200L).is_ok() && started.length() == 0, "in the turn under way")
     match run.input.try_recv() { Ok(Some(line)) => debug_assert(line.contains("still there?") && line.contains("the late job ended"), line); _ => panic("not handed") }
   })
 }
@@ -980,9 +986,9 @@ test "patience: a compaction by hand does not hand on what is held with a turn g
   debug_assert(handle_turn_written(db, owner, key, "c1", 2300L).is_ok(), "its command written")
   let _ = actor_handle_ended_with(None, None, engine, db, owner, key, "c1", None, dir, 2400L, 2400L)
   debug_assert(!owner.active.contains(key), "compacted")
-  debug_assert(pt_deliver(db, owner, key, [], started, 2500L).is_ok() && started.length() == 0, "nothing starts by itself")
+  debug_assert(pt_deliver(w, db, owner, key, [], started, 2500L).is_ok() && started.length() == 0, "nothing starts by itself")
   dreg_insert_incoming(db, key, false, 130, "go on then", 2600L)
-  debug_assert(pt_deliver(db, owner, key, [], started, 2700L).is_ok() && started.length() == 1, "handed as they say more")
+  debug_assert(pt_deliver(w, db, owner, key, [], started, 2700L).is_ok() && started.length() == 1, "handed as they say more")
   debug_assert(started[0].split("still there?").length() == 2 && started[0].split("go on then").length() == 2, "both, once: " + started[0])
   engine.close()
   db.close()
@@ -1007,7 +1013,7 @@ test "patience: a change of its run goes on with nothing by itself where Codex d
     if how.starts_with("afresh") { owner.clearing.set(key, ("t1", true)) }
     let stopped : Array[String] = []
     let kind = if how.ends_with("heard") { TurnFailKind::Other } else { TurnFailKind::Unanswered }
-    let _ = actor_handle_ended_with(None, None, engine, db, owner, key, "t1", Some("agent stopped"), dir, 2200L, 2200L, fail_kind=kind, on_stopping=fn(r : Running) -> Unit { stopped.push(r.turn) })
+    let _ = actor_handle_ended_with(None, None, engine, db, owner, key, "t1", Some("agent stopped"), dir, 2200L, 2200L, fail_kind=kind, on_stopping=fn(_ : Option[Scope], r : Running) -> Unit { stopped.push(r.turn) })
     if how == "stop" || kind is Other {
       debug_assert(stopped == ["t1"] && !held_unanswered(owner, key), how + ": stopped")
     } else {

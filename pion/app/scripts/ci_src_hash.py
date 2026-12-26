@@ -49,6 +49,7 @@ APP_TARGET_TESTS: frozenset[str] = frozenset({
     "pion/app/packages/sfreplay/src/platform_native_test.pion",
     "pion/app/packages/sfscreens/src/platform_native_test.pion",
     "pion/app/packages/stillfail/src/crash_pending_test.pion",
+    "pion/app/packages/sflink_native/src/station_ask_test.pion",
 })
 
 

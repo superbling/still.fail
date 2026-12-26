@@ -107,7 +107,7 @@ fn x11_pool_find_on_path(w : World, tool : String) -> Bool {
   for dir in path_env.split(":") {
     if dir == "" { continue }
     let full = dir + "/" + tool
-    if hc_is_executable(full.as_cstr()) == 1 { return true }
+    if (unsafe { hc_is_executable(full.as_cstr()) }) == 1 { return true }
   }
   false
 }
@@ -120,21 +120,21 @@ fn should_use_x11_pool_browser(w : World, home : String, binary : String) -> Boo
   should_use_x11_pool_browser_with(
     station_sys::os_name(),
     fn(k : String) -> Option[String] { env_get(w, k) },
-    hc_uid(),
-    hc_gid(),
+    unsafe { hc_uid() },
+    unsafe { hc_gid() },
     binary,
-    fn(p : String) -> Bool { hc_is_executable(p.as_cstr()) == 1 },
+    fn(p : String) -> Bool { unsafe { hc_is_executable(p.as_cstr()) } == 1 },
     fn() -> Bool {
       let stop = host_runtime::CancelToken::new()
       linux_run_group_command(w, stop, ["sudo", "-n", "true"], Map::new(), 3000, 1024).is_ok()
     },
     fn(tool : String) -> Bool { x11_pool_find_on_path(w, tool) },
     fn(p : String) -> Bool {
-      let sz_p = ptr_alloc(8L)
-      let mt_p = ptr_alloc(8L)
-      let rc = hc_path_stat(p.as_cstr(), 1, sz_p, mt_p)
-      ptr_free(sz_p)
-      ptr_free(mt_p)
+      let sz_p = unsafe { ptr_alloc(8L) }
+      let mt_p = unsafe { ptr_alloc(8L) }
+      let rc = unsafe { hc_path_stat(p.as_cstr(), 1, sz_p, mt_p) }
+      unsafe { ptr_free(sz_p) }
+      unsafe { ptr_free(mt_p) }
       rc == 2
     },
     passkey_count,
@@ -782,23 +782,23 @@ fn x11_pool_release_display(num : Int) -> Unit {
 fn x11_pool_stop_child(w : World, child : Option[station_sys::ChildProcess], graceful_ms : Int64, close_stdin_first : Bool = false) -> Unit {
   let c = match child { Some(p) => p; None => return }
   let pid = c.pid
-  if host_proc_is_live(pid) == 1 && close_stdin_first {
+  if (unsafe { host_proc_is_live(pid) }) == 1 && close_stdin_first {
     // Signal `pool-netns --watch-stdin` via stdin EOF so root helper gracefully SIGTERMs Chromium (5s) then SIGKILLs.
     let _ = c.close_stdin()
     let until = clock_monotonic_us() + (graceful_ms + 1000L) * 1000L
     // timer: waiting for pool-netns --watch-stdin graceful Chromium shutdown.
-    while host_proc_is_live(pid) == 1 && clock_monotonic_us() < until { let _ = sleep_ms(w, 25) }
+    while (unsafe { host_proc_is_live(pid) }) == 1 && clock_monotonic_us() < until { let _ = sleep_ms(w, 25) }
   }
-  if host_proc_is_live(pid) == 1 {
+  if (unsafe { host_proc_is_live(pid) }) == 1 {
     let _ = c.kill(15, false)
     let until = clock_monotonic_us() + graceful_ms * 1000L
     // timer: waiting for graceful child exit (e.g. Chromium cookies/profile flush).
-    while host_proc_is_live(pid) == 1 && clock_monotonic_us() < until { let _ = sleep_ms(w, 25) }
-    if host_proc_is_live(pid) == 1 {
+    while (unsafe { host_proc_is_live(pid) }) == 1 && clock_monotonic_us() < until { let _ = sleep_ms(w, 25) }
+    if (unsafe { host_proc_is_live(pid) }) == 1 {
       let _ = c.kill(9, true)
       let killed = clock_monotonic_us() + 2000000L
       // timer: waiting for OS reaping after SIGKILL.
-      while host_proc_is_live(pid) == 1 && clock_monotonic_us() < killed { let _ = sleep_ms(w, 25) }
+      while (unsafe { host_proc_is_live(pid) }) == 1 && clock_monotonic_us() < killed { let _ = sleep_ms(w, 25) }
     }
   }
   let _ = c.close()
@@ -856,7 +856,7 @@ fn x11_pool_screen_linux_binary(w : World) -> Option[String] {
 }
 
 /// Encodes a pool browser wire frame directly from `Bytes` without intermediate `jpg.to_string()` copies.
-fn x11_pool_bytes_frame(kind : Int, payload : Bytes) -> Result[String, String] {
+fn x11_pool_bytes_frame(kind : Int, payload : ImmBytes) -> Result[String, String] {
   let n = payload.length()
   let most = if kind == 7 { POOL_BROWSER_PASTE } else { POOL_BROWSER_OUT }
   if n > most { return Err("pool browser frame too large") }
@@ -1118,7 +1118,7 @@ enum X11PoolWriteFd { Box }
 
 struct X11PoolCapFrame {
   key : Bool
-  data : Bytes
+  data : ImmBytes
   config_seq : Int
 }
 
@@ -1126,7 +1126,7 @@ struct X11PoolCapConfig {
   seq : Int
   width : Int
   height : Int
-  avcc : Bytes
+  avcc : ImmBytes
 }
 
 /// Builds the startup request JSON line sent to `stillfail-screen-linux view` stdin.
@@ -1166,19 +1166,19 @@ fn x11_pool_keyframe_packet() -> String {
 
 /// Extracts the wire payload for `Kind.frame` from a `stillfail-screen-linux` `OUT_FRAME` payload:
 /// H.264 preserves the 9-byte `[key:u8][ts_us:u64be]` header + AVCC NALUs; JPEG strips it to raw JPEG bytes.
-fn x11_pool_native_frame_bytes(want_h264 : Bool, payload : Bytes) -> Bytes {
-  if want_h264 { payload } else { payload.slice(9, payload.length()) }
+fn x11_pool_native_frame_bytes(want_h264 : Bool, payload : Bytes) -> ImmBytes {
+  if want_h264 { payload.to_imm() } else { payload.slice(9, payload.length()).take_imm() }
 }
 
 /// Validates that `data[offset..]` is a non-empty sequence of 4-byte big-endian length-prefixed AVCC NALUs.
-fn x11_pool_valid_avcc(data : Bytes, offset : Int) -> Bool {
+fn x11_pool_valid_avcc(data : ImmBytes, offset : Int) -> Bool {
   let total = data.length()
   if offset < 0 || total <= offset + 4 { return false }
   let mut pos = offset
   let mut count = 0
   while pos < total {
     if pos + 4 > total { return false }
-    let nalu_len = screen_u32(data, pos)
+    let nalu_len = data.read_u32_be(pos).to_int64()
     pos += 4
     if nalu_len <= 0L || pos.to_int64() + nalu_len > total.to_int64() { return false }
     pos += nalu_len.to_int()
@@ -1285,7 +1285,7 @@ fn X11PoolH264Gate::prepare_config(self : X11PoolH264Gate, latest_cfg : Option[X
         if cfg.width <= 0 || cfg.height <= 0 || cfg.avcc.length() == 0 { return None }
         self.encoded_w = cfg.width
         self.encoded_h = cfg.height
-        let desc = base_codec::base64_encode(cfg.avcc)
+        let desc = base_codec::base64_encode(cfg.avcc.to_bytes())
         return Some((cfg.seq, pool_browser_config_json(cfg.width, cfg.height, dpr, codec=Some("h264"), description=Some(desc))))
       }
     }
@@ -1485,21 +1485,20 @@ fn x11_pool_ingest_native_config(st : X11PoolCapState, gen : Int, want_h264 : Bo
   if cw <= 0 || ch <= 0 { return false }
   let avcc = if payload.length() > 8 { payload.slice(8, payload.length()) } else { Bytes::new(0) }
   if want_h264 && avcc.length() == 0 { return false }
-  st.set_config(gen, cw, ch, avcc)
+  st.set_config(gen, cw, ch, avcc.to_imm())
 }
 
 /// Ingests a `stillfail-screen-linux` `OUT_FRAME` (`kind == 3`) payload into `X11PoolCapState`:
 /// truncated (`< 9` bytes) or invalid-AVCC H.264 payloads set `bad_frame` so `native_asked` never stalls.
 fn x11_pool_ingest_native_frame(st : X11PoolCapState, gen : Int, want_h264 : Bool, payload : Bytes) -> Bool {
-  if payload.length() < 9 || (want_h264 && !x11_pool_valid_avcc(payload, 9)) {
-    return st.set_bad_frame(gen)
-  }
+  if payload.length() < 9 { return st.set_bad_frame(gen) }
   let is_key = (payload[0].to_int() & 1) == 1
   let frame_bytes = x11_pool_native_frame_bytes(want_h264, payload)
+  if want_h264 && !x11_pool_valid_avcc(frame_bytes, 9) { return st.set_bad_frame(gen) }
   st.set_frame(gen, is_key, frame_bytes)
 }
 
-fn X11PoolCapState::set_frame(self : X11PoolCapState, gen : Int, key : Bool, data : Bytes) -> Bool {
+fn X11PoolCapState::set_frame(self : X11PoolCapState, gen : Int, key : Bool, data : ImmBytes) -> Bool {
   if self.gen != gen { return false }
   self.frame = Some(X11PoolCapFrame::{ key, data, config_seq: self.config_seq })
   true
@@ -1511,7 +1510,7 @@ fn X11PoolCapState::set_cursor(self : X11PoolCapState, gen : Int, shape : String
   true
 }
 
-fn X11PoolCapState::set_config(self : X11PoolCapState, gen : Int, w : Int, h : Int, avcc : Bytes) -> Bool {
+fn X11PoolCapState::set_config(self : X11PoolCapState, gen : Int, w : Int, h : Int, avcc : ImmBytes) -> Bool {
   if self.gen != gen { return false }
   self.config_seq += 1
   self.latest_config = Some(X11PoolCapConfig::{ seq: self.config_seq, width: w, height: h, avcc })
@@ -1753,8 +1752,8 @@ fn run_pool_x11_in(
   }
 
   let helper = resolve_pool_netns_helper(fn(k : String) -> Option[String] { env_get(w, k) })
-  let uid = hc_uid()
-  let gid = hc_gid()
+  let uid = unsafe { hc_uid() }
+  let gid = unsafe { hc_gid() }
   let host_home = env_get(w, "HOME").unwrap_or("")
   let host_lang = env_get(w, "LANG").unwrap_or("en_US.UTF-8")
   let use_upstream_proxy = ask.egress_proxy_url.is_some()
@@ -1856,7 +1855,7 @@ fn run_pool_x11_in(
     write_native_op(X11PoolWriteOp::Packet(pkt), is_hover_move)
   }
 
-  let start_ffmpeg_capture = fn(gen : Int, cap_w : Int, cap_h : Int, scale_w : Int, scale_h : Int, q_idx : Int) -> host_runtime::CancelToken {
+  let start_ffmpeg_capture = fn(s : Scope, gen : Int, cap_w : Int, cap_h : Int, scale_w : Int, scale_h : Int, q_idx : Int) -> host_runtime::CancelToken {
     let tok = host_runtime::CancelToken::new()
     let q_levels = [5, 9, 14, 20, 28]
     let q = q_levels[if q_idx >= q_levels.length() { q_levels.length() - 1 } else { q_idx }]
@@ -1884,7 +1883,8 @@ fn run_pool_x11_in(
             while true {
               match scanner.take_frame() {
                 Some(jpg) => {
-                  let updated = cap_state.with_lock(fn(st) { st.set_frame(gen, true, jpg) })
+                  let picture = jpg.take_imm()
+                  let updated = cap_state.with_lock(fn(st) { st.set_frame(gen, true, picture) })
                   if updated { let _ = cap_wake.try_send(()) }
                 }
                 None => break
@@ -1900,7 +1900,7 @@ fn run_pool_x11_in(
     tok
   }
 
-  let start_native_capture = fn(gen : Int, bin : String, scale_w : Int, scale_h : Int, want_h264 : Bool, bitrate : Int) -> Option[(host_runtime::CancelToken, proc::Child, host_runtime::Mailbox[X11PoolWriteOp])] {
+  let start_native_capture = fn(s : Scope, gen : Int, bin : String, scale_w : Int, scale_h : Int, want_h264 : Bool, bitrate : Int) -> Option[(host_runtime::CancelToken, proc::Child, host_runtime::Mailbox[X11PoolWriteOp])] {
     let wb_opened : Result[host_runtime::Mailbox[X11PoolWriteOp], String] = host_runtime::Mailbox::new(512)
     let wb = match wb_opened { Ok(b) => b; Err(_) => return None }
     let cap_env = x11_pool_sanitize_screen_env(env_map, display, xauth_path)
@@ -2036,10 +2036,10 @@ fn run_pool_x11_in(
                   if updated { let _ = cap_wake.try_send(()) }
                 }
               } else if kind == 2 {
-                let updated = cap_state.with_lock(fn(st) { x11_pool_ingest_native_config(st, gen, want_h264, payload) })
+                let updated = cap_state.with_lock(fn(st) { x11_pool_ingest_native_config(st, gen, want_h264, move payload) })
                 if updated { let _ = cap_wake.try_send(()) }
               } else if kind == 3 {
-                let updated = cap_state.with_lock(fn(st) { x11_pool_ingest_native_frame(st, gen, want_h264, payload) })
+                let updated = cap_state.with_lock(fn(st) { x11_pool_ingest_native_frame(st, gen, want_h264, move payload) })
                 if updated { let _ = cap_wake.try_send(()) }
               } else if kind == 4 {
                 if let Ok(doc) = base_codec::json_parse(payload.to_string()) {
@@ -2103,12 +2103,12 @@ fn run_pool_x11_in(
     }
   }
 
-  let start_capture = fn(scale_w : Int, scale_h : Int, q_idx : Int) -> Unit {
+  let start_capture = fn(s : Scope, scale_w : Int, scale_h : Int, q_idx : Int) -> Unit {
     stop_capture()
     let gen = cap_state.with_lock(fn(st) { st.bump_gen() })
     if use_native {
       if let Some(bin) = screen_linux_bin {
-        if let Some((tok, child, wb)) = start_native_capture(gen, bin, scale_w, scale_h, h264_gate.viewer_h264, h264_gate.bitrate) {
+        if let Some((tok, child, wb)) = start_native_capture(s, gen, bin, scale_w, scale_h, h264_gate.viewer_h264, h264_gate.bitrate) {
           cap_stop = Some(tok)
           native_child = Some(child)
           native_write_box = Some(wb)
@@ -2126,17 +2126,17 @@ fn run_pool_x11_in(
         h264_gate.mark_config_sent(seq=cfg_seq)
       }
     }
-    cap_stop = Some(start_ffmpeg_capture(gen, width, height, scale_w, scale_h, q_idx))
+    cap_stop = Some(start_ffmpeg_capture(s, gen, width, height, scale_w, scale_h, q_idx))
   }
 
-  let fallback_native = fn() -> Unit {
+  let fallback_native = fn(s : Scope) -> Unit {
     if use_native {
       use_native = false
       if viewer.is_some() {
         let (fb_w, fb_h) = x11_pool_fallback_dims(h264_gate)
         out_w = fb_w
         out_h = fb_h
-        start_capture(fb_w, fb_h, quality_idx)
+        start_capture(s, fb_w, fb_h, quality_idx)
       } else {
         h264_gate.on_fallback_jpeg(w=h264_gate.requested_bounds_w, h=h264_gate.requested_bounds_h)
       }
@@ -2150,7 +2150,7 @@ fn run_pool_x11_in(
     clip_due = 0L
   }
 
-  while browser.reason() == "" && !host_runtime::cancelled(ask.life.stop) && host_proc_is_live(chromium_child.pid) == 1 {
+  while browser.reason() == "" && !host_runtime::cancelled(ask.life.stop) && (unsafe { host_proc_is_live(chromium_child.pid) }) == 1 {
     // Bounded command drain + move coalescing: never `continue` past frame delivery below.
     let cmds = x11_pool_drain_commands(browser.commands, 32)
     for cmd in cmds {
@@ -2175,7 +2175,7 @@ fn run_pool_x11_in(
             let _ = send_frame(viewer, 1, pool_browser_config_json(out_w, out_h, 1.0))
           }
           let _ = send_frame(viewer, 4, base_codec::json_stringify(base_codec::json_obj([input_word("shape", "default")])))
-          start_capture(out_w, out_h, quality_idx)
+          start_capture(s, out_w, out_h, quality_idx)
         }
         PoolBrowserCommand::Leave(id) => {
           if let Some(cur) = viewer {
@@ -2203,7 +2203,7 @@ fn run_pool_x11_in(
                     match write_native_op(X11PoolWriteOp::Paste(text, enqueued_us), false) {
                       X11PoolWriteRes::Sent => ()
                       X11PoolWriteRes::Fallback => {
-                        fallback_native()
+                        fallback_native(s)
                         fb_paste_seq += 1L
                         let cur_gen = cap_state.with_lock(fn(st) { st.gen })
                         let _ = x11_pool_run_xclip_paste(w, ask.life.stop, env_map, run_dir, cur_gen, fb_paste_seq, text)
@@ -2224,7 +2224,7 @@ fn run_pool_x11_in(
                     match write_native(wire, false) {
                       X11PoolWriteRes::Sent => ()
                       X11PoolWriteRes::Fallback => {
-                        fallback_native()
+                        fallback_native(s)
                         let combo = if dir == "back" { "alt+Left" } else if dir == "forward" { "alt+Right" } else { "ctrl+r" }
                         let _ = linux_x11_run_xdotool(w, ask.life.stop, "xdotool", env_map, ["key", "--clearmodifiers", combo])
                       }
@@ -2246,7 +2246,7 @@ fn run_pool_x11_in(
                     if native_child.is_some() {
                       match write_native(pkt, false) {
                         X11PoolWriteRes::Sent => ()
-                        X11PoolWriteRes::Fallback => fallback_native()
+                        X11PoolWriteRes::Fallback => fallback_native(s)
                         X11PoolWriteRes::Full => abort_native_overflow()
                       }
                     }
@@ -2260,11 +2260,11 @@ fn run_pool_x11_in(
                       let bounds_json = base_codec::json_stringify(base_codec::json_obj([input_int("maxWidth", out_w), input_int("maxHeight", out_h)]))
                       match write_native(screen_packet(8, bounds_json), false) {
                         X11PoolWriteRes::Sent => ()
-                        X11PoolWriteRes::Fallback => fallback_native()
+                        X11PoolWriteRes::Fallback => fallback_native(s)
                         X11PoolWriteRes::Full => abort_native_overflow()
                       }
                     } else {
-                      start_capture(out_w, out_h, quality_idx)
+                      start_capture(s, out_w, out_h, quality_idx)
                     }
                   }
                 }
@@ -2302,7 +2302,7 @@ fn run_pool_x11_in(
                     match write_native(x11_pool_join_packets(op_pkts), is_hover_move) {
                       X11PoolWriteRes::Sent => ()
                       X11PoolWriteRes::Fallback => {
-                        fallback_native()
+                        fallback_native(s)
                         let wrapped = base_codec::json_stringify(base_codec::json_obj([input_word("op", "input"), ("event", ev)]))
                         let _ = linux_x11_handle_input(w, ask.life.stop, "xdotool", env_map, width, height, input_state, wrapped)
                       }
@@ -2340,7 +2340,7 @@ fn run_pool_x11_in(
         h264_gate.await_idr = true
         match write_native(x11_pool_keyframe_packet(), false) {
           X11PoolWriteRes::Sent => ()
-          X11PoolWriteRes::Fallback => fallback_native()
+          X11PoolWriteRes::Fallback => fallback_native(s)
           X11PoolWriteRes::Full => abort_native_overflow()
         }
       }
@@ -2351,7 +2351,7 @@ fn run_pool_x11_in(
         let _ = send_frame(viewer, 4, base_codec::json_stringify(base_codec::json_obj([input_word("shape", shape)])))
       }
     }
-    if got_fallback { fallback_native() }
+    if got_fallback { fallback_native(s) }
 
     if let Some(cur) = viewer {
       if !cur.clipboard { clip_due = 0L }
@@ -2390,7 +2390,7 @@ fn run_pool_x11_in(
                   if native_child.is_some() {
                     match write_native(x11_pool_keyframe_packet(), false) {
                       X11PoolWriteRes::Sent => ()
-                      X11PoolWriteRes::Fallback => fallback_native()
+                      X11PoolWriteRes::Fallback => fallback_native(s)
                       X11PoolWriteRes::Full => abort_native_overflow()
                     }
                   }
@@ -2400,7 +2400,7 @@ fn run_pool_x11_in(
                     if native_child.is_some() {
                       match write_native(recovery_pkt, false) {
                         X11PoolWriteRes::Sent => ()
-                        X11PoolWriteRes::Fallback => fallback_native()
+                        X11PoolWriteRes::Fallback => fallback_native(s)
                         X11PoolWriteRes::Full => abort_native_overflow()
                       }
                     }
@@ -2413,7 +2413,7 @@ fn run_pool_x11_in(
                     let bounds_json = base_codec::json_stringify(base_codec::json_obj([input_int("maxWidth", out_w), input_int("maxHeight", out_h)]))
                     match write_native(screen_packet(8, bounds_json), false) {
                       X11PoolWriteRes::Sent => ()
-                      X11PoolWriteRes::Fallback => fallback_native()
+                      X11PoolWriteRes::Fallback => fallback_native(s)
                       X11PoolWriteRes::Full => abort_native_overflow()
                     }
                   } else {
@@ -2425,7 +2425,7 @@ fn run_pool_x11_in(
                       h264_gate.requested_bounds_w = sw
                       h264_gate.requested_bounds_h = sh
                     }
-                    start_capture(out_w, out_h, quality_idx)
+                    start_capture(s, out_w, out_h, quality_idx)
                   }
                 }
                 X11PoolFrameAction::Send => {
@@ -2446,7 +2446,7 @@ fn run_pool_x11_in(
       if native_child.is_some() && native_ready && sent < 2 && !native_asked {
         match write_native(screen_packet(1, ""), false) {
           X11PoolWriteRes::Sent => native_asked = true
-          X11PoolWriteRes::Fallback => fallback_native()
+          X11PoolWriteRes::Fallback => fallback_native(s)
           X11PoolWriteRes::Full => abort_native_overflow()
         }
       }
@@ -2486,7 +2486,7 @@ fn run_pool_x11_in(
   if let Some(r) = reactor { r.close(w) }
   cap_wake.stop()
   cap_wake.release(w)
-  browser.end(if host_runtime::cancelled(ask.life.stop) { "cancelled" } else if host_proc_is_live(chromium_child.pid) != 1 { "tab_closed" } else { "error" })
+  browser.end(if host_runtime::cancelled(ask.life.stop) { "cancelled" } else if (unsafe { host_proc_is_live(chromium_child.pid) }) != 1 { "tab_closed" } else { "error" })
   if let Some(cur) = viewer { cur.end(browser.reason()) }
   x11_pool_stop_child(w, Some(chromium_child), 5000L, close_stdin_first=true)
   x11_pool_stop_child(w, openbox, 1500L)

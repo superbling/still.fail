@@ -299,6 +299,11 @@ for (const file of ["core.wasm", "core.opt.wasm"]) {
     assert.equal(sh.bsh_start(ptr), 1);
     mem.free(ptr);
     t.after(() => sh.bsh_stop());
+    const realNow = performance.now.bind(performance);
+    let fakeNow = 1000;
+    let fakeStep = 1;
+    performance.now = () => (fakeNow += fakeStep);
+    t.after(() => { performance.now = realNow; });
     const ask = shellAsk(mem, sh);
     const db = ask("sql.open", {name:":memory:"}).value;
     const other = ask("sql.open", {name:":memory:"}).value;
@@ -335,7 +340,13 @@ for (const file of ["core.wasm", "core.opt.wasm"]) {
     for (const op of ["sql.all", "sql.run", "sql.exec"]) {
       assert.deepEqual(ask(op, {...insert, budget}), {refused:"step_open"});
     }
-    const out = ask("sql.all", {...db, sql:heavyRead});
+    fakeStep = 50;
+    let out;
+    try {
+      out = ask("sql.all", {...db, sql:heavyRead});
+    } finally {
+      fakeStep = 1;
+    }
     assert.equal(out.preempted.by, "steps");
     assert.equal(out.preempted.steps, 4000);
     assert.ok(out.preempted.fp);
@@ -351,7 +362,12 @@ for (const file of ["core.wasm", "core.opt.wasm"]) {
     assert.deepEqual(rows(), {value:[]});
     assert.deepEqual(begin(), ok);
     assert.deepEqual(ask("sql.run", insert), {value:1});
-    assert.equal(ask("sql.all", {...db, sql:heavyRead}).value[0][0], 12502500);
+    fakeStep = 50;
+    try {
+      assert.equal(ask("sql.all", {...db, sql:heavyRead}).value[0][0], 12502500);
+    } finally {
+      fakeStep = 1;
+    }
     const steps = end(true).value.steps;
     assert.ok(steps > 0 && steps <= budget.steps);
     assert.deepEqual(rows(), {value:[[1]]});
@@ -372,7 +388,12 @@ for (const file of ["core.wasm", "core.opt.wasm"]) {
     assert.ok(total.calls > 0 && total.us >= 0);
     const measured = table.entries.find(e => e.fp === out.preempted.fp);
     assert.ok(measured.steps >= steps && measured.preempted === 1);
-    assert.ok(top.some(e => e.fp === measured.fp && e.steps === measured.steps));
+    assert.ok(top.length > 0 && top.length <= 3);
+    for (let i = 1; i < top.length; i++) {
+      assert.ok(top[i - 1].us > top[i].us || (top[i - 1].us === top[i].us && top[i - 1].steps >= top[i].steps));
+    }
+    assert.equal(top[0].fp, measured.fp);
+    assert.equal(top[0].steps, measured.steps);
     assert.deepEqual(ask("sql.meter", {}).value.entries, []);
     assert.deepEqual(ask("sql.total", {}).value, total);
     assert.ok(end(false).value.steps >= 0);

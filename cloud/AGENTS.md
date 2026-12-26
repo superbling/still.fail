@@ -11,7 +11,7 @@
   made for it (`src/relay-registry.ts`), so deploying a relay puts it on no cloud's list. An enrolled IPv4 relay whose row
   has an operator-configured `move_to` allowlist may move its own URL to an allowed target IPv4 (or IPv4:port) via
   `x-stillfail-relay-now` on `POST /v1/relays/load` when the request comes from that IP and the previous URL has been quiet. A workspace's own relays and the ways it turned off are its stations'
-  (`station/src/mesh/ways.ts`): what is kept of them here is for the stations and devices from before, and for a
+  (`pion/station-host/host_mesh/src/ways_sync.pion`): what is kept of them here is for the stations and devices from before, and for a
   browser or a device that reaches no station yet (its relays only `/v1/me` names), told to stations once as their
   first. The stations say theirs on their presence sockets (`ways.put`), the newest record kept (`#waysPut`). A
   station's chats, sessions, runtime accounts and usage are the station's; the cloud never holds them nor passes a
@@ -61,7 +61,7 @@
   Workspace L4ES (`src/l4es.ts`, `src/directory/l4es.ts`): OAuth 2.0 confidential client (`oauth4webapi`, `client_secret_basic`, PKCE S256, RFC 8414/7009), no IdP or pasted tokens. No exchange at `/v1/l4es/callback`. Core calls `/l4es/finish` (RFC 9700 §4.7), cloud seals tokens (`src/sealed.ts`). Only API Worker calls L4ES. Directory gives clients no tokens.
   L4ES keeps old tokens. On replacement, disconnect or workspace deletion, triggers queue them in `l4es_retired` for immediate and cron revocation.
   Serverless (Linux custom image `station/l4es`, macOS boot command): wake by stored `(station, provider, sandbox_id)`, never station claims. After enrollment recover missing IDs by name and verify workspace metadata. Other uncertain creates stay `failed` for manager retry. Cron fails unjoined stations (`settleStarting`). `force` removes unreachable stations locally without L4ES. `managedGuard` blocks disconnect and workspace/account deletion while managed stations remain.
-  A workspace's Monoid Garden binding (`src/garden.ts`, `src/directory/garden.ts`, `workspace_garden`, `garden_grants`) uses device flow (`/garden/connect`, `/garden/finish`, `DELETE /garden`) with `requested_access` echo and required `granted_access` checks, conditionally consumes grants by sealed `device_code`, seals tokens/grants, exposes read-only metadata to members, mirrors only to full stations (never rigs, `oneway`, or lock-excluded), and best-effort revokes unstored or replaced tokens.
+  A workspace's Monoid Garden binding (`src/garden.ts`, `src/directory/garden.ts`, `workspace_garden`, `garden_grants`) uses device flow (`/garden/connect`, `/garden/finish`, `DELETE /garden`) with `requested_access` echo and required `granted_access` checks, conditionally consumes grants by sealed `device_code`, seals tokens/grants, exposes read-only metadata to members, mirrors only to full stations (never rigs, `oneway`, or lock-excluded), and best-effort revokes unstored or replaced tokens. Attachments upload only after a manager's yes (`PUT /garden/files`), per tenant.
   Organization workspaces trust cloud membership and do not aim for zero-trust; refuse locks and adopting locked workspaces.
   Personal locks (`src/personal-lock.ts`, `src/account.ts`, `/v1/me/personal-lock`) and workspace locks
   (`src/lock.ts`, `src/directory/locks.ts`, `/v1/workspaces/:id/lock`) are checked by `pion/rules` Wasm (`shared/lock.ts`)
@@ -84,7 +84,7 @@
   that add no station still go on, so a plan going down never strands a lock. It is defense in depth: the hard cap is
   enrollment's and joining's; a station's presence `lock.put` is never refused by it (refused, a chain the stations
   took would part from the cloud's, put again on every state frame), and a moved lock is not held to it (stations pass each
-  other nothing of a chain that did not move, `station/src/cloud/AGENTS.md`). A `moved` this cloud does not keep already is refused 403
+  other nothing of a chain that did not move). A `moved` this cloud does not keep already is refused 403
   `handover_disabled` before anything is written, from a device or a station (no chain is handed over any more); a chain
   that moved before keeps its entries, their idempotent re-submission and its reset by receipts. Production `Env` has
   no moved-override var; only the test Worker (`test/worker.ts` `testMovedPolicy`) enables `allowMoved` for harness
@@ -103,7 +103,7 @@
   a device signs it there, lest the cloud's roster part from the stations'; leaving, and a managed station its provider
   deleted, go at once. Once a chain moved (`moved` its last entry) whether it is on is said in its root's log: its
   `locked` stays true, only an invitation raising a member's role refused by it (as by any lock).
-- `src/pairing.ts` only passes on a station's pairing and how its install gets on, and logs nothing of either (the stable privacy page does not say it). Never take or log its code's last four characters.
+- `src/pairing.ts` only passes on a station's pairing and how its install gets on, the stage alone logged. Never take or log its code's last four characters.
 - Admin API keys (`sfa_`, `src/admin.ts`) default to `["read"]` on `POST /v1/admin/keys`, require explicit `scopes` on
   `POST /v1/admin/keys/scoped` (used by scoped consoles so older rolled-back servers fail 404 before writing), reject
   `/v1/admin/keys*` unconditionally for API keys, and fail closed (`403 insufficient_scope`) for any route not
@@ -122,8 +122,8 @@
   no stand-in for (only R2 and send_email have one) needs one there. Whatever names the cloud stays a var, never a
   host written in code: a self-hosted cloud's names are only known as it runs. `pnpm side` (side/selfhost.test.ts,
   the side run's) runs it on workerd for real, signing in through an SMTP relay and an OpenID provider.
-- The control plane's contract is shared with Comma (AFK-surf/Cue): `station/src/cloud/provider.ts` holds what differs.
-  A change to a station-facing route keeps both working.
+- The control plane's contract is shared with Comma (AFK-surf/Cue), but for
+  `pion/station-main/packages/station_cloud/src/provider.pion`. A change to a station-facing route keeps both working.
 - Tests run in Miniflare with everything outside mocked: `pnpm run types && pnpm run check && pnpm test`, one file
   `pnpm exec tsx --test test/<file>.test.ts` (or `pnpm test test/<file>.test.ts`). `pnpm test` is `test/run.ts`: it
   bundles the tests' Workers once for every file (`test/bundles.ts`) and, on Linux, gives them a temporary directory

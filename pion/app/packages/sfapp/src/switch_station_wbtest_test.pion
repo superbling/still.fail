@@ -332,3 +332,113 @@ test "switch dialog falls back to preparing, updates stages live, prevents regre
   if t.find("切换并继续") is Some(_) { panic("dialog did not close on 202 activating") }
   if !(t.find("正在切换到「Maple」…") is Some(_)) { panic("missing activating toast after 202: " + collections::arr_map(t.words(), fn(w) { w.0 }).join("|")) }
 }
+
+///|
+fn switch_stage_field(m : codec::Json, name : String) -> codec::Json {
+  match m {
+    codec::Json::Object(o) => collections::ordered_map_get_mapkey(o, name).unwrap_or(codec::Json::Null)
+    _ => codec::Json::Null
+  }
+}
+
+///|
+fn switch_stage_keyed_list(chat : Option[codec::Json]) -> signals::KeyedList[String, codec::Json] {
+  let list : signals::KeyedList[String, codec::Json] = signals::keyed_list()
+  let keys : Array[String] = []
+  let vals : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
+  for m in settings::items(chat, "messages") {
+    let k = codec::Json::Array([switch_stage_field(m, "seq"), switch_stage_field(m, "outgoing")]).stringify()
+    keys.push(k)
+    vals.set(k, m)
+  }
+  list.reset(keys, vals)
+  list
+}
+
+///|
+test "switch dialog updates handoffStage live without title change for whole and keyed chat sources" {
+  let mk = fn(s : String, d : Int, tot : Int) -> codec::Json {
+    codec::Json::Object(collections::ordered_map_from_array([
+      ("stage", codec::Json::String(s)),
+      ("done", codec::Json::Number(d.to_double(), Option::None)),
+      ("total", codec::Json::Number(tot.to_double(), Option::None)),
+      ("toName", codec::Json::String("Maple")),
+    ]))
+  }
+  for keyed in [false, true] {
+    let stage : signals::Signal[Option[codec::Json]] = signals::signal(Option::None)
+    let title : signals::Signal[String] = signals::signal("")
+    let base = fixture_app("chat-stuck")
+    let lists : collections::OrderedMap[String, signals::KeyedList[String, codec::Json]] = collections::ordered_map_new()
+    let src : sfbase::Source = sfbase::Source::{
+      ..base,
+      topic_read: fn(name, params) {
+        let top = (base.topic_read)(name, params)
+        if name != "chat" { return top }
+        match top.value {
+          Some(codec::Json::Object(m)) => {
+            let o = m.copy()
+            match stage.get() {
+              Some(st) => o.set("handoffStage", st)
+              Option::None => ()
+            }
+            if title.get() != "" { o.set("title", codec::Json::String(title.get())) }
+            sfbase::Topic::{ ..top, value: Some(codec::Json::Object(o)) }
+          }
+          _ => top
+        }
+      },
+      topic_keyed: fn(name, params, field, keys) {
+        if !keyed || name != "chat" { return (base.topic_keyed)(name, params, field, keys) }
+        let at = codec::Json::Object(params).stringify()
+        match collections::ordered_map_get_mapkey(lists, at) {
+          Some(l) => Some(l)
+          Option::None => {
+            let l = switch_stage_keyed_list((base.topic_read)(name, params).value)
+            lists.set(at, l)
+            Some(l)
+          }
+        }
+      },
+      call: fn(name, params, done) {
+        if name != "session.handoff" { (base.call)(name, params, done) }
+      },
+    }
+    open_fixture_over("chat-stuck", src)
+    let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=390.0, h=844.0, platform=2, loc="src/sfapp/switch_station_wbtest_test.pion:358@stillfail")
+    t.run_for(ui::move_most_ms)
+    let r = sfbase::ChatRef::{ station: "ws1/st1", session: "s-c1", title: "", station_name: "" }
+    let has_keyed = signals::untracked(fn() { sfbase::chat_messages(src, r) }) is Some(_)
+    if has_keyed != keyed {
+      panic("keyed=\{keyed} unexpected chat_messages presence: \{has_keyed}")
+    }
+    let how = if keyed { "keyed" } else { "whole" }
+    let expect_stage = fn(step : String, want : String) {
+      let said = collections::arr_filter(collections::arr_map(t.words(), fn(w) { w.0 }), fn(w) {
+        w.contains("正在准备切换") || w.contains("正在联系") || w.contains("正在传输记录")
+      })
+      if !(t.find(want) is Some(_)) {
+        panic(how + " " + step + ": expected " + want + ", got: " + said.join(" / "))
+      }
+    }
+    stuck_press(t, "在其他 station 继续")
+    stuck_press(t, "切换并继续")
+    expect_stage("initial", "正在准备切换…")
+    stage.set(Some(mk("contacting", 0, 0)))
+    t.draw()
+    t.run_for(ui::move_most_ms)
+    expect_stage("contacting", "正在联系「Maple」…")
+    stage.set(Some(mk("transferring", 0, 0)))
+    t.draw()
+    t.run_for(ui::move_most_ms)
+    expect_stage("transferring", "正在传输记录…")
+    stage.set(Some(mk("transferring", 1, 2)))
+    t.draw()
+    t.run_for(ui::move_most_ms)
+    expect_stage("transferring 1/2", "正在传输记录（1/2）…")
+    title.set("另一个名字")
+    t.draw()
+    t.run_for(ui::move_most_ms)
+    expect_stage("after title change", "正在传输记录（1/2）…")
+  }
+}

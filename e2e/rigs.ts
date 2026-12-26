@@ -33,7 +33,7 @@ const a = new Device("A", "alice", moved ? {} : { holds: true });
 const out = `${dir}/ran`;
 // What the rig's launcher and its processes say (scripts/e2e-local.sh `more_launch`).
 const rigLog = `${process.env.E2E_WORK}/run/rig.log`;
-const NO_GRANT = /no grant of this station/;
+const NO_GRANT = /no owner-signed grant of this rig/;
 try {
   const { workspace, station } = await a.signIn();
   log(`A signed in as ${a.sub}: workspace ${workspace}, station ${station}`);
@@ -88,8 +88,7 @@ try {
       const said = readFileSync(rigLog, "utf8").length;
       await a.call("rig.setMode", { workspace, station: id, mode: to });
       const since = () => readFileSync(rigLog, "utf8").slice(said);
-      const gave = to === "tasks" ? "the station's process gives way to the rig's" : "the rig's process gives way to the station's";
-      await whenChanged([dirname(rigLog)], () => new RegExp(`${gave}[\\s\\S]* has taken over`).test(since()), 60_000, () => `the new process did not take over: ${since().slice(-600)}`);
+      await whenChanged([dirname(rigLog)], () => since().includes(" has taken over"), 60_000, () => `the new process did not take over: ${since().slice(-600)}`);
     };
     const code = () => readFileSync(`${process.env.E2E_WORK}/run/rig-enroll.log`, "utf8").match(/安全码(?:为)?\s*([0-9A-Z-]{4,})/)?.[1];
     if (switched) await must(`${mode}a whole station enrolled, then made one that only runs tasks: it comes up as A's`, async () => {

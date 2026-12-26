@@ -19,12 +19,16 @@ SPEC.loader.exec_module(web)
 
 COMMIT = "a" * 40
 ACCOUNT = "0" * 32
-WORKER = f"const HEADERS = {json.dumps(web.PAGE_HEADERS)};\nexport default {{}};\n".encode()
+CSP = "content-security-policy"
+WORKER = f"const HEADERS = {json.dumps(list(web.PAGE_HEADERS.items()))};\nexport default {{}};\n".encode()
 JS, JS_BR = "assets/0123abcd/host.js", "assets/0123abcd/host.js.br"
 DIST = {
     "index.html": b"<!doctype html><title>monoid.link</title>",
     "join.html": b"<!doctype html><title>join</title>",
-    "_headers": b"/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n",
+    "_headers": (
+        f"/*\n  Content-Security-Policy: {web.PAGE_HEADERS[CSP]}\n"
+        "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n"
+    ).encode(),
     JS: b"start();",
     JS_BR: b"\x8b\x03\x80start();\x03",
 }
@@ -123,6 +127,49 @@ class WebDeployTests(unittest.TestCase):
     def test_a_worker_with_another_policy_is_refused(self):
         loose = WORKER.replace(b"script-src 'self'", b"script-src 'self' https:")
         self.refused(lambda: pack(self.root, worker=loose), "the Worker does not say content-security-policy")
+
+    def test_the_same_policy_must_be_in_both_files_and_on_both_pages(self):
+        new = web.PAGE_HEADERS[CSP]
+        old = web.PREVIOUS_CSP
+        for tag, policy, other in [("new", new, old), ("rollback", old, new)]:
+            with self.subTest(tag=tag):
+                worker = WORKER.replace(new.encode(), policy.encode())
+                dist = {**DIST, "_headers": DIST["_headers"].replace(new.encode(), policy.encode())}
+                bundle = pack(self.root / tag, dist, worker=worker)
+                site = Site(bundle.files)
+                for page in ["/", "/join"]:
+                    site.answers[web.SITE + page, "identity"][1][CSP] = policy
+                self.until_right(bundle, site.get)
+                for page in ["/", "/join"]:
+                    headers = site.answers[web.SITE + page, "identity"][1]
+                    headers[CSP] = other
+                    self.refused(lambda: self.until_right(bundle, site.get), f"{page} has {CSP}")
+                    headers[CSP] = policy
+
+                mismatched = worker.replace(policy.encode(), other.encode())
+                self.refused(lambda: pack(self.root / (tag + "-mixed"), dist, worker=mismatched), "the Worker does not say " + CSP)
+
+    def test_changing_both_copies_does_not_make_another_policy_valid(self):
+        policy = web.PAGE_HEADERS[CSP].encode()
+        for tag, changed in [
+            ("missing", policy.replace(b"object-src 'none'; ", b"")),
+            ("source", policy.replace(b"img-src 'self'", b"img-src 'self' https:")),
+            ("longer", policy + b"; media-src https:"),
+        ]:
+            with self.subTest(tag=tag):
+                worker = WORKER.replace(policy, changed)
+                dist = {**DIST, "_headers": DIST["_headers"].replace(policy, changed)}
+                self.refused(lambda: pack(self.root / tag, dist, worker=worker), "content-security-policy")
+        for tag, value in [("without", b"/*\n"), ("twice", DIST["_headers"] * 2)]:
+            self.refused(lambda: pack(self.root / tag, {**DIST, "_headers": value}), "content-security-policy")
+
+    def test_compressed_pages_must_have_the_same_headers(self):
+        dist = {**DIST, "join.html": DIST[JS], "join.html.br": DIST[JS_BR]}
+        bundle = pack(self.root, dist)
+        site = Site(bundle.files)
+        self.until_right(bundle, site.get)
+        site.answers[web.SITE + "/join", "br"][1][CSP] = web.PREVIOUS_CSP
+        self.refused(lambda: self.until_right(bundle, site.get), "/join has " + CSP)
 
     def test_a_bundle_that_changed_after_it_was_packed_is_refused(self):
         def changed(change, said):

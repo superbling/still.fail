@@ -1,18 +1,13 @@
 // Per-session runtime retry and wait state owned by the sessions actor (`TurnOwner.retries`).
 // Consolidates all 13 maps that previously lived as process-global `Mutex[Map[String, ...]]` statics
 // behind the former owner-prefix isolation:
-//   - `net_retry.pion`: `NET_RETRIES`, `SILENT_RETRIES`, `SILENT_WAITING`, `NET_STARTS`, `NET_PROBES`, `NET_REDELIVER`
+//   - `net_retry.pion`: `NET_RETRIES`, `SILENT_RETRIES`, `SILENT_WAITING`, `NET_STARTS`, `NET_REDELIVER` (what a start not
+//     made held waits by its chat's one timer now, `owner.waiting`; what is left of it is `team_hold`)
 //   - `borrow_retry.pion`: `BORROW_RETRIES`, `BORROW_STARTS`, `BORROW_AUTO_RESUMES`, `BORROW_TRIED`,
 //     `BORROW_REDELIVER`, `BORROW_AUTO_RESUME_QUEUE`
 //   - `waiting_timers.pion`: the former process-global mid-turn waits map (now `mid_waits : MidTurnWaits`,
 //     a lock-wrapped handle shared with runner threads through `RunnerInput.mid_turn_waits` so runners
 //     slide waits without touching `TurnOwner` or any process-global map)
-
-struct NetRedeliver {
-  key : String
-  runtime : String
-  due_mono_ms : Int64
-}
 
 struct BorrowRetry {
   key : String
@@ -43,9 +38,17 @@ struct SessionRetryState {
   mut silent_retries : Int
   mut silent_waiting : Bool
   mut net_starts : Int
+  // Its last turn or start did not reach its model, or was ended for silence, and is tried again by the chat's one timer
+  // (`owner.waiting`): the runtime whose model reached again brings that try forward, "" where none does (one has already,
+  // or the turn was silent). Kept while that try is made, until a turn reaches its model.
+  mut net_wait : Option[String]
+  // That try came due and no account took it (`net_waits_account`): whatever model is reached brings it forward as its own
+  // account takes it. Kept until it is brought forward, or a turn of it is over.
+  mut net_off : Bool
   // A person pressed 重试 during its wait (`retry_wait_now`): kept as long as that wait is, let go of with it.
   mut asked_now : Bool
-  mut net_redeliver : Option[NetRedeliver]
+  // Until when a Gemini Team account's limit holds what it was told with no person's word in it (`team_holds_input`).
+  mut team_hold : Option[Int64]
   mut borrow_retries : Int
   mut borrow_starts : Int
   mut borrow_auto_resumes : Int
@@ -60,8 +63,10 @@ fn SessionRetryState::new() -> SessionRetryState {
     silent_retries: 0,
     silent_waiting: false,
     net_starts: 0,
+    net_wait: None,
+    net_off: false,
     asked_now: false,
-    net_redeliver: None,
+    team_hold: None,
     borrow_retries: 0,
     borrow_starts: 0,
     borrow_auto_resumes: 0,
@@ -76,8 +81,10 @@ fn SessionRetryState::is_empty(self : SessionRetryState) -> Bool {
   self.silent_retries == 0 &&
   !self.silent_waiting &&
   self.net_starts == 0 &&
+  self.net_wait.is_none() &&
+  !self.net_off &&
   !self.asked_now &&
-  self.net_redeliver.is_none() &&
+  self.team_hold.is_none() &&
   self.borrow_retries == 0 &&
   self.borrow_starts == 0 &&
   self.borrow_auto_resumes == 0 &&
@@ -95,8 +102,10 @@ struct RetryHandoverSnapshot {
 
 struct SessionRetries {
   sessions : Map[String, SessionRetryState]
-  // Runtime -> session key holding the active model-reachability probe ("" when waiting with no active probe).
-  net_probes : Map[String, String]
+  // When the station last tried a model not reached by itself (`net_put_off`).
+  mut tried_mono_ms : Option[Int64]
+  // The wall and the monotonic clock as last looked at (`waits_slept`).
+  mut clocks : Option[(Int64, Int64)]
   // Per-owner mid-turn waiting timers shared with runner threads via `RunnerInput.mid_turn_waits`.
   mid_waits : MidTurnWaits
 }
@@ -104,7 +113,8 @@ struct SessionRetries {
 fn SessionRetries::new() -> SessionRetries {
   SessionRetries::{
     sessions: Map::new(),
-    net_probes: Map::new(),
+    tried_mono_ms: None,
+    clocks: None,
     mid_waits: MidTurnWaits::new(),
   }
 }
@@ -199,25 +209,18 @@ fn SessionRetries::take_asked_now(self : SessionRetries, key : String) -> Bool {
   }
 }
 
-fn SessionRetries::set_net_redeliver(self : SessionRetries, key : String, item : NetRedeliver) -> Unit {
-  self.entry_or_new(key).net_redeliver = Some(item)
+fn SessionRetries::set_net_wait(self : SessionRetries, key : String, runtime : Option[String]) -> Unit {
+  if runtime.is_none() && !self.sessions.contains(key) { return }
+  let s = self.entry_or_new(key)
+  s.net_wait = runtime
+  s.net_off = false
+  self.prune(key)
 }
 
-fn SessionRetries::net_redeliver_contains(self : SessionRetries, key : String) -> Bool {
-  match self.sessions.get(key) {
-    Some(s) => s.net_redeliver.is_some()
-    None => false
-  }
-}
-
-fn SessionRetries::drop_net_redeliver(self : SessionRetries, key : String) -> Unit {
-  match self.sessions.get(key) {
-    Some(s) => {
-      s.net_redeliver = None
-      self.prune(key)
-    }
-    None => ()
-  }
+fn SessionRetries::set_team_hold(self : SessionRetries, key : String, until_mono_ms : Option[Int64]) -> Unit {
+  if until_mono_ms.is_none() && !self.sessions.contains(key) { return }
+  self.entry_or_new(key).team_hold = until_mono_ms
+  self.prune(key)
 }
 
 fn SessionRetries::borrow_queue_contains(self : SessionRetries, queue : BorrowQueueKind, key : String) -> Bool {
@@ -272,14 +275,6 @@ fn SessionRetries::borrow_queue_items(self : SessionRetries, queue : BorrowQueue
   items
 }
 
-fn SessionRetries::clear_net_probe_holder(self : SessionRetries, key : String) -> Unit {
-  for rt in self.net_probes.keys() {
-    if self.net_probes.get(rt) == Some(key) {
-      self.net_probes.set(rt, "")
-    }
-  }
-}
-
 fn SessionRetries::drop_borrow_resume(self : SessionRetries, key : String) -> Unit {
   match self.sessions.get(key) {
     Some(s) => {
@@ -314,20 +309,20 @@ fn SessionRetries::forget_net(self : SessionRetries, key : String) -> Unit {
       s.silent_retries = 0
       s.silent_waiting = false
       s.net_starts = 0
+      s.net_wait = None
+      s.net_off = false
       s.asked_now = false
-      s.net_redeliver = None
+      s.team_hold = None
       self.prune(key)
     }
     None => ()
   }
-  self.clear_net_probe_holder(key)
 }
 
-// Single-shot cleanup for deleting/archiving/handing off a session: removes every retry/wait entry,
-// releases any held probe, and cancels any active mid-turn wait.
+// Single-shot cleanup for deleting/archiving/handing off a session: removes every retry/wait entry, and cancels any
+// active mid-turn wait.
 fn SessionRetries::forget_session(self : SessionRetries, key : String) -> Unit {
   let _ = self.sessions.remove(key)
-  self.clear_net_probe_holder(key)
   self.mid_waits.cancel(key)
 }
 
@@ -350,10 +345,15 @@ fn forget_session_retries(owner : TurnOwner, key : String) -> Unit {
   owner.retries.forget_session(key)
 }
 
-// Archive cleanup: release `failed_input` only when a discarded redeliver timer was holding it
-// (leaving `given_up` and other unrelated holds untouched), then clear all retry/wait state.
+// Archive cleanup: release `failed_input` only where it was held for a try of the station's own that is discarded here, a
+// start's or a Gemini Team account's (leaving `given_up` and other unrelated holds untouched), then clear all retry/wait
+// state.
 fn abandon_session_retries(owner : TurnOwner, key : String) -> Unit {
-  if owner.retries.net_redeliver_contains(key) || owner.retries.borrow_queue_contains(BorrowQueueKind::Redeliver, key) {
+  let held = match owner.retries.sessions.get(key) {
+    Some(s) => s.team_hold.is_some() || s.borrow_redeliver.is_some() || (s.net_starts > 0 && !held_unanswered(owner, key))
+    None => false
+  }
+  if held {
     clear_failed_input(owner, key)
     owner.inbox_changed = true
   }

@@ -221,13 +221,17 @@ test "outflow surgical T7 unclassified writes, external commits and returning ba
   ot_order(db)
   let _ = ot_agrees(reader, dir, ot_whole(), "before commit")
   scope(w, fn(s : Scope) -> Unit {
+    // (begun here, held until `go`: only the scope's own callback starts its threads)
+    let go : Channel[Unit] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      if go.recv() is None { return }
+      let wr = pli_ok(sql_db::Db::attach(file, wait_ms=5000), "writer")
+      let _ = pli_ok(wr.all_outflow_threads("UPDATE threads SET title='committed' WHERE id=2 RETURNING id", []), "write")
+      wr.close()
+    })
     let r = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
       let _ = t.run("UPDATE sessions SET last_active_at=5000 WHERE key='member-1'", [])?
-      spawn(s, fn() -> Unit {
-        let wr = pli_ok(sql_db::Db::attach(file, wait_ms=5000), "writer")
-        let _ = pli_ok(wr.all_outflow_threads("UPDATE threads SET title='committed' WHERE id=2 RETURNING id", []), "write")
-        wr.close()
-      })
+      let _ = go.send(())
       let end = clock_monotonic_us() + 5000000L
       while !sql_db::outflow_chats_committing() && clock_monotonic_us() < end { () }
       ot_check(sql_db::outflow_chats_committing() && reader.outflow_chats_cache_gen().is_none(), "returning commit held")
@@ -235,6 +239,7 @@ test "outflow surgical T7 unclassified writes, external commits and returning ba
       ot_check(!old.contains("committed"), "uncommitted title")
       Err(sql_db::sql_error(1, "release blocker"))
     })
+    go.close()
     ot_check(r.is_err(), "rolled back")
   })
   let (_, _, _, fresh) = ot_agrees(reader, dir, ot_whole(), "after commit")

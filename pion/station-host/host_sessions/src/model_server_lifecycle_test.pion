@@ -150,13 +150,6 @@ fn make_ms_harness(dir : String) -> (MsHarness, ModelServers) {
       }
       match (p.end)() { Ok(()) => EndOutcome::Done; Err(e) => EndOutcome::Failed(e) }
     }),
-    found: fn(_r : ModelServerRecipe) -> Array[FoundModelServer] {
-      let out : Array[FoundModelServer] = []
-      for item in h.found {
-        out.push(FoundModelServer::{ process: item.0.as_server_process(), port: item.1, started_at: item.2 })
-      }
-      out
-    },
     healthy: fn(_r : ModelServerRecipe, _port : Int) -> Bool { h.healthy },
     port_free: fn(port : Int) -> Bool { !h.taken.contains(port) },
     free_port: fn() -> Result[Int, String] {
@@ -168,6 +161,17 @@ fn make_ms_harness(dir : String) -> (MsHarness, ModelServers) {
     ready_ms: MODEL_SERVER_READY_MS,
   })
   (h, ms)
+}
+
+/// The servers the harness says still run, found as the actor's own look finds them.
+fn ms_found(h : MsHarness) -> (ModelServerRecipe) -> Array[FoundModelServer] {
+  fn(_r : ModelServerRecipe) -> Array[FoundModelServer] {
+    let out : Array[FoundModelServer] = []
+    for item in h.found {
+      out.push(FoundModelServer::{ process: item.0.as_server_process(), port: item.1, started_at: item.2 })
+    }
+    out
+  }
 }
 
 fn ms_advance(h : MsHarness, ms : ModelServers, delta_ms : Int64) -> Unit {
@@ -454,7 +458,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let kept = FakeMsProc::new()
   let (h, ms) = make_ms_harness(dir)
   h.found.push((kept, 41234, 1L))
-  ms.take_up()
+  ms.take_up(ms_found(h))
   debug_assert(ms.offered("portato"), "offered known immediately after take_up")
   debug_assert(ms.running("portato") == Some("http://127.0.0.1:41234") && h.started.length() == 0, "adopted without starting")
   debug_assert(ms.evict_idle() == 0, "no eviction before settled")
@@ -489,7 +493,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let (h3, ms3) = make_ms_harness(dir3)
   h3.found.push((newer, 42000, 2L))
   h3.found.push((older, 41000, 1L))
-  ms3.take_up()
+  ms3.take_up(ms_found(h3))
   debug_assert(ms3.running("portato") == Some("http://127.0.0.1:41000") && !older.ended && !newer.ended, "keeps port-matching, spares held")
   h3.users = 1; ms3.settled()
   debug_assert(!newer.ended && !older.ended, "spare kept while users > 0")
@@ -503,7 +507,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let (h4, ms4) = make_ms_harness(dir4)
   h4.healthy = false; h4.users = 1
   h4.found.push((busy, 41234, 1L))
-  ms4.take_up(); ms4.settled()
+  ms4.take_up(ms_found(h4)); ms4.settled()
   ms_advance(h4, ms4, MODEL_SERVER_READY_MS * 2L)
   debug_assert(!busy.ended && ms4.address("portato") == Some("http://127.0.0.1:41234"), "unready adopted kept under active session")
   h4.users = 0; ms4.used()
@@ -516,7 +520,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let (h5, ms5) = make_ms_harness(dir5)
   h5.healthy = false
   h5.found.push((dead, 41234, 1L))
-  ms5.take_up(); ms5.settled()
+  ms5.take_up(ms_found(h5)); ms5.settled()
   ms_advance(h5, ms5, MODEL_SERVER_READY_MS)
   debug_assert(dead.ended && ms_view_state(ms5, "portato") == "failed", "unready adopted with 0 users ended at READY_MS")
   ms5.close()
@@ -526,7 +530,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let early = FakeMsProc::new()
   h5b.healthy = false
   h5b.found.push((early, 41234, 1L))
-  ms5b.take_up()
+  ms5b.take_up(ms_found(h5b))
   ms_advance(h5b, ms5b, MODEL_SERVER_READY_MS * 2L)
   debug_assert(!early.ended && ms5b.address("portato") == Some("http://127.0.0.1:41234"), "unready adopted kept before settled")
   ms5b.settled()
@@ -559,7 +563,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   // Restart remembers external port in `at` and notifies moved if gone; unplaced adopted sessions also notify moved.
   let (h6b, ms6b) = make_ms_harness(dir6)
   h6b.users = 1
-  ms6b.take_up(); ms6b.settled()
+  ms6b.take_up(ms_found(h6b)); ms6b.settled()
   debug_assert(ms6b.ensure("portato").unwrap_or("") == "http://127.0.0.1:41000", "restarted onto station port")
   debug_assert(h6b.moved.length() == 1 && h6b.moved[0] == "portato", "remembers external 11434 from model-servers.json `at`")
   ms6b.close()
@@ -578,7 +582,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let dir8 = lrm_tmp_dir("ms-unplaced")
   let (h8, ms8) = make_ms_harness(dir8)
   h8.users = 1
-  ms8.take_up(); ms8.settled()
+  ms8.take_up(ms_found(h8)); ms8.settled()
   let _ = ms8.ensure("portato")
   debug_assert(h8.moved.length() == 1, "unplaced adopted session triggers moved")
   ms8.close()
@@ -591,7 +595,7 @@ test "parity(model-servers): handover take_up/settled/spares, close detach, offe
   let spare9 = FakeMsProc::new()
   h9.found.push((mine9, 41234, 200L))
   h9.found.push((spare9, 41235, 100L))
-  ms9.take_up()
+  ms9.take_up(ms_found(h9))
   ms9.settled()
   debug_assert(spare9.ended && !mine9.ended, "settled ends spare only")
   ms9.on_process_exited("portato", proc_gen=spare9.gen, err_text="spare exited")

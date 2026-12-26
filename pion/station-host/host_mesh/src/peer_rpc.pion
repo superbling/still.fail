@@ -91,17 +91,15 @@ pub fn PeerReply::unheard(self : PeerReply) -> Bool {
   self.result.is_err() && !self.refused && (self.stopped || !self.unreached)
 }
 
-// Strictly non-blocking queue for `PeerReply`s backed by Pion's unbounded `Channel::new(0)`:
-// guarantees at the type level that callers never pass a blocking bounded `Channel::new(N)` (preventing
-// Plane <-> actor ABBA deadlocks and `PlaneInbox::stop` stalls) while never dropping terminal replies to
-// accepted outbound requests (naturally bounded by the host's own outbound requests; external peers enter
-// the strictly bounded `PeerQueue` instead).
+// Replies to accepted outbound requests must never wait for space. The plane and
+// the actor could otherwise wait on each other at shutdown. Outbound requests
+// bound this queue. Requests from peers go through the bounded PeerQueue.
 pub struct ReplyQueue {
-  replies : Channel[PeerReply]
+  replies : host_runtime::WaitChan[PeerReply]
 }
 
 pub fn ReplyQueue::new(_cap : Int = 0) -> ReplyQueue {
-  ReplyQueue::{ replies: Channel::new(0) }
+  ReplyQueue::{ replies: host_runtime::WaitChan::new(0) }
 }
 
 pub fn ReplyQueue::try_send(self : ReplyQueue, r : PeerReply) -> Bool {
@@ -124,9 +122,9 @@ pub fn ReplyQueue::recv_timeout(self : ReplyQueue, ms : Int64) -> Result[Option[
   self.replies.recv_timeout(ms)
 }
 
-/// `recv_timeout` that a stop ends too (`host_runtime::wait_until`).
+/// Like `recv_timeout`, but a stop also ends the wait.
 pub fn ReplyQueue::recv_until(self : ReplyQueue, stop : host_runtime::CancelToken, ms : Int64) -> host_runtime::Waited[PeerReply] {
-  host_runtime::wait_until(self.replies, stop, ms)
+  self.replies.recv_until(stop, ms)
 }
 
 pub fn ReplyQueue::close(self : ReplyQueue) -> Unit {
@@ -178,7 +176,7 @@ fn Reply::told(
     no_bytes: no_bytes,
   }
   if self.queue.try_send(move r) && self.wake != 0L {
-    sth_push_sys(self.wake, ptr_null(), 0L)
+    unsafe { sth_push_sys(self.wake, ptr_null(), 0L) }
   }
 }
 
@@ -402,7 +400,7 @@ fn dispatch_peer_request(sinks : Array[Sink], method : String, asked : PeerReque
   match select_sink(sinks, method) {
     Some(s) => match s.queue.try_put(move asked) {
       Some(true) => {
-        if s.wake != 0L { sth_push_sys(s.wake, ptr_null(), 0L) }
+        if s.wake != 0L { unsafe { sth_push_sys(s.wake, ptr_null(), 0L) } }
         Queued
       }
       Some(false) => Closed
@@ -591,7 +589,7 @@ fn background_peer_method(method : String) -> Bool {
 }
 
 fn priority_peer_method(method : String) -> Bool {
-  method == "task.changed" || method == "task.done" || method == "session.notice"
+  method == "task.changed" || method == "task.done" || method == "session.notice" || method == "session.notice.owed"
 }
 
 fn exchange_for(peer : String, ws : String, head : Bytes, body : Option[Bytes], listed : Option[String], answer : Option[Reply], connection : Int64, stage : Step, deadline : Int64, method : String = "") -> Exchange {

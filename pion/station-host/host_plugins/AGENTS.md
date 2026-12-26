@@ -10,14 +10,8 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
   alarm, and a deadline then would spin. Every other writer (a member's install or quarantine lifted, what a plugin's
   runs leave in `local-state.json`) goes through the box, never beside it; a plugin's KV lives outside the plugins'
   directory.
-- A plugin's store for one chat (`chat_kv.pion`) is only ever written sealed, a failure to seal failing the write. The
-  host names the chat, never the plugin; it goes as the chat is deleted or handed over, with no copy, move or backup.
-  One that does not open is refused, never written over.
-- What every surface's runs come to (a tool, hook, connect or provider op, a schedule plugin's load or placement) is
-  one state a plugin, changed in the order the runs end by `local-state.json`'s own steps (`local_traps.pion`): every
-  reckoning reads the disk with it over it (a running connect asks it before every op), the box only marks a workspace
-  due, and its syncing thread writes each plugin's latest state, marked written only once the file is, so none is
-  let go for room. It is a module's: another module's runs never touch it, and it goes as that module does.
+- A plugin's store for one chat (`chat_kv.pion`) is only ever written sealed; a failed seal fails the write. The host names the chat, never the plugin; it goes on delete or handover with no copy or backup. One that does not open is refused, never overwritten.
+- What every surface's runs come to is one state per plugin, updated in completion order by `local-state.json` (`local_traps.pion`): reckonings layer memory over disk (running connects check before every op), the box marks a workspace due, and its syncing thread writes latest state, marked written only after the file lands. State belongs to a module and goes with it.
 - A member's install is a whole registry their device made and signed: the station signs nothing, takes it only
   through `commit_from` (`policy_of` deciding) at `expectedEpoch + 1` or as the same body signed again, and answers
   409 for anything else that is not a refusal (an epoch moved on meanwhile, a copy as good here), never a silent 200.
@@ -43,11 +37,7 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
 - A copy is committed only once its modules were read back and checked, the safe-mode policy (a pending lock
   approves nothing) and the stations' places asked again right before the write; whatever fails after a
   module was written, the modules the registry on disk does not name are removed (and as the station starts).
-- A file read here is never trusted for having been written here: the registry is parsed strictly, a module served
-  only while it hashes to its name (`BlobCache`, keyed by what `lstat` says), and handed to be loaded only by
-  `load_entry` (`verify_install` on the bytes it just read; `load_plugin` is it from a reckoning of its own). A
-  registry that cannot be read is an error, never empty, so never written over. Nothing is written
-  larger than it may be read back.
+- Read files are never trusted: the registry parses strictly, modules serve only while hashing to their name (`BlobCache`, `lstat`-keyed), and load only via `load_entry` (`verify_install` on just-read bytes; `load_plugin` adds a reckoning). Unreadable registries error (never empty/overwritten). Nothing is written larger than readable.
 - Safe mode's approving keys come from the lock in force here (`policy_of`), never from a request or the cloud; a
   workspace said to be locked whose lock this station cannot read approves nothing.
 - `plugin.*` is answered for the request's workspace's full stations alone: the plane keeps rigs and stations of other
@@ -64,9 +54,7 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
   sessions actor in an instance of its own, let go of as it ends whatever happened, holding its own plugin's module
   alone, within a whole-call deadline and the station's stop (its token's wake given to every socket; with no wake,
   no call).
-- A plugin's request is made to an address checked after resolving, TLS verified for the name; nothing is exempt for
-  loopback or tests (they inject `Net`). Connections are kept by checked addresses and name, never
-  name alone. A read lost with its connection is sent once more, a write never; reads in a row go together. The host adds its secret; nothing echoing it reaches the plugin.
+- A plugin's request resolves once and checks every address, TLS verified for the name; nothing is exempt for loopback or tests (they inject `Net`). Connections are kept by checked addresses+name. A read lost with its connection retries once; writes never; consecutive reads coalesce. The host adds its secret; nothing echoing it reaches the plugin.
 - Every deadline of a call is read from `CallEnv.clock` alone.
 - `echoes_secret` is an exact substring match, blind to a secret split, re-encoded or cased otherwise: hand one to
   nothing that could transform it before a plugin.
@@ -92,9 +80,7 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
   within one deadline for the whole dispatch, and is given no secret: no session's lease stands behind an event. It is
   told the least that names what happened, never a message or an error's detail, and a chat's title only under
   `workspaceRead: chats.meta`. Whatever a hook comes to, the write it followed stands.
-- `GET /plugins` says each plugin's diagnostics to every member of the workspace from its one reckoning (no module
-  read), never a secret's value or a KV key or value. It runs on the syncing thread, so a KV store is `lstat`ed and read
-  only when small, within a budget for the answer; one that cannot be read is said for that plugin alone.
+- `GET /plugins` reports each plugin's diagnostics to workspace members from one reckoning (no module read), never secrets or KV data; runs on the syncing thread, so KV is read only when small within budget (unreadable KV reports per plugin).
 - An agent's ask to install (`asks.pion`, `plugin_asks` in the station's database) is no install: only a registry a
   member's device made commits one, the ask naming the module it keeps here in place of `blobs`, and only where its
   entry runs under the policy now (`entry_state` `Ready`). What an ask stages lives in
@@ -118,8 +104,7 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
   never a permission, tier or grant worked out here: a device in safe mode works those out from the bytes it read.
 - `GET /plugins/module` serves members a pending ask's module, and an installed one only while a plugin naming it is
   `Reckoning::usable` (judged first), each piece cut from bytes hashed whole for that answer.
-- `plugin_install` stays off (`STILLFAIL_PLUGIN_INSTALL_TOOL=1` turns it on) while the apps draw its card only behind
-  the experimental `plugins` feature: an agent offered it where nobody turned that on would wait on a card nobody sees.
+- `plugin_install` stays off (`STILLFAIL_PLUGIN_INSTALL_TOOL=1` enables it) until apps show its card outside experimental `plugins`.
 - A connect plugin runs on a driver of its own (`connect_driver.pion`): each op in a fresh instance as a tool's call
   runs, the host telling it its sockets (`wsConns`) and keeping its timers, so it holds no state between ops. It dials out only (`ws_link.pion`: the request's checks, a WebSocket's head and frames), never listens; a socket
   is read on a thread of its own that holds nothing but its handle and writes only its pongs. A driver waits on its
@@ -135,9 +120,6 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
   bound chats alone, on the chat's driver with the calling session's secrets. It wakes the agent by a key of its
   manifest's sentences: never its words. What it shows (`ChatShow`, in memory) and answers a member's ask with go to
   that member alone. A binding ends with its chat (archived, deleted, handed over), its store after its last op. A socket's reader waits where the inbox is full: nothing it read is dropped.
-- A plugin the station comes with (`bundled.pion`; its files under `station/assets`) is pinned by its manifest's hash in
-  the binary and checked once at start; a chat plugin alone. The pin stands for approval and the experiment switch, and
-  an installed entry of its id never runs. What may run is `Reckoning::entries`, never `registry.entries`.
 - A provider plugin (`providers.pion`) is asked or run only as granted (`provider`). A `credentials` provider is told who
   asks (`plugin`) beside the key and host, or any plugin declaring the same key would be given the secret; its own
   requests' secrets never come from a provider; what it gives is never logged, kept or told an agent, nor are its
@@ -147,8 +129,5 @@ between its full stations, on `pion/plugin_registry` (the model, the approval ch
   change of the registry, `local-state.json`, the rosters or a lock (`watch_member_authority`: a lock changes with no
   roster changing), and kept in memory for station_store `plugin_identity.pion`: never read from a manifest alone, never from disk
   by a judgment itself, and nothing until reckoned.
-- A member's speech-to-text session (`stt_driver.pion`, `stt_hub.pion`) runs on host_sessions' fixed STT pool, never
-  the actor, each op in a fresh instance as a connect's, its secret the workspace's as a connect's (no agent's lease
-  stands behind a member's voice). What it hears is told only to the member's device that began it, in memory (never the
-  event log or disk); a session another member names is not found. A batch's recording is held to
-  `MAX_STT_BATCH_AUDIO` (cancelled past it, never cut), and the hub's close as the station stops ends every session.
+- A member's speech-to-text session (`stt_driver.pion`, `stt_hub.pion`) runs on host_sessions' fixed STT pool, never the actor, each op in a fresh instance with the workspace's secret. Output goes only to the starting device in memory; another member naming it gets not found. Batch recordings are held to `MAX_STT_BATCH_AUDIO` (cancelled past it), and hub close ends every session.
+- A `provider.runtime` session (`runtime_driver.pion`, `stdio`+`ndjson` or `http_sse`+`sse`/`ndjson`) keeps one thread-local module and resident `WasmInstance` (never shared; `monoid_plugin_init` once, live clock linker). `turn.ended` and `begin_turn_cancel` close any active HTTP stream before detaching its wake; `cancel`/`close` run on `hard_stop`+`env.net`, and `stream_eof` runs on `turn_stop_tok()`+`turn_net_now()` while the turn is uncancelled (falling back to `hard_stop`+`env.net` once aborted or cancelled). `cancel` keeps the session open; `close` releases memory; fatal errors (`fail_and_release`) release memory and emit `error`+`turn.ended("error")`; clean `turn.ended`/`close` resets traps; `turn_start`/`steer`/`compact` re-check registry/grants/lock.

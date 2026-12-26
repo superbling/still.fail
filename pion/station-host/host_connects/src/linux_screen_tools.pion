@@ -22,12 +22,12 @@ struct LinuxToolsWaiter {
 }
 
 struct LinuxToolsState {
-  closed : Bool
-  preparing : Bool
+  mut closed : Bool
+  mut preparing : Bool
   /// Its last preparation ended without them.
-  failed : Bool
-  has_actor : Bool
-  next_waiter : Int64
+  mut failed : Bool
+  mut has_actor : Bool
+  mut next_waiter : Int64
   waiters : Array[LinuxToolsWaiter]
   station_stop : host_runtime::CancelToken
 }
@@ -49,13 +49,13 @@ fn linux_tool_arch() -> Option[String] {
 fn linux_executable(name : String, env : Map[String, String]) -> Option[String] {
   if name == "" { return None }
   if name.starts_with("/") || name.contains("/") {
-    return if hc_is_executable(name.as_cstr()) != 0 { Some(name) } else { None }
+    return if (unsafe { hc_is_executable(name.as_cstr()) }) != 0 { Some(name) } else { None }
   }
   let path_val = env.get("PATH").unwrap_or("")
   for dir in path_val.split(":") {
     if dir == "" { continue }
     let full = dir + "/" + name
-    if hc_is_executable(full.as_cstr()) != 0 { return Some(full) }
+    if (unsafe { hc_is_executable(full.as_cstr()) }) != 0 { return Some(full) }
   }
   None
 }
@@ -242,10 +242,10 @@ fn linux_run_group_command(
     if waited.is_none() { waited = Some(match proc::child_wait(w, child) { Ok(st) => Ok(st); Err(e) => Err(e.to_string()) }) }
     // Ensure every descendant in the process group has exited (ESRCH) before returning to stage cleanup.
     let pg_deadline = clock_monotonic_us() + 500000L
-    if hc_pgrp_gone(child.pid) == 0 {
+    if (unsafe { hc_pgrp_gone(child.pid) }) == 0 {
       let pg_wait : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
       if let Ok(r) = pg_wait {
-        while hc_pgrp_gone(child.pid) == 0 && clock_monotonic_us() < pg_deadline {
+        while (unsafe { hc_pgrp_gone(child.pid) }) == 0 && clock_monotonic_us() < pg_deadline {
           // timer: brief wait for kernel exit_group teardown of SIGKILL'd process-group descendants.
           let _ = r.wait(w, 2)
         }
@@ -319,9 +319,11 @@ fn LinuxScreenTools::can_prepare(self : LinuxScreenTools, env : Map[String, Stri
 
 fn LinuxScreenTools::finish_waiters(self : LinuxScreenTools, res : Result[Unit, String]) -> Unit {
   let pending : Array[LinuxToolsWaiter] = []
-  self.state.update(fn(after) {
+  self.state.with_lock(fn(after) {
     for x in after.waiters { pending.push(x) }
-    LinuxToolsState::{ ..after, preparing: false, failed: res.is_err(), waiters: [] }
+    after.preparing = false
+    after.failed = res.is_err()
+    after.waiters.clear()
   })
   for waiter in pending { let _ = waiter.done.try_send(res) }
 }
@@ -329,9 +331,10 @@ fn LinuxScreenTools::finish_waiters(self : LinuxScreenTools, res : Result[Unit, 
 fn LinuxScreenTools::close(self : LinuxScreenTools) -> Unit {
   let pending : Array[LinuxToolsWaiter] = []
   let stop = self.state.with_lock(fn(st) { st.station_stop })
-  self.state.update(fn(st) {
+  self.state.with_lock(fn(st) {
     for x in st.waiters { pending.push(x) }
-    LinuxToolsState::{ ..st, closed: true, waiters: [] }
+    st.closed = true
+    st.waiters.clear()
   })
   host_runtime::cancel(stop)
   self.commands.close()
@@ -341,14 +344,14 @@ fn LinuxScreenTools::close(self : LinuxScreenTools) -> Unit {
 /// Marks this station's screen-tools instance as actor-owned synchronously before spawning `run(w)`.
 fn linux_screen_tools_start(data : String) -> LinuxScreenTools {
   let tools = linux_screen_tools_for(data)
-  tools.state.update(fn(st) { LinuxToolsState::{ ..st, has_actor: true } })
+  tools.state.with_lock(fn(st) { st.has_actor = true })
   tools
 }
 
 /// Station-scoped worker loop owning shared APT tool preparations independently of individual member connections.
 fn LinuxScreenTools::run(self : LinuxScreenTools, w : World) -> Unit {
   let station_stop = self.state.with_lock(fn(st) { st.station_stop })
-  self.state.update(fn(st) { LinuxToolsState::{ ..st, has_actor: true } })
+  self.state.with_lock(fn(st) { st.has_actor = true })
   while let Some(raw_env) = self.commands.recv() {
     let env : Map[String, String] = Map::new()
     if let Ok(Obj(fields)) = base_codec::json_parse(raw_env) {
@@ -359,16 +362,17 @@ fn LinuxScreenTools::run(self : LinuxScreenTools, w : World) -> Unit {
     let res = if self.prepared(env).is_some() { Ok(()) } else { self.install(w, env, station_stop) }
     self.finish_waiters(res)
   }
-  self.state.update(fn(end_st) { LinuxToolsState::{ ..end_st, has_actor: false } })
+  self.state.with_lock(fn(end_st) { end_st.has_actor = false })
 }
 
 fn LinuxScreenTools::remove_waiter(self : LinuxScreenTools, id : Int64) -> Unit {
-  self.state.update(fn(st) {
+  self.state.with_lock(fn(st) {
     let kept : Array[LinuxToolsWaiter] = []
     for item in st.waiters {
       if item.id != id { kept.push(item) }
     }
-    LinuxToolsState::{ ..st, waiters: kept }
+    st.waiters.clear()
+    for item in kept { st.waiters.push(item) }
   })
 }
 
@@ -387,17 +391,16 @@ fn LinuxScreenTools::prepare(
   let mut my_id = 0L
   let mut start_worker = false
   let mut has_actor = false
-  self.state.update(fn(st) {
+  self.state.with_lock(fn(st) {
     if st.closed {
       closed = true
-      st
     } else {
       my_id = st.next_waiter
       start_worker = !st.preparing
       has_actor = st.has_actor
-      let waiters = st.waiters
-      waiters.push(LinuxToolsWaiter::{ id: my_id, done })
-      LinuxToolsState::{ ..st, preparing: true, next_waiter: my_id + 1L, waiters }
+      st.waiters.push(LinuxToolsWaiter::{ id: my_id, done })
+      st.preparing = true
+      st.next_waiter = my_id + 1L
     }
   })
   if closed {

@@ -55,10 +55,10 @@ release() {
   cp "$work/fake" "$1/node/bin/node"
   cp "$cli" "$1/station/stillfail-cli"
 }
-# clone <app>: a checkout with a Node: the source, and no Pion station.
+# clone <app>: a checkout with a Node: the admin command's source, and no Pion station.
 clone() {
   release "$1"; rm "$1/station/stillfail-station-pion"
-  mkdir -p "$1/station/src"; : > "$1/station/src/main.ts"; : > "$1/bin/admin-cli.ts"
+  : > "$1/bin/admin-cli.ts"
 }
 release "$home/.stillfail/app"
 release "$home/.monoid/app"
@@ -139,7 +139,7 @@ cases() {
   c "engine" -- "$sf" engine
   c "heap" -- "$sf" heap
   c "heap --json" -- "$sf" heap --json
-  # worktree: the Pion station, else a clone's source by Node.
+  # worktree: the Pion station's.
   c "worktree" -- "$sf" worktree add --detach "a path/x" HEAD
   c "worktree with nothing more" -- "$sf" worktree
   c "-C <repo> worktree" -- "$sf" -C "$home/a dir" worktree add -b topic x
@@ -151,10 +151,7 @@ cases() {
   c "worktree, STILLFAIL_STATION_ENGINE=node" STILLFAIL_STATION_ENGINE=node -- "$sf" -C repo worktree add x
   c "worktree, STILLFAIL_STATION_ENGINE=pion" STILLFAIL_STATION_ENGINE=pion -- "$sf" worktree add x
   c "worktree, a release without the Pion station" -- "$home/.no-pion/app/bin/stillfail" worktree add x
-  c "worktree, a clone (main.ts)" -- "$home/a clone/bin/stillfail" worktree add x
-  path="$work/path:" c "worktree, a clone (main.ts, PATH's Node)" -- "$home/a clone without Node/bin/stillfail" worktree add x
-  c "worktree, STILLFAIL_NODE" "STILLFAIL_NODE=$work/other-node" -- "$home/a clone/bin/stillfail" worktree add x
-  c "worktree, a clone with no Node" -- "$home/a clone without Node/bin/stillfail" worktree add x
+  c "worktree, a clone" -- "$home/a clone/bin/stillfail" worktree add x
   c "worktree's exit code" FAKE_EXIT=128 -- "$sf" worktree add x
   c "-C <repo> something else" -- "$sf" -C repo status
   c "-C <repo> alone" -- "$sf" -C repo

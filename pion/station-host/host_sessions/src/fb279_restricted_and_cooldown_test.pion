@@ -1,0 +1,248 @@
+// Regression tests for FB-279:
+// 1. Google disabled-in-account & appeal URL restriction detection + borrowed agy restricted propagation.
+// 2. Real-turn auth refusal (`turn_auth_revoked`) must NOT be auto-flipped back to `ok` by background
+//    `check=ok` + `quota=ok` (`HostSaid`, `apply_quota_checked`, `checked_preserves_revoked`).
+// 3. Routine/background `check=ok` or `quota=ok` recovery must NOT clear `ProfileLoginCooldown` (4h push dedup).
+// 4. Real recovery (real turn succeeding, re-login, `told_anew`, explicit check/quota) clears revocation & cooldown.
+
+import "base_codec"
+import "host_mesh"
+import "host_upkeep"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn fb279_make_cloud() -> base_codec::Json {
+  match base_codec::json_parse(
+    "{\"origin\":\"https://app.still.fail\",\"station\":\"st-1\",\"workspace\":\"ws-1\",\"name\":\"station-1\",\"removed_at\":null}",
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+
+fn fb279_lent_agy_profile(id : String, host : String) -> base_codec::Json {
+  match base_codec::json_parse(
+    "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"runtime\":\"agy\",\"home\":\"homes/" + id +
+    "\",\"access\":{\"kind\":\"subscription\"},\"share\":{\"borrowed\":true,\"host\":\"" + host +
+    "\",\"hostName\":\"Host A\",\"id\":\"share-" + id + "\",\"workspaces\":[\"ws-1\"]}}",
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+
+fn fb279_local_agy_profile(id : String) -> base_codec::Json {
+  match base_codec::json_parse(
+    "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"runtime\":\"agy\",\"home\":\"homes/" + id +
+    "\",\"access\":{\"kind\":\"subscription\"}}",
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+
+test "fb279: borrowed agy disabled-in-account error triggers restricted report and resists background ok" (w : World) {
+  station_sys::set_world(w)
+  let dir = fo_temp("fb279-restricted")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let (door, pool) = fb44_make_door(dir)
+  let cloud = fb279_make_cloud()
+  let prof = fb279_lent_agy_profile("acct-1", "host-a")
+  let cfg = base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([prof]))]))
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir mesh")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config")
+  debug_assert(
+    station_sys::write_file_atomic(dir + "/mesh/cloud.json", base_codec::json_stringify(cloud).to_bytes()),
+    "write cloud.json",
+  )
+  wire_failover_profile_hooks(db, owner, door, now_fn=fn() -> Int64 { 5000L })
+
+  let err_msg = "This service has been disabled in this account. Submit an appeal at https://antigravity.google.com/appeal"
+  let st = recheck_profile_state(db, owner, "acct-1", false, err_msg, 5000L)
+  debug_assert(st == "blocked", "borrowed agy disabled-in-account returns blocked, got: " + st)
+  debug_assert(stored_is_restricted_blocked(status_of(db, "acct-1").1), "local DB marked blocked + restricted:true")
+
+  let jobs = ajq_drain_pool_jobs(pool)
+  debug_assert(jobs.length() == 1, "submitted async share.status with restricted reason to host")
+  let ask_tok = jobs[0].ask
+  match jobs[0].work {
+    AskHost(pid, as_c, _, _, _, restr, _) =>
+    debug_assert(pid == "acct-1" && !as_c && restr == err_msg, "AskHost carries restricted reason")
+    _ => panic("expected AskHost with restricted reason")
+  }
+
+  // Older host ignores restricted and answers ok -> borrower keeps blocked+restricted and notifies once.
+  let ok_said = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":6000},\"quota\":" + fb44_ok_quota(6000L) + "}"
+  debug_assert(door.apply_restricted_host_said(Some(w), db, ask_tok, "acct-1", ok_said, "", 6000L), "handled restricted host said")
+  debug_assert(stored_is_restricted_blocked(status_of(db, "acct-1").1), "restricted block stands when older host answers ok")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 1, "notifies managers once")
+
+  // Subsequent routine background HostSaid with newer checkedAt=9000 must NOT overwrite blocked+restricted back to ok.
+  let newer_ok = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":9000},\"quota\":" + fb44_ok_quota(9000L) + "}"
+  debug_assert(
+    door.apply_host_said_core(db, 0L, "acct-1", false, newer_ok, "", false, "", 9000L, background=true).is_ok(),
+    "background host said ok",
+  )
+  debug_assert(stored_is_restricted_blocked(status_of(db, "acct-1").1), "background host ok must not overwrite restricted")
+
+  // Host-side share.status handler with Google disabled-in-account restricted text marks local profile restricted once.
+  let host_dir = fo_temp("fb279-host")
+  let host_store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let host_db = host_store.db
+  let (host_door, host_pool) = fb44_make_door(host_dir)
+  let local_p = fb279_local_agy_profile("acct-1")
+  debug_assert(station_sys::mkdir_p(host_dir + "/mesh"), "mkdir host mesh")
+  debug_assert(
+    station_sys::write_file_atomic(
+      host_dir + "/config.json",
+      base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([local_p]))])).to_bytes(),
+    ),
+    "write host config",
+  )
+  debug_assert(
+    station_sys::write_file_atomic(host_dir + "/mesh/cloud.json", base_codec::json_stringify(cloud).to_bytes()),
+    "write host cloud",
+  )
+  let inbox = host_mesh::PlaneInbox::new()
+  let req = host_mesh::PeerRequest::local("ws-1", "st-2", "{}", inbox)
+  debug_assert(host_door.handle_host_status_ask(Some(w), host_db, "acct-1", false, err_msg, req, 7000L), "host marks restricted")
+  debug_assert(stored_is_restricted_blocked(status_of(host_db, "acct-1").1), "host DB marked blocked+restricted")
+  debug_assert(fb44_drain_login_notice_stations(host_pool).length() == 1, "host notifies managers once")
+
+  host_store.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(host_dir)
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "fb279: real-turn auth revocation resists background ok and never clears 4h login cooldown" (w : World) {
+  station_sys::set_world(w)
+  let dir = fo_temp("fb279-turn-rev")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let (door, pool) = fb44_make_door(dir)
+  let cloud = fb279_make_cloud()
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::product_of("") }
+  let bor_p = fb279_lent_agy_profile("acct-bor", "host-a")
+  let loc_p = fb279_local_agy_profile("acct-loc")
+  let cfg = base_codec::json_stringify(base_codec::json_obj([("profiles", base_codec::json_arr([bor_p, loc_p]))]))
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config")
+
+  let t0 = 1700000000000L
+  // 1. Borrowed account revoked after a real turn refusal -> sets auth_revoked & notifies once (arms 4h cooldown).
+  let init_said = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":1000},\"quota\":" + fb44_ok_quota(1000L) + "}"
+  debug_assert(door.apply_host_said_core(db, 0L, "acct-bor", true, init_said, "", false, "", t0).is_ok(), "init bor")
+  let _ = door.revoke_login(db, "acct-bor", "auth refused", true, 1000L, Some(bor_p), Some(cloud), words, t0 + 100L)
+  debug_assert(fb44_check_state(db, "acct-bor") == "login", "acct-bor revoked to login")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 1, "notified once")
+
+  // Routine background share.status returns check=ok + quota=ok with newer checkedAt=5000 (> 1000):
+  // MUST NOT flip check back to ok, MUST NOT remove auth_revoked, MUST NOT clear 4h login cooldown!
+  let fresh_ok = "{\"check\":{\"state\":\"ok\",\"detail\":\"\",\"models\":null,\"checkedAt\":5000},\"quota\":" + fb44_ok_quota(5000L) + "}"
+  debug_assert(
+    door.apply_host_said_core(db, 0L, "acct-bor", true, fresh_ok, "", false, "", t0 + 200L, background=true).is_ok(),
+    "background host said ok",
+  )
+  debug_assert(fb44_check_state(db, "acct-bor") == "login", "background share.status must not flip turn-revoked borrowed profile to ok")
+  debug_assert(door.tokens.borrowed.auth_revoked.contains("acct-bor"), "auth_revoked preserved across background share.status")
+  // Verify 4h cooldown was NOT cleared: attempting another notice within 4h sends 0 pushes.
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-bor", bor_p, cloud, words, t0 + 300L, false) == Ok(false),
+    "4h login cooldown still active after background share.status",
+  )
+
+  // 2. Local account revoked after a real turn refusal -> background apply_quota_checked & checked_preserves_revoked
+  //    MUST NOT clear auth_revoked, MUST NOT flip check to ok, MUST NOT clear 4h login cooldown!
+  ajq_seed_status(db, "acct-loc", "{\"state\":\"ok\",\"detail\":\"\",\"models\":[],\"checkedAt\":1000}", fb44_ok_quota(1000L))
+  let _ = door.revoke_login(db, "acct-loc", "auth refused", true, 0L, Some(loc_p), Some(cloud), words, t0 + 400L)
+  debug_assert(fb44_check_state(db, "acct-loc") == "login", "acct-loc revoked to login")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 1, "local notified once")
+
+  let (qt, _) = door.tokens.begin_quota("acct-loc")
+  let lg = door.tokens.login_generation_of("acct-loc")
+  let _ = door.apply_quota_checked(db, "acct-loc", fb44_ok_quota(6000L), t0 + 500L, qt, lg, Some(loc_p), Some(cloud), words, background=true)
+  debug_assert(door.tokens.borrowed.auth_revoked.contains("acct-loc"), "background quota=ok must not clear local turn-revoked auth_revoked")
+  debug_assert(
+    door.checked_preserves_revoked("acct-loc", false, "ok", fb44_ok_quota(6000L), background=true),
+    "background checked_preserves_revoked must keep turn-revoked local profile in login",
+  )
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-loc", loc_p, cloud, words, t0 + 600L, false) == Ok(false),
+    "4h login cooldown still active after background quota=ok",
+  )
+
+  // 3. Background on_checked_transition(login -> ok) must NOT clear 4h login cooldown!
+  debug_assert(
+    door.on_checked_transition("acct-loc", "login", true, "ok", Some(loc_p), Some(cloud), words, t0 + 700L, background=true) == Ok(false),
+    "background login->ok transition",
+  )
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-loc", loc_p, cloud, words, t0 + 800L, false) == Ok(false),
+    "background check transition must not clear 4h login cooldown",
+  )
+
+  // 4. Real turn succeeding clears turn_auth_revoked, auth_revoked, 4h login cooldown, and restores check to ok.
+  door.on_turn_succeeded(db, "acct-loc", t0 + 900L)
+  debug_assert(!door.tokens.borrowed.turn_auth_revoked.contains("acct-loc"), "turn success clears turn_auth_revoked")
+  debug_assert(!door.tokens.borrowed.auth_revoked.contains("acct-loc"), "turn success clears auth_revoked")
+  debug_assert(fb44_check_state(db, "acct-loc") == "ok", "turn success restores check to ok")
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-loc", loc_p, cloud, words, t0 + 1000L, false) == Ok(true),
+    "turn success cleared 4h login cooldown",
+  )
+  let _ = fb44_drain_login_notice_stations(pool)
+
+  // 5. Re-login (`after_sign_in_for`) clears turn_auth_revoked, auth_revoked, and 4h login cooldown.
+  let _ = door.revoke_login(db, "acct-loc", "auth refused again", true, 0L, Some(loc_p), Some(cloud), words, t0 + 1100L)
+  debug_assert(door.tokens.borrowed.turn_auth_revoked.contains("acct-loc"), "turn_auth_revoked set again")
+  door.after_sign_in_for("acct-loc", Some(loc_p))
+  debug_assert(!door.tokens.borrowed.turn_auth_revoked.contains("acct-loc"), "relogin clears turn_auth_revoked")
+  debug_assert(!door.tokens.borrowed.auth_revoked.contains("acct-loc"), "relogin clears auth_revoked")
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-loc", loc_p, cloud, words, t0 + 1200L, false) == Ok(true),
+    "relogin cleared 4h login cooldown",
+  )
+  let _ = fb44_drain_login_notice_stations(pool)
+
+  // 6. Borrowed `told_anew=true` clears turn_auth_revoked, auth_revoked, and 4h login cooldown and restores check=ok.
+  debug_assert(
+    door.apply_host_said_core(db, 0L, "acct-bor", true, fresh_ok, "", false, "", t0 + 1300L, background=true, told_anew=true).is_ok(),
+    "told_anew host said ok",
+  )
+  debug_assert(fb44_check_state(db, "acct-bor") == "ok", "told_anew restores borrowed check to ok")
+  debug_assert(!door.tokens.borrowed.turn_auth_revoked.contains("acct-bor"), "told_anew clears turn_auth_revoked")
+  debug_assert(!door.tokens.borrowed.auth_revoked.contains("acct-bor"), "told_anew clears auth_revoked")
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-bor", bor_p, cloud, words, t0 + 1400L, false) == Ok(true),
+    "told_anew cleared 4h login cooldown",
+  )
+  let _ = fb44_drain_login_notice_stations(pool)
+
+  // 7. Non-turn-revoked (pure FB-44 quota probe signedOut): background recovery still clears auth_revoked
+  //    but does NOT clear 4h login cooldown, preventing push storms on flapping accounts.
+  let flap_p = fb279_local_agy_profile("acct-flap")
+  ajq_seed_status(db, "acct-flap", "{\"state\":\"ok\",\"detail\":\"\",\"models\":[],\"checkedAt\":1000}", fb44_ok_quota(1000L))
+  let (qt_so, _) = door.tokens.begin_quota("acct-flap")
+  let lg_so = door.tokens.login_generation_of("acct-flap")
+  let signed_out_q = "{\"state\":\"unavailable\",\"signedOut\":true,\"windows\":[],\"detail\":\"expired\",\"checkedAt\":2000}"
+  let _ = door.apply_quota_checked(db, "acct-flap", signed_out_q, t0 + 1500L, qt_so, lg_so, Some(flap_p), Some(cloud), words, background=true)
+  debug_assert(door.tokens.borrowed.auth_revoked.contains("acct-flap"), "signedOut sets auth_revoked")
+  debug_assert(!door.tokens.borrowed.turn_auth_revoked.contains("acct-flap"), "signedOut does not set turn_auth_revoked")
+  debug_assert(fb44_drain_login_notice_stations(pool).length() == 1, "signedOut notified once")
+
+  let (qt_ok, _) = door.tokens.begin_quota("acct-flap")
+  let _ = door.apply_quota_checked(db, "acct-flap", fb44_ok_quota(3000L), t0 + 1600L, qt_ok, lg_so, Some(flap_p), Some(cloud), words, background=true)
+  debug_assert(!door.tokens.borrowed.auth_revoked.contains("acct-flap"), "FB-44 non-turn signedOut still cleared by quota=ok")
+  // Within 4h window, another login failure MUST NOT push again because background recovery did not clear cooldown!
+  debug_assert(
+    door.notify_profile_login_lost_with("acct-flap", flap_p, cloud, words, t0 + 1700L, false) == Ok(false),
+    "background quota=ok recovery must not clear 4h login cooldown",
+  )
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

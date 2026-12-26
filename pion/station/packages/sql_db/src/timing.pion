@@ -96,10 +96,10 @@ pub struct SqlWaitBucket {
 }
 
 pub struct SqlQueryWindow {
-  pub count : Int
-  pub total_ms : Int64
-  pub max_ms : Int64
-  pub slow_count : Int
+  pub mut count : Int
+  pub mut total_ms : Int64
+  pub mut max_ms : Int64
+  pub mut slow_count : Int
   pub slow_events : Array[SqlSlowEvent]
   pub by : Map[String, SqlWaitBucket]
 }
@@ -119,41 +119,28 @@ let g_sql_window : Mutex[SqlQueryWindow] = Mutex::new(empty_query_window())
 
 fn record_global_sql_timing(op : String, sql : String, elapsed_ms : Int64, rows : Int, failed : Option[String]) -> Unit {
   let ms = if elapsed_ms < 0L { 0L } else { elapsed_ms }
-  // (read and written under the lock in one step: `update`, never a `lock()` handing the window out)
-  g_sql_window.update(fn(w : SqlQueryWindow) -> SqlQueryWindow {
-    let next_by = w.by
+  // (read and written under the lock in one step, never a `lock()` handing the window out)
+  g_sql_window.with_lock(fn(w : SqlQueryWindow) -> Unit {
     if ms >= SQL_WAITED_MS {
-      let prev = next_by.get(op).unwrap_or(SqlWaitBucket::{ ms: 0L, calls: 0 })
-      next_by.set(op, SqlWaitBucket::{ ms: prev.ms + ms, calls: prev.calls + 1 })
+      let prev = w.by.get(op).unwrap_or(SqlWaitBucket::{ ms: 0L, calls: 0 })
+      w.by.set(op, SqlWaitBucket::{ ms: prev.ms + ms, calls: prev.calls + 1 })
     }
-    let next_events = w.slow_events
-    let mut next_slow = w.slow_count
     if ms >= SQL_SLOW_MS {
-      next_slow = next_slow + 1
-      if next_events.length() < SQL_WINDOW_MAX_EVENTS {
-        next_events.push(SqlSlowEvent::{ sql: short_sql_text(sql), ms: ms, rows: rows, by: op, failed: failed })
+      w.slow_count = w.slow_count + 1
+      if w.slow_events.length() < SQL_WINDOW_MAX_EVENTS {
+        w.slow_events.push(SqlSlowEvent::{ sql: short_sql_text(sql), ms: ms, rows: rows, by: op, failed: failed })
       }
     }
-    SqlQueryWindow::{
-      count: w.count + 1,
-      total_ms: w.total_ms + ms,
-      max_ms: if ms > w.max_ms { ms } else { w.max_ms },
-      slow_count: next_slow,
-      slow_events: next_events,
-      by: next_by,
-    }
+    w.count = w.count + 1
+    w.total_ms = w.total_ms + ms
+    if ms > w.max_ms { w.max_ms = ms }
   })
 }
 
 /// Snapshot and reset the process-wide SQL timing window (matches `takeQueries()` in `timed.ts`).
 pub fn take_query_window() -> SqlQueryWindow {
   // (the window taken out and an empty one put in, under the lock in one step)
-  let taken : Array[SqlQueryWindow] = []
-  g_sql_window.update(fn(w : SqlQueryWindow) -> SqlQueryWindow {
-    taken.push(w)
-    empty_query_window()
-  })
-  taken[0]
+  g_sql_window.replace(empty_query_window())
 }
 
 /// Format top `most` waited SQL ops as `<who> <ms>ms×<calls>; ...` (matches `longestWaits`).

@@ -1,0 +1,76 @@
+// A chat's agents keep their numbers as one of them is deleted for good, before its station says the chat again:
+// `session-removed` itself keeps them (`agentNumbers`, views' chat_agent_names.pion). On real SQLite.
+
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "views"
+import "wire"
+
+/// The chat (7) as its station says it: who is in it, and the numbers they go by where it keeps them (`agentNumbers`).
+fn tn_said(core : ClientCore, agents : Array[String], kept : String = "") -> Unit {
+  let sessions : Array[base_codec::Json] = []
+  for key in agents { sessions.push(base_codec::json_obj([("session", base_codec::json_str(key))])) }
+  let thread : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_int(7)),
+    ("surface", base_codec::json_str("chat")),
+    ("last", base_codec::json_int(5)),
+    ("sessions", base_codec::json_arr(sessions)),
+  ]
+  if kept != "" { thread.push(("agentNumbers", tn_json(kept))) }
+  let put = sql::Burst::new(core.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { put_thread_in_burst(b, TS_ST, base_codec::json_obj(thread), Some(1)) })
+  ts_must(put is sql::SqlResult::Ok(_), "the chat said")
+}
+
+fn tn_json(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) { base_codec::JsonParseResult::Ok(j) => j; base_codec::JsonParseResult::Err(e) => panic(e) }
+}
+
+fn tn_deleted(core : ClientCore, key : String) -> Unit {
+  let told = core.events.apply_sse_batch([wire::Event::{ id: None, name: "session-removed", data: "{\"key\":\"" + key + "\"}" }])
+  ts_must(told is sql::SqlResult::Ok(_), key + " deleted")
+}
+
+/// Who is in the chat as it is kept here, and the number each that ever joined it goes by.
+fn tn_is(core : ClientCore, want : String, why : String) -> Unit {
+  let got = match store::get_thread(core.db, TS_ST, 7) {
+    sql::SqlResult::Ok(Some(rec)) => {
+      let thread = tn_json(rec.json)
+      let agents : Array[String] = []
+      for s in present::cj_arr(thread, "sessions") { agents.push(j_opt_str(s, "session").unwrap_or("?")) }
+      let numbers : Array[String] = []
+      for a in views::thread_agent_numbers(thread) { numbers.push(a.0 + "#" + a.1.to_string()) }
+      agents.join(" ") + " of " + numbers.join(" ")
+    }
+    sql::SqlResult::Ok(None) => "no chat"
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  ts_must(got == want, why + ": " + got)
+}
+
+test "a chat keeps the numbers of its agents as they are deleted for good, one after another" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = ts_core(rt, s, "acct-agent-numbers")
+  tn_said(core, ["one", "two", "three", "four"])
+  tn_is(core, "one two three four of one#1 two#2 three#3 four#4", "all of them")
+  tn_deleted(core, "two")
+  tn_is(core, "one three four of one#1 two#2 three#3 four#4", "one in the middle")
+  tn_deleted(core, "one")
+  tn_is(core, "three four of one#1 two#2 three#3 four#4", "the first")
+  // (its station says the same, here of a chat that had more before them, and whoever joined since comes after the last)
+  tn_said(core, ["three", "four", "five"], kept="{\"three\":9,\"four\":10,\"two\":8}")
+  tn_is(core, "three four five of three#9 four#10 two#8 five#11", "one more")
+  tn_deleted(core, "five")
+  tn_is(core, "three four of three#9 four#10 two#8 five#11", "the last to join")
+  // (one of no chat here changes nothing)
+  tn_deleted(core, "other")
+  tn_is(core, "three four of three#9 four#10 two#8 five#11", "another chat's")
+  tn_deleted(core, "three")
+  tn_deleted(core, "four")
+  tn_is(core, "no chat", "nobody is left in it")
+  s.dispose()
+}

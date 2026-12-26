@@ -71,13 +71,13 @@ fn bus_send(bus : Int, frame : core_bus::CoreBusFrame, payload : Option[Bytes]) 
   let mark = marker.to_bytes()
   match payload {
     Some(pb) => {
-      let _ = mb_core_emit(bytes_data_ptr(mark), mark.length().to_int64(), bytes_data_ptr(pb), pb.length().to_int64())
+      let _ = unsafe { mb_core_emit(bytes_data_ptr(mark), mark.length().to_int64(), bytes_data_ptr(pb), pb.length().to_int64()) }
       let _ = pb.length()
     }
     // (no payload: none of the bytes beside is read at a length of 0, so the marker's own stand for them, with no empty
     // buffer made for each frame)
     None => {
-      let _ = mb_core_emit(bytes_data_ptr(mark), mark.length().to_int64(), bytes_data_ptr(mark), 0.to_int64())
+      let _ = unsafe { mb_core_emit(bytes_data_ptr(mark), mark.length().to_int64(), bytes_data_ptr(mark), 0.to_int64()) }
     }
   }
   let _ = mark.length()
@@ -246,12 +246,14 @@ fn reuse_chat_msgs(prev : Option[core_bus::TypedChatView], now_view : core_bus::
 /// Emit a `TypedChatView` for `sub`: native bus (`typed_sub` and bus on) sends `CoreFrameKind::Typed` with zero JSON;
 /// off-bus/wire hosts convert incrementally via `chat_wire_json` and emit `CoreEvent::Delta` via
 /// `emit_runtime_chat_patched_tracked` (or `runtime_first_of` initially). Returns `false` if native-to-wire fallback ran.
+/// When `!changed`, `before_emit` (if given) runs right before sending with whether the frame is `Same`.
 fn emit_runtime_chat_view(
   sess : RuntimeSession,
   sub : RuntimeSub,
   now_view : core_bus::TypedChatView,
   changed : Bool = false,
   asked : Option[(Option[String], Option[Int64])] = None,
+  before_emit : Option[(Bool) -> Unit] = None,
 ) -> Bool {
   let prev_view = match sub.last_view {
     Some(core_bus::TypedView::Chat(pv)) => Some(pv)
@@ -283,11 +285,13 @@ fn emit_runtime_chat_view(
     core_bus::same_view(Some(kept_v), Some(core_bus::TypedView::Chat(now_view))) {
       sub.kept_token = have
       if have.is_some() { sess.runtime_subs.note_token(sub.id, true) }
+      if !changed && before_emit is Some(f) { f(true) }
       bus_send(bus, core_bus::CoreBusFrame::{ kind: core_bus::CoreFrameKind::Same(sub.id), conn: Some(g.conn), auth_gen: g.auth_gen, vault_gen: g.vault_gen }, None)
       return true
     }
     sess.core.router.clear_active_kept_tokens(sub.topic)
     clear_runtime_kept_tokens(sess, sub.topic)
+    if !changed && before_emit is Some(f) { f(false) }
     bus_send(bus, core_bus::CoreBusFrame::{ kind: core_bus::CoreFrameKind::Typed(sub.id, core_bus::TypedView::Chat(now_view)), conn: Some(g.conn), auth_gen: g.auth_gen, vault_gen: g.vault_gen }, None)
     return true
   }
@@ -320,10 +324,26 @@ fn emit_runtime_chat_view(
         Some(f) => f
         None => protocol::CoreEvent::Value(sub.id, new_val, None)
       }
+      if !changed && before_emit is Some(f) { f(fev is protocol::CoreEvent::Same(_)) }
       emit_sub(sess.core, sub.topic, fev)
     }
   }
   !was_native
+}
+
+/// Emit a `TypedChatView` for `sub` and record `chat:emit` in `sess.telemetry.steps`.
+/// Only call from paths that do not already wrap emission in a `chat:emit` span (not `subscribe.pion`).
+fn emit_runtime_chat_view_timed(
+  sess : RuntimeSession,
+  sub : RuntimeSub,
+  now_view : core_bus::TypedChatView,
+  changed : Bool = false,
+  asked : Option[(Option[String], Option[Int64])] = None,
+) -> Bool {
+  let emit_step_from = unsafe { pion_core_mono_us() }
+  let tracked_ok = emit_runtime_chat_view(sess, sub, now_view, changed=changed, asked=asked)
+  sess.telemetry.steps.note_part("chat", "emit", emit_step_from, unsafe { pion_core_mono_us() })
+  tracked_ok
 }
 
 /// Runtime subscription `sub`'s event `ev` said (`emit_sub`). One made as a struct records `sub.last_view`.

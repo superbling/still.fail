@@ -26,8 +26,8 @@ fn switch_station_reason_key(reason : String) -> String {
 ///|
 /// What is known of the quota at station `t` a stuck chat may go on at, its account's reading being asked again
 /// (`asking`): how much is left, or why it may not do.
-fn switch_target_words(t : sfbase::ChatSwitchTarget, asking : Bool) -> String {
-  if t.profile != "" && t.fit != "ready" { return sf::t("web-main.chat.switchStation.noModel") }
+fn switch_target_words(t : core_bus::TypedChatSwitchStationTarget, asking : Bool) -> String {
+  if t.profile.unwrap_or("") != "" && t.fit != "ready" { return sf::t("web-main.chat.switchStation.noModel") }
   match t.left {
     Some(left) => sf::t("web-main.quota.leftAlone", args=[("left", left.to_int().to_string())])
     Option::None => if asking { sf::t("web-main.chat.switchStation.asking") } else { sf::t("web-main.chat.switchStation.unread") }
@@ -35,11 +35,11 @@ fn switch_target_words(t : sfbase::ChatSwitchTarget, asking : Bool) -> String {
 }
 
 ///|
-fn switch_stage_words(st : Option[sfbase::ChatHandoffStage]) -> String {
+fn switch_stage_words(st : Option[core_bus::TypedChatHandoffStage]) -> String {
   match st {
     Some(s) => match s.stage {
       "contacting" if s.to_name != "" => sf::t("web-main.chat.switchStation.stage.contacting", args=[("station", s.to_name)])
-      "transferring" if s.total > 0 => sf::t("web-main.chat.switchStation.stage.transferringProgress", args=[("done", s.done.to_string()), ("total", s.total.to_string())])
+      "transferring" if s.total > 0L => sf::t("web-main.chat.switchStation.stage.transferringProgress", args=[("done", s.done.to_string()), ("total", s.total.to_string())])
       "transferring" => sf::t("web-main.chat.switchStation.stage.transferring")
       _ => sf::t("web-main.chat.switchStation.stage.preparing")
     }
@@ -52,16 +52,17 @@ fn switch_stage_words(st : Option[sfbase::ChatHandoffStage]) -> String {
 /// there (read again as the dialog opens), the best one picked till the person picks, and whether the chat may change
 /// station by itself from now on. 切换并继续 is busy while it runs and shuts the dialog as it
 /// is done; refused, why is said in the dialog, or in a toast where it is shut.
-fn open_chat_stuck_switch(src : sfbase::Source, here : MessageNodeHere, sw : sfbase::ChatSwitchStation) -> Unit {
+fn open_chat_stuck_switch(src : sfbase::Source, here : MessageNodeHere, sw : core_bus::TypedChatSwitchStation) -> Unit {
   let loc = "src/sfpages/chat_switch_station_node.pion@stillfail"
-  guard sw.targets.length() > 0 else { return }
+  let sw_targets = sfbase::switch_targets(sw)
+  guard sw_targets.length() > 0 else { return }
   let ws = settings::workspace_of(here.station)
   // (what the person picked; none: the best there is now)
   let picked : signals::Signal[String] = signals::signal("", same=fn(a, b) { a == b })
   let asking : signals::Signal[Array[String]] = signals::signal([])
   let auto_on : signals::Signal[Bool] = signals::signal(true, same=fn(a, b) { a == b })
   let running : signals::Signal[Bool] = signals::signal(false, same=fn(a, b) { a == b })
-  let last_stage : signals::Signal[Option[sfbase::ChatHandoffStage]] = signals::signal(Option::None, same=fn(a, b) {
+  let last_stage : signals::Signal[Option[core_bus::TypedChatHandoffStage]] = signals::signal(Option::None, same=fn(a, b) {
     match (a, b) {
       (Option::None, Option::None) => true
       (Some(x), Some(y)) => x.stage == y.stage && x.done == y.done && x.total == y.total && x.to_name == y.to_name
@@ -72,9 +73,9 @@ fn open_chat_stuck_switch(src : sfbase::Source, here : MessageNodeHere, sw : sfb
   let refusal_words = st_problem_bad.then(ui::text_style(dark=ui::text_patch(color=.Over(.Danger, .A(.Fg, .O25)))))
   let shown = signals::ref_new(true)
   // (as offered now, the best first: a quota read again or a station gone moves them)
-  let targets = fn() -> Array[sfbase::ChatSwitchTarget] {
+  let targets = fn() -> Array[core_bus::TypedChatSwitchStationTarget] {
     match (here.view)().switch_station {
-      Some(now) if now.session == sw.session && now.at == sw.at => now.targets
+      Some(now) if now.session == sw.session && now.at == sw.at => sfbase::switch_targets(now)
       _ => []
     }
   }
@@ -93,27 +94,27 @@ fn open_chat_stuck_switch(src : sfbase::Source, here : MessageNodeHere, sw : sfb
   let options = fn() -> Array[(String, String, String)] {
     let now = targets()
     let out : Array[(String, String, String)] = []
-    let put = fn(t : sfbase::ChatSwitchTarget) {
+    let put = fn(t : core_bus::TypedChatSwitchStationTarget) {
       out.push((t.id, if t.name != "" { t.name } else { t.id }, switch_target_words(t, asking.get().contains(t.id))))
     }
-    for was in sw.targets {
+    for was in sw_targets {
       match collections::arr_iter(now).find_first(fn(t) { t.id == was.id }) {
         Some(t) => put(t)
         Option::None => ()
       }
     }
     for t in now {
-      if !(collections::arr_iter(sw.targets).find_first(fn(was) { was.id == t.id }) is Some(_)) { put(t) }
+      if !(collections::arr_iter(sw_targets).find_first(fn(was) { was.id == t.id }) is Some(_)) { put(t) }
     }
     out
   }
   let probe = fn() {
-    let asked = collections::arr_filter(sw.targets, fn(t) { t.profile != "" })
+    let asked = collections::arr_filter(sw_targets, fn(t) { t.profile.unwrap_or("") != "" })
     asking.set(collections::arr_map(asked, fn(t) { t.id }))
     for t in asked {
       (src.call)("profile.quota", settings::obj([
         ("station", settings::str(ws + "/" + t.id)),
-        ("id", settings::str(t.profile)),
+        ("id", settings::str(t.profile.unwrap_or(""))),
       ]), fn(_) {
         asking.set(collections::arr_filter(asking.untracked(), fn(id) { id != t.id }))
       })
@@ -177,7 +178,7 @@ fn open_chat_stuck_switch(src : sfbase::Source, here : MessageNodeHere, sw : sfb
       }
     })
   }
-  let live_stage = fn() -> Option[sfbase::ChatHandoffStage] {
+  let live_stage = fn() -> Option[core_bus::TypedChatHandoffStage] {
     match (here.view)().handoff_stage {
       Some(s) if s.stage != "activating" => Some(s)
       _ => Option::None

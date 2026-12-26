@@ -4,6 +4,7 @@ import "host_shim"
 import "host_upkeep"
 import "sql_db"
 import "station_drivers"
+import "station_store"
 import "station_sys"
 
 // The messages a process holds unread whose turn is over here while the process itself is not seen to be (the connection
@@ -30,6 +31,11 @@ struct HeldRunner {
   // The station left its workspace as the turn ended, or since: its process is not ended, nor anything given, till that is
   // back (`written_held_back`), or the next station starts.
   mut away : Bool
+  // Its session file, read once it is over, to say what of its messages it had (written_ids.pion).
+  look : Option[WrittenLook]
+  // Its turn failed here as its agent went, and is not gone on with by itself: what it never had waits for the next
+  // message, as the rest of what a failed turn left.
+  gone : Bool
 }
 
 fn HeldRunner::later(self : HeldRunner, now : Int64) -> Unit {
@@ -55,6 +61,7 @@ struct HeldEndJob {
   at : Int64
   data : String
   procs : Option[StatusProcesses]
+  look : Option[WrittenLook]
   box : host_runtime::Mailbox[Request]
 }
 
@@ -81,7 +88,10 @@ fn HeldEndJob::end(self : HeldEndJob) -> Bool {
 }
 
 fn HeldEndJob::run(self : HeldEndJob) -> Unit {
-  if self.box.send(Request::HeldEnded(self.key, self.id, self.end())) { wake() }
+  let over = self.end()
+  let found : Array[(String, Bool)] = []
+  if self.look is Some(l) && over { let said = l.run(); for name in said.keys() { found.push((name, said[name])) } }
+  if self.box.send(Request::HeldEnded(self.key, self.id, over, ImmArray::from_array(found))) { wake() }
 }
 
 // How the process that held `key`'s messages stands: whether it is over, ended here where it can be without waiting for
@@ -97,8 +107,8 @@ fn written_holder_over(owner : TurnOwner, key : String, id : String) -> Bool {
   false
 }
 
-fn written_hold(owner : TurnOwner, key : String, id : String, who : Option[(Int, Int64)], away~ : Bool = false) -> Unit {
-  owner.failover.held_runners.set(key, HeldRunner::{ id, who, at: host_shim::wall_ms(), due: owner.mono_ms(), wait: HELD_FIRST_MS, asked: false, away })
+fn written_hold(owner : TurnOwner, key : String, id : String, who : Option[(Int, Int64)], away~ : Bool = false, look~ : Option[WrittenLook] = None, gone~ : Bool = false) -> Unit {
+  owner.failover.held_runners.set(key, HeldRunner::{ id, who, at: host_shim::wall_ms(), due: owner.mono_ms(), wait: HELD_FIRST_MS, asked: false, away, look, gone })
 }
 
 // The runner of `key`'s slot `stamp` noted with its turn as not seen to be over (`SteerQueue::lost`). Busy with that turn,
@@ -137,6 +147,22 @@ fn written_steers_ended(db : sql_db::Db, owner : TurnOwner, key : String, run : 
   lost
 }
 
+// Turn `turn` of `key` failed as its Claude Code went (`gone`), this station still here: what that had of what it was
+// written, a message just read among it, its session file says once it is over (written_ids.pion). Its own words, that
+// it read one, come up to a tenth of a second before the file has it.
+fn written_gone(w : World, db : sql_db::Db, owner : TurnOwner, key : String, turn : String) -> Unit {
+  if session_runtime_of(db, key) != "claude" { return }
+  let look = match written_look(w, db, owner, key, turn) { Some(l) => l; None => return }
+  let (id, who, away) = match owner.failover.held_runners.get(key) {
+    Some(h) => (h.id, h.who, h.away)
+    None => {
+      let id = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, key)
+      (id, host_upkeep::runner_named(station_drivers::runners_dir(owner.data, "/"), id), false)
+    }
+  }
+  written_hold(owner, key, id, who, away~, look=Some(look), gone=true)
+}
+
 // A workspace is back: the end of each process held for a session of it (`here`) is asked now, and what that held given
 // as it is over.
 fn written_held_back(owner : TurnOwner, here : (String) -> Bool) -> Unit {
@@ -161,6 +187,7 @@ fn written_held_by(owner : TurnOwner, id : String) -> Bool {
 fn written_unhold(owner : TurnOwner, key : String) -> Unit {
   let h = match owner.failover.held_runners.get(key) { Some(h) => h; None => return }
   let _ = owner.failover.held_runners.remove(key)
+  owner.notices.look = true
   let runners = station_drivers::runners_dir(owner.data, "/")
   let warm = match owner.warm.get(key) { Some(r) => r.id == h.id; None => false }
   let over = match h.who { Some((pid, _)) => host_upkeep::runner_pid_over(runners, h.id, pid); None => false }
@@ -168,10 +195,13 @@ fn written_unhold(owner : TurnOwner, key : String) -> Unit {
 }
 
 // Whether messages held for `key` still wait for the runner to be over: none was let go of (a person's stop), and its
-// session is here, archived or not.
+// session is here, archived or not. Or the turn cut off does, to go on (adopt_turn.pion `auto_resume_turn_with`).
 fn written_held_waits(db : sql_db::Db, owner : TurnOwner, key : String) -> Bool {
   if !owner.failover.held_runners.contains(key) { return false }
+  if owner.failover.unbound_resumes.contains(key) { return true }
   let now = match owner.active.get(key) { Some(run) => run.turn; None => "" }
+  if written_ids_kept(db).unwrap_or(false) && !(db.first("SELECT 1 FROM written_ids WHERE session=?1 AND turn<>?2 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(now)]) is Ok(None)) { return true }
+  if !written_steers_kept(db).unwrap_or(true) { return false }
   match db.first("SELECT 1 FROM written_steers w JOIN sessions s ON s.key=w.session WHERE w.session=?1 AND w.turn<>?2 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(now)]) {
     Ok(r) => r.is_some()
     Err(_) => true
@@ -191,7 +221,7 @@ fn written_held_tick(db : sql_db::Db, owner : TurnOwner, ask : (HeldEndJob) -> B
     if !h.asked && h.due <= now {
       if !written_held_waits(db, owner, key) {
         match written_given(db, owner, key) { Ok(_) => continue; Err(e) => { log_err("messages held not let go of: " + e.message); h.later(now) } }
-      } else if ask(HeldEndJob::{ key: key, id: h.id, who: h.who, at: h.at, data: owner.data, procs: owner.status_procs, box: owner.box }) { h.asked = true } else { h.due = now + HELD_FIRST_MS }
+      } else if ask(HeldEndJob::{ key: key, id: h.id, who: h.who, at: h.at, data: owner.data, procs: owner.status_procs, look: h.look, box: owner.box }) { h.asked = true } else { h.due = now + HELD_FIRST_MS }
     }
     if !h.asked && (next < 0L || h.due - now < next) { next = h.due - now }
   }
@@ -199,11 +229,16 @@ fn written_held_tick(db : sql_db::Db, owner : TurnOwner, ask : (HeldEndJob) -> B
 }
 
 // A held runner's end as the pool found it: whether its messages wait for a turn now.
-fn written_held_ended(db : sql_db::Db, owner : TurnOwner, key : String, id : String, over : Bool, log_err : (String) -> Unit) -> Bool {
+fn written_held_ended(db : sql_db::Db, owner : TurnOwner, key : String, id : String, over : Bool, found : Map[String, Bool], log_err : (String) -> Unit) -> Bool {
   let h = match owner.failover.held_runners.get(key) { Some(h) if h.id == id => h; _ => return false }
   if over {
-    match written_given(db, owner, key) {
-      Ok(_) => { owner.left_drop(id); return true }
+    match written_given(db, owner, key, found~) {
+      Ok(_) => {
+        owner.left_drop(id)
+        // (what waits again, or no longer does, by its file)
+        if h.look.is_some() { match station_store::count_pending_in_tx(db, key) { Ok(n) => told_session_pending(owner, key, n); Err(_) => () } }
+        return true
+      }
       Err(e) => log_err("messages held not given back: " + e.message)
     }
   }
@@ -211,9 +246,20 @@ fn written_held_ended(db : sql_db::Db, owner : TurnOwner, key : String, id : Str
   false
 }
 
+// The same, and the turn that waited for it gone on with (`go`), unless a person stopped it meanwhile
+// (`stop_put_off_resume`) or it is the next station's (`settle_login_holds_for_handover`).
+fn written_held_over(s : Scope, db : sql_db::Db, owner : TurnOwner, key : String, id : String, over : Bool, found : Map[String, Bool], go : (Scope, String, Int64) -> Unit, log_err : (String) -> Unit) -> Bool {
+  if !written_held_ended(db, owner, key, id, over, found, log_err) { return false }
+  if owner.failover.unbound_resumes.get(key) is Some((turn, tid)) {
+    // (every file read as the station starts is over at about once)
+    put_off_resume_begun(s, owner, key, turn, tid, fn(s : Scope, _ : String, t : String, th : Int64) -> Unit { go(s, t, th) })
+  }
+  true
+}
+
 // The messages held for `key` given again: those of every turn but the one under way. Held till the store took all of
 // it: a row left behind would give its message once more after a restart.
-fn written_given(db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Unit, sql_db::SqlError] {
+fn written_given(db : sql_db::Db, owner : TurnOwner, key : String, found~ : Map[String, Bool] = Map::new()) -> Result[Unit, sql_db::SqlError] {
   let now = match owner.active.get(key) { Some(run) => run.turn; None => "" }
   let refresh_retry_hold = match owner.failed_input.get(key) {
     Some(held_newest) if held_for_retry_wait(db, owner, key) =>
@@ -223,11 +269,16 @@ fn written_given(db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Uni
     }
     _ => false
   }
+  let (looked, gone) = match owner.failover.held_runners.get(key) { Some(h) => (match h.look { Some(l) => l.turn; None => "" }, h.gone); None => ("", false) }
+  // (something came since it failed: that starts the next turn, with all that waits)
+  let newer = gone && (match pending_newest_for(db, owner, key) { Ok(Some(cur)) => owner.failed_input.get(key) != Some(cur); _ => false })
+  written_ids_settle(db, key, now, looked, found, host_shim::wall_ms())?
+  owed_turn_over(db, owner.notices, key, looked, gone=true, found~)?
   if written_steers_kept(db)? {
     for r in db.all("SELECT DISTINCT turn FROM written_steers WHERE session=?1 AND turn<>?2", [base_codec::json_str(key), base_codec::json_str(now)])? { written_steers_back(db, key, text_column(r, "turn"))? }
   }
   written_unhold(owner, key)
-  if refresh_retry_hold {
+  if refresh_retry_hold || (gone && !newer) {
     if pending_newest_for(db, owner, key) is Ok(Some(next_newest)) {
       fail_input(owner, key, next_newest)
     }

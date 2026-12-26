@@ -34,6 +34,9 @@ extern char **environ;
 #ifndef STATION_OWN_STEADY_MS
 #define STATION_OWN_STEADY_MS 60000
 #endif
+#ifndef STATION_OWN_WATCH_MS
+#define STATION_OWN_WATCH_MS 1000
+#endif
 
 static inline int64_t station_own_now_ms(void) {
   struct timespec ts;
@@ -490,6 +493,11 @@ static inline int station_own_can(const char *data, const char *carried) {
 // process's to be told of. One stat a second and a look at the pid it was last said by; `changed` told on this thread.
 typedef struct {
   char *data;
+  char *door;
+  char *cloud;
+  struct stat was[2];
+  pid_t pid;
+  int up;
   void (*changed)(void);
 } station_own_watched;
 static inline pid_t station_own_said_pid(const char *data) {
@@ -508,26 +516,31 @@ static inline int station_own_same(const struct stat *a, const struct stat *b) {
   return a->st_ino == b->st_ino && a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
 #endif
 }
+static inline void station_own_watch_sample(const char *door, const char *cloud, struct stat st[2]) {
+  if (lstat(door, &st[0]) != 0) memset(&st[0], 0, sizeof st[0]);
+  if (lstat(cloud, &st[1]) != 0) memset(&st[1], 0, sizeof st[1]);
+}
+static inline void station_own_watch_free(station_own_watched *w) {
+  if (!w) return;
+  free(w->data);
+  free(w->door);
+  free(w->cloud);
+  free(w);
+}
 static void *station_own_watch_loop(void *arg) {
   station_own_watched *w = (station_own_watched *)arg;
   // its door, and what it is in (a workspace joined, or left)
-  char *door = station_own_join(w->data, "run/app.json"), *cloud = station_own_join(w->data, "mesh/cloud.json");
-  struct stat was[2];
-  memset(was, 0, sizeof was);
-  pid_t pid = 0;
-  int up = 0, first = 1;
-  while (door && cloud) {
-    struct stat st[2];
-    if (lstat(door, &st[0]) != 0) memset(&st[0], 0, sizeof st[0]);
-    if (lstat(cloud, &st[1]) != 0) memset(&st[1], 0, sizeof st[1]);
-    int same = station_own_same(&st[0], &was[0]);
-    if (!same) pid = station_own_said_pid(w->data);
-    int now = pid > 1 && (kill(pid, 0) == 0 || errno == EPERM);
-    if (!first && (!same || now != up || !station_own_same(&st[1], &was[1]))) w->changed();
-    memcpy(was, st, sizeof was), up = now, first = 0;
+  for (;;) {
     // timer: a sample of this machine (another program's file and its end)
-    struct timespec ts = {1, 0};
+    struct timespec ts = {STATION_OWN_WATCH_MS / 1000, (long)(STATION_OWN_WATCH_MS % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+    struct stat st[2];
+    station_own_watch_sample(w->door, w->cloud, st);
+    int same = station_own_same(&st[0], &w->was[0]);
+    if (!same) w->pid = station_own_said_pid(w->data);
+    int now = w->pid > 1 && (kill(w->pid, 0) == 0 || errno == EPERM);
+    if (!same || now != w->up || !station_own_same(&st[1], &w->was[1])) w->changed();
+    memcpy(w->was, st, sizeof w->was), w->up = now;
   }
   return NULL;
 }
@@ -538,12 +551,27 @@ static inline void station_own_watch(const char *data, void (*changed)(void)) {
   int begin = !watching;
   watching = 1;
   pthread_mutex_unlock(&lock);
-  station_own_watched *w = begin ? (station_own_watched *)malloc(sizeof *w) : NULL;
-  if (!w) return;
+  if (!begin) return;
+  station_own_watched *w = (station_own_watched *)calloc(1, sizeof *w);
+  if (!w) goto fail;
   w->data = strdup(data);
+  w->door = station_own_join(data, "run/app.json");
+  w->cloud = station_own_join(data, "mesh/cloud.json");
   w->changed = changed;
   pthread_t t;
-  if (w->data && pthread_create(&t, NULL, station_own_watch_loop, w) == 0) pthread_detach(t);
+  if (!w->data || !w->door || !w->cloud) goto fail;
+  station_own_watch_sample(w->door, w->cloud, w->was);
+  w->pid = station_own_said_pid(w->data);
+  w->up = w->pid > 1 && (kill(w->pid, 0) == 0 || errno == EPERM);
+  if (pthread_create(&t, NULL, station_own_watch_loop, w) == 0) {
+    pthread_detach(t);
+    return;
+  }
+fail:
+  station_own_watch_free(w);
+  pthread_mutex_lock(&lock);
+  watching = 0;
+  pthread_mutex_unlock(&lock);
 }
 
 // `open` where neither runs nor has a service: the release found, started and its door waited for. NULL when it is

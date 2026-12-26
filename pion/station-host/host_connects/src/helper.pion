@@ -52,7 +52,10 @@ pub struct DesktopHelper {
   source : String
   /// Where the release's apps are, one of each product's name; "" where `source` alone is meant.
   release : String
+  // When a launch was last begun (one entry), held for the whole of an `ensure`: one at a time.
   launching : Mutex[Array[Int64]]
+  // When LaunchServices was last asked and has not answered yet, changed only by who holds `launching`.
+  asked_at : Mutex[Int64]
   installed : Mutex[Array[String]]
   requests : Mutex[Map[String, Int64]]
   /// 1 while its window is wanted for showing and driving this Mac (`ask_screen`).
@@ -95,7 +98,8 @@ fn DesktopHelper::with_hooks(
     data,
     source,
     release,
-    launching: Mutex::new([-1000000000L, -1000000000L]),
+    launching: Mutex::new([-1000000000L]),
+    asked_at: Mutex::new(-1000000000L),
     installed: Mutex::new(["", ""]),
     requests: Mutex::new(Map::new()),
     screen_wanted: AtomicInt::new(0),
@@ -134,7 +138,7 @@ fn DesktopHelper::dial(self : DesktopHelper, w : World) -> Int {
     return fd
   }
   let path = self.socket()
-  let fd = hc_helper_dial(path.as_cstr())
+  let fd = unsafe { hc_helper_dial(path.as_cstr()) }
   let _ = path.length()
   fd
 }
@@ -194,14 +198,14 @@ fn helper_bundle_matches(source : String, dest : String) -> Bool {
 fn helper_copy_tree(src : String, dst : String) -> Result[Unit, String] {
   match stat_nofollow(src) {
     Ok(st) if st.is_symlink => {
-      if hc_helper_copy_symlink(src.as_cstr(), dst.as_cstr()) != 0 {
+      if (unsafe { hc_helper_copy_symlink(src.as_cstr(), dst.as_cstr()) }) != 0 {
         return Err("cannot copy helper symlink")
       }
       Ok(())
     }
     Ok(st) if st.is_dir => {
       if !station_sys::mkdir_p(dst) { return Err("cannot create helper directory") }
-      let mode = hc_helper_file_mode(src.as_cstr())
+      let mode = unsafe { hc_helper_file_mode(src.as_cstr()) }
       if mode > 0 { let _ = station_sys::chmod(dst, mode) }
       match read_dir_names(src) {
         Some(names) => {
@@ -216,7 +220,7 @@ fn helper_copy_tree(src : String, dst : String) -> Result[Unit, String] {
     Ok(_) => {
       let bytes = match read_file_bytes(src) { Ok(b) => b; Err(_) => return Err("cannot read helper file") }
       if !write_atomic_bytes(dst, bytes) { return Err("cannot write helper file") }
-      let mode = hc_helper_file_mode(src.as_cstr())
+      let mode = unsafe { hc_helper_file_mode(src.as_cstr()) }
       if mode > 0 { let _ = station_sys::chmod(dst, mode) }
       Ok(())
     }
@@ -696,8 +700,8 @@ fn DesktopHelper::ensure_with_launcher(
       let _ = helper_wait_lock_free(w, stop, self.data + "/helper/helper.lock", 2000L)
       true
     },
-    fn(bundle : String, attempt : Array[Int64]) -> Result[Unit, String] {
-      let up = self.launch_installed(w, stop, bundle, hello, attempt, launcher=launcher, on_grace=on_grace, replacing=quitting)
+    fn(bundle : String) -> Result[Unit, String] {
+      let up = self.launch_installed(w, stop, bundle, hello, launcher=launcher, on_grace=on_grace, replacing=quitting)
       failed = up.is_err() && !host_runtime::cancelled(stop)
       up
     },
@@ -709,7 +713,7 @@ fn DesktopHelper::ensure_with_launcher(
 
 fn DesktopHelper::launch_installed(
   self : DesktopHelper, w : World, stop : host_runtime::CancelToken,
-  bundle : String, hello : () -> HelperHello, attempt : Array[Int64],
+  bundle : String, hello : () -> HelperHello,
   launcher : Option[(String, host_runtime::CancelToken) -> Result[Unit, String]] = None,
   on_grace : Option[() -> Unit] = None,
   replacing : Bool = false,
@@ -722,7 +726,7 @@ fn DesktopHelper::launch_installed(
   let sock = self.socket()
   let lock = self.dir() + "/helper.lock"
   if mode == 0 {
-    let elapsed = self.now_ms() - attempt[1]
+    let elapsed = self.now_ms() - self.asked_at.with_lock(fn(at) { at })
     if elapsed >= 0L && elapsed < self.start_timeout_ms {
       if let Some(cb) = on_grace { cb() }
       let rem = self.start_timeout_ms - elapsed
@@ -733,8 +737,8 @@ fn DesktopHelper::launch_installed(
       while clock_monotonic_us() < wait_until {
         if host_runtime::cancelled(stop) { return Err("station stopping") }
         match hello() {
-          HelloUp(_) => { attempt[1] = -1000000000L; return Ok(()) }
-          HelloBusy(msg) => { attempt[1] = -1000000000L; return Err(msg) }
+          HelloUp(_) => { self.asked_at.set(-1000000000L); return Ok(()) }
+          HelloBusy(msg) => { self.asked_at.set(-1000000000L); return Err(msg) }
           HelloCancelled => return Err("station stopping")
           HelloOther(_) => break
           HelloDown => ()
@@ -747,8 +751,8 @@ fn DesktopHelper::launch_installed(
       }
       if host_runtime::cancelled(stop) { return Err("station stopping") }
       match hello() {
-        HelloUp(_) => { attempt[1] = -1000000000L; return Ok(()) }
-        HelloBusy(msg) => { attempt[1] = -1000000000L; return Err(msg) }
+        HelloUp(_) => { self.asked_at.set(-1000000000L); return Ok(()) }
+        HelloBusy(msg) => { self.asked_at.set(-1000000000L); return Err(msg) }
         HelloCancelled => return Err("station stopping")
         HelloOther(_) | HelloDown => ()
       }
@@ -765,8 +769,8 @@ fn DesktopHelper::launch_installed(
         if host_runtime::cancelled(stop) { return Err("station stopping") }
         match hello() {
           // (one being replaced that did not quit still answers: it is ended below, never taken for the new one)
-          HelloUp(_) => if !replacing { attempt[1] = -1000000000L; return Ok(()) }
-          HelloBusy(msg) => { attempt[1] = -1000000000L; return Err(msg) }
+          HelloUp(_) => if !replacing { self.asked_at.set(-1000000000L); return Ok(()) }
+          HelloBusy(msg) => { self.asked_at.set(-1000000000L); return Err(msg) }
           HelloCancelled => return Err("station stopping")
           HelloOther(_) | HelloDown => ()
         }
@@ -779,12 +783,12 @@ fn DesktopHelper::launch_installed(
       LockFree => ()
     }
   }
-  if !shared { let _ = hc_path_unlink(sock.as_cstr()) }
+  if !shared { let _ = unsafe { hc_path_unlink(sock.as_cstr()) } }
   let _ = sock.length()
   if mode == 1 { let _ = self.test_launches.fetch_add(1) }
   else if mode == 2 { let _ = self.test_launches.fetch_add(1); return Err("LSOpenURLsWithRole() failed with error -610 at 0x7a68c38ff0") }
   else {
-    attempt[1] = self.now_ms()
+    self.asked_at.set(self.now_ms())
     match launcher {
       Some(launch_fn) => launch_fn(bundle, stop)?
       None => {
@@ -796,7 +800,7 @@ fn DesktopHelper::launch_installed(
   while clock_monotonic_us() < deadline {
     if host_runtime::cancelled(stop) { return Err("station stopping") }
     match hello() {
-      HelloUp(_) => { attempt[1] = -1000000000L; return Ok(()) }
+      HelloUp(_) => { self.asked_at.set(-1000000000L); return Ok(()) }
       HelloCancelled => return Err("station stopping")
       HelloOther(_) | HelloBusy(_) | HelloDown => ()
     }

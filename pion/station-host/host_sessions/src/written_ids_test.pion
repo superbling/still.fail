@@ -1,0 +1,360 @@
+// What Claude Code's own session file says of the messages written to it, once station, runner and Claude Code went at
+// once (written_ids.pion).
+
+import "base_codec"
+import "host_runtime"
+import "js_json"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+let WID_AT : Int64 = 2050L
+
+fn wid_iso(at : Int64) -> String { js_json::format_iso_ms(at) }
+
+fn wid_user(uuid : String) -> String { "{\"type\":\"user\",\"uuid\":\"" + uuid + "\",\"version\":\"2.1.300\",\"timestamp\":\"" + wid_iso(WID_AT) + "\"}\n" }
+
+fn wid_queued(uuid : String, at~ : Int64 = WID_AT, mode~ : String = "prompt") -> String {
+  "{\"type\":\"attachment\",\"uuid\":\"other\",\"version\":\"2.1.300\",\"timestamp\":\"" + wid_iso(at) + "\",\"attachment\":{\"type\":\"queued_command\",\"commandMode\":\"" + mode + "\",\"prompt\":\"x\"" + (if uuid == "" { "" } else { ",\"source_uuid\":\"" + uuid + "\"" }) + "}}\n"
+}
+
+fn wid_answer(at : Int64, version~ : String = "2.1.300") -> String { "{\"type\":\"assistant\",\"uuid\":\"a\",\"version\":\"" + version + "\",\"timestamp\":\"" + wid_iso(at) + "\"}\n" }
+
+fn wid_file(dir : String, text : String) -> Unit {
+  let at = dir + "/homes/p/projects/-w"
+  debug_assert(station_sys::mkdir_p(at) && station_sys::write_file_mode(at + "/sid.jsonl", text.to_bytes(), 384))
+}
+
+fn wid_look(dir : String, names : Array[String], chunk~ : Int64 = LOOK_CHUNK) -> String {
+  let asked : Array[(String, Int64)] = []
+  for n in names { asked.push((n, WID_AT)) }
+  let found = WrittenLook::{ turn: "t", home: dir + "/homes/p", sid: "sid", cwd: "/w", names: ImmArray::from_array(asked) }.run(chunk~)
+  let mut out = ""
+  for n in names { out += match found.get(n) { Some(true) => "had "; Some(false) => "never "; None => "unsure " } }
+  out
+}
+
+test "written ids: the file says which it had, which it never had, and else nothing" (w : World) {
+  station_sys::set_world(w)
+  let dir = fo_temp("wid-file")
+  let before = wid_answer(1000L)
+  let says = fn(text : String, chunk : Int64) -> String { wid_file(dir, text); wid_look(dir, ["one", "two"], chunk~) }
+  debug_assert(wid_look(dir, ["one", "two"]) == "unsure unsure ", "no file")
+  // (whole, and cut everywhere)
+  for chunk in [LOOK_CHUNK, 7L, 64L, 200L] {
+    debug_assert(says(before + wid_user("one") + wid_queued("two"), chunk) == "had had ", chunk.to_string())
+  }
+  debug_assert(says(before + wid_user("one"), LOOK_CHUNK) == "had never ")
+  debug_assert(says(before, LOOK_CHUNK) == "never never ")
+  debug_assert(says(before + wid_queued(""), LOOK_CHUNK) == "unsure unsure ", "one queued under no name may be either")
+  debug_assert(says(before + wid_queued("", at=1500L) + wid_queued("", mode="task-notification"), LOOK_CHUNK) == "never never ", "but not one from before, nor its own tasks'")
+  debug_assert(says(before + wid_user("one") + wid_answer(WID_AT + 1L), LOOK_CHUNK) == "had unsure ", "it answered since")
+  debug_assert(says(wid_answer(1000L, version="2.1.68"), LOOK_CHUNK) == "unsure unsure ", "a version that writes as the turn ends")
+  debug_assert(says("{\"type\":\"mode\"}\n", LOOK_CHUNK) == "unsure unsure ", "no version")
+  debug_assert(says("", LOOK_CHUNK) == "unsure unsure ", "empty")
+  let mut wid_filler = ""
+  for _ in 0..<600 { wid_filler += "y" }
+  // (an answer further back than the last lines read, more than those after it)
+  let long = "{\"type\":\"user\",\"uuid\":\"tool\",\"version\":\"2.1.300\",\"timestamp\":\"" + wid_iso(WID_AT + 2L) + "\",\"x\":\"" + wid_filler + "\"}\n"
+  let after = before + wid_answer(WID_AT + 1L) + long + long
+  debug_assert(says(after, 300L) == "unsure unsure " && says(after, 700L) == "unsure unsure " && says(after, LOOK_CHUNK) == "unsure unsure ", "it answered, and much came after")
+  debug_assert(says("{\"x\":\"" + wid_filler + "\"}\n" + before, 300L) == "never never ", "what came before the write is among them")
+  // (named by what another says of it alone, it is no line of its own)
+  debug_assert(says(before + "{\"type\":\"user\",\"uuid\":\"x\",\"parentUuid\":\"one\",\"version\":\"2.1.300\"}\n", LOOK_CHUNK) == "never never ")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "written ids: a line is written under the name its mark says" {
+  let p = PendingInput::{ deliveries: [InputMark::{ letter: false, thread: base_codec::json_int(3), n: base_codec::json_int(4) }], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "" }
+  let line = "{\"type\":\"user\",\"message\":{}}"
+  debug_assert(line_named(line, mark_name(written_mark("t", Some(p), uuid="u-1"))) == "{\"uuid\":\"u-1\",\"type\":\"user\",\"message\":{}}")
+  for mark in ["", "no mark", written_mark("t", Some(p))] { debug_assert(mark_name(mark) == "" && line_named(line, mark_name(mark)) == line, "as it was: " + mark) }
+  debug_assert(writes_at_once("2.1.142") && writes_at_once("2.2.0") && writes_at_once("3.0.0") && !writes_at_once("2.1.141") && !writes_at_once("2.0.300") && !writes_at_once("") && !writes_at_once("2.1"))
+}
+
+// A station whose Claude Code was written one message, all three gone then. Answers the message's name.
+fn wid_gone(w : World, tag : String, letter~ : Bool = false) -> (String, sql_db::Db, TurnOwner, String) {
+  let (dir, db, owner, _) = ws_written(w, tag, letter~)
+  debug_assert(station_sys::write_file_mode(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc1\",\"runtime\":\"claude\",\"home\":\"homes/p\",\"access\":{\"kind\":\"subscription\"}}]}".to_bytes(), 384))
+  debug_assert(db.exec("UPDATE sessions SET runtime_session_id='sid', cwd='/w' WHERE key='" + WS_KEY + "'").is_ok())
+  // (in a chat with more said before it than one page)
+  for n in 22..<100 { debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,?1,'0.000' || ?1,'message','agent',?2,'said before',101)", [base_codec::json_int(n), base_codec::json_str(WS_KEY)]).is_ok()) }
+  (dir, db, owner, wid_name(db))
+}
+
+fn wid_names(db : sql_db::Db) -> Array[String] {
+  let out : Array[String] = []
+  for r in db.all("SELECT DISTINCT uuid FROM written_ids ORDER BY n", []).unwrap_or([]) { out.push(text_column(r, "uuid")) }
+  out
+}
+
+fn wid_name(db : sql_db::Db) -> String { let all = wid_names(db); debug_assert(all.length() == 1 && all[0] != "", "one name kept"); all[0] }
+
+// The next station, to where the process left was looked for and its file read.
+fn wid_next(w : World, dir : String, db : sql_db::Db, stopped~ : Map[String, String] = Map::new()) -> TurnOwner {
+  let next = wt_test_owner(dir)
+  let log = fn(why : String) -> Unit { panic(why) }
+  written_ids_left(w, db, next, stopped, log)
+  written_steers_left(db, next, log)
+  if next.failover.held_runners.contains(WS_KEY) { debug_assert(!wl_given(w, next, db), "nothing begins before the file was read") }
+  for j in wl_asked(next, db) {
+    debug_assert(j.end())
+    debug_assert(written_held_ended(db, next, j.key, j.id, true, match j.look { Some(l) => l.run(); None => Map::new() }, log))
+  }
+  debug_assert(!next.failover.held_runners.contains(WS_KEY) && wid_names(db).length() == 0 && ws_rows(db) == 0L, "nothing left of it")
+  next
+}
+
+test "written ids: all three gone, a message is given again only where the file never had it, whatever the store said" (w : World) {
+  station_sys::set_world(w)
+  for letter in [false, true] {
+    for told in [false, true] {
+      for file in ["had", "never", "unsure"] {
+        let (dir, db, owner, name) = wid_gone(w, "wid-gone", letter~)
+        // (the store on disk ahead of the file, or behind it)
+        if told { debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok()) }
+        if file != "unsure" { wid_file(dir, wid_answer(1000L) + (if file == "had" { wid_queued(name) } else { "" })) }
+        let next = wid_next(w, dir, db)
+        let again = file == "never" || (file == "unsure" && !told)
+        let what = file + (if told { ", told" } else { ", not told" })
+        debug_assert(wl_given(w, next, db) == again && !wl_given(w, next, db), what)
+        ws_close(dir, db)
+      }
+    }
+  }
+}
+
+test "written ids: one stopped, answered or changed since is not given again" (w : World) {
+  station_sys::set_world(w)
+  for how in ["stopped", "stop asked", "answered", "answered by letter", "changed", "no name"] {
+    let (dir, db, owner, _) = wid_gone(w, "wid-since", letter=how == "answered by letter")
+    debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
+    wid_file(dir, wid_answer(1000L))
+    let stopped : Map[String, String] = Map::new()
+    let run = fn(sql : String) -> Unit { match db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message) } }
+    if how == "stopped" { debug_assert(drop_pending(db, WS_KEY, 2700L, owner=Some(owner)).is_ok()) }
+    if how == "stop asked" { stopped.set(WS_KEY, "t") }
+    if how == "answered" { run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,200,'1.200','message','agent','" + WS_KEY + "','done',2160)") }
+    if how == "changed" { run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at,target) SELECT 1,201,'1.201','edit','person','lin@example.com','other words',2160,n FROM entries WHERE text='unread words'") }
+    if how == "answered by letter" { run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(2,1,'2.160','agent','" + WS_KEY + "','done',2160,'l')") }
+    if how == "no name" { run("DELETE FROM written_ids") }
+    debug_assert(!wl_given(w, wid_next(w, dir, db, stopped~), db), how)
+    ws_close(dir, db)
+  }
+}
+
+test "written ids: of the same words said twice, the one it never had is given again" (w : World) {
+  station_sys::set_world(w)
+  let (dir, db, owner, name) = wid_gone(w, "wid-twice")
+  dreg_insert_incoming(db, WS_KEY, false, 101, "unread words", 2060L)
+  debug_assert(pt_deliver(w, db, owner, WS_KEY, [], [], 2060L).is_ok())
+  let names = wid_names(db)
+  debug_assert(names.length() == 2 && names[0] == name && names[1] != name)
+  for seq in [1, 2] { debug_assert(batch_receipt(db, owner, WS_KEY, "t", seq, BatchReceipt::Wrote, 2100L).is_ok() && batch_receipt(db, owner, WS_KEY, "t", seq, BatchReceipt::Through, 2150L).is_ok()) }
+  wid_file(dir, wid_answer(1000L) + wid_queued(name))
+  let next = wid_next(w, dir, db)
+  let waits = db.all("SELECT n FROM deliveries WHERE session='" + WS_KEY + "' AND delivered_at IS NULL", []).unwrap_or([])
+  debug_assert(waits.length() == 1 && int_column(waits[0], "n") == 101L && wl_given(w, next, db) && !wl_given(w, next, db), "the second alone, once")
+  ws_close(dir, db)
+}
+
+test "written ids: the names of a turn go as the next begins" (w : World) {
+  station_sys::set_world(w)
+  let (dir, db, _, name) = wid_gone(w, "wid-next-turn")
+  let p = PendingInput::{ deliveries: [InputMark::{ letter: false, thread: base_codec::json_int(1), n: base_codec::json_int(100) }], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "" }
+  let steer = written_id_for(db, WS_KEY, "t", p, 2300L)
+  debug_assert(steer != "" && steer != name && wid_names(db).length() == 2, "a name for each write")
+  debug_assert(written_ids_begin(db, WS_KEY, "t2").is_ok())
+  debug_assert(wid_names(db).length() == 0, "the next turn's alone, whatever it begins with")
+  let first = written_id_for(db, WS_KEY, "t2", p, 2400L)
+  debug_assert(wid_names(db) == [first], "the next turn's alone")
+  debug_assert(written_id_for(db, WS_KEY, "t2", PendingInput::{ ..p, deliveries: [] }, 2400L) == "", "none for nothing")
+  ws_close(dir, db)
+}
+
+// A station that finds the turn cut off, to where its resume waits for the file: what it was begun with goes to `begun`.
+fn wid_cut_off(w : World, s : Scope, dir : String, db : sql_db::Db, begun : Array[String]) -> (TurnOwner, (Scope, String, Int64) -> Unit) {
+  let next = wt_test_owner(dir)
+  let log = fn(why : String) -> Unit { panic(why) }
+  let go = fn(s : Scope, turn : String, tid : Int64) -> Unit {
+    auto_resume_turn_with(None, s, db, next, WS_KEY, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
+      fn(_s : Scope, _row : Map[String, base_codec::Json], words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] { begun.push(words); Ok(ResumeTurnOutcome::Started) }, 2600L)
+  }
+  written_ids_left(w, db, next, Map::new(), log)
+  written_steers_left(db, next, log)
+  let engine = r2_test_engine(dir, next.events)
+  adopt_cut_off_turns_with(s, engine, db, next, Map::new(), true, 2500L, fn(s : Scope, _k : String, turn : String, tid : Int64) -> Unit { go(s, turn, tid) }, fn(key : String, _t : String) -> Unit { panic("not gone on with: " + key) }, log)
+  engine.close()
+  debug_assert(begun.length() == 0 && next.failover.held_runners.contains(WS_KEY), "it waits for the file")
+  (next, go)
+}
+
+fn wid_over(s : Scope, db : sql_db::Db, next : TurnOwner, j : HeldEndJob, go : (Scope, String, Int64) -> Unit) -> Unit {
+  let found = match j.look { Some(l) => l.run(); None => Map::new() }
+  let _ = written_held_over(s, db, next, j.key, j.id, true, found, go, fn(why : String) -> Unit { panic(why) })
+}
+
+test "written ids: the turn that waits for the file goes on once, here or in the next station" (w : World) {
+  station_sys::set_world(w)
+  scope(w, fn(s : Scope) -> Unit {
+    for how in ["here", "stops as it waits", "stops as it is asked"] {
+      let (dir, db, owner, _) = wid_gone(w, "wid-goes-on")
+      debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok() && db.exec("UPDATE sessions SET running=1 WHERE key='" + WS_KEY + "'").is_ok())
+      wid_file(dir, wid_answer(1000L))
+      let begun : Array[String] = []
+      let (first, go) = wid_cut_off(w, s, dir, db, begun)
+      let asked = if how == "stops as it waits" { [] } else { wl_asked(first, db) }
+      if how != "here" {
+        settle_login_holds_for_handover(db, first, 2700L, fn(_m : host_runtime::Mailbox[String]) -> Unit { () })
+        debug_assert(!resume_put_off(first, WS_KEY), "the next station's now")
+        let (second, then) = wid_cut_off(w, s, dir, db, begun)
+        for j in wl_asked(second, db) { wid_over(s, db, second, j, then) }
+      }
+      for j in asked { if how == "here" { wid_over(s, db, first, j, go) } }
+      debug_assert(begun.length() == 1 && begun[0].contains("The station restarted") && begun[0].contains("unread words"), how + ": " + begun.join("|"))
+      ws_close(dir, db)
+    }
+  })
+}
+
+test "written ids: a thread's stop as the file is read begins nothing, but what was said after it" (w : World) {
+  station_sys::set_world(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, db, owner, _) = wid_gone(w, "wid-stop-upto")
+    dreg_insert_incoming(db, WS_KEY, false, 101, "said after it", 2060L)
+    debug_assert(pt_deliver(w, db, owner, WS_KEY, [], [], 2060L).is_ok() && batch_receipt(db, owner, WS_KEY, "t", 2, BatchReceipt::Wrote, 2100L).is_ok() && db.exec("UPDATE sessions SET running=1 WHERE key='" + WS_KEY + "'").is_ok())
+    wid_file(dir, wid_answer(1000L))
+    let begun : Array[String] = []
+    let (next, go) = wid_cut_off(w, s, dir, db, begun)
+    let asked = wl_asked(next, db)
+    debug_assert(asked.length() == 1, "its end asked")
+    let upto = station_store::HandedBound::{ at: 2010L, thread: 1L, n: 100L }
+    debug_assert(stop_session_at(db, next, WS_KEY, waiting_jobs(dir), 2700L, fn() -> Result[Unit, (Int, String)] { Ok(()) }, upto=Some(upto)).is_ok() && ws_rows(db) == 1L, "the one after it waits still")
+    for j in asked { wid_over(s, db, next, j, go) }
+    let started : Array[String] = []
+    debug_assert(pt_deliver(w, db, next, WS_KEY, [], started, 2800L).is_ok() && pt_deliver(w, db, next, WS_KEY, [], started, 2900L).is_ok())
+    debug_assert(begun.length() == 0 && started.length() == 1 && started[0].contains("said after it") && !started[0].contains("unread words"), begun.join("|") + " / " + started.join("|"))
+    ws_close(dir, db)
+  })
+}
+
+test "written ids: a turn that waits for its process goes on though nothing of its messages waits any more" (w : World) {
+  station_sys::set_world(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, db, _, _) = wid_gone(w, "wid-none-left")
+    debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='" + WS_KEY + "'").is_ok())
+    let begun : Array[String] = []
+    let (next, go) = wid_cut_off(w, s, dir, db, begun)
+    debug_assert(db.exec("DELETE FROM written_ids; DELETE FROM written_steers").is_ok())
+    for j in wl_asked(next, db) { wid_over(s, db, next, j, go) }
+    debug_assert(begun.length() == 1, "begun " + begun.length().to_string())
+    ws_close(dir, db)
+  })
+}
+
+test "written ids: a message named in a turn before is given again where the last turn never had it" (w : World) {
+  station_sys::set_world(w)
+  let (dir, db, owner, _) = wid_gone(w, "wid-turn-before")
+  let p = PendingInput::{ deliveries: [InputMark::{ letter: false, thread: base_codec::json_int(1), n: base_codec::json_int(100) }], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "" }
+  debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
+  // (its turn failed, the next went on with no message of its own and was then written this one, said delivered)
+  debug_assert(db.exec("UPDATE turns SET ended_at=2200,outcome='failed' WHERE id='t'; INSERT INTO turns(id,session_key,thread,kind,profile,started_at) VALUES('t2','" + WS_KEY + "',1,'message','cc1',2300)").is_ok())
+  debug_assert(written_id_for(db, WS_KEY, "t2", p, 2400L) != "" && wid_names(db).length() == 2, "both named, as a station from before leaves them")
+  wid_file(dir, wid_answer(2350L))
+  let next = wid_next(w, dir, db)
+  debug_assert(wl_given(w, next, db) && !wl_given(w, next, db), "given once")
+  ws_close(dir, db)
+}
+
+test "written ids: a turn that begins with no message lets go of the names of the one before" (w : World) {
+  bpr_run(w, "wid-begins", ["s1"], fn(s, engine, db, owner, told) {
+    r2_seed_turn(db, "s1", "t2", BPR_PROFILE, "input", 2000L)
+    let p = PendingInput::{ deliveries: [InputMark::{ letter: false, thread: base_codec::json_int(1), n: base_codec::json_int(1) }], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "" }
+    debug_assert(written_id_for(db, "s1", "t2", p, 2050L) != "" && leave_to_next(db, "s1", "t2", false).is_ok())
+    adopt_cut_off_turns_with(s, engine, db, owner, Map::new(), false, 2100L, fn(_s : Scope, _k : String, _t : String, _tid : Int64) -> Unit { panic("not by itself") },
+      fn(key : String, turn : String) -> Unit { end_cut_off(w, engine, db, owner, key, turn) }, fn(why : String) -> Unit { panic(why) })
+    debug_assert(wid_names(db).length() == 1)
+    let last = ma_row(db, "SELECT about_thread,about_n FROM turns WHERE id='t2'")
+    let about = "{\"thread\":" + int_column(last, "about_thread").to_string() + ",\"seq\":" + int_column(last, "about_n").to_string() + "}"
+    match retry_failed(w, s, engine, db, owner, "s1", about) { Ok(_) => (); Err((c, e)) => panic("refused: " + c.to_string() + " " + e) }
+    bpr_answered(w, s, engine, db, owner, Ok(""))
+    debug_assert(bpr_launched(told).length() == 1 && wid_names(db).length() == 0, "begun, no name of before")
+  })
+}
+
+test "written ids: nothing is looked for of a chat handed to another station, or of a context cleared" (w : World) {
+  station_sys::set_world(w)
+  for how in ["handed", "handed before", "coming", "retired", "handed over", "cleared"] {
+    let (dir, db, owner, _) = wid_gone(w, "wid-not-ours")
+    debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
+    wid_file(dir, wid_answer(1000L))
+    let run = fn(sql : String) -> Unit { match db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message) } }
+    match how {
+      "handed" => debug_assert(handoff_chat_finalize_source_db(db, WS_KEY, "W2", 2600L).is_ok())
+      "handed before" => run("UPDATE sessions SET ws='handed:W2' WHERE key='" + WS_KEY + "'")
+      "handed over" => run("INSERT INTO handed_over(session,station,at) VALUES('" + WS_KEY + "','other',2600)")
+      "cleared" => debug_assert(clear_context_in_tx(db, WS_KEY, "sid", "station.notice.afresh", "afresh", 2600L) is Ok(true))
+      _ => run("UPDATE sessions SET ws='" + how + ":W2' WHERE key='" + WS_KEY + "'")
+    }
+    if how == "handed" || how == "cleared" { debug_assert(wid_names(db).length() == 0, how + ": its names go") }
+    let next = wt_test_owner(dir)
+    written_ids_left(w, db, next, Map::new(), fn(why : String) -> Unit { panic(why) })
+    debug_assert(!next.failover.held_runners.contains(WS_KEY) && dreg_stamp_of(db, WS_KEY, false, "unread words") > 0L, how + ": delivered as it was")
+    ws_close(dir, db)
+  }
+}
+
+test "written ids: while its file is waited for its context is not cleared, and what waits again is told" (w : World) {
+  station_sys::set_world(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, db, owner, _) = wid_gone(w, "wid-told")
+    debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
+    wid_file(dir, wid_answer(1000L))
+    let said : Array[String] = []
+    let next = TurnOwner::{ ..wt_test_owner(dir), told: Some(fn(events) { for e in events { said.push(base_codec::json_stringify(e)) } }) }
+    written_ids_left(w, db, next, Map::new(), fn(why : String) -> Unit { panic(why) })
+    debug_assert(clear_session_at(db, next, WS_KEY, true, 2500L, "busy", "empty", "afresh", fn() -> Result[Unit, (Int, String)] { Ok(()) }) is Err((409, "busy")), "its context stays")
+    for j in wl_asked(next, db) { wid_over(s, db, next, j, fn(_s : Scope, _t : String, _tid : Int64) -> Unit { panic("none waits") }) }
+    debug_assert(said.length() == 1 && said[0].contains("\"pending\":1"), "told: " + said.join("|"))
+    ws_close(dir, db)
+  })
+}
+
+test "written ids: while one chat waits for its old process another begins at once, on a station that kept no steer yet" (w : World) {
+  station_sys::set_world(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let (dir, db, owner, _) = wid_gone(w, "wid-others")
+    debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
+    // (the table of steers is made with the first one kept)
+    debug_assert(db.exec("DROP TABLE written_steers; UPDATE sessions SET running=1 WHERE key='" + WS_KEY + "'").is_ok())
+    wid_file(dir, wid_answer(1000L))
+    let begun : Array[String] = []
+    let (next, go) = wid_cut_off(w, s, dir, db, begun)
+    dreg_insert_incoming(db, WS_KEY, false, 101, "said as it waits", 2550L)
+    fo_seed_session(db, "other", "claude", "cc1", 0, "NULL", "opus")
+    debug_assert(
+      db.exec(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) SELECT id,'other','ember',1 FROM threads WHERE home='other';" +
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) SELECT id,1,'1.000001','message','person','lin@example.com','for the other',2550 FROM threads WHERE home='other';" +
+        "INSERT INTO deliveries(thread,n,session) SELECT id,1,'other' FROM threads WHERE home='other';",
+      ).is_ok(),
+      "another chat, a message waiting in it",
+    )
+    let started : Array[String] = []
+    let pass = fn(s : Scope) -> Unit {
+      let r = deliver_pending_with(s, db, next, None, fn(_s, _p, _st, _bx) {}, fn(_k) { true }, fn(_s, _r) { None }, fn(_r, _k, _rt, _p, _pin) { true }, fn(_s, _tids) {}, fn(_s, _b, _r, k, _ka, _th, prompt, pending, _nw) {
+        started.push(k + ": " + prompt)
+        next.active.set(k, Running::{ ..r2_make_run("cc1", "t-" + k, ["cc1"]), steerable: true, pending: Some(pending) })
+        Ok(true)
+      }, 2600L)
+      match r { Ok(_) => (); Err(e) => panic("nobody is given anything: " + e) }
+    }
+    pass(s)
+    debug_assert(next.failover.held_runners.contains(WS_KEY), "the one still waits for its process")
+    debug_assert(started.length() == 1 && started[0].starts_with("other: ") && started[0].contains("for the other"), "the other alone begins: " + started.join("|"))
+    for j in wl_asked(next, db) { wid_over(s, db, next, j, go) }
+    debug_assert(begun.length() == 1 && begun[0].contains("said as it waits"), "and the one goes on, with what came: " + begun.join("|"))
+    ws_close(dir, db)
+  })
+}

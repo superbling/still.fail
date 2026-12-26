@@ -1,0 +1,290 @@
+// Round-4 review of #17717: what fails on 15bd9d41 and passes on its parent 5eaa3fce (H1, H1b, H2, H3), and the memo's
+// own after an authorization boundary (N1, no parent). Put beside `sync/src/model_cache_memo_test.pion` to run.
+
+import "base_codec"
+import "core_bus"
+import "effect"
+import "present"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn r4_topic(ws_scope : String, span : String) -> protocol::Topic {
+  protocol::Topic::{ name: "modelCache", params: [("scope", base_codec::json_str(ws_scope)), ("span", base_codec::json_str(span))] }
+}
+
+fn r4_view(core : ClientCore, ws_scope : String, span : String) -> core_bus::TypedModelCacheView {
+  match core.evaluate_model_cache_topic(1L, r4_topic(ws_scope, span)) {
+    Some(protocol::CoreEvent::View(_, core_bus::TypedView::ModelCache(v))) => v
+    _ => panic("r4: expected TypedView::ModelCache")
+  }
+}
+
+fn r4_names(v : core_bus::TypedModelCacheView) -> String {
+  let out : Array[String] = []
+  for r in v.rows.items { out.push(r.key) }
+  "[" + out.join(",") + "]"
+}
+
+fn r4_hour(at : Int, model : String, scale : Int) -> base_codec::Json {
+  base_codec::json_obj([
+    ("at", base_codec::json_int(at)),
+    ("model", base_codec::json_str(model)),
+    ("runtime", base_codec::json_str("claude")),
+    ("totalIn", base_codec::json_int(100000 * scale)),
+    ("cacheRead", base_codec::json_int(80000 * scale)),
+    ("cont", base_codec::json_int(10 * scale)),
+    ("drop", base_codec::json_int(1)),
+    ("dropHot", base_codec::json_int(0)),
+    ("dropTtl", base_codec::json_int(1)),
+    ("dropSwitch", base_codec::json_int(0)),
+    ("expTok", base_codec::json_int(500 * scale)),
+    ("lostTok", base_codec::json_int(50 * scale)),
+    ("penaltyUsd", base_codec::json_num(0.01 * scale.to_double())),
+  ])
+}
+
+/// One station's pace: its hours and quarters of `models`, `pad` old hours beside them (so its caches stand apart).
+fn r4_pace(models : Array[String], scale : Int, pad : Int, rev : String) -> base_codec::Json {
+  let hs : Array[base_codec::Json] = []
+  let qs : Array[base_codec::Json] = []
+  for m in models {
+    hs.push(r4_hour(-1, m, scale))
+    qs.push(r4_hour(-1, m, scale))
+  }
+  for i in 0..<pad { hs.push(r4_hour(-100, "old-pad-" + i.to_string(), 0)) }
+  base_codec::json_obj([
+    ("rev", base_codec::json_str(rev)),
+    ("nowAt", base_codec::json_int(0)),
+    ("fromHour", base_codec::json_int(-184)),
+    ("profiles", base_codec::json_obj([])),
+    ("speedHours", base_codec::json_arr([])),
+    ("speedQuarters", base_codec::json_arr([])),
+    ("cacheHours", base_codec::json_arr(hs)),
+    ("cacheQuarters", base_codec::json_arr(qs)),
+  ])
+}
+
+fn r4_store(core : ClientCore, st : String, pace : base_codec::Json, etag : String, rev : String) -> Unit {
+  let compact = encode_pace_compact(pace)
+  let (fh, mh, mq) = pace_bounds(compact)
+  match store::put_profile_pace(core.db, st, etag, rev, fh, mh, mq, base_codec::json_stringify(compact), 1000L) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("r4 put pace: " + e.message)
+  }
+}
+
+fn r4_pool_text(core : ClientCore) -> String {
+  let v = pow_value(core)
+  let pools = present::cj_at(v, "pools")
+  base_codec::json_stringify(pools).length().to_string()
+}
+
+/// What a page shows of a station's pace answered `200` after an authorization boundary `kind`.
+fn r4_boundary(kind : String, warm : Bool, kept : Bool) -> String {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let (c, _) = pow_open_on(rt, s, 1, 1)
+  let a = pow_address(1)
+  c.membership.set_role(OPS_WS, "owner")
+  let h_st = HeldStation::new()
+  c.attach_station_transport(a, h_st.transport(), workspace=OPS_WS)
+  c.note_station_link(a, ConnectionState::Connected)
+  if kept { r4_store(c, a, r4_pace(["claude-opus-4"], 1, 0, "r1"), "\"e1\"", "r1") }
+  let _ = c.db.flush_soon()
+  let before = if warm { r4_names(r4_view(c, OPS_WS, "h24")) } else { "-" }
+  match kind {
+    "global" => { let _ = c.auth.bump_all() }
+    "workspace" => { let _ = c.auth.bump_workspace(OPS_WS) }
+    _ => ()
+  }
+  let gate = "open=" + c.station_read_open(a).to_string() + " fenced=" + c.observations_fenced(a).to_string()
+  let mid = r4_names(r4_view(c, OPS_WS, "h24"))
+  c.read_profile_pace(a, force=true)
+  let _ = rt.run_ready()
+  let asked = sr_count(h_st, "GET /profiles/pace")
+  if asked > 0 {
+    sr_answer(h_st, "GET /profiles/pace", 200, base_codec::json_stringify(r4_pace(["gemini-3-pro"], 10, 0, "r9")))
+  }
+  let _ = rt.run_ready()
+  let after = r4_names(r4_view(c, OPS_WS, "h24"))
+  let agg = r4_names(r4_view(c, "", "h24"))
+  // the station says so once more, as its `profilePace` event has it read again
+  c.read_profile_pace(a, force=true)
+  let _ = rt.run_ready()
+  if sr_count(h_st, "GET /profiles/pace") > asked {
+    sr_answer(h_st, "GET /profiles/pace", 200, base_codec::json_stringify(r4_pace(["gemini-3-pro"], 11, 0, "r10")))
+  }
+  let _ = rt.run_ready()
+  let later = r4_names(r4_view(c, OPS_WS, "h24"))
+  let held = c.profile_pace.get(a) is Some(h) && h.gen == c.station_gen(a) && pace_has_value(h)
+  c.stop()
+  kind + " warm=" + warm.to_string() + " kept=" + kept.to_string() + " " + gate + " before=" + before + " mid=" + mid + " asked=" + asked.to_string() + " after200=" + after + " agg=" + agg + " later200=" + later + " held=" + held.to_string()
+}
+
+test "r4 H1: a pace answered 200 is shown whatever authorization boundary came before" {
+  let lines : Array[String] = []
+  let mut bad = 0
+  for kind in ["none", "global", "workspace"] {
+    for warm in [false, true] {
+      for kept in [true, false] {
+        let l = r4_boundary(kind, warm, kept)
+        lines.push(l)
+        if !l.contains("after200=[claude/gemini-3-pro]") || !l.contains("agg=[claude/gemini-3-pro]") || !l.contains("later200=[claude/gemini-3-pro]") { bad += 1 }
+      }
+    }
+  }
+  if bad > 0 { panic("r4 H1 bad=" + bad.to_string() + "\n  " + lines.join("\n  ")) }
+}
+
+/// The accounts' overview's pools after an authorization boundary, its station's pace answered `200`.
+fn r4_overview_boundary(kind : String) -> String {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let (c, _) = pow_open_on(rt, s, 1, 2)
+  let a = pow_address(1)
+  c.membership.set_role(OPS_WS, "owner")
+  let h_st = HeldStation::new()
+  c.attach_station_transport(a, h_st.transport(), workspace=OPS_WS)
+  c.note_station_link(a, ConnectionState::Connected)
+  let _ = c.db.flush_soon()
+  match kind {
+    "global" => { let _ = c.auth.bump_all() }
+    "workspace" => { let _ = c.auth.bump_workspace(OPS_WS) }
+    _ => ()
+  }
+  let mid = r4_pool_text(c)
+  c.read_profile_pace(a, force=true)
+  let _ = rt.run_ready()
+  sr_answer(h_st, "GET /profiles/pace", 200, base_codec::json_stringify(ppb_pace(1, 2)))
+  let _ = rt.run_ready()
+  let after = r4_pool_text(c)
+  let says = base_codec::json_stringify(c.profile_pace_for_read(a)).length() > 1000
+  c.stop()
+  kind + " pools_before_answer=" + mid + " pools_after_answer=" + after + " pace_read=" + says.to_string()
+}
+
+test "r4 H1b: the accounts' overview has its pace after a boundary" {
+  let lines : Array[String] = []
+  let mut bad = 0
+  for kind in ["none", "global", "workspace"] {
+    let l = r4_overview_boundary(kind)
+    lines.push(l)
+    if !l.contains("pace_read=true") { bad += 1 }
+  }
+  if bad > 0 { panic("r4 H1b bad=" + bad.to_string() + "\n  " + lines.join("\n  ")) }
+}
+
+/// An empty scope's `h24` made while something else is made of the same kept row in the middle of its own read
+/// (`needle` the statement it is in the middle of). What the same page says next is told against one opened fresh.
+fn r4_nested(packed : Bool, nested : String) -> String {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let (c, _) = pow_open_on(rt, s, 1, 1)
+  let a = pow_address(1)
+  let models = ["claude-opus-4-a", "claude-opus-4-b", "claude-opus-4-c"]
+  if packed {
+    pov_old_write(c, 1, r4_pace(models, 1, 0, "r"), "e1", apart=false)
+    let _ = c.db.flush_soon()
+    let _ = pov_cold(c)
+    let _ = pov_settle(rt, c, s)
+  } else {
+    pov_old_write(c, 1, r4_pace(models, 1, 450, "r"), "e1", apart=true)
+    let _ = c.db.flush_soon()
+  }
+  let _ = pov_cold(c)
+  let h = c.pace_held(a)
+  let shape = "pending=" + h.pending.is_some().to_string() + " packed=" + (h.raw is Some(r) && r.is_packed()).to_string()
+  let mut did = false
+  let mut inner = ""
+  let outer = c.db.with_read_trace(fn(q : String) -> Unit {
+    let hit = if packed { q.contains("FROM profile_pace WHERE address = ?") } else { q == store::PROFILE_PACE_PARTS }
+    if hit && !did {
+      did = true
+      inner = match nested {
+        "ws-h6" => r4_names(r4_view(c, OPS_WS, "h6"))
+        "ws-h24" => r4_names(r4_view(c, OPS_WS, "h24"))
+        "all-h6" => r4_names(r4_view(c, "", "h6"))
+        "all-h24" => r4_names(r4_view(c, "", "h24"))
+        "overview" => { let _ = pow_value(c); "ov" }
+        _ => "none"
+      }
+    }
+  }, fn() { r4_view(c, "", "h24") })
+  let next1 = r4_view(c, "", "h24")
+  let next2 = r4_view(c, "", "h24")
+  let ws = r4_view(c, OPS_WS, "h24")
+  c.stop()
+  (if packed { "packed " } else { "split " }) + nested + " " + shape + " did=" + did.to_string() + " inner=" + inner + " outer=" + outer.rows.length().to_string() + " next=" + next1.rows.length().to_string() + " again=" + next2.rows.length().to_string() + " ws=" + ws.rows.length().to_string() + " END"
+}
+
+test "r4 H3: a page made in the middle of another's read never leaves an empty one kept" {
+  let lines : Array[String] = []
+  let mut bad = 0
+  for packed in [false, true] {
+    for nested in ["none", "ws-h6", "ws-h24", "all-h6", "all-h24", "overview"] {
+      let l = r4_nested(packed, nested)
+      lines.push(l)
+      if !l.contains("did=true") || !l.contains("next=3 again=3 ws=3 END") { bad += 1 }
+    }
+  }
+  if bad > 0 { panic("r4 H3 bad=" + bad.to_string() + "\n  " + lines.join("\n  ")) }
+}
+
+/// How often a station is asked for its pace while it says `profilePace` once a second for a minute, each answered `200`.
+fn r4_burst_gets(boundary : Bool) -> Int {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let (c, _) = pow_open_on(rt, s, 1, 1)
+  let a = pow_address(1)
+  c.membership.set_role(OPS_WS, "owner")
+  let h_st = HeldStation::new()
+  c.attach_station_transport(a, h_st.transport(), workspace=OPS_WS)
+  c.note_station_link(a, ConnectionState::Connected)
+  let _ = c.db.flush_soon()
+  if boundary { let _ = c.auth.bump_workspace(OPS_WS) }
+  let mut answered = 0
+  for i in 0..<60 {
+    rt.advance(1000)
+    c.read_profile_pace(a, force=false)
+    let _ = rt.run_ready()
+    while sr_count(h_st, "GET /profiles/pace") > answered {
+      answered += 1
+      sr_answer(h_st, "GET /profiles/pace", 200, base_codec::json_stringify(r4_pace(["gemini-3-pro"], 10 + i, 0, "r" + i.to_string())))
+      let _ = rt.run_ready()
+    }
+  }
+  c.stop()
+  answered
+}
+
+test "r4 H2: a burst of pace events asks no more after an authorization boundary than before one" {
+  let (plain, after) = (r4_burst_gets(false), r4_burst_gets(true))
+  if after > plain { panic("r4 H2: 60 events in 60 s asked " + plain.to_string() + " times, after a boundary " + after.to_string()) }
+}
+
+test "r4 N1: a page asked again after an authorization boundary is the memo's" {
+  let lines : Array[String] = []
+  let mut bad = 0
+  for kind in ["none", "global", "workspace"] {
+    let rt = effect::Runtime::new()
+    let s = sqlite_shell::SqliteShell::new(rt)
+    let (c, _) = pow_open_on(rt, s, 3, 1)
+    c.membership.set_role(OPS_WS, "owner")
+    for i in 1..<4 { r4_store(c, pow_address(i), r4_pace(["claude-opus-4"], i, 0, "r1"), "\"e1\"", "r1") }
+    let _ = c.db.flush_soon()
+    match kind {
+      "global" => { let _ = c.auth.bump_all() }
+      "workspace" => { let _ = c.auth.bump_workspace(OPS_WS) }
+      _ => ()
+    }
+    let from = c.model_cache_memo.hits
+    for _i in 0..<10 { let _ = r4_view(c, OPS_WS, "h24") }
+    let hits = c.model_cache_memo.hits - from
+    c.stop()
+    lines.push(kind + ": of 10 pages the same " + hits.to_string() + " were the memo's")
+    if hits != 9L { bad += 1 }
+  }
+  if bad > 0 { panic("r4 N1 bad=" + bad.to_string() + "\n  " + lines.join("\n  ")) }
+}

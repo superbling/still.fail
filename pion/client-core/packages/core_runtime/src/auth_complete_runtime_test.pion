@@ -92,7 +92,7 @@ test "runtime: auth.complete of a second account keeps the first mounted and run
     _ => panic("not every account's cloud bound")
   }
   // account.switch either way answers at once: both run, nothing torn down or mounted again
-  pion_rt_test_emitted_clear()
+  unsafe { pion_rt_test_emitted_clear() }
   send(h, sess, "{\"id\":32,\"call\":\"account.switch\",\"params\":{\"account\":\"u-b\"}}")
   ac_must(emitted("\"id\":32,\"ok\"") == 1 && sess.core.db_account_sub == Some("u-a") && physical_equal(ac_slot_b(sess), b), "u-b running already: " + emitted_text())
   ac_must(sess.accounts.length() == 2 && sess.db.id == a_db, "u-a as it was")
@@ -117,7 +117,7 @@ test "runtime: a sign-in refused for the account's devices says to sign one out,
   let sess = signed_in_session(h)
   for refusal in [(61, 429, "too_many_sessions", "too_many_sessions"), (62, 429, "rate_limited", "login_expired"), (63, 401, "invalid_grant", "login_expired")] {
     let (id, status, code, said) = refusal
-    pion_rt_test_emitted_clear()
+    unsafe { pion_rt_test_emitted_clear() }
     let state = "st-" + id.to_string()
     let _ = sess.core.login_flow.begin_oauth(IT_ORIGIN, state, "verifier-" + state, "app://signed-in", "/w", "Phone")
     send(h, sess, "{\"id\":" + id.to_string() + ",\"call\":\"auth.complete\",\"params\":{\"query\":\"state=" + state + "&code=code-" + state + "\"}}")
@@ -177,7 +177,7 @@ test "B6c-2e R2 stopping a sign-in profile prevents replies and refresh frames" 
   let profile = r2_sign_in_profile(h, sess, 206)
   ac_slot_b(sess).stopped = true
   sess.stopped = true
-  pion_rt_test_emitted_clear()
+  unsafe { pion_rt_test_emitted_clear() }
   h.reply(profile, 200, "{\"user\":{\"name\":\"Late Bob\",\"picture\":\"https://pic.example/late\"}}")
   ac_must(emitted_text() == "", "a stopped profile sends no frames")
   ac_must(!ac_disk().contains("Late Bob") && !ac_disk().contains("pic.example/late"), "a stopped profile is not kept")
@@ -196,7 +196,7 @@ test "B6c-2e R2 a second account's mount leaves the first's prefs and vaults as 
   let _ = store::put_account_doc(sess.db, "prefs", "{\"appearance\":\"dark\"}")
   send(h, sess, "{\"id\":207,\"subscribe\":{\"topic\":\"prefs\"}}")
   send(h, sess, "{\"id\":208,\"subscribe\":{\"topic\":\"vaults\",\"workspace\":\"" + IT_WS1 + "\"}}")
-  pion_rt_test_emitted_clear()
+  unsafe { pion_rt_test_emitted_clear() }
   let profile = r2_sign_in_profile(h, sess, 209)
   ac_must(slot_of(sess, "u-b").is_some() && sess.core.db_account_sub == Some("u-a") && emitted("\"id\":209") == 0, "u-b mounted on its slot with its sign-in waiting for the profile")
   ac_must(emitted("\"appearance\":\"light\"") == 0, "the device's prefs stay the primary's: " + emitted_text())
@@ -242,7 +242,7 @@ test "R2-G2 runtime: auth.begin persists PKCE login state to host storage and co
   // Process 1: user taps Sign in -> auth.begin writes PKCE state under host storage key "login".
   let h1 = Harness::new()
   let sess1 = signed_in_session(h1)
-  pion_rt_test_emitted_clear()
+  unsafe { pion_rt_test_emitted_clear() }
   send(h1, sess1, "{\"id\":301,\"call\":\"auth.begin\",\"params\":{\"redirect_uri\":\"stillfail://auth/callback\",\"return_to\":\"/w/ws-1\"}}")
   let mut saved_login : Option[Bytes] = None
   for c in h1.held {
@@ -271,7 +271,7 @@ test "R2-G2 runtime: auth.begin persists PKCE login state to host storage and co
   // Process 2 (cold start): fresh RuntimeSession with Idle login_flow receives auth.complete callback.
   let h2 = Harness::new()
   let sess2 = signed_in_session(h2)
-  pion_rt_test_emitted_clear()
+  unsafe { pion_rt_test_emitted_clear() }
   send(h2, sess2, "{\"id\":302,\"call\":\"auth.complete\",\"params\":{\"query\":\"state=" + st + "&code=cold-code-1\"}}")
   // Must read "login" from host storage, delete it unconditionally, then exchange code with persisted verifier.
   reply_storage(h2, LOGIN_STORAGE_KEY, Some(persisted_bytes))
@@ -336,4 +336,48 @@ test "R2-G2 runtime: auth.cancel serializes deletion of persisted PKCE login sta
     }
   }
   ac_must(deleted, "auth.cancel must delete persisted login state once in-flight set finishes")
+}
+
+test "a returning account gets push on the same phone without registering the other account again" {
+  let h = Harness::new()
+  let a = sl_account("a")
+  let b = sl_account("b")
+  let dev = sl_session(h, a, [a, b])
+  wire_asks_host(dev.core, h.sh, false)
+  let peer = sl_open(h, dev, b.sub)
+  let kept : Map[String, Bytes] = Map::new()
+  let url = IT_ORIGIN + "/v1/push"
+  let settle = fn(s : RuntimeSession) -> Unit {
+    let _ = h.rt.run_ready()
+    rat_storage(h, kept)
+    let _ = drain_and_emit(s)
+    rat_storage(h, kept)
+  }
+  let registration = fn(access : String) -> Unit {
+    guard h.take_fetch(url) is Some(c) else { panic("missing phone registration") }
+    let body = rh_json(bytes_to_str(c.bytes.unwrap_or(Bytes::new(0))))
+    ac_must(rcc_method(c) == "POST" && call_header(c, "authorization") == "Bearer " + access &&
+      opt_str_param(body, "kind") == Some("fcm") && opt_str_param(body, "token") == Some("phone"), "register the phone for the right session")
+    h.reply(c, 204, "")
+  }
+  send(h, dev, "{\"id\":31,\"call\":\"push.register\",\"params\":{\"kind\":\"fcm\",\"token\":\"phone\"}}")
+  for account in [a, b] {
+    settle(dev)
+    registration(account.access)
+  }
+  settle(dev)
+  ac_must(emitted("\"id\":31,\"ok\"") == 1 && h.fetches_of(url) == 0, "both accounts registered")
+  send(h, dev, "{\"id\":32,\"call\":\"auth.signOut\",\"params\":{\"account\":\"u-a\"}}")
+  h.reply(so_logout(h), 200, "{\"revoked\":true,\"scope\":\"session\"}")
+  settle(peer)
+  ac_must(dev.stopped && is_primary_slot(peer) && session_now(peer, a.sub).is_none() && h.fetches_of(url) == 0, "B stays signed in")
+  // The phone has no new address to report. Signing in again must replace A's revoked registration.
+  ac_complete(h, peer, 33, "return", "{\"subject\":\"u-a\",\"email\":\"a@example.com\",\"name\":\"a\",\"access_token\":\"acc-a2\",\"refresh_token\":\"ref-a2\",\"expires_at\":1900000000}")
+  settle(peer)
+  rls_answer_as(h, IT_ORIGIN + "/v1/me", "acc-a2", 200, sl_me(a, []))
+  settle(peer)
+  ac_must(emitted("\"id\":33,\"ok\"") == 1 && session_now(peer, b.sub) == Some(b.session), "A returned beside B")
+  registration("acc-a2")
+  settle(peer)
+  ac_must(h.fetches_of(url) == 0, "no duplicate registration")
 }

@@ -33,13 +33,29 @@ let CLAIMS_SCHEMA : String = "CREATE TABLE IF NOT EXISTS plugin_identity_claims 
 
 /// Makes the claims' table where the store has none (as the sessions actor starts: a read makes no schema).
 pub fn ensure_plugin_identity_schema(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  let has = db.has_schemas([
+    ("table", "plugin_identity_claims"),
+    ("index", "plugin_identity_claims_by_member"),
+  ])?
+  if has[0] && has[1] {
+    return Ok(())
+  }
   db.exec(CLAIMS_SCHEMA)
 }
 
 struct OpenIdentities {
-  plugins : Array[String]
+  plugins : ImmArray[String]
+  trusted : ImmArray[String]
   // (the members its lock names that may write, by their emails)
-  members : Array[String]
+  members : ImmArray[String]
+}
+
+fn open_identities_same(a : Option[OpenIdentities], b : Option[OpenIdentities]) -> Bool {
+  match (a, b) {
+    (Some(x), Some(y)) => x.plugins == y.plugins && x.trusted == y.trusted && x.members == y.members
+    (None, None) => true
+    _ => false
+  }
 }
 
 let OPEN_IDENTITIES : Mutex[Map[String, OpenIdentities]] = Mutex::new(Map::new())
@@ -47,22 +63,16 @@ let OPEN_IDENTITIES : Mutex[Map[String, OpenIdentities]] = Mutex::new(Map::new()
 /// The plugins of workspace `ws` that may claim identities now, and the members its lock names that may write: with no
 /// lock there is no list of members this station can trust, so none. What stood before is replaced; none of either is
 /// every user external. Whether that changed.
-pub fn open_plugin_identities(ws : String, plugins : Array[String], members : Array[String]) -> Bool {
+pub fn open_plugin_identities(ws : String, plugins : Array[String], members : Array[String], trusted~ : Array[String] = []) -> Bool {
   let emails : Array[String] = []
   for e in members {
     emails.push(email_of(e))
   }
   emails.sort()
-  let next = if plugins.length() == 0 || emails.length() == 0 { None } else { Some(OpenIdentities::{ plugins: plugins.copy(), members: emails }) }
-  let said = fn(o : Option[OpenIdentities]) -> String {
-    match o {
-      Some(o) => o.plugins.join("\n") + "\u{0}" + o.members.join("\n")
-      None => ""
-    }
-  }
+  let next = if (plugins.length() == 0 && trusted.length() == 0) || emails.length() == 0 { None } else { Some(OpenIdentities::{ plugins: plugins.to_imm(), trusted: trusted.to_imm(), members: emails.to_imm() }) }
   // (read and written under the lock, never handed out of it: `with_lock`)
   OPEN_IDENTITIES.with_lock(fn(m : Map[String, OpenIdentities]) -> Bool {
-    let changed = said(next) != said(m.get(ws))
+    let changed = !open_identities_same(next, m.get(ws))
     match next {
       Some(o) => m.set(ws, o)
       None => {
@@ -89,6 +99,18 @@ pub fn plugin_identity_open(ws : String, id : String, email : String = "") -> Bo
   OPEN_IDENTITIES.with_lock(fn(m : Map[String, OpenIdentities]) -> Bool {
     match m.get(ws) {
       Some(o) => o.plugins.contains(id) && (email == "" || o.members.contains(email_of(email)))
+      None => false
+    }
+  })
+}
+
+// No external channel contains @. Claimed threads always contain a slash.
+pub let WORKSPACE_THREAD : String = "@workspace"
+
+pub fn plugin_workspace_open(ws : String, id : String) -> Bool {
+  OPEN_IDENTITIES.with_lock(fn(m : Map[String, OpenIdentities]) -> Bool {
+    match m.get(ws) {
+      Some(o) => o.trusted.contains(id)
       None => false
     }
   })
@@ -187,12 +209,16 @@ pub fn claimed_thread_ts(uid : String, email : String) -> String {
 // Whether a session of `ws` begun by `by` is that member's in a thread of surface `surface` and `thread_ts` now.
 fn claimed_thread(db : sql_db::Db, ws : String, by : String, surface : String, thread_ts : String) -> Bool {
   let rest = surface.trim()
-  let slash = thread_ts.index_of("/")
-  if !rest.starts_with("plugin:") || !thread_ts.starts_with("@") || slash <= 1 {
+  if !rest.starts_with("plugin:") || !thread_ts.starts_with("@") {
     return false
   }
   let at = rest.index_of("@")
   let id = rest.slice(7, if at >= 0 { at } else { rest.length() })
+  if thread_ts == WORKSPACE_THREAD {
+    return by.starts_with("plugin:" + id + ":") && plugin_workspace_open(ws, id)
+  }
+  let slash = thread_ts.index_of("/")
+  if slash <= 1 || jscase::lower(by.trim()).starts_with("plugin:") { return false }
   let uid = thread_ts.slice(1, slash)
   let email = claimed_member(db, ws, id, uid)
   email != "" && email == email_of(by) && thread_ts == claimed_thread_ts(uid, email)
@@ -200,7 +226,7 @@ fn claimed_thread(db : sql_db::Db, ws : String, by : String, surface : String, t
 
 /// Whether `session` is an external user's through a plugin's connect: begun by one (`created_by` `plugin:…`), or in
 /// such a connect's thread (whoever wrote last: a member writing there too gives the chat nothing of theirs) but for a
-/// thread claimed by the very member who began the session, as it stands now. Asked of what the store has (one from
+/// thread claimed by its creator or a shared channel still approved for that plugin. Asked of what the store has (one from
 /// before threads were kept has none to ask); a question it cannot answer is taken as yes.
 pub fn external_plugin_session(db : sql_db::Db, session : String) -> Bool {
   let has = fn(q : String) -> Result[Bool, Unit] {
@@ -220,25 +246,26 @@ pub fn external_plugin_session(db : sql_db::Db, session : String) -> Bool {
     (Ok(b), Ok(t), Ok(m)) => (b, t && m)
     _ => return true
   }
-  if by {
+  let outside = if by {
     match db.first("SELECT 1 FROM sessions WHERE key=?1 AND LOWER(TRIM(COALESCE(created_by,''))) LIKE 'plugin:%'", [s(session)]) {
-      Ok(None) => ()
-      _ => return true
+      Ok(None) => false
+      Ok(Some(_)) => true
+      Err(_) => return true
     }
-  }
+  } else { false }
   if !threads {
-    return false
+    return outside
   }
   let of_plugin = " FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND LOWER(TRIM(COALESCE(t.surface,''))) LIKE 'plugin:%'"
   match db.first("SELECT 1" + of_plugin + " LIMIT 1", [s(session)]) {
-    Ok(None) => return false
+    Ok(None) => return outside
     Ok(Some(_)) => ()
     Err(_) => return true
   }
   if !by {
     return true
   }
-  // (every such thread it was ever in: one that is not its own member's makes it external)
+  // Every plugin thread the session ever belonged to must still be trusted.
   let rows = match (db.first("SELECT created_by, ws FROM sessions WHERE key=?1", [s(session)]), db.all("SELECT t.surface AS surface, t.thread_ts AS thread_ts" + of_plugin + " LIMIT 64", [s(session)])) {
     (Ok(Some(r)), Ok(ts)) if ts.length() > 0 && ts.length() < 64 => (r, ts)
     _ => return true
@@ -252,10 +279,10 @@ pub fn external_plugin_session(db : sql_db::Db, session : String) -> Bool {
   false
 }
 
-/// The sessions not archived that a member began through a claim (in a claimed thread), whether it still holds or not.
+/// Sessions to stop when a personal claim or a workspace grant goes away.
 pub fn claimed_sessions(db : sql_db::Db) -> Result[Array[String], sql_db::SqlError] {
   let out : Array[String] = []
-  for r in db.all("SELECT DISTINCT x.key AS key FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions x ON x.key=m.session WHERE t.surface>='plugin:' AND t.surface<'plugin;' AND t.thread_ts LIKE '@%' AND x.archived_at IS NULL AND x.created_by NOT LIKE 'plugin:%'", [])? {
+  for r in db.all("SELECT DISTINCT x.key AS key FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions x ON x.key=m.session WHERE t.surface>='plugin:' AND t.surface<'plugin;' AND t.thread_ts LIKE '@%' AND x.archived_at IS NULL", [])? {
     out.push(col(r, "key"))
   }
   Ok(out)

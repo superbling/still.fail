@@ -455,11 +455,32 @@ export class DirectoryMembers {
       this.#db.run("DELETE FROM feedback_replies WHERE feedback IN (SELECT id FROM feedback WHERE account = ?)", sub);
       this.#db.run("DELETE FROM feedback WHERE account = ?", sub);
       if (email) {
-        this.#db.run("DELETE FROM pending WHERE lower(email) = lower(?)", email);
-        const removedAdded = this.#db.rows("DELETE FROM added WHERE lower(email) = lower(?) RETURNING workspace", email).map((r) => r.workspace as string);
-        const removedInvites = this.#db.rows("DELETE FROM invitations WHERE lower(email) = lower(?) RETURNING workspace", email).map((r) => r.workspace as string);
-        pendingEmailWorkspaces = [...new Set([...removedAdded, ...removedInvites])];
-        this.#db.run("DELETE FROM added_mail_retries WHERE lower(email) = lower(?)", email);
+        this.#db.lowerEmails();
+        const lower = email.toLowerCase();
+        const otherAccount = Boolean(
+          this.#db.one("SELECT 1 AS x FROM users WHERE email_lower = ? AND sub != ? LIMIT 1", lower, sub),
+        );
+        if (!otherAccount) {
+          // SQLite lower() is ASCII-only; IN (?, lower(?)) matches JS-lowercased rows and ASCII-case variants of email via the lower(email) indexes.
+          this.#db.run("DELETE FROM pending WHERE lower(email) IN (?, lower(?))", lower, email);
+          const removedAdded = this.#db.rows("DELETE FROM added WHERE lower(email) IN (?, lower(?)) RETURNING workspace", lower, email).map((r) => r.workspace as string);
+          const removedInvites = this.#db.rows("DELETE FROM invitations WHERE lower(email) IN (?, lower(?)) RETURNING workspace", lower, email).map((r) => r.workspace as string);
+          pendingEmailWorkspaces = [...new Set([...removedAdded, ...removedInvites])];
+          this.#db.run("DELETE FROM added_mail_retries WHERE lower(email) IN (?, lower(?))", lower, email);
+        } else {
+          // Another surviving account shares email_lower: keep shared pending/added/invitations,
+          // and prune added_mail_retries only for workspaces with no remaining added/member recipient.
+          const retryWorkspaces = this.#db.rows(
+            "SELECT DISTINCT workspace FROM added_mail_retries WHERE lower(email) IN (?, lower(?))",
+            lower,
+            email,
+          ).map((r) => r.workspace as string);
+          for (const workspace of retryWorkspaces) {
+            if (!this.#mailRecipient(workspace, lower)) {
+              this.#db.run("DELETE FROM added_mail_retries WHERE workspace = ? AND lower(email) IN (?, lower(?))", workspace, lower, email);
+            }
+          }
+        }
       }
       this.#host.forgetReferrals(sub);
       this.#db.run("DELETE FROM users WHERE sub = ?", sub);

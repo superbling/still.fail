@@ -129,7 +129,8 @@ A file's Node source is its head comment's to say.
   file, ACP runtimes the system prompt or rules their driver takes), a saved preset after the station's instructions.
   A host-isolated Comma (`mcp_only`) session gets only its owner's instructions, and can archive only still.fail chats it leads.
 - What the station tells an agent apart from its chat (a job's end, its workspace over its limit, another station's
-  chat's state) is a station notice (`InboxNotices`), no entry.
+  chat's state) is a station notice (`InboxNotices`), no entry. A led chat's end stays owed in `opened_chats` until
+  its leader read it (`opener_owed.pion`).
 - A vault use an agent asks posts its card in the asking chat at once, and a person's decision is told to that
   session before the answer goes: never an answer saying a card was posted when none was.
 - A turn ending without a state is closed as completed and nudged (`nudge.pion`), once if it posted; one that told
@@ -139,7 +140,7 @@ A file's Node source is its head comment's to say.
 
 - Use station_sys for Windows paths and wide environment reads. Narrow reads can lose non-ASCII characters.
   `scripts/station-windows-posix-guard.ts` checks it.
-- What it lacks against Node: `scripts/pion-station-gaps.ts`.
+- What it lacks: `scripts/pion-station-gaps.ts`.
 - The host links no system library for SQLite, HTTP, TLS or crypto: SQLite is the one `libstillfail_shell.a` bundles,
   and every outbound request, WebSocket and TLS socket goes through host_native's private shell
   (`host_native/native/net.h`, `host_native/native/sock.c`, `host_native/src/net.pion`), each call answered on the
@@ -155,7 +156,7 @@ A file's Node source is its head comment's to say.
   itself (`kill`, `waitpid`, `link`, `renameat`: MinGW has none, so the link fails). They say `int64_t`, never `long`
   (32 bits there). The platform is `os_name() == "win32"`; paths may be drive-letter absolute. Read the environment and PATH with the wide API: under code page 1252
   the C runtime's `getenv` turns Chinese directory names into `?` (`host_upkeep/native/command_win_test.c`).
-- A serverless station sleeps as hub-sleep.ts says: a managed one asks only with `--launcher-sleep`; after `sleep.ok`
+- A serverless station sleeps as hub-sleep.ts says (not while updating): a managed one asks only with `--launcher-sleep`; after `sleep.ok`
   it shuts down through its launcher, or exits 42 after a standalone shutdown.
 - The station's listeners and its launcher's channel are kept from every child process
   (`host_runtime::keep_from_children`).
@@ -185,6 +186,6 @@ on x64, `station-win-arm64` on ARM64).
 The native stream contract (small socket buffers, real OS threads, a child process group) runs with assertions enabled.
 Station tests take the built host's absolute path in `STILLFAIL_MB_STATION_BIN`. `tests/e2e/` holds the multi-station
 black-box suites restored, assertions unchanged, from the deleted `station/test/mb-*` files. Handovers from Node
-start from its last release (`scripts/last-node-release.sh`), never from `station/src/`. Never weaken one to
+start from its last release (`scripts/last-node-release.sh`), the one there is. Never weaken one to
 make this host pass: skip it by name until the host does it. Keep TAP inputs and counts in
 `tests/ci-tap-suites.json` with the tests on the PR head.

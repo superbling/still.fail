@@ -78,9 +78,10 @@ elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
   if plan_has station; then
     want="$want pion-reader:linux-x64 station-pion:linux-x64"
   fi
-  # check-base's G3 (station/side/pion-station-sessions-host-e2e.test.ts) runs station-pion: one main has not
-  # published yet is built here with its caches, never cold inside check-base's 5 minutes.
-  if plan_has check_base_g3; then
+  # check-base's G3 (station/side/pion-station-sessions-host-e2e.test.ts) and the core's end to end runs
+  # (scripts/e2e-local.sh) run station-pion: one main has not published yet is built here with its caches, never cold
+  # inside their 5 minutes.
+  if plan_any check_base_g3 side_core; then
     case " $want " in *" station-pion:linux-x64 "*) ;; *) want="$want station-pion:linux-x64" ;; esac
   fi
   check_want="$want"
@@ -110,7 +111,7 @@ else
   if plan_has station_win_arm64_tests; then
     want=$(add_parts "$want" runner:win32-arm64 pion-reader:win32-arm64 cli:win32-arm64)
   fi
-  if plan_has check_base_g3; then
+  if plan_any check_base_g3 side_core; then
     case " $want " in *" station-pion:linux-x64 "*) ;; *) want="$want station-pion:linux-x64" ;; esac
   fi
   if plan_any check_mac station mac_build_macos release_smoke; then want="$want --mac"; fi
@@ -154,7 +155,7 @@ else
   if plan_has station_win_arm64_tests; then
     missing_want=$(add_parts "$missing_want" runner:win32-arm64 pion-reader:win32-arm64 cli:win32-arm64)
   fi
-  if plan_has check_base_g3; then
+  if plan_any check_base_g3 side_core; then
     case " $missing_want " in *" station-pion:linux-x64 "*) ;; *) missing_want="$missing_want station-pion:linux-x64" ;; esac
   fi
   if [ -n "${missing_want// /}" ]; then missing=$(pick $missing_want); else missing=""; fi

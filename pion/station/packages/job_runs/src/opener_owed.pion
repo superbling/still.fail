@@ -1,0 +1,129 @@
+// What the leader of a chat is still owed: how a turn of that chat ended, not read by the leader yet. Kept in the
+// chat's `opened_chats` row (`owed`, a JSON array, the oldest first) from the write that ends the turn until the write
+// that takes the notice as delivered, so a stop, a kill or a power loss between them loses none.
+//
+// One text for both writers of a turn's end: sessions_actors `endTurn`/`startTurnFor` and host_sessions'.
+//
+// Each: `{id, parent, state, words, at}` and, on one that stands for others left out, `more`. `given` (`{turn, name, at}`)
+// is on one handed to a turn of its leader, which has yet to be over; `tries`, how many it was handed to; `again`, that
+// one before may have read it; `over`, how many stations took it over from another. `id` is `<turn>:<state>`,
+// the same however often and from whichever station it is told. `parent` is who led the chat then: another leader since
+// is owed nothing of it.
+
+import "base_codec"
+import "sql_db"
+
+/// How many a chat's row keeps. Past it the oldest is left out and counted in the next (`more`): never the newest, which
+/// says where the chat stands.
+pub let OPENER_OWED_MOST : Int = 8
+
+let KEPT : String = "(CASE WHEN json_valid(owed) THEN owed ELSE '[]' END)"
+
+pub fn opener_owed_id(turn : String, state : String) -> String { turn + ":" + state }
+
+pub fn opener_owed_json(id : String, state : String, words : String, at : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("state", base_codec::json_str(state)),
+    ("words", base_codec::json_str(words)),
+    ("at", sql_db::int64_to_json(at)),
+  ])
+}
+
+pub fn opener_owed_id_of(owed : base_codec::Json) -> String {
+  match base_codec::json_get(owed, "id") { Some(Str(s)) => s; _ => "" }
+}
+
+/// Keeps `owed` for the leader of chat `child` (`child_station` "": a chat here), in the caller's transaction. One that
+/// says whose it is (`parent`) is kept for that leader alone. False where nobody leads it, or it is owed already.
+pub fn opener_owe(on : RunsDb, child_station : String, child : String, owed : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
+  let id = opener_owed_id_of(owed)
+  if id == "" || child == "" { return Ok(false) }
+  let sql = "UPDATE opened_chats SET owed=json_insert(CASE WHEN json_array_length" + KEPT + ">=?5 THEN" +
+  " json_set(json_remove(owed,'$[0]'),'$[0].more',COALESCE(json_extract(owed,'$[0].more'),0)+COALESCE(json_extract(owed,'$[1].more'),0)+1)" +
+  " ELSE " + KEPT + " END,'$[#]',json_set(json(?3),'$.parent',parent))" +
+  " WHERE child_station=?1 AND child=?2 AND (led IS NULL OR led!=0)" +
+  " AND parent=COALESCE(json_extract(?3,'$.parent'),parent)" +
+  " AND NOT EXISTS (SELECT 1 FROM json_each" + KEPT + " j WHERE json_extract(j.value,'$.id')=?4)"
+  let n = unless_old((on.run)(sql, [
+    base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(base_codec::json_stringify(owed)),
+    base_codec::json_str(id), base_codec::json_int(OPENER_OWED_MOST),
+  ]))?
+  Ok(n > 0)
+}
+
+// A store locked as this station opened it may lack the column until its next start: a turn ends there all the same, its
+// leader told from memory alone.
+fn unless_old(done : Result[Int, sql_db::SqlError]) -> Result[Int, sql_db::SqlError] {
+  match done {
+    Err(e) if e.message.contains("no such column: owed") => Ok(0)
+    _ => done
+  }
+}
+
+/// Strikes `id` off what the leader of `child` is owed: read, or never to be told.
+pub fn opener_owed_strike(on : RunsDb, child_station : String, child : String, id : String) -> Result[Int, sql_db::SqlError] {
+  unless_old((on.run)(
+    "UPDATE opened_chats SET owed=(SELECT NULLIF(json_group_array(json(j.value)),'[]') FROM json_each(owed) j WHERE json_extract(j.value,'$.id')!=?3)" +
+    " WHERE child_station=?1 AND child=?2 AND json_valid(owed)",
+    [base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(id)],
+  ))
+}
+
+let ITS_OWN : String = " WHERE child_station=?1 AND child=?2 AND json_valid(owed)"
+
+fn each_owed(value : String) -> String { "UPDATE opened_chats SET owed=(SELECT json_group_array(" + value + ") FROM json_each(owed) j)" + ITS_OWN }
+
+/// `id` was handed to `turn` of its leader under `name` ("" none): owed until that turn is over.
+pub fn opener_owed_given(on : RunsDb, child_station : String, child : String, id : String, turn : String, name : String, at : Int64) -> Result[Int, sql_db::SqlError] {
+  let given = base_codec::json_obj([("turn", base_codec::json_str(turn)), ("name", base_codec::json_str(name)), ("at", sql_db::int64_to_json(at))])
+  unless_old((on.run)(
+    each_owed("json(CASE WHEN json_extract(j.value,'$.id')=?3 THEN json_set(j.value,'$.given',json(?4),'$.tries',COALESCE(json_extract(j.value,'$.tries'),0)+1) ELSE j.value END)"),
+    [base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(given))],
+  ))
+}
+
+/// The turn `id` was handed to is over and its leader did not read it, or may not have (`again`): to be told once more.
+/// `counted` false: that turn failed before it was read, and is none of those it was handed to.
+pub fn opener_owed_unread(on : RunsDb, child_station : String, child : String, id : String, again : Bool, counted~ : Bool = true) -> Result[Int, sql_db::SqlError] {
+  let left = if counted { "j.value" } else { "json_set(j.value,'$.tries',COALESCE(json_extract(j.value,'$.tries'),0)-(json_type(j.value,'$.given') IS NOT NULL))" }
+  let value = if again { "json_set(json_remove(" + left + ",'$.given'),'$.again',1)" } else { "json_remove(" + left + ",'$.given')" }
+  unless_old((on.run)(
+    each_owed("json(CASE WHEN json_extract(j.value,'$.id')=?3 THEN " + value + " ELSE j.value END)"),
+    [base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(id)],
+  ))
+}
+
+/// Puts back `owed` of leader `parent`, struck off before its leader's turn failed with nothing done: where it was, by when
+/// it ended. Not where the row is full of later ones, nor of another leader's since.
+pub fn opener_owed_back(on : RunsDb, child_station : String, child : String, parent : String, owed : base_codec::Json) -> Result[Int, sql_db::SqlError] {
+  let kept = "(SELECT value,CAST(key AS REAL) AS k FROM json_each" + KEPT + " UNION ALL SELECT json(?4)," +
+  "COALESCE((SELECT MIN(key)-0.5 FROM json_each" + KEPT + " j WHERE json_extract(j.value,'$.at')>json_extract(?4,'$.at')),1e9))"
+  unless_old((on.run)(
+    "UPDATE opened_chats SET owed=(SELECT json_group_array(json(value)) FROM (SELECT value FROM " + kept + " ORDER BY k))" +
+    " WHERE child_station=?1 AND child=?2 AND parent=?3 AND (led IS NULL OR led!=0) AND json_array_length" + KEPT + "<?6" +
+    " AND NOT EXISTS (SELECT 1 FROM json_each" + KEPT + " j WHERE json_extract(j.value,'$.id')=?5)",
+    [
+      base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(parent),
+      base_codec::json_str(base_codec::json_stringify(owed)), base_codec::json_str(opener_owed_id_of(owed)), base_codec::json_int(OPENER_OWED_MOST),
+    ],
+  ))
+}
+
+/// Nothing is owed by the row of `child` any more.
+pub fn opener_owed_clear(on : RunsDb, child_station : String, child : String) -> Result[Int, sql_db::SqlError] {
+  unless_old((on.run)("UPDATE opened_chats SET owed=NULL WHERE child_station=?1 AND child=?2 AND owed IS NOT NULL", [base_codec::json_str(child_station), base_codec::json_str(child)]))
+}
+
+/// Nothing is owed leader `parent` here any more: its chat is archived or deleted.
+pub fn opener_owed_gone(on : RunsDb, parent : String) -> Result[Int, sql_db::SqlError] {
+  unless_old((on.run)("UPDATE opened_chats SET owed=NULL WHERE parent_station='' AND parent=?1 AND owed IS NOT NULL", [base_codec::json_str(parent)]))
+}
+
+/// What a row's `owed` holds, the oldest first.
+pub fn opener_owed_list(kept : base_codec::Json) -> Array[base_codec::Json] {
+  match kept {
+    Str(text) if text != "" => match base_codec::json_parse(text) { Ok(Arr(xs)) => xs; _ => [] }
+    _ => []
+  }
+}

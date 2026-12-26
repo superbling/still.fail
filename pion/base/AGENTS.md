@@ -9,10 +9,10 @@ Declared in `[workspace.dependencies]` in `pion.toml` via official Git tags:
 - `base64` (`base64-v0.1.2`): RFC 4648 Base64 / Base64URL and hex codecs.
 - `effect` (`effect-v0.1.3`): single-threaded cooperative fiber runtime (`Runtime`, `Fiber`, `Deferred`, `EffectScope`, `Queue`, `Semaphore`, `Rng`, deterministic `TestClock`, interruption) plus built-in priority lane `Scheduler` / `Preempt` / `priority_*`, and a host's turn a task at a time (`run_ready_while`, `tick_while`, `ready_mark` / `run_ready_from`, `last_task_name`).
 - `crypto` (`crypto-v0.8.8`): SHA-256, SHA-512, SHA-1, HMAC-SHA-256, strict RFC 8032 Ed25519 signing/verification, and P-256 ECDSA/SEC1 verification (`p256_validate_pubkey`, `p256_verify_der`, `p256_verify_es256`).
-- `flate` (`flate-v0.1.15`): RFC 1951/1950/1952 deflate/zlib/gzip and IEEE CRC-32 / Adler-32 checksums.
+- `flate` (`flate-v0.1.17`): RFC 1951/1950/1952 deflate/zlib/gzip and IEEE CRC-32 / Adler-32 checksums.
 - `url` (`url-v0.1.4`): WHATWG URL parsing and percent-encoding.
 - `time` (`time-v0.1.0`): Gregorian calendar and ISO 8601 / RFC 3339 formatting/parsing.
-- `http1` (`http1-v0.2.0`): HTTP/1.1 parser/encoder and WHATWG `SseDecoder`.
+- `http1` (`http1-v0.2.1`): HTTP/1.1 parser/encoder and WHATWG `SseDecoder`.
 - `json5` (`json5-v0.1.0`): JSON5 / JSONC / strict JSON parser, serializer, Pointer, and Patch.
 
 ## Local Packages
@@ -36,7 +36,7 @@ Declared in `[workspace.dependencies]` in `pion.toml` via official Git tags:
   (`pion/client-core/packages/core_runtime/src/drain.pion` `wake_turn`, `app_waits`), giving way after each answer and
   each task, or a burst of answers (a wake's, a stream's catch-up) and what it sets going holds every message the app
   sent meanwhile behind it.
-- A `SqlDriver` answers what the shell answers via `sql.*`: the same files, rows, changes, SQLite's errors, `ASK_PREEMPTED` / `ASK_REFUSED` messages, meter fingerprints and tally, so no caller tells the two apart; only `sql.total`'s `cache_miss` (`sql::total_cache_misses`) is the driver's alone, and a reader takes it as unsaid where the shell says none. `packages/shell` and `packages/sql` stay pure (no `extern "C"`); the driver's natives live in the host's package.
+- A `SqlDriver` answers what the shell answers via `sql.*`: the same files, rows, changes, SQLite's errors, `ASK_PREEMPTED` / `ASK_REFUSED` messages, meter fingerprints and tally, so no caller tells the two apart; only `sql.total`'s `cache_miss` (`sql::total_cache_misses`) is the driver's alone, and a reader takes it as unsaid where the shell says none. On `sql.turn`, both Web and native rank entries by duration descending (ties broken by steps descending, then fingerprint ascending), and Web meters `BEGIN`/`COMMIT`/`ROLLBACK` (`endStep` `COMMIT`/`ROLLBACK` included in `sql.total`). `packages/shell` and `packages/sql` stay pure (no `extern "C"`); the driver's natives live in the host's package.
 - A statement under a budget (`sql`'s `all_within`, `run_within`, `within_step`) runs only outside any transaction or in a step of its own, a `SELECT`/`WITH` read alone also inside one: SQLite rolls a whole transaction back when a write in it is interrupted, and `run_soon` keeps one open across turns. The shell refuses the rest (`shell::ASK_REFUSED`), never runs it unbudgeted. `Sql::giving_way` puts every plain read made inside it under such a budget, outside transactions alone: where it says one was given up, nothing it answered or kept may be used. `shell_native::with_waiting` names what those reads give way to meanwhile.
 - What a handle owes its WAL (`Sql::wal_dirty_writes`, `wal_dirty_bytes`) is counted from its own writes; the WAL file is looked at only as a driver opens a database (`SqlDriver::open_wal_bytes`), never on a commit or wake: a `PASSIVE` checkpoint never shrinks the file, so its size polled keeps asking for checkpoints that give nothing back.
 - Run `shell_abi_test.c` with `shell_pion.c` under `-Wall -Wextra -Werror` plain, `-fsanitize=thread`, and `-fsanitize=address,undefined`.

@@ -666,6 +666,8 @@ export const CHAT_SHAPES: Record<string, Shape> = {
     ["state", "String", { doc: "retry | host | refill | slot | calls: it goes on by itself (tries again; its lender is reached; its quota is given\nagain; its account has a slot; its account's calls of the hour drop). stopped: it goes on once a person has it." }],
     ["at", opt("i64"), { client: opt("I54"), doc: "When that is, as last known (ms since epoch): its next try, or its quota given again (stopped at its quota, too).\nAbsent when not known." }],
     ["then", opt("String"), { said: true, doc: "What it does then, in words, for where `at` is not known (goes on once it is reached). Absent when stopped." }],
+    ["failure", opt("String"), { doc: "The bell's failure key for this viewer and this stopped turn, without the inbox prefix." }],
+    ["dismissed", opt("bool"), { doc: "True only when this viewer has dismissed that failure." }],
   ], { doc: "How the agent a notice is about stands where its last turn left it (views `notice_shown.pion` `standing_state`)." }),
   NoticeSoftware: struct([
     ["runtime", "String", { doc: "The runtime the notice is about (`codex`, etc.: `software.update`'s `id`)." }],

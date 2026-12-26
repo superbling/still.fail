@@ -104,13 +104,7 @@ fn model_runtimes_at(w_opt : Option[World], db : sql_db::Db, data : String, ws :
   for raw in values(prop(cfg,"profiles")) {
     let id = field(raw,"id")
     if id == "" || !profile_serves_ws(raw,Some(ws),optional(home)) { continue }
-    let runtimes = string_items(prop(raw,"runtimes"))
-    if runtimes.length() == 0 {
-      for rt in resolved_profile_runtimes(raw) {
-        if !runtimes.contains(rt) { runtimes.push(rt) }
-      }
-      if runtimes.length() == 0 && field(raw,"runtime") != "" { runtimes.push(field(raw,"runtime")) }
-    }
+    let runtimes = effective_profile_runtimes(raw)
     for rt in runtimes {
       if out.contains(rt) { continue }
       match station_drivers::runtime_kind_from_str(rt) { Some(k) if !station_drivers::is_runtime_disabled(k,disabled) => (); _ => continue }
@@ -119,6 +113,91 @@ fn model_runtimes_at(w_opt : Option[World], db : sql_db::Db, data : String, ws :
     }
   }
   out
+}
+
+fn runtime_fits_speed(runtime : String, speed : String) -> Bool {
+  let sp = speed.trim()
+  if sp == "" { return true }
+  if sp == "ultrafast" { return runtime == "codex" }
+  runtime == "claude" || runtime == "codex"
+}
+
+// Preferred non-ACP runtime for `model` when `runtime` was omitted:
+// - Filters candidate runtimes by `speed` compatibility (`ultrafast` -> `codex`, `standard`/`fast` -> `claude`/`codex`).
+// - Honors a matching profile's explicit `runtimeOrder`.
+// - If no matching profile has explicit `runtimeOrder`, preserves `fallback_rt` whenever it can serve `(model, speed)`.
+// - Otherwise picks the sole matching profile's first compatible runtime instead of reporting ambiguity.
+fn preferred_model_runtime_at(w_opt : Option[World], db : sql_db::Db, data : String, ws : String, home : String, model : String, speed~ : String = "", fallback_rt~ : String = "") -> Option[String] {
+  let cfg = match failover_disk_json(w_opt,data + "/config.json") { Ok(c) => c; Err(_) => return None }
+  let disabled = string_items(prop(cfg,"disabledRuntimes"))
+  let snap = ProfileStatusSnapshot::load(db)
+  let sp = speed.trim()
+  let mut single_profiles = 0
+  let mut single_first : Option[String] = None
+  let mut fallback_ok = false
+  for raw in values(prop(cfg,"profiles")) {
+    let id = field(raw,"id")
+    if id == "" || !profile_serves_ws(raw,Some(ws),optional(home)) { continue }
+    let has_order = string_items(prop(raw,"runtimeOrder")).length() > 0
+    let mut first_for_profile : Option[String] = None
+    for rt in effective_profile_runtimes(raw) {
+      if rt == "acp" || !runtime_fits_speed(rt, sp) { continue }
+      match station_drivers::runtime_kind_from_str(rt) { Some(k) if !station_drivers::is_runtime_disabled(k,disabled) => (); _ => continue }
+      match parse_profile_config(cfg,data,id,rt) {
+        Ok(p) if station_drivers::profile_serves_model(snap.live_catalog(p),Some(model)) => {
+          if first_for_profile.is_none() { first_for_profile = Some(rt) }
+          if fallback_rt != "" && rt == fallback_rt { fallback_ok = true }
+          if has_order { return Some(rt) }
+        }
+        _ => ()
+      }
+    }
+    match first_for_profile {
+      Some(rt) => {
+        single_profiles += 1
+        if single_profiles == 1 { single_first = Some(rt) }
+      }
+      None => ()
+    }
+  }
+  if fallback_ok { return None }
+  if single_profiles == 1 { single_first } else { None }
+}
+
+fn preferred_model_runtime_in_cfg(cfg : base_codec::Json, matching : Array[String], model~ : String = "", ws~ : String = "", home~ : String = "", speed~ : String = "", fallback_rt~ : String = "") -> Option[String] {
+  let disabled = string_items(prop(cfg,"disabledRuntimes"))
+  let sp = speed.trim()
+  let mut single_profiles = 0
+  let mut single_first : Option[String] = None
+  for raw in values(prop(cfg,"profiles")) {
+    if prop(raw,"enabled") is Bool(false) { continue }
+    if ws != "" && !profile_serves_ws(raw, Some(ws), optional(home)) { continue }
+    if model != "" {
+      let listed = string_items(prop(raw,"models"))
+      let own_m = field(raw,"model")
+      let off_m = string_items(prop(raw,"disabledModels"))
+      if off_m.contains(model) { continue }
+      if (listed.length() > 0 || own_m != "") && !listed.contains(model) && own_m != model { continue }
+    }
+    let has_order = string_items(prop(raw,"runtimeOrder")).length() > 0
+    let mut first_rt : Option[String] = None
+    for rt in effective_profile_runtimes(raw) {
+      if rt != "acp" && !disabled.contains(rt) && runtime_fits_speed(rt, sp) && matching.contains(rt) {
+        first_rt = Some(rt)
+        break
+      }
+    }
+    match first_rt {
+      Some(rt) => {
+        if has_order { return Some(rt) }
+        single_profiles += 1
+        if single_profiles == 1 { single_first = Some(rt) }
+      }
+      None => ()
+    }
+  }
+  if fallback_rt != "" && matching.contains(fallback_rt) && runtime_fits_speed(fallback_rt, sp) { return None }
+  if single_profiles == 1 { single_first } else { None }
 }
 
 // The login of `pool` (a chat's logins to run on, more than one) a runtime takes for a model: the one it ran on where
@@ -334,16 +413,121 @@ fn apply_session_change(t : sql_db::Db, key : String, change : base_codec::Json,
   let row = match t.first("SELECT runtime,profile,profile_pinned,profiles,model,effort,runtime_session_id,context,speed FROM sessions WHERE key=?1",[k])? { Some(r) => r; None => return Err(reject("unknown session " + key)) }
   let was = text_column(row,"runtime")
   let mut runtime = match base_codec::json_get(change,"runtime") { Some(Str(r)) => r; _ => was }
-  match (base_codec::json_get(change,"runtime"),base_codec::json_get(change,"model")) {
-    (None,Some(Str(m))) if infer && was != "acp" && m != "" => {
-      let matching : Array[String] = []
-      for r in (pick.runtimes)(m) { if r != "acp" { matching.push(r) } }
-      if !matching.contains(was) {
-        if matching.length() == 1 { runtime = matching[0] }
-        else if matching.length() > 1 { return Err(reject("model " + m + " runs on multiple runtimes (" + matching.join(", ") + "): pass runtime")) }
+  let mut runtime_inferred = false
+  let want_speed = match base_codec::json_get(change,"speed") {
+    Some(Str(s)) => s.trim()
+    Some(_) => ""
+    None => if drop_model_ultrafast(change, false, text_column(row,"model"), text_column(row,"speed")) { "" } else { text_column(row,"speed") }
+  }
+  let pre_repick = prop(change,"repick") is Bool(true)
+  let pre_asked_p = match base_codec::json_get(change,"profile") { Some(Str(p)) => p.trim(); _ => "" }
+  let pre_clear_p = match base_codec::json_get(change,"profile") { Some(Null) => true; Some(Str(p)) if p.trim() == "" => true; _ => false }
+  let pre_profiles_opt = base_codec::json_get(change,"profiles")
+  let explicit_profiles : Array[String] = match pre_profiles_opt {
+    Some(Arr(xs)) => {
+      let out : Array[String] = []
+      for x in xs { match x { Str(s) if s.trim() != "" && !out.contains(s.trim()) => out.push(s.trim()); _ => () } }
+      out
+    }
+    _ => []
+  }
+  let wants_infer = base_codec::json_get(change,"model").is_some() || base_codec::json_get(change,"profile").is_some() || pre_profiles_opt.is_some()
+  let row_pool : Array[String] = match base_codec::json_parse(text_column(row,"profiles")) {
+    Ok(Arr(xs)) => {
+      let out : Array[String] = []
+      for x in xs { match x { Str(s) if s.trim() != "" && !out.contains(s.trim()) => out.push(s.trim()); _ => () } }
+      out
+    }
+    _ => []
+  }
+  let target_profiles : Array[String] = if pre_asked_p != "" {
+    [pre_asked_p]
+  } else if pre_profiles_opt.is_some() {
+    explicit_profiles
+  } else if !pre_repick && !pre_clear_p && int_column(row,"profile_pinned") != 0L && text_column(row,"profile") != "" {
+    [text_column(row,"profile")]
+  } else if !pre_repick && !pre_clear_p && row_pool.length() > 1 {
+    row_pool
+  } else {
+    []
+  }
+  if base_codec::json_get(change,"runtime").is_none() && wants_infer {
+    if target_profiles.length() > 0 {
+      let disabled = string_items(prop(cfg,"disabledRuntimes"))
+      let mut picked : Option[String] = None
+      let mut any_fits_was = false
+      let mut first_compat : Option[String] = None
+      for tp in target_profiles {
+        match config_profile_named(cfg, tp) {
+          Ok(pid) => {
+            for raw_p in values(prop(cfg, "profiles")) {
+              if field(raw_p, "id") != pid { continue }
+              let prof_rts : Array[String] = []
+              for r in effective_profile_runtimes(raw_p) {
+                if !disabled.contains(r) && runtime_fits_speed(r, want_speed) && !prof_rts.contains(r) { prof_rts.push(r) }
+              }
+              if prof_rts.length() > 0 {
+                if prof_rts.contains(was) { any_fits_was = true }
+                if first_compat.is_none() { first_compat = Some(prof_rts[0]) }
+                if picked.is_none() && string_items(prop(raw_p,"runtimeOrder")).length() > 0 {
+                  picked = Some(prof_rts[0])
+                }
+              }
+              break
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      match picked {
+        Some(r) => {
+          runtime = r
+          if runtime != was { runtime_inferred = true }
+        }
+        None => if !any_fits_was {
+          match first_compat {
+            Some(r) => {
+              runtime = r
+              if runtime != was { runtime_inferred = true }
+            }
+            None => ()
+          }
+        }
+      }
+    } else if pre_profiles_opt.is_none() || explicit_profiles.length() == 0 {
+      match base_codec::json_get(change,"model") {
+        Some(Str(m)) if infer && was != "acp" && m != "" && runtime == was => {
+          let matching : Array[String] = []
+          for r in (pick.runtimes)(m) {
+            if r != "acp" && runtime_fits_speed(r, want_speed) && !matching.contains(r) { matching.push(r) }
+          }
+          let row_ws = match t.first("SELECT ws FROM sessions WHERE key=?1",[k])? { Some(r) => text_column(r,"ws"); None => "" }
+          let row_home = if data != "" { failover_home_ws(None, data).unwrap_or("") } else { "" }
+          let pref_opt = if data != "" {
+            preferred_model_runtime_at(None, t, data, if row_ws != "" { row_ws } else { row_home }, row_home, m, speed=want_speed, fallback_rt=was)
+          } else {
+            preferred_model_runtime_in_cfg(cfg, matching, model=m, ws=row_ws, home=row_home, speed=want_speed, fallback_rt=was)
+          }
+          match pref_opt {
+            Some(pref) => {
+              runtime = pref
+              if runtime != was { runtime_inferred = true }
+            }
+            None => {
+              if !matching.contains(was) {
+                if matching.length() == 1 {
+                  runtime = matching[0]
+                  if runtime != was { runtime_inferred = true }
+                } else if matching.length() > 1 {
+                  return Err(reject("model " + m + " runs on multiple runtimes (" + matching.join(", ") + "): pass runtime"))
+                }
+              }
+            }
+          }
+        }
+        _ => ()
       }
     }
-    _ => ()
   }
   let moved = runtime != was
   let drop_uf = drop_model_ultrafast(change,moved,text_column(row,"model"),text_column(row,"speed"))
@@ -424,8 +608,11 @@ fn apply_session_change(t : sql_db::Db, key : String, change : base_codec::Json,
   match listed { Arr(xs) if xs.length() > 1 => { for x in xs { match x { Str(p) if !pool.contains(p) => pool.push(p); _ => () } } }; _ => () }
   // (`keep`: the login it runs on stays where it serves the model; a pinned one stays whatever)
   let pinned_now = match sql_db::row_val(row,"profile_pinned") { Num(n,_) => n != 0.0; _ => false }
+  let keep_pinned_on_move = runtime_inferred && pinned_now && !repick && !clear_profile && profiles.is_none() && single_asked == "" && current != ""
+  let keep_pool_on_move = runtime_inferred && !pinned_now && !repick && !clear_profile && profiles.is_none() && pool.length() > 1
   let choose = fn(keep : Bool) -> Result[station_drivers::Profile,sql_db::SqlError] {
     if named != "" { return (pick.run)(runtime,model_text,named,eff_speed) }
+    if keep_pinned_on_move { return (pick.run)(runtime,model_text,current,eff_speed) }
     if pool.length() > 1 { return pick_in(pick,runtime,model_text,pool,current,keep,eff_speed) }
     if preferred_account != "" && named == "" && pool.length() == 0 && (!pinned_now || clear_profile || profiles.is_some()) {
       match (pick.run)(runtime,model_text,preferred_account,eff_speed) {
@@ -442,11 +629,13 @@ fn apply_session_change(t : sql_db::Db, key : String, change : base_codec::Json,
     }
     (pick.run)(runtime,model_text,"",eff_speed)
   }
-  let pinned = runtime == "acp" || single_asked != ""
+  let pinned = runtime == "acp" || single_asked != "" || keep_pinned_on_move
   let profiles_json = match profiles {
     Some(Arr(xs)) if xs.length() > 0 => base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(xs)))
     Some(_) => base_codec::json_null()
-    None => if pinned {
+    None => if keep_pinned_on_move || keep_pool_on_move {
+      sql_db::row_val(row, "profiles")
+    } else if pinned {
       base_codec::json_str(base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(asked_profile)])))
     } else if repick && !pinned_now && pool.length() > 1 {
       sql_db::row_val(row, "profiles")
@@ -855,7 +1044,7 @@ fn configure_here(db : sql_db::Db, cloud : base_codec::Json, workspace : Option[
   Ok((target,out,led))
 }
 
-fn configure(w : World, db : sql_db::Db, owner : TurnOwner, remoting : Remoting, workspace : Option[String], caller : String, args : base_codec::Json, on_configured~ : Option[(String, ConfigureEffect) -> Unit] = None) -> Result[base_codec::Json,sql_db::SqlError] {
+fn configure(w : World, db : sql_db::Db, owner : TurnOwner, remoting : Remoting, workspace : Option[String], caller : String, args : base_codec::Json, on_configured~ : Option[(Scope, String, ConfigureEffect) -> Unit] = None, s_opt~ : Option[Scope] = None) -> Result[base_codec::Json,sql_db::SqlError] {
   if is_external_plugin_session(db,caller) { return Err(reject(PLUGIN_EXTERNAL_REFUSAL)) }
   let cloud = remoting.cloud_state()
   if has_classification(args) && has_chat_settings(args) {
@@ -874,9 +1063,9 @@ fn configure(w : World, db : sql_db::Db, owner : TurnOwner, remoting : Remoting,
     None => ()
   }
   if eff.updated {
-    match on_configured {
-      Some(f) => f(target, eff)
-      None => after_session_configured_with(Some(w), db, owner, target, eff, now, now_switch=false)
+    match (on_configured, s_opt) {
+      (Some(f), Some(s)) => f(s, target, eff)
+      _ => after_session_configured_with(Some(w), db, owner, target, eff, now, now_switch=false)
     }
   } else if eff.afresh_only || led.is_some() {
     told_session(owner,target)
@@ -919,14 +1108,15 @@ fn configure_settings_at(
   key : String,
   args : base_codec::Json,
   now_ms : Int64,
+  s_opt~ : Option[Scope] = None,
   now_switch~ : Bool = false,
   by~ : String = "",
-  on_compact~ : Option[(String) -> Unit] = None,
-  on_deliver~ : Option[(String) -> Unit] = None,
-  on_resume~ : Option[(Map[String, base_codec::Json], Int64, String) -> Bool] = None,
+  on_compact~ : Option[(Option[Scope], String) -> Unit] = None,
+  on_deliver~ : Option[(Option[Scope], String) -> Unit] = None,
+  on_resume~ : Option[(Option[Scope], Map[String, base_codec::Json], Int64, String) -> Bool] = None,
 ) -> Result[base_codec::Json,sql_db::SqlError] {
   let (out, eff) = configure_settings_db(w_opt,db,owner,key,args,now_ms,by=by)?
-  after_session_configured_with(w_opt,db,owner,key,eff,now_ms,now_switch=now_switch,on_compact=on_compact,on_deliver=on_deliver,on_resume=on_resume)
+  after_session_configured_with(w_opt,db,owner,key,eff,now_ms,s_opt=s_opt,now_switch=now_switch,on_compact=on_compact,on_deliver=on_deliver,on_resume=on_resume)
   Ok(out)
 }
 

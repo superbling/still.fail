@@ -65,6 +65,7 @@ fn ExporterReply::take(self : ExporterReply, bytes : Bytes) -> Result[Option[Str
 // station stops (`stopping`); the rest a few seconds, or until `until_us` (a close's, runner.ts `closeGraceMs`).
 fn exporter_ask(w : World, worker : proc::Child, message : json::JsonValue, id : Int64, stopping : Option[AtomicInt] = None, until_us : Int64 = 0L) -> Result[String,String] {
   let kind = string_field(message,"type")
+  let with_misses = kind == "sources" && match json::obj_get(message, "withMisses") { Some(json::JsonValue::JBool(true)) => true; _ => false }
   let line = json::stringify(replace_field(replace_field(message,"id",json::JsonValue::JInt(id)),"now",json::JsonValue::JInt(clock_now_ms(w)))) + "\n"
   match stopping { Some(s) if s.load() != 0 => return Err("replica exporter stopping"); _ => () }
   if proc::child_write_stdin_str(w,worker,line)? != line.length() { return Err("replica exporter input closed") }
@@ -83,7 +84,12 @@ fn exporter_ask(w : World, worker : proc::Child, message : json::JsonValue, id :
             let m = json::parse(text.trim())?
             if json::as_int(field_value(m,"id")) != Some(id) { return Err("replica exporter answered another ask") }
             match json::obj_get(m,"answer") {
-              Some(answer) => return Ok(json::stringify(answer))
+              Some(answer) => {
+                if with_misses {
+                  return Ok(json::stringify(obj([json::field("answer", answer), json::field("diag", field_value(m, "diag"))])))
+                }
+                return Ok(json::stringify(answer))
+              }
               None => return Err("replica exporter refused " + kind + ": " + string_field(m,"failed") + string_field(m,"error"))
             }
           }
@@ -155,15 +161,68 @@ fn close_exporter_child(w : World, worker : proc::Child, pid : AtomicInt, grace_
   }
 }
 
-// The export started, told where the station is (the last `places` asked: none before the copies say so).
+fn handle_exporter_pin_state(pin_scopes : Map[String, json::JsonValue], kind : String, message : json::JsonValue) -> Unit {
+  if kind == "pinChunks" {
+    let pin_scope = string_field(message, "scope")
+    if pin_scope == "" { return }
+    match field_value(message, "hashes") {
+      json::JsonValue::JArr(items) => {
+        if items.length() == 0 { let _ = pin_scopes.remove(pin_scope) }
+        else { pin_scopes.set(pin_scope, json::JsonValue::JArr(items)) }
+      }
+      _ => ()
+    }
+  } else if kind == "unpinChunks" {
+    let pin_scope = string_field(message, "scope")
+    if pin_scope != "" { let _ = pin_scopes.remove(pin_scope) }
+  }
+}
+
+fn replay_exporter_pins(
+  pin_scopes : Map[String, json::JsonValue],
+  send_pin : (json::JsonValue) -> Result[String, String],
+) -> Result[Unit, String] {
+  let unsupported : Array[String] = []
+  for pin_scope in pin_scopes.keys() {
+    let msg = obj([
+      json::field("type", json::JsonValue::JStr("pinChunks")),
+      json::field("scope", json::JsonValue::JStr(pin_scope)),
+      json::field("hashes", pin_scopes[pin_scope]),
+    ])
+    match send_pin(msg) {
+      Ok(_) => ()
+      Err(e) if e.contains("no such ask") => unsupported.push(pin_scope)
+      Err(e) => return Err(e)
+    }
+  }
+  for pin_scope in unsupported {
+    let _ = pin_scopes.remove(pin_scope)
+  }
+  Ok(())
+}
+
+// The export started, told where the station is (the last `places` asked: none before the copies say so)
+// and replaying any active `pin_scopes` so in-flight S3 chunk protection survives child restarts.
 // None started once the station stops.
-fn spawn_exporter_child(w : World, argv : Array[String], pid : AtomicInt, places : String, stopping : AtomicInt) -> Result[proc::Child, String] {
+fn spawn_exporter_child(w : World, argv : Array[String], pid : AtomicInt, places : String, stopping : AtomicInt, pin_scopes : Map[String, json::JsonValue] = Map::new(), next_id : Int64 = 2L) -> Result[proc::Child, String] {
   if stopping.load() != 0 { return Err("replica exporter stopping") }
   let worker = proc::child_spawn(w, argv, proc::spawn_options())?
   pid.store(proc::child_pid(worker))
   let message = match json::parse(places) { Ok(m) => m; Err(_) => obj([json::field("type", json::JsonValue::JStr("places")), json::field("places", obj([json::field("home", json::JsonValue::JNull), json::field("workspaces", json::JsonValue::JArr([]))]))]) }
   match exporter_ask(w, worker, message, 1L, stopping=Some(stopping)) {
-    Ok(_) => Ok(worker)
+    Ok(_) => ()
+    Err(e) => {
+      let _ = close_exporter_child(w, worker, pid)
+      return Err(e)
+    }
+  }
+  let mut replay_id = next_id
+  match replay_exporter_pins(pin_scopes, fn(pin_msg : json::JsonValue) -> Result[String, String] {
+    let rid = replay_id
+    replay_id += 1L
+    exporter_ask(w, worker, pin_msg, rid, stopping=Some(stopping))
+  }) {
+    Ok(()) => Ok(worker)
     Err(e) => {
       let _ = close_exporter_child(w, worker, pid)
       Err(e)
@@ -193,17 +252,23 @@ fn step_exporter_cmd[T](
   is_alive : (T) -> Bool,
   spawn_fn : () -> Result[T, String],
   close_fn : (T) -> Result[Unit, String],
+  has_pins : Bool = false,
 ) -> (Option[T], Bool) {
   match cmd {
-    Trim(reply) => match alive {
-      Some(ch) => {
-        let _ = close_fn(ch)
-        let _ = reply.send(1)
-        (None, true)
-      }
-      None => {
-        let _ = reply.send(0)
-        (None, true)
+    Trim(reply) => if has_pins {
+      let _ = reply.send(0)
+      (alive, true)
+    } else {
+      match alive {
+        Some(ch) => {
+          let _ = close_fn(ch)
+          let _ = reply.send(1)
+          (None, true)
+        }
+        None => {
+          let _ = reply.send(0)
+          (None, true)
+        }
       }
     }
     Ensure(reply) => {
@@ -253,6 +318,7 @@ fn step_exporter_cmd[T](
 // message needed), then its program closed and its end told on `ended`.
 fn run_exporter_actor(w : World, argv : Array[String], pid : AtomicInt, stopping : AtomicInt, close_grace_ms : AtomicInt, cmds : Channel[ExporterCmd], ended : Channel[Result[Unit, String]]) -> Unit {
   let mut places = ""
+  let pin_scopes : Map[String, json::JsonValue] = Map::new()
   // Spawn the exporter child lazily on first Ask or Ensure so stations without
   // active backup/copies work avoid cold-starting a second station binary.
   let mut alive : Option[proc::Child] = None
@@ -275,10 +341,11 @@ fn run_exporter_actor(w : World, argv : Array[String], pid : AtomicInt, stopping
       break
     }
     match got {
-      // (one that ended, or was let go idle, started again first, told where the station is)
+      // (one that ended, or was let go idle, started again first, told where the station is and active pins)
       Some(Ask(line, reply)) => {
         let message = match json::parse(line) { Ok(m) => m; Err(e) => { let _ = reply.send(Err(e)); continue } }
-        if string_field(message, "type") == "places" {
+        let kind = string_field(message, "type")
+        if kind == "places" {
           places = line
           // If no exporter child is running yet, record `places` without spawning it;
           // `spawn_exporter_child` sends the latest `places` as message #1 on first real ask.
@@ -288,17 +355,36 @@ fn run_exporter_actor(w : World, argv : Array[String], pid : AtomicInt, stopping
           }
         }
         match alive { Some(ch) => match proc::child_try_wait(w, ch) { Ok(None) => (); _ => { let _ = close_exporter_child(w, ch, pid); alive = None } }; None => () }
+        if kind == "unpinChunks" {
+          handle_exporter_pin_state(pin_scopes, kind, message)
+          if alive.is_none() {
+            let _ = reply.send(Ok("{\"unpinned\":false,\"pinned\":0}"))
+            continue
+          }
+        }
         let worker = match alive {
           Some(ch) => ch
-          None => match spawn_exporter_child(w, argv, pid, places, stopping) {
-            Ok(ch) => { alive = Some(ch); ch }
-            Err(e) => { let _ = reply.send(Err(e)); continue }
+          None => {
+            let replay_start = next
+            next += pin_scopes.length().to_int64() + 1L
+            match spawn_exporter_child(w, argv, pid, places, stopping, pin_scopes=pin_scopes, next_id=replay_start) {
+              Ok(ch) => { alive = Some(ch); ch }
+              Err(e) => { let _ = reply.send(Err(e)); continue }
+            }
           }
+        }
+        if kind == "pinChunks" {
+          handle_exporter_pin_state(pin_scopes, kind, message)
         }
         next += 1L
         let answer = exporter_ask(w, worker, message, next, stopping=Some(stopping))
+        let unsupported_pin = kind == "pinChunks" && match answer { Err(e) => e.contains("no such ask"); Ok(_) => false }
+        if unsupported_pin {
+          let pin_scope = string_field(message, "scope")
+          if pin_scope != "" { let _ = pin_scopes.remove(pin_scope) }
+        }
         // (one that failed is started again at the next ask, as runner.ts `ProgramRunner` does)
-        if answer.is_err() {
+        if answer.is_err() && !unsupported_pin {
           let close_grace = if stopping.load() != 0 { close_grace_ms.load().to_int64() } else { 2000L }
           let close_res = close_exporter_child(w, worker, pid, grace_ms=close_grace)
           alive = None
@@ -316,8 +402,13 @@ fn run_exporter_actor(w : World, argv : Array[String], pid : AtomicInt, stopping
           alive,
           fn(ch : proc::Child) -> Int { proc::child_pid(ch) },
           fn(ch : proc::Child) -> Bool { match proc::child_try_wait(w, ch) { Ok(None) => true; _ => false } },
-          fn() -> Result[proc::Child, String] { spawn_exporter_child(w, argv, pid, places, stopping) },
+          fn() -> Result[proc::Child, String] {
+            let replay_start = next
+            next += pin_scopes.length().to_int64() + 1L
+            spawn_exporter_child(w, argv, pid, places, stopping, pin_scopes=pin_scopes, next_id=replay_start)
+          },
           fn(ch : proc::Child) -> Result[Unit, String] { close_exporter_child(w, ch, pid) },
+          has_pins=pin_scopes.length() > 0,
         )
         alive = next_alive
         if !keep { break }

@@ -18,7 +18,7 @@ import "station_store"
 // crosses a thread) and run there as its `Request::MessagePrepared` comes, or refused as the actor stops
 // (`refuse_message_preps`).
 #thread_local
-let MESSAGE_PREP_WAITERS : Map[Int64, (Result[String, String]) -> Unit] = Map::new()
+let MESSAGE_PREP_WAITERS : Map[Int64, (Option[Scope], Result[String, String]) -> Unit] = Map::new()
 let MESSAGE_PREP_NEXT_ID : AtomicInt = AtomicInt::new(1)
 
 pub struct MessagePrepJob {
@@ -54,16 +54,17 @@ fn MessagePrepJob::complete(self : MessagePrepJob, res : Result[String, String])
   if self.box.send(Request::MessagePrepared(self.req_id, res)) { wake() }
 }
 
-fn finish_message_prep(req_id : Int64, res : Result[String, String]) -> Unit {
+// `on` is the actor's own scope, None once it stops: nothing is delivered then.
+fn finish_message_prep(on : Option[Scope], req_id : Int64, res : Result[String, String]) -> Unit {
   match MESSAGE_PREP_WAITERS.get(req_id) {
-    Some(f) => { let _ = MESSAGE_PREP_WAITERS.remove(req_id); f(res) }
+    Some(f) => { let _ = MESSAGE_PREP_WAITERS.remove(req_id); f(on, res) }
     None => ()
   }
 }
 
 // Every prepared message still waiting, refused: the actor stopped, so no `Request::MessagePrepared` comes for it.
 fn refuse_message_preps() -> Unit {
-  for id in MESSAGE_PREP_WAITERS.keys() { finish_message_prep(id, Err("station stopping")) }
+  for id in MESSAGE_PREP_WAITERS.keys() { finish_message_prep(None, id, Err("station stopping")) }
 }
 
 fn submit_message_prep(
@@ -73,7 +74,8 @@ fn submit_message_prep(
   thread : String,
   body : String,
   cancel : host_runtime::CancelToken,
-  on_done : (Result[String, String]) -> Unit,
+  on : Option[Scope],
+  on_done : (Option[Scope], Result[String, String]) -> Unit,
 ) -> Bool {
   let (tid, parsed) = match message_prep_input(thread, body) { Some(pair) => pair; None => return false }
   let cards = message_card_prep(db, tid, parsed)
@@ -82,8 +84,8 @@ fn submit_message_prep(
   let files = if busy { "" } else { message_video_files(db, owner.data, tid, prop(parsed, "attachments")) }
   if cards.is_none() && files == "" { return false }
   let id = MESSAGE_PREP_NEXT_ID.fetch_add(1).to_int64()
-  MESSAGE_PREP_WAITERS.set(id, fn(result : Result[String, String]) -> Unit {
-    if host_runtime::cancelled(owner.stop) || host_runtime::cancelled(cancel) { on_done(Err("cancelled")) } else { on_done(result) }
+  MESSAGE_PREP_WAITERS.set(id, fn(on : Option[Scope], result : Result[String, String]) -> Unit {
+    if host_runtime::cancelled(owner.stop) || host_runtime::cancelled(cancel) { on_done(on, Err("cancelled")) } else { on_done(on, result) }
   })
   let job = Job::PrepareMessage(MessagePrepJob::{
     data: owner.data,
@@ -96,7 +98,7 @@ fn submit_message_prep(
   if pool.submit(job, immediate=cards.is_none()) { return true }
   let _ = MESSAGE_PREP_WAITERS.remove(id)
   // Card validation is required. If only a poster was requested, send without it.
-  if cards.is_some() { on_done(Err("the station is busy; try again shortly")); return true }
+  if cards.is_some() { on_done(on, Err("the station is busy; try again shortly")); return true }
   false
 }
 
@@ -304,11 +306,11 @@ fn command_message_async(
     message(w, db, owner.data, id, body, "local", events=Some(remoting.events), owner=Some(owner), viewer_ws=ws, previews=previews)
   }
   let cancel = pending.cancel_token().unwrap_or(owner.stop)
-  let later = submit_message_prep(owner, pool, db, id, body, cancel, fn(result : Result[String, String]) -> Unit {
+  let later = submit_message_prep(owner, pool, db, id, body, cancel, Some(s), fn(on : Option[Scope], result : Result[String, String]) -> Unit {
     let r = match result { Ok(files) => post(files); Err(e) => said(503, e) }
     let _ = pending.send(r)
     if r.status == 200 {
-      match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () }
+      if let Some(s) = on { match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () } }
     }
   })
   if later { None } else { Some(post("")) }

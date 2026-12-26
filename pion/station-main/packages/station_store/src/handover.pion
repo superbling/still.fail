@@ -435,7 +435,9 @@ pub fn chat_page(
   after_cursor : Option[base_codec::Json] = None,
 ) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] {
   if table == "threads" {
-    return db.all("SELECT * FROM threads WHERE id = ?1", [target_id])
+    let rows = db.all("SELECT * FROM threads WHERE id = ?1", [target_id])?
+    for r in rows { say_agent_numbers(db, r)? }
+    return Ok(rows)
   }
   if table == "sessions" {
     return db.all("SELECT * FROM sessions WHERE key = ?1", [target_id])
@@ -569,6 +571,7 @@ pub fn insert_row_tolerant(
   table : String,
   row : Map[String, base_codec::Json],
   or_ignore : Bool = false,
+  outflow_thread~ : Option[base_codec::Json] = None,
 ) -> Result[Int, sql_db::SqlError] {
   let have = table_columns(db, table)?
   let cols : Array[String] = []
@@ -597,7 +600,11 @@ pub fn insert_row_tolerant(
     q_sb.write_string("?")
   }
   let verb = if or_ignore { "INSERT OR IGNORE INTO " } else { "INSERT INTO " }
-  db.run(verb + table + " (" + col_sb.to_string() + ") VALUES (" + q_sb.to_string() + ")", args)
+  let sql = verb + table + " (" + col_sb.to_string() + ") VALUES (" + q_sb.to_string() + ")"
+  match outflow_thread {
+    Some(t) => db.run_outflow_thread_json(sql, args, t)
+    None => db.run(sql, args)
+  }
 }
 
 fn update_row_tolerant(
@@ -1087,6 +1094,7 @@ fn import_thread_row(
   let existing_idx = find_mapped_thread_idx(next, remote_id)
   if existing_idx >= 0 {
     let _ = catchup_mapped_thread_classification(db, next, existing_idx, r)?
+    take_agent_numbers_in_tx(db, next.threads[existing_idx].local_id, row_str(r, "agent_numbers"))?
     return Ok(0)
   }
   let mut surf = surface_here(row_str(r, "surface", STILLFAIL_SURFACE), next.connects)
@@ -1218,6 +1226,7 @@ fn import_thread_row(
   match use_existing {
     Some(local_id) => {
       let _ = merge_existing_thread_classification(db, next, local_id, r)?
+      take_agent_numbers_in_tx(db, local_id, row_str(r, "agent_numbers"))?
       next.threads.push(
         HandoverThreadMap::{
           remote_id: remote_id,
@@ -1613,6 +1622,9 @@ fn import_opened_row(
     false
   }
   let ours = fn(station : String) -> Bool { opt_str_eq(next.here_station, Some(station)) }
+  // (the station it comes from owes what it owes on: opener_owed_moves.pion)
+  let _ = copy.remove("owed")
+  let mut took : Array[base_codec::Json] = []
   // (a row here as it was before this put it so, put back if it fails: `drop_import`)
   let before = fn(sql : String, args : Array[base_codec::Json]) -> Result[Bool, sql_db::SqlError] {
     match db.first("SELECT * FROM opened_chats WHERE " + sql, args)? {
@@ -1630,6 +1642,7 @@ fn import_opened_row(
       // (come to its opener's station: the row its opener kept of it, on the station it left, is this one now)
       copy.set("parent_station", base_codec::json_str(""))
       if before("child_station = ?1 AND child = ?2 AND parent_station = '' AND parent = ?3", [base_codec::json_str(from), base_codec::json_str(child), base_codec::json_str(parent)])? {
+        took = opener_owed_kept(db, from, child, parent)?
         let _ = db.run("DELETE FROM opened_chats WHERE child_station = ?1 AND child = ?2", [base_codec::json_str(from), base_codec::json_str(child)])?
       }
     }
@@ -1650,6 +1663,7 @@ fn import_opened_row(
   let chg = insert_row_tolerant(db, "opened_chats", copy, or_ignore=true)?
   if chg > 0 {
     next.added_rows.push(("opened_chats", [("child_station", sql_db::row_val(copy, "child_station")), ("child", sql_db::row_val(copy, "child"))]))
+    opener_owed_take(db, row_str(copy, "child_station", ""), child, parent, took)?
     return Ok(1)
   }
   Ok(0)
@@ -1825,7 +1839,8 @@ fn import_other_row(
     if table == "reads" {
       match row_i64_opt(r, "n") { Some(rn) => copy.set("n", sql_db::int64_to_json(map_entry_n(tm, rn))), None => () }
     }
-    let chg = match insert_row_tolerant(db, table, copy, or_ignore=true) { Ok(c) => c, Err(e) => return Err(e) }
+    let ot = if table == "reads" { Some(tid_j) } else { None }
+    let chg = match insert_row_tolerant(db, table, copy, or_ignore=true, outflow_thread=ot) { Ok(c) => c, Err(e) => return Err(e) }
     if chg > 0 {
       next.added_rows.push((table, [("viewer", sql_db::row_val(copy, "viewer")), ("thread", tid_j)]))
       return Ok(1)
@@ -1836,7 +1851,7 @@ fn import_other_row(
           match db.first("SELECT * FROM reads WHERE viewer = ?1 AND thread = ?2", [vj, tid_j])? {
             Some(was) if row_i64(was, "n", 0.to_int64()) < mapped_n => {
               record_before_row_keys(next, "reads", ["viewer", "thread"], was)
-              let _ = db.run("UPDATE reads SET n = ?1 WHERE viewer = ?2 AND thread = ?3", [sql_db::int64_to_json(mapped_n), vj, tid_j])?
+              let _ = db.run_outflow_thread_json("UPDATE reads SET n = ?1 WHERE viewer = ?2 AND thread = ?3", [sql_db::int64_to_json(mapped_n), vj, tid_j], tid_j)?
             }
             _ => ()
           }
@@ -2177,7 +2192,7 @@ pub fn drop_import_in_tx(
     if tbl == "threads" {
       let _ = restore_thread_if_untouched(db, state, old_row)?
     } else {
-      let _ = replace_row_tolerant(db, tbl, old_row)?
+      let _ = replace_row_tolerant(db, tbl, if tbl == "opened_chats" { opener_owed_still(db, old_row)? } else { old_row })?
     }
   }
   if state.session_befores.length() > 0 {

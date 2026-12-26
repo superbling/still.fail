@@ -131,7 +131,7 @@ sh "$ROOT/pion/station/scripts/ensure-pionc.sh" --with-cc "$work/cc.sh" \
   "$PIONC" build --release --target "$qbe_target" --emit-staticlib "$work/librunner.a" "$RUNNER_DIR/packages/stillfail_runner"
 rt_extra=()
 if [ "$target" = "linux-x64" ] || [ "$target" = "win32-x64" ]; then rt_extra+=('-D__builtin_cpu_supports(x)=0'); fi
-"${cc[@]}" -std=c11 "$opt" "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
+"${cc[@]}" -std=c11 "$opt" "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
 native="$RUNNER_DIR/packages/stillfail_runner/native"
 for name in vt "$platform"; do
   "${cc[@]}" -std=c11 "$opt" "${cc_extra[@]}" -Wall -Wextra -Werror -c "$native/runner_$name.c" -o "$work/$name.o"

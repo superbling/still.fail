@@ -23,6 +23,8 @@ fn written_ref_key(session : base_codec::Json, kind : Int, row : Map[String, bas
 fn written_steers_with(db : sql_db::Db, held : Map[String, HeldRunner], only~ : Option[base_codec::Json] = None) -> Result[Map[String, Bool], sql_db::SqlError] {
   let out : Map[String, Bool] = Map::new()
   let keys = match only { Some(Str(k)) => if held.contains(k) { [k] } else { [] }; _ => held.keys() }
+  // (a chat is held for its names alone too, written_ids.pion, where no steer was ever kept)
+  if keys.length() == 0 || !written_steers_kept(db)? { return Ok(out) }
   for key in keys {
     for r in db.all("SELECT session,kind,thread,n FROM written_steers WHERE session=?1", [base_codec::json_str(key)])? { out.set(written_ref_key(sql_db::row_val(r, "session"), int_column(r, "kind").to_int(), r), true) }
   }
@@ -64,6 +66,8 @@ fn written_steers_read_in_tx(t : sql_db::Db, key : String, p : PendingInput) -> 
 // unread, or had as a hand-over marked them, are never given back as the turn ends, or they would begin a new one.
 // `upto`: as `drop_pending`'s, one that came after it still goes back.
 fn written_steers_let_go(t : sql_db::Db, key : String, upto~ : Option[station_store::HandedBound] = None) -> Result[Unit, sql_db::SqlError] {
+  // (what it had of them is not looked for any more: written_ids.pion)
+  written_ids_forget(t, key)?
   if !written_steers_kept(t)? { return Ok(()) }
   let whose = [base_codec::json_str(key)]
   let mut within = ""
@@ -95,26 +99,40 @@ fn written_steers_back(db : sql_db::Db, key : String, turn : String, undeliver~ 
 
 // Its session is deleted.
 fn written_steers_forget(t : sql_db::Db, key : String) -> Result[Unit, sql_db::SqlError] {
+  written_ids_forget(t, key)?
   if written_steers_kept(t)? { let _ = t.run("DELETE FROM written_steers WHERE session=?1", [base_codec::json_str(key)])? }
   Ok(())
 }
 
-// A turn taken up with its process: what that process holds unread is in flight in it. The empty line tells the runner's
-// thread to wait for it to be read, with nothing to write.
-fn written_steers_taken_up(db : sql_db::Db, key : String, run : Running, steer : host_runtime::Mailbox[String]) -> Result[Unit, sql_db::SqlError] {
+// A turn taken up with its process: what that process holds unread is in flight in it, each write by itself, by the names
+// its messages went under (written_ids.pion). One line tells the runner's thread of them all, to wait for each to be read
+// (claude_reads.pion), with nothing to write. `read`: those its runner says were read (`marks_settled`), for it may have
+// been told before to wait for one.
+fn written_steers_taken_up(db : sql_db::Db, key : String, run : Running, steer : host_runtime::Mailbox[String], read~ : Array[MarkTaken] = []) -> Result[Unit, sql_db::SqlError] {
   if !run.queue.exact || run.compact || !written_steers_kept(db)? { return Ok(()) }
-  let deliveries : Array[InputMark] = []
-  let choices : Array[Map[String, base_codec::Json]] = []
-  for r in db.all("SELECT kind,thread,n FROM written_steers WHERE session=?1 AND turn=?2", [base_codec::json_str(key), base_codec::json_str(run.turn)])? {
-    let kind = int_column(r, "kind")
-    if in_flight_row(Some(run), r, kind == 1L, choice=kind == 2L) { continue }
-    if kind == 2L { choices.push(r) } else { deliveries.push(InputMark::{ letter: kind == 1L, thread: sql_db::row_val(r, "thread"), n: sql_db::row_val(r, "n") }) }
+  let of_it = " FROM written_ids i WHERE i.session=w.session AND i.turn=w.turn AND i.kind=w.kind AND i.thread=w.thread AND i.n=w.n)"
+  let named = if written_ids_kept(db)? { "COALESCE((SELECT group_concat(i.uuid)" + of_it + ",'') AS names, (SELECT MAX(i.at)" + of_it + " AS at" } else { "'' AS names, 0 AS at" }
+  let taken : Array[MarkTaken] = []
+  for t in read { taken.push(t) }
+  let writes : Array[WrittenInput] = []
+  let mut seq = run.queue.seq
+  let mut said = false
+  for r in db.all("SELECT w.kind, w.thread, w.n, " + named + " FROM written_steers w WHERE w.session=?1 AND w.turn=?2 ORDER BY at, names", [base_codec::json_str(key), base_codec::json_str(run.turn)])? {
+    let kind = int_column(r, "kind").to_int()
+    if in_flight_row(Some(run), r, kind == 1, choice=kind == 2) { continue }
+    let names = text_column(r, "names")
+    if writes.length() == 0 || taken[taken.length() - 1].id != names {
+      seq += 1
+      taken.push(MarkTaken::{ seq, first: false, id: names, text: "" })
+      writes.push(WrittenInput::{ seq, notices_after: 0L, pending: PendingInput::{ deliveries: [], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "" }, text: "" })
+    }
+    writes[writes.length() - 1].pending.hold((kind, sql_db::row_val(r, "thread"), sql_db::row_val(r, "n")))
+    if kind != 2 { said = true }
   }
-  let seq = run.queue.seq + 1
-  if deliveries.length() + choices.length() == 0 || !steer.send("seq:" + seq.to_string() + "\n") { return Ok(()) }
+  if taken.length() == 0 || !steer.send(taken_line(seq, taken)) { return Ok(()) }
   run.queue.seq = seq
-  if deliveries.length() > 0 { run.queue.said = true }
-  run.queue.written.push(WrittenInput::{ seq, notices_after: 0L, pending: PendingInput::{ deliveries, notices_upto: 0L, choices, widgets: [], moved: false, newest: "" }, text: "" })
+  if said { run.queue.said = true }
+  for b in writes { run.queue.written.push(b) }
   run.refresh_unread()
   Ok(())
 }
@@ -140,6 +158,8 @@ fn written_steers_left(db : sql_db::Db, owner : TurnOwner, log_err : (String) ->
     match owner.active.get(key) { Some(run) if run.turn == turn => continue; _ => () }
     // (Claude Code's alone are kept here: `SteerQueue::exact`)
     let id = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, key)
+    // (its file is read first: written_ids.pion)
+    if owner.failover.held_runners.get(key) is Some(h) && h.look.is_some() { over.set(key, false) }
     if cut && !over.contains(key) {
       let who = host_upkeep::runner_named(station_drivers::runners_dir(owner.data, "/"), id)
       over.set(key, int_column(r, "gone") > 0L || written_holder_over(owner, key, id))

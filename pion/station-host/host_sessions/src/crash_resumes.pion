@@ -1,0 +1,144 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+
+// Turns a crash cut off, gone on with by themselves (config.json `resumeAfterCrash`, hub.ts `recover`) a few at a time:
+// a machine that restarted had them all under way, and every agent started at once is what its memory and processors
+// were spared of before it did. Each waits as one put off does (`unbound_resumes`: a person's stop lets go of it, a
+// station that stops leaves it to the next), what waits for its chat with it, and is begun as one before it is at work,
+// ended, or was too long about it.
+
+let CRASH_RESUMES_AT_ONCE : Int = 4
+
+// How long one being opened keeps the next from beginning. It is not ended for it.
+let CRASH_RESUME_OPENS_MS : Int64 = 20000L
+
+struct CrashResumes {
+  // Those not begun, in order.
+  order : Array[String]
+  // Those begun and not known to be at work, by when they are waited for no longer.
+  opening : Map[String, Int64]
+  // The turn cut off, until its chat is told that it goes on (`crash_resumed_said`).
+  untold : Map[String, String]
+  // Those that had failed as a stop of the station ended them (stop_lookback.pion), and whether what said so says already
+  // that they go on.
+  back : Map[String, (String, Bool)]
+}
+
+fn CrashResumes::new() -> CrashResumes { CrashResumes::{ order: [], opening: Map::new(), untold: Map::new(), back: Map::new() } }
+
+// On where nothing is set: an update's restart goes on with them all the same.
+fn resumes_after_crash(cfg : base_codec::Json) -> Bool { !(prop(cfg, "resumeAfterCrash") is Bool(false)) }
+
+// Those not begun yet, kept from the write that ends each as cut off until it went on, was stopped or was left to a
+// person: a station killed again meanwhile would leave them ended, gone on with by nobody and nobody told. `unread`:
+// whether its words may have reached nobody (`note_cut_off_unread`).
+let CRASH_WAITS_DDL : String = "CREATE TABLE IF NOT EXISTS crash_waits (session TEXT PRIMARY KEY NOT NULL, turn TEXT NOT NULL, unread INTEGER NOT NULL) WITHOUT ROWID"
+
+fn crash_wait_kept(t : sql_db::Db, key : String, turn : String, unread : Bool) -> Result[Unit, sql_db::SqlError] {
+  if !t.has_schema("table", "crash_waits")? {
+    t.exec(CRASH_WAITS_DDL)?
+  }
+  let _ = t.run("INSERT OR REPLACE INTO crash_waits(session,turn,unread) VALUES(?1,?2,?3)", [base_codec::json_str(key), base_codec::json_str(turn), base_codec::json_int(if unread { 1 } else { 0 })])?
+  Ok(())
+}
+
+fn crash_wait_over(db : sql_db::Db, key : String) -> Result[Unit, sql_db::SqlError] {
+  if !db.has_schema("table", "crash_waits")? { return Ok(()) }
+  let _ = db.run("DELETE FROM crash_waits WHERE session=?1", [base_codec::json_str(key)])?
+  Ok(())
+}
+
+// Those a process killed before it began them left, under way again as the first crash left them, before what was cut
+// off is looked at. One whose chat went on since, was archived or is another station's is let be.
+fn crash_waits_left(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if !db.has_schema("table", "crash_waits")? { return Ok(()) }
+  let rows = db.all("SELECT c.session,c.turn,c.unread FROM crash_waits c JOIN sessions s ON s.key=c.session WHERE s.archived_at IS NULL AND (s.ws IS NULL OR (s.ws NOT LIKE 'handed:%' AND s.ws NOT LIKE 'coming:%' AND s.ws NOT LIKE 'retired:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=c.session) AND c.turn=(SELECT u.id FROM turns u WHERE u.session_key=c.session AND u.kind!='title' ORDER BY u.started_at DESC,u.rowid DESC LIMIT 1)", [])?
+  for r in rows { leave_to_next(db, text_column(r, "session"), text_column(r, "turn"), int_column(r, "unread") != 0L)? }
+  if db.first("SELECT 1 FROM crash_waits LIMIT 1", [])?.is_some() { let _ = db.run("DELETE FROM crash_waits", [])? }
+  Ok(())
+}
+
+// Whether a resume of `key` waits for its turn, or for its process to be over (written_held.pion).
+fn crash_resume_waits(owner : TurnOwner, key : String) -> Bool { owner.failover.unbound_resumes.contains(key) && (owner.failover.crash_resumes.order.contains(key) || owner.failover.held_runners.contains(key)) }
+
+fn crash_resume_later(owner : TurnOwner, key : String, turn : String, tid : Int64) -> Unit {
+  let c = owner.failover.crash_resumes
+  owner.failover.unbound_resumes.set(key, (turn, tid))
+  if !c.order.contains(key) { c.order.push(key) }
+  crash_resume_untold(owner, key, turn)
+}
+
+fn crash_resume_untold(owner : TurnOwner, key : String, turn : String) -> Unit { owner.failover.crash_resumes.untold.set(key, turn) }
+
+// A resume that waited for something else (its workspace, its room) gone on with (`go`). One of a crash waits for its
+// turn among those: what they waited for may be there for all at once.
+fn put_off_resume_begun(s : Scope, owner : TurnOwner, key : String, turn : String, tid : Int64, go : (Scope, String, String, Int64) -> Unit) -> Unit {
+  if owner.failover.crash_resumes.untold.get(key) == Some(turn) { crash_resume_later(owner, key, turn, tid); return }
+  resume_begun(s, owner, key, turn, tid, go)
+}
+
+// A resume that waits no longer, gone on with (`go`). Whatever keeps it from beginning may be long (its account's room, a
+// loan): a move that waited for it looks again, as one waits for none of these.
+fn resume_begun(s : Scope, owner : TurnOwner, key : String, turn : String, tid : Int64, go : (Scope, String, String, Int64) -> Unit) -> Unit {
+  let _ = owner.failover.unbound_resumes.remove(key)
+  go(s, key, turn, tid)
+  if !owner.active.contains(key) && !has_suspended_turn(owner, key) && !owner.rooms.recovery_put_off(key) && !crash_resume_waits(owner, key) { wake_turn_waiters(owner, key) }
+}
+
+// Whether `key`'s resume is still being opened: begun, or kept until its account's login is there. An agent is at work
+// once it was given its words; Claude Code is given them before it has started, so it is once it is first heard
+// (`crash_resume_heard`).
+fn crash_resume_opening(owner : TurnOwner, key : String) -> Bool {
+  if owner.active.get(key) is Some(run) { return run.opening || run.queue.exact }
+  for p in owner.borrow.parked { if parked_key(p.1) == key { return true } }
+  false
+}
+
+// `key`'s agent said something as it works.
+fn crash_resume_heard(owner : TurnOwner, key : String) -> Unit { let _ = owner.failover.crash_resumes.opening.remove(key) }
+
+// As many begun (`go`) as may be at once. When the next is looked at though nothing was heard (-1: none waits).
+fn crash_resumes_tick(s : Scope, owner : TurnOwner, go : (Scope, String, String, Int64) -> Unit) -> Int64 {
+  let c = owner.failover.crash_resumes
+  // (those being opened hold their places still: the next may come up, once its process is over, while none waits)
+  if c.order.length() == 0 { return -1L }
+  if owner.leaving() { return -1L }
+  let now = owner.mono_ms()
+  for key in c.opening.keys() {
+    if c.opening[key] <= now || !crash_resume_opening(owner, key) { let _ = c.opening.remove(key) }
+  }
+  while c.order.length() > 0 && c.opening.length() < CRASH_RESUMES_AT_ONCE {
+    let key = c.order.remove(0)
+    let (turn, tid) = match owner.failover.unbound_resumes.get(key) { Some(t) => t; None => continue }
+    resume_begun(s, owner, key, turn, tid, go)
+    if crash_resume_opening(owner, key) { c.opening.set(key, now + CRASH_RESUME_OPENS_MS) }
+  }
+  if c.order.length() == 0 { return -1L }
+  let mut next = CRASH_RESUME_OPENS_MS
+  for key in c.opening.keys() { if c.opening[key] - now < next { next = c.opening[key] - now } }
+  next
+}
+
+let CRASH_RESUMED : String = "station.notice.resumedRestart"
+
+// The chat told that the turn a crash cut off goes on, as it does: an agent that works on with nothing said looks like
+// one nobody asked. No push for it: nothing is asked of anyone. Who opened a chat was told that it failed, where it had.
+fn crash_resumed_said(w_opt : Option[World], db : sql_db::Db, owner : TurnOwner, key : String, turn : String, at : Int64) -> Unit {
+  let untold = owner.failover.crash_resumes.untold
+  if untold.get(key) != Some(turn) { return }
+  let _ = untold.remove(key)
+  let back = owner.failover.crash_resumes.back.get(key)
+  let _ = owner.failover.crash_resumes.back.remove(key)
+  match back {
+    Some((t, restated)) if t == turn => {
+      match owner.opener { Some(tell) => tell(turn, key, OPENER_GOES_ON, ""); None => () }
+      let _ = db.run("DELETE FROM stopped_back WHERE session=?1", [base_codec::json_str(key)])
+      if restated { return }
+    }
+    _ => ()
+  }
+  let code = CRASH_RESUMED
+  let said = failover_words_for(w_opt, owner.data).tr(code, [])
+  let _ = turn_notice_at(db, key, turn, said, at, bind_retry=false, notice=Some(station_store::EntryNotice::coded(station_ops::notice_code(code))))
+}

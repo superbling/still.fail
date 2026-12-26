@@ -71,24 +71,24 @@ fn rl_wait_ready(ev_id : Int64, deadline_ms : Int64) -> RunnerReady {
 
 fn rl_send(fd : Int, line : String) -> Unit {
   let raw = line.to_bytes()
-  let rc = host_runner_write(fd, line.as_cstr(), raw.length().to_int64())
+  let rc = unsafe { host_runner_write(fd, line.as_cstr(), raw.length().to_int64()) }
   let _ = line.length()
   debug_assert(rc >= 0, "host_runner_write failed")
 }
 
 fn rl_read_raw_line(fd : Int, parts : pieces::Pieces, queue : Array[String], deadline_ms : Int64) -> Option[String] {
   while queue.length() == 0 && host_shim::now_ms() < deadline_ms {
-    let buf = ptr_alloc(65536L)
-    let n = read(fd, buf, 65536L)
+    let buf = unsafe { ptr_alloc(65536L) }
+    let n = unsafe { read(fd, buf, 65536L) }
     if n > 0L {
       let chunk = Bytes::new(n.to_int())
-      for i in 0..<n.to_int() { chunk[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
-      ptr_free(buf)
+      for i in 0..<n.to_int() { chunk[i] = unsafe { ptr_read_u8(buf, i.to_int64()) } as Byte }
+      unsafe { ptr_free(buf) }
       for line in parts.lines(chunk) {
         queue.push(line.to_string())
       }
     } else {
-      ptr_free(buf)
+      unsafe { ptr_free(buf) }
       if n == 0L { return None }
       let _ = host_shim::wait(10L)
     }
@@ -112,14 +112,14 @@ fn rl_read_frame(fd : Int, parts : pieces::Pieces, queue : Array[String], deadli
 
 fn rl_drain_leave_eof(fd : Int, deadline_ms : Int64) -> Unit {
   // Deterministically wait for stillfail-runner to process ack+leave and close its side of the socket.
-  let buf = ptr_alloc(4096L)
+  let buf = unsafe { ptr_alloc(4096L) }
   while host_shim::now_ms() < deadline_ms {
-    let n = read(fd, buf, 4096L)
+    let n = unsafe { read(fd, buf, 4096L) }
     if n == 0L { break }
     if n < 0L { let _ = host_shim::wait(10L) }
   }
-  ptr_free(buf)
-  let _ = close(fd)
+  unsafe { ptr_free(buf) }
+  let _ = unsafe { close(fd) }
 }
 
 test "parity(runner): live stillfail-runner detach/reattach resumes stdout/stderr at acked offset, writes stdin, and cleans up" (w : World) {
@@ -131,7 +131,7 @@ test "parity(runner): live stillfail-runner detach/reattach resumes stdout/stder
   debug_assert(station_sys::mkdir_p(runners), "mkdir runners")
   let go = data + "/go"
   let said = data + "/said"
-  debug_assert(mkfifo(go.as_cstr(), 420) == 0, "mkfifo go")
+  debug_assert(unsafe { mkfifo(go.as_cstr(), 420) } == 0, "mkfifo go")
   let id = "claude-live1"
   // Open the FIFO before the first line. The nonblocking writer needs a reader as soon as it sees both lines.
   let script = "exec 3<> '" + go + "'; echo line1; echo line2; read g <&3; exec 3>&-; for i in 3 4 5 6; do echo line$i; done; : > '" + said + "'; read x; echo got:$x; echo oops >&2; exit 3"
@@ -153,7 +153,7 @@ test "parity(runner): live stillfail-runner detach/reattach resumes stdout/stder
   debug_assert(ready.runner > 1, "runner pid > 1")
 
   // First attach: read 2 lines, ack exact stdout bytes, then leave (detach).
-  let fd1 = host_runner_connect(ready.socket.as_cstr(), ready.runner)
+  let fd1 = unsafe { host_runner_connect(ready.socket.as_cstr(), ready.runner) }
   debug_assert(fd1 >= 0, "connect first attach")
   rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   let p1 = pieces::Pieces::new()
@@ -198,9 +198,9 @@ test "parity(runner): live stillfail-runner detach/reattach resumes stdout/stder
   debug_assert(pid2 == ready.runner && sock2 == ready.socket, "rediscovered runner matches")
 
   // Reattach: lines 3..6 arrive with zero duplicates; write stdin; read got:hello + err:oops + exit 3.
-  let fd2 = host_runner_connect(sock2.as_cstr(), pid2)
+  let fd2 = unsafe { host_runner_connect(sock2.as_cstr(), pid2) }
   debug_assert(fd2 >= 0, "connect second attach")
-  let eh2 = host_runner_exit_handle(fd2)
+  let eh2 = unsafe { host_runner_exit_handle(fd2) }
   rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   let p2 = pieces::Pieces::new()
   let q2 : Array[String] = []
@@ -241,8 +241,8 @@ test "parity(runner): live stillfail-runner detach/reattach resumes stdout/stder
   debug_assert(second_out == ["line3", "line4", "line5", "line6", "got:hello"], "zero duplicates and zero lost lines")
   debug_assert(second_err.contains("oops"), "stderr received")
   rl_send(fd2, RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh2)
-  let _ = close(fd2)
+  unsafe { host_runner_wait_exit(eh2) }
+  let _ = unsafe { close(fd2) }
   debug_assert(wait_pid_exited(pid2, 3000L).is_ok(), "runner exited after done")
   let after_done = match left_runners_sys(runners) { Ok(v) => v; Err(e) => panic(e) }
   debug_assert(after_done.length() == 0, "runner gone after done")
@@ -282,7 +282,7 @@ test "parity(runner): 1 MiB multi-chunk line reassembles whole, acks exact offse
   debug_assert(station_sys::lstat_raw(ready.socket).is_some(), "short socket exists while live")
 
   // Attach, read 1 MiB line + "after", ack exact bytes, then detach.
-  let fd1 = host_runner_connect(ready.socket.as_cstr(), ready.runner)
+  let fd1 = unsafe { host_runner_connect(ready.socket.as_cstr(), ready.runner) }
   debug_assert(fd1 >= 0, "connect short socket")
   rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   let p1 = pieces::Pieces::new()
@@ -315,9 +315,9 @@ test "parity(runner): 1 MiB multi-chunk line reassembles whole, acks exact offse
   // Rediscover via <id>.json and reattach: zero duplicate bytes, then write stdin and verify short socket cleanup.
   let (sock2, pid2) = match read_left_runner(runners, id, true) { Ok(Some(p)) => p; _ => panic("rediscover short") }
   debug_assert(sock2 == ready.socket && pid2 == ready.runner, "rediscovered short socket")
-  let fd2 = host_runner_connect(sock2.as_cstr(), pid2)
+  let fd2 = unsafe { host_runner_connect(sock2.as_cstr(), pid2) }
   debug_assert(fd2 >= 0, "reattach short socket")
-  let eh2 = host_runner_exit_handle(fd2)
+  let eh2 = unsafe { host_runner_exit_handle(fd2) }
   rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   let p2 = pieces::Pieces::new()
   let q2 : Array[String] = []
@@ -343,8 +343,8 @@ test "parity(runner): 1 MiB multi-chunk line reassembles whole, acks exact offse
   }
   debug_assert(exited && lines2 == ["got:ping"], "zero duplicates on reattach, got:ping received")
   rl_send(fd2, RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh2)
-  let _ = close(fd2)
+  unsafe { host_runner_wait_exit(eh2) }
+  let _ = unsafe { close(fd2) }
   debug_assert(wait_pid_exited(pid2, 3000L).is_ok(), "runner exited")
   debug_assert(station_sys::lstat_raw(ready.socket).is_none(), "short socket removed on runner exit")
   rl_rm_tree(base)
@@ -452,25 +452,25 @@ test "parity(runner): silent or close-on-attach legacy runner socket returns cle
   debug_assert(station_sys::stat_raw_err(ready_path).is_ok(), "silent/close server ready")
 
   // 1. Silent runner: host_runner_read_timeout returns -1 (timeout) without hanging, then release server deterministically.
-  let fd1 = host_runner_connect(sock_path.as_cstr(), py_pid)
+  let fd1 = unsafe { host_runner_connect(sock_path.as_cstr(), py_pid) }
   debug_assert(fd1 >= 0, "connect silent runner")
   rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
-  let buf1 = ptr_alloc(256L)
-  let n1 = host_runner_read_timeout(fd1, buf1, 256L, 80L)
-  ptr_free(buf1)
+  let buf1 = unsafe { ptr_alloc(256L) }
+  let n1 = unsafe { host_runner_read_timeout(fd1, buf1, 256L, 80L) }
+  unsafe { ptr_free(buf1) }
   debug_assert(n1 == -1L, "silent runner times out cleanly (-1), got " + n1.to_string())
-  let _ = close(fd1)
+  let _ = unsafe { close(fd1) }
   debug_assert(station_sys::write_file_atomic(release_path, "go".to_bytes()), "release conn 1")
 
   // 2. Close-on-attach runner: host_runner_read_timeout returns 0 (EOF) immediately.
-  let fd2 = host_runner_connect(sock_path.as_cstr(), py_pid)
+  let fd2 = unsafe { host_runner_connect(sock_path.as_cstr(), py_pid) }
   debug_assert(fd2 >= 0, "connect close-on-attach runner")
   rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
-  let buf2 = ptr_alloc(256L)
-  let n2 = host_runner_read_timeout(fd2, buf2, 256L, 2000L)
-  ptr_free(buf2)
+  let buf2 = unsafe { ptr_alloc(256L) }
+  let n2 = unsafe { host_runner_read_timeout(fd2, buf2, 256L, 2000L) }
+  unsafe { ptr_free(buf2) }
   debug_assert(n2 == 0L, "close-on-attach returns EOF (0), got " + n2.to_string())
-  let _ = close(fd2)
+  let _ = unsafe { close(fd2) }
 
   let _ = cp.close()
   let _ = wait_pid_exited(py_pid, 3000L)

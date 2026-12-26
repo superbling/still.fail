@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { connect as tcpConnect, createServer as createTcpServer } from "node:net";
@@ -672,26 +672,38 @@ test("workspace-activity & workspace-up-jobs-reader E2E: real ReadIndexBuilder b
     proc = null;
 
     // 4. Closing an unfinished ReadIndexBuilder under an active write lock settles and exits cleanly with 0,
-    //    even when startup has both a dead running job and non-empty seen-devices.json attempting SQLite writes.
-    const reset = new DatabaseSync(join(dir, "stillfail.db"), { timeout: 5000 });
-    try {
-      reset.exec("DELETE FROM workspace_activity; UPDATE workspace_activity_meta SET cursor=NULL, complete=0 WHERE id=1");
-    } finally { reset.close(); }
+    //    even when startup has both a dead running job and non-empty seen-devices.json attempting SQLite writes: with
+    //    nothing left of the last stop (stop_lookback.pion), as mostly, then with an agent gone before it.
+    const write = (sql) => {
+      const store = new DatabaseSync(join(dir, "stillfail.db"), { timeout: 5000 });
+      try { store.exec(sql); } finally { store.close(); }
+    };
+    write("DELETE FROM workspace_activity; UPDATE workspace_activity_meta SET cursor=NULL, complete=0 WHERE id=1");
     await mkdir(join(dir, "mesh"), { recursive: true });
     await writeFile(join(dir, "mesh/seen-devices.json"), JSON.stringify([
       { workspace: "team", sub: "acct-lin", email: "lin@example.com", device: "d1", last_seen: Math.floor(Date.now() / 1000) },
     ]));
-    locker = new DatabaseSync(join(dir, "stillfail.db"), { timeout: 5000 });
-    locker.exec("BEGIN IMMEDIATE");
-    proc = spawnHost();
-    await delay(250);
-    proc.child.kill("SIGTERM");
-    const status = await Promise.race([proc.ended, delay(8000).then(() => { throw new Error("station hung on SIGTERM under write lock"); })]);
-    assert.deepEqual(status, [0, null]);
-    proc = null;
-    locker.exec("ROLLBACK");
-    locker.close();
-    locker = null;
+    // (told so as soon as it takes signals, and as it serves: its sessions actor is ready by then, and still starting)
+    const starts = () => until(() => access(join(dir, "run/status.sock")));
+    const serves = () => until(async () => JSON.parse(await readFile(join(dir, "run/mcp.json"), "utf8")).port);
+    const stopsWhileHeld = async (left) => {
+      locker = new DatabaseSync(join(dir, "stillfail.db"), { timeout: 5000 });
+      locker.exec("BEGIN IMMEDIATE");
+      for (const [when, begun] of [["as it starts", starts], ["as it serves", serves]]) {
+        proc = spawnHost();
+        await begun();
+        proc.child.kill("SIGTERM");
+        const hung = delay(8000, null, { ref: false }).then(() => { throw new Error(`station hung on SIGTERM under write lock, ${when}, ${left}`); });
+        assert.deepEqual(await Promise.race([proc.ended, hung]), [0, null], `${when}, ${left}`);
+        proc = null;
+      }
+      locker.exec("ROLLBACK");
+      locker.close();
+      locker = null;
+    };
+    await stopsWhileHeld("with nothing left of the last stop");
+    write("INSERT INTO agents_gone(session,turn,run,exit,mono,said,lettered) VALUES('act-1','t-gone',NULL,'',0,0,0)");
+    await stopsWhileHeld("with an agent gone before the last stop");
   } finally {
     if (locker) { try { locker.exec("ROLLBACK"); } catch {} locker.close(); }
     if (proc && proc.child.exitCode === null && proc.child.signalCode === null) {

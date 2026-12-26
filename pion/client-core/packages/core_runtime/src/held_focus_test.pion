@@ -1,0 +1,283 @@
+// Regression and contract tests for `core.focus`, `client.focus` post-call `stillfail.shown`,
+// sub-stage `focus:*` attribution, reporting-off reset, and single shared `sql.turn` snapshot.
+
+import "base_codec"
+import "shell"
+import "sql"
+import "sync"
+
+fn hf_step_us(steps : CoreSteps, kind : String, name : String) -> Int64 {
+  for i in 0..<steps.turn_names.length() {
+    if steps.turn_kinds[i] == kind && steps.turn_names[i] == name {
+      return steps.turn_us[i]
+    }
+  }
+  -1L
+}
+
+fn hf_session(h : Harness) -> RuntimeSession {
+  let sess = signed_in_session(h)
+  sess.core.client_reports.enabled = true
+  sess.core.client_reports.on = Some(true)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  set_current_session(Some(sess))
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  let _ = unsafe { pion_core_runtime_on_wake() }
+  let _ = sess.core.take_client_spans()
+  sess
+}
+
+fn hf_call_timed(h : Harness, sess : RuntimeSession, json : String, t0_us : Int64, took_us : Int64) -> Unit {
+  let jb = json.to_bytes()
+  let parsed = match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => panic("hf: bad json " + json)
+  }
+  let _ = jb.length()
+  set_current_session(Some(sess))
+  unsafe { pion_rt_test_set_mono_us(t0_us) }
+  held_begin(sess)
+  let req = match protocol::parse_client_message(parsed) {
+    protocol::ParseRequestResult::Ok(r) => r
+    protocol::ParseRequestResult::Invalid(m) => panic("hf: invalid " + m)
+  }
+  route_request(sess, parsed, req)
+  unsafe { pion_rt_test_set_mono_us(t0_us + took_us) }
+  h.rt.advance((took_us / 1000L).to_int())
+  held_turn(sess, Some(parsed), t0_us)
+  unsafe { pion_rt_test_set_mono_us(0L) }
+}
+
+fn hf_span(sess : RuntimeSession, name : String) -> String {
+  let needle = "\"" + name + "\""
+  let mut found = ""
+  for sp in sess.core.take_client_spans() {
+    let text = base_codec::json_stringify(sp)
+    if text.contains(needle) { found = text }
+  }
+  found
+}
+
+fn hf_spans_named(sess : RuntimeSession) -> (String, String, String) {
+  let mut held = ""
+  let mut fg = ""
+  let mut focus = ""
+  for sp in sess.core.take_client_spans() {
+    let text = base_codec::json_stringify(sp)
+    if text.contains("\"core.held\"") { held = text }
+    if text.contains("\"core.fg\"") { fg = text }
+    if text.contains("\"core.focus\"") { focus = text }
+  }
+  (held, fg, focus)
+}
+
+test "client.focus hide reports shown=false in core.held and core.focus, and shares one sql.turn snapshot across all three spans" {
+  let base = Harness::new()
+  let turn_calls = [0]
+  let sh = shell::Shell::stood_in(
+    base.rt,
+    fn(id : Int64, op : String, args : base_codec::Json, b : Option[Bytes]) -> Unit {
+      base.held.push(HeldCall::{ id, op, args, bytes: b, taken: false })
+    },
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.turn" {
+        turn_calls[0] = turn_calls[0] + 1
+        let top = base_codec::json_arr([
+          base_codec::json_obj([
+            ("fp", base_codec::json_str("abcdef0123456789")),
+            ("text", base_codec::json_str("SELECT secret_col FROM secret_tbl")),
+            ("calls", base_codec::json_int(4)),
+            ("steps", base_codec::json_int(42)),
+            ("us", base_codec::json_int(12000)),
+          ]),
+        ])
+        let wal = base_codec::json_obj([("walKb", base_codec::json_int(32)), ("commitMs", base_codec::json_int(5))])
+        return shell::AskResult::Ok(base_codec::json_obj([("top", top), ("wal", wal)]))
+      }
+      base.sh.ask(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let h = Harness::{ ..base, sh }
+  let sess = hf_session(h)
+  // First call opens the core.focus and core.fg windows (<16ms must never call sql.turn).
+  hf_call_timed(h, sess, "{\"id\":1,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 1_000_000L, 4_000L)
+  held_must(turn_calls[0] == 0, "fast focus must not call sql.turn, got " + turn_calls[0].to_string())
+  // Wait one minute, then hide with a 150ms stall: core.held, core.fg, and core.focus all hit a new max on one turn.
+  h.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h, sess, "{\"id\":2,\"call\":\"client.focus\",\"params\":{\"visible\":false,\"focused\":false}}", 2_000_000L, 150_000L)
+  held_must(turn_calls[0] == 1, "sql.turn must be called once across core.held, core.fg, core.focus; got " + turn_calls[0].to_string())
+  let (held, fg, focus) = hf_spans_named(sess)
+  held_must(held.contains("\"stillfail.shown\":false"), "core.held hide must say shown=false: " + held)
+  held_must(held.contains("\"stillfail.sql.wal_kb\":32") && held.contains("\"stillfail.sql.commit_ms\":5"), "core.held keeps wal counters: " + held)
+  held_must(fg.contains("\"core.fg\""), "core.fg emitted: " + fg)
+  held_must(focus.contains("\"stillfail.focus_seq\":1") && focus.contains("\"stillfail.focus_n\":2"), focus)
+  held_must(focus.contains("\"stillfail.focus_over_16\":1") && focus.contains("\"stillfail.focus_over_100\":1"), focus)
+  held_must(focus.contains("\"stillfail.focus_max_kind\":\"hide\"") && focus.contains("\"stillfail.focus_max_shown\":false"), focus)
+  held_must(focus.contains("\"stillfail.focus_max_ms\":150"), focus)
+  held_must(focus.contains("\\\"abcdef0123456789\\\"") && !focus.contains("secret_col") && !focus.contains("secret_tbl"), "focus_max_sql_top must omit SQL text: " + focus)
+  held_must(focus.contains("\\\"wal_kb\\\":32") && focus.contains("\\\"commit_ms\\\":5"), "focus_max_wal keeps wal counters: " + focus)
+  held_must(focus.contains("\"stillfail.focus_over100_by_kind\":\"{\\\"hide\\\":1}\""), focus)
+}
+
+test "core.focus classifies show, hide, ws_switch, chat_switch, and repeated heartbeat as other" {
+  let h = Harness::new()
+  let sess = hf_session(h)
+  // Establish initial shown window in WS1.
+  hf_call_timed(h, sess, "{\"id\":10,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 100_000L, 1_000L)
+  // Hide -> hide
+  hf_call_timed(h, sess, "{\"id\":11,\"call\":\"client.focus\",\"params\":{\"visible\":false,\"focused\":false}}", 200_000L, 2_000L)
+  // Show -> show
+  hf_call_timed(h, sess, "{\"id\":12,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true}}", 300_000L, 3_000L)
+  // Workspace switch -> ws_switch
+  hf_call_timed(h, sess, "{\"id\":13,\"call\":\"client.focus\",\"params\":{\"workspace\":\"" + IT_WS2 + "\"}}", 400_000L, 5_000L)
+  // Chat switch -> chat_switch (canonical ws/station address stays within IT_WS2)
+  let st2 = IT_WS2 + "/" + IT_ST2
+  hf_call_timed(h, sess, "{\"id\":14,\"call\":\"client.focus\",\"params\":{\"chat\":{\"station\":\"" + st2 + "\",\"thread\":42}}}", 500_000L, 7_000L)
+  // Repeated identical chat heartbeat -> other
+  hf_call_timed(h, sess, "{\"id\":15,\"call\":\"client.focus\",\"params\":{\"chat\":{\"station\":\"" + st2 + "\",\"thread\":42}}}", 600_000L, 9_000L)
+  // Flush window after 60s with one more identical heartbeat (other)
+  h.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h, sess, "{\"id\":16,\"call\":\"client.focus\",\"params\":{\"chat\":{\"station\":\"" + st2 + "\",\"thread\":42}}}", 700_000L, 11_000L)
+  let focus = hf_span(sess, "core.focus")
+  held_must(focus.contains("\"stillfail.focus_n\":7"), focus)
+  held_must(focus.contains("\"stillfail.focus_over_16\":0") && focus.contains("\"stillfail.focus_over_100\":0"), focus)
+  held_must(!focus.contains("stillfail.focus_over100_by_kind"), "over100_by_kind omitted when zero: " + focus)
+  held_must(!focus.contains("stillfail.focus_max_sql_top") && !focus.contains("stillfail.focus_max_wal"), "no snapshot attrs under 16ms: " + focus)
+  held_must(
+    focus.contains("\"stillfail.focus_by_kind\":\"{\\\"show\\\":1,\\\"hide\\\":1,\\\"ws_switch\\\":2,\\\"chat_switch\\\":1,\\\"other\\\":2}\""),
+    "by_kind mismatch: " + focus,
+  )
+  held_must(focus.contains("\"stillfail.focus_buckets\":\"[1,2,2,2,0,0,0,0]\""), focus)
+  held_must(focus.contains("\"stillfail.focus_max_ms\":11") && focus.contains("\"stillfail.focus_max_kind\":\"other\""), focus)
+  held_must(focus.contains("\"stillfail.focus_max_shown\":true"), focus)
+}
+
+test "client.focus records history, place, drafts, flush_notices, flush_heard, flush_commit, and multi-slot other_slots" {
+  let h = Harness::new()
+  let sess = hf_session(h)
+  let db2 = match sql::Sql::open(h.sh, "account-u-b") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic(e.to_string())
+  }
+  let core2 = sync::ClientCore::new("", "", h.rt, db2, offline_transport(), fn() -> Unit {}, conn_seq=Some(2L))
+  let slot2 = new_slot_runtime_session(sess, db2, core2)
+  wire_core_session_hooks(slot2)
+  sess.slots.others.push(slot2)
+  unsafe { pion_rt_test_set_mono_us(10_000L) }
+  unsafe { pion_rt_test_set_mono_step(1_000L) }
+  send(h, sess, "{\"id\":301,\"call\":\"client.focus\",\"params\":{\"visible\":false,\"focused\":false}}")
+  unsafe { pion_rt_test_set_mono_step(0L) }
+  unsafe { pion_rt_test_set_mono_us(0L) }
+  let steps = sess.telemetry.steps
+  for name in ["history", "place", "drafts", "flush_notices", "flush_heard", "flush_commit", "flush_hidden", "other_slots"] {
+    let us = hf_step_us(steps, "focus", name)
+    held_must(us > 0L, "missing focus:" + name + ", got " + us.to_string())
+  }
+  // Primary slot transition kind must not be clobbered by secondary slot fan-out.
+  let h2 = Harness::new()
+  let dev = hf_session(h2)
+  let db3 = match sql::Sql::open(h2.sh, "account-u-c") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic(e.to_string())
+  }
+  let core3 = sync::ClientCore::new("", "", h2.rt, db3, offline_transport(), fn() -> Unit {}, conn_seq=Some(2L))
+  let slot3 = new_slot_runtime_session(dev, db3, core3)
+  wire_core_session_hooks(slot3)
+  dev.slots.others.push(slot3)
+  hf_call_timed(h2, dev, "{\"id\":302,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 100_000L, 1_000L)
+  h2.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h2, dev, "{\"id\":303,\"call\":\"client.focus\",\"params\":{\"visible\":false,\"focused\":false}}", 200_000L, 20_000L)
+  let focus = hf_span(dev, "core.focus")
+  held_must(focus.contains("\"stillfail.focus_max_kind\":\"hide\"") && focus.contains("\"stillfail.focus_max_shown\":false"), focus)
+}
+
+test "core.focus drops turns recorded while reporting is off and resets cleanly when re-enabled" {
+  let h = Harness::new()
+  let sess = hf_session(h)
+  // Start window while reporting is on.
+  hf_call_timed(h, sess, "{\"id\":401,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 100_000L, 2_000L)
+  // Turn reporting off for 1 hour and record a huge hide call.
+  let _ = sess.core.handle_wire("{\"id\":402,\"call\":\"client.reports\",\"params\":{\"on\":false}}")
+  h.rt.advance(3_600_000)
+  hf_call_timed(h, sess, "{\"id\":403,\"call\":\"client.focus\",\"params\":{\"visible\":false,\"focused\":false}}", 200_000L, 250_000L)
+  held_must(hf_span(sess, "core.focus") == "", "core.focus must not emit while reporting is off")
+  // Turn reporting back on: the off-window call must be discarded and the first valid focus reopens a fresh window.
+  let _ = sess.core.handle_wire("{\"id\":404,\"call\":\"client.reports\",\"params\":{\"on\":true}}")
+  hf_call_timed(h, sess, "{\"id\":405,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true}}", 300_000L, 5_000L)
+  held_must(hf_span(sess, "core.focus") == "", "first focus after reporting resumes must reopen a fresh window instead of emitting paused duration")
+  // Flush the fresh window after 60s: window_ms excludes the 1-hour pause.
+  h.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h, sess, "{\"id\":406,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true}}", 400_000L, 3_000L)
+  let focus = hf_span(sess, "core.focus")
+  held_must(focus.contains("\"stillfail.focus_n\":2") && focus.contains("\"stillfail.focus_over_100\":0"), "off-window turn leaked: " + focus)
+  held_must(focus.contains("\"stillfail.focus_max_ms\":5") && focus.contains("\"stillfail.focus_max_kind\":\"show\""), focus)
+  held_must(focus.contains("\"stillfail.window_ms\":60003"), "window_ms must exclude 1h pause: " + focus)
+}
+
+test "core.focus classifies push_only cold-start first display as show" {
+  let h = Harness::new()
+  let sess = hf_session(h)
+  sess.core.push_only = true
+  held_must(!sess.core.attend_shown(), "push_only core with no windows starts unshown")
+  hf_call_timed(h, sess, "{\"id\":501,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 100_000L, 10_000L)
+  held_must(!sess.core.push_only, "focus promoted push_only core")
+  h.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h, sess, "{\"id\":502,\"call\":\"client.focus\",\"params\":{\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 200_000L, 2_000L)
+  let focus = hf_span(sess, "core.focus")
+  held_must(focus.contains("\"stillfail.focus_by_kind\":\"{\\\"show\\\":1,\\\"other\\\":1}\""), "push_only first show misclassified: " + focus)
+  held_must(focus.contains("\"stillfail.focus_max_kind\":\"show\"") && focus.contains("\"stillfail.focus_max_shown\":true"), focus)
+}
+
+test "core.focus classifies closing a blank secondary window as other and a chat secondary window as chat_switch" {
+  let h = Harness::new()
+  let sess = hf_session(h)
+  // Window 0 (blank) in WS1, then open and close blank window 1 in the same workspace.
+  hf_call_timed(h, sess, "{\"id\":601,\"call\":\"client.focus\",\"params\":{\"window\":0,\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 100_000L, 1_000L)
+  hf_call_timed(h, sess, "{\"id\":602,\"call\":\"client.focus\",\"params\":{\"window\":1,\"visible\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 110_000L, 2_000L)
+  hf_call_timed(h, sess, "{\"id\":603,\"call\":\"client.focus\",\"params\":{\"window\":1,\"closed\":true}}", 120_000L, 3_000L)
+  h.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h, sess, "{\"id\":604,\"call\":\"client.focus\",\"params\":{\"window\":0,\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 130_000L, 4_000L)
+  let blank_focus = hf_span(sess, "core.focus")
+  held_must(
+    blank_focus.contains("\"stillfail.focus_by_kind\":\"{\\\"ws_switch\\\":1,\\\"other\\\":3}\""),
+    "closing blank secondary window must be other: " + blank_focus,
+  )
+  // Opening and closing a secondary window that displays a chat still counts as chat_switch.
+  let st1 = IT_WS1 + "/" + IT_ST1
+  hf_call_timed(h, sess, "{\"id\":605,\"call\":\"client.focus\",\"params\":{\"window\":1,\"visible\":true,\"workspace\":\"" + IT_WS1 + "\",\"chat\":{\"station\":\"" + st1 + "\",\"thread\":7}}}", 140_000L, 5_000L)
+  hf_call_timed(h, sess, "{\"id\":606,\"call\":\"client.focus\",\"params\":{\"window\":1,\"closed\":true}}", 150_000L, 6_000L)
+  h.rt.advance(HELD_TOLD_EVERY_MS.to_int())
+  hf_call_timed(h, sess, "{\"id\":607,\"call\":\"client.focus\",\"params\":{\"window\":0,\"visible\":true,\"focused\":true,\"workspace\":\"" + IT_WS1 + "\"}}", 160_000L, 7_000L)
+  let chat_focus = hf_span(sess, "core.focus")
+  held_must(
+    chat_focus.contains("\"stillfail.focus_by_kind\":\"{\\\"chat_switch\\\":2,\\\"other\\\":1}\""),
+    "chat secondary window open/close must be chat_switch: " + chat_focus,
+  )
+}
+
+test "focus_sql_top_json drops malformed fingerprints and non-numeric counters" {
+  let bad_and_mixed = base_codec::json_obj([
+    (
+      "top",
+      base_codec::json_arr([
+        base_codec::json_obj([("fp", base_codec::json_str("SELECT secret FROM t")), ("calls", base_codec::json_int(2)), ("us", base_codec::json_int(9000))]),
+        base_codec::json_obj([("fp", base_codec::json_str("0123456789abcdef0123456789abcdef0")), ("calls", base_codec::json_int(1)), ("us", base_codec::json_int(5000))]),
+        base_codec::json_obj([("fp", base_codec::json_int(123)), ("steps", base_codec::json_int(8))]),
+        base_codec::json_obj([("fp", base_codec::json_str("deadbeef01234567")), ("calls", base_codec::json_bool(true)), ("steps", base_codec::json_int(9)), ("us", base_codec::json_str("SELECT leak"))]),
+        base_codec::json_obj([("fp", base_codec::json_str("0123abcd")), ("calls", base_codec::json_str("x")), ("steps", base_codec::json_null()), ("us", base_codec::json_bool(false))]),
+      ]),
+    ),
+  ])
+  held_must(
+    focus_sql_top_json(sql::SqlResult::Ok(bad_and_mixed)) == Some("[{\"fp\":\"deadbeef01234567\",\"steps\":9}]"),
+    "expected only validated hex fp with numeric counters",
+  )
+  let all_bad = base_codec::json_obj([
+    ("top", base_codec::json_arr([base_codec::json_obj([("fp", base_codec::json_str("not-hex")), ("us", base_codec::json_int(100))])])),
+  ])
+  held_must(focus_sql_top_json(sql::SqlResult::Ok(all_bad)).is_none(), "all malformed entries should be omitted")
+}

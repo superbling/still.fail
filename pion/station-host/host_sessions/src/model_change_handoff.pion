@@ -237,12 +237,12 @@ fn settings_submit(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db
   let infer = dest.agent()
   // (hub.ts POST /sessions/:key/settings: a person is told in their own words, an agent in the tool's)
   if !infer && bad_fast(args) { return Some(said_coded(words.unwrap_or(host_upkeep::config_lang(w,owner.data)),400,"station.admin.badFast")) }
-  let local = fn() -> Option[host_http::Reply] { Some(settings_local(w,s,engine,db,owner,key,args,by,infer)) }
-  if base_codec::json_get(args,"runtime").is_none() && base_codec::json_get(args,"model").is_none() { return local() }
-  let c = match parse_peer_change(args) { Ok(Some(v)) => v; Ok(None) => return local(); Err(e) => return Some(settings_refused(e.message,args)) }
-  if field(c,"runtime") == "acp" || field(c,"profile") != "" || values(prop(c,"profiles")).length() > 0 { return local() }
-  let row = match db.first("SELECT ws,connect,runtime,model,profile,profiles,profile_pinned,speed,fast,tui,context FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => return local() }
-  if text_column(row,"runtime") == "acp" || int_column(row,"profile_pinned") != 0L || parse_session_profiles(row).length() > 0 { return local() }
+  let local = fn(s : Scope) -> Option[host_http::Reply] { Some(settings_local(w,s,engine,db,owner,key,args,by,infer)) }
+  if base_codec::json_get(args,"runtime").is_none() && base_codec::json_get(args,"model").is_none() { return local(s) }
+  let c = match parse_peer_change(args) { Ok(Some(v)) => v; Ok(None) => return local(s); Err(e) => return Some(settings_refused(e.message,args)) }
+  if field(c,"runtime") == "acp" || field(c,"profile") != "" || values(prop(c,"profiles")).length() > 0 { return local(s) }
+  let row = match db.first("SELECT ws,connect,runtime,model,profile,profiles,profile_pinned,speed,fast,tui,context FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => return local(s) }
+  if text_column(row,"runtime") == "acp" || int_column(row,"profile_pinned") != 0L || parse_session_profiles(row).length() > 0 { return local(s) }
   let home = failover_home_ws(Some(w),owner.data).unwrap_or("")
   let ws = optional(text_column(row,"ws")).unwrap_or(home)
   let policy = match sched_route_policy(db,ws) { Ok(p) => p; Err(e) => return Some(said(400,e)) }
@@ -252,20 +252,33 @@ fn settings_submit(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db
   let mut infer_runtime = false
   let mut change = c
   if infer && field(c,"runtime") == "" && model != "" {
-    let matches : Array[String] = []
-    for rt in model_runtimes_at(Some(w),db,owner.data,ws,home,model) {
-      if rt != "acp" && !matches.contains(rt) { matches.push(rt) }
+    let want_speed = match base_codec::json_get(c,"speed") {
+      Some(Str(s)) => s.trim()
+      Some(_) => ""
+      None => if drop_model_ultrafast(c, false, text_column(row,"model"), text_column(row,"speed")) { "" } else { text_column(row,"speed") }
     }
-    if matches.length() > 1 { return Some(said(400,ambiguous_runtime(model,matches))) }
-    if matches.length() == 1 { change = with_key(c,"runtime",base_codec::json_str(matches[0])) }
-    else { infer_runtime = true }
+    let cur_rt = text_column(row,"runtime")
+    match preferred_model_runtime_at(Some(w),db,owner.data,ws,home,model,speed=want_speed,fallback_rt=cur_rt) {
+      Some(pref) => change = with_key(c,"runtime",base_codec::json_str(pref))
+      None => {
+        let matches : Array[String] = []
+        for rt in model_runtimes_at(Some(w),db,owner.data,ws,home,model) {
+          if rt != "acp" && runtime_fits_speed(rt, want_speed) && !matches.contains(rt) { matches.push(rt) }
+        }
+        if !matches.contains(cur_rt) {
+          if matches.length() > 1 { return Some(said(400,ambiguous_runtime(model,matches))) }
+          if matches.length() == 1 { change = with_key(c,"runtime",base_codec::json_str(matches[0])) }
+          else { infer_runtime = true }
+        }
+      }
+    }
   }
   let c = change
   let refusals : Array[OpenLocalErr] = []
   let apply = fn() -> Result[(base_codec::Json,ConfigureEffect),sql_db::SqlError] {
     configure_settings_db(Some(w),db,owner,key,args,now,by~,infer~,refusals~,prepared=Some((home,ws,c)))
   }
-  let finish = fn(result : Result[(base_codec::Json,ConfigureEffect),sql_db::SqlError]) -> Option[host_http::Reply] {
+  let finish = fn(s : Scope, result : Result[(base_codec::Json,ConfigureEffect),sql_db::SqlError]) -> Option[host_http::Reply] {
     match result {
       Ok((v,eff)) => {
         after_session_configured(w,s,engine,db,owner,key,eff,now_switch=!infer)
@@ -275,12 +288,12 @@ fn settings_submit(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db
       Err(e) => Some(settings_refused(e.message,args))
     }
   }
-  let policy = match policy { Some(p) => p; None => return finish(apply()) }
+  let policy = match policy { Some(p) => p; None => return finish(s, apply()) }
   let target = handoff_target_settings(row,Some(c))
-  if !infer_runtime && field(target,"runtime") == text_column(row,"runtime") && field(target,"model") == text_column(row,"model") { return finish(apply()) }
+  if !infer_runtime && field(target,"runtime") == text_column(row,"runtime") && field(target,"model") == text_column(row,"model") { return finish(s, apply()) }
   let req = match model_change_request(db,row,key,sched_here(owner.data).0,target) { Ok(r) => r; Err(e) => return Some(said(400,e.message)) }
   let custom = handoff_custom(policy,req,now)
-  if !infer_runtime && !custom && model_change_local_usable(w,db,owner,ws,home,target,now) { return finish(apply()) }
+  if !infer_runtime && !custom && model_change_local_usable(w,db,owner,ws,home,target,now) { return finish(s, apply()) }
   let active_turn = custom && owner.active.contains(key) && !infer
   let defer_transfer = infer && owner.active.contains(key)
   let active_turn_id = match owner.active.get(key) { Some(r) if defer_transfer => r.turn; _ => "" }

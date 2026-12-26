@@ -1,0 +1,725 @@
+// Resident `provider.runtime` session driver (`contributes.provider` of kind `runtime`, `stdio`/`ndjson` and
+// `http_sse`/`sse` or `ndjson`).
+//
+// Each `RuntimeSession` owns one thread-local `wasm_vm::WasmModule` (compiled once; never shared across threads because
+// `WasmModule` lazy lowering is lock-free and `!Send`), one resident `WasmInstance`, and calls `monoid_plugin_init` once
+// so session state lives in guest linear memory across turns and frames.
+//
+// Effect execution lives in `runtime_effects.pion`; streaming HTTP/SSE/NDJSON parsing and line batching live in
+// `runtime_stream.pion`; large >32 KiB string staging lives in `runtime_split.pion`.
+//
+// `cancel` keeps the session alive for trailing frames and later turns. `close` and fatal errors (`fail_and_release`)
+// unconditionally close any active HTTP stream and release guest linear memory (`release_memory`); traps are tracked in
+// `local_traps.pion` and only a clean non-error `turn.ended` or clean `close` clears the consecutive trap count.
+
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+import "wasm_vm"
+
+/// Dedicated fuel ceiling for `provider.runtime` sessions (other surfaces keep `HOST_FUEL_MOST`).
+pub let RUNTIME_HOST_FUEL_MOST : Int64 = proto::RUNTIME_MAX_FUEL_PER_CALL
+/// Single-line threshold above which the host stages >32 KiB JSON string values into session slots.
+pub let RUNTIME_SPLIT_THRESHOLD : Int = 32768
+/// Most lines coalesced into one `OP_RUNTIME_CHUNK_BATCH` call (no wait timer).
+pub let RUNTIME_BATCH_MAX_LINES : Int = 16
+/// Most total bytes coalesced into one `OP_RUNTIME_CHUNK_BATCH` call.
+pub let RUNTIME_BATCH_MAX_BYTES : Int = 65536
+/// Hard cap on a single raw line or restored runtime event (4 MiB).
+pub let MAX_RUNTIME_RAW_LINE_BYTES : Int = 4194304
+pub let RUNTIME_OP_MS : Int64 = 15000L
+/// Response-header wait budget for `RuntimeHttpStreamOpen` (thinking models may stall before headers arrive).
+pub let RUNTIME_STREAM_OPEN_MS : Int64 = 60000L
+/// Maximum number of `data:` lines allowed in a single SSE event before discarding it.
+pub let MAX_SSE_DATA_LINES : Int = 4096
+/// Maximum consecutive EOF-triggered stream reopens allowed in a single turn without a business event.
+pub let MAX_STREAM_REOPENS_PER_TURN : Int = 8
+pub let RUNTIME_TIMERS_MOST : Int = 4
+pub let RUNTIME_EMITS_PER_OP : Int = 64
+pub let RUNTIME_MAX_SLOTS : Int = 16
+// What reading a line, mapping it and writing its event take, measured on the ACP demo's `tool_call_update` with dense
+// JSON in `rawOutput`: 340 fuel a byte (diagnostics) to 861 (rows of small numbers).
+let RUNTIME_FUEL_PER_BYTE : Int64 = 1200L
+/// Most of a line left beside its staged strings: a longer one runs a 16 MiB guest out of memory as it is read.
+let RUNTIME_LINE_REST_MOST : Int = 1048576
+/// JSON node cap for a single `OP_RUNTIME_CHUNK_RAW` answer (dense structured tool payloads).
+let RUNTIME_SINGLE_LINE_MAX_NODES : Int = 65536
+/// Grace window so a timed-out async effect's `Failed("timeout")` still reaches guest `resume()`.
+let RUNTIME_RESUME_GRACE_MS : Int64 = 2000L
+
+struct RuntimeTimer {
+  id : Int64
+  due : Int64
+  seq : Int64
+}
+
+pub struct RuntimeHooks {
+  pub io_write : (String) -> Result[Unit, String]
+  pub emit : (proto::Json) -> Unit
+}
+
+pub struct RuntimeDriver {
+  tools : PluginTools
+}
+
+pub fn RuntimeDriver::new(tools : PluginTools) -> RuntimeDriver {
+  RuntimeDriver::{ tools }
+}
+
+fn RuntimeDriver::resolve_info(
+  self : RuntimeDriver,
+  ws : String,
+  plugin_id : String,
+  policy : Option[reg::SafeModePolicy],
+) -> Option[(reg::InstalledPlugin, proto::Manifest)] {
+  match policy {
+    Some(p) => {
+      let rk = match reckon(self.tools.data, ws, p, tally=Some(self.tools.tally)) {
+        Ok(r) => r
+        Err(_) => return None
+      }
+      let (entry, m) = match resolve_runtime_entry(rk, plugin_id) {
+        Ok(pair) => pair
+        Err(_) => return None
+      }
+      if rk.usable(plugin_id).is_err() {
+        return None
+      }
+      Some((entry, m))
+    }
+    None => {
+      if !station_alpha_enabled() {
+        return None
+      }
+      let registry = match load_registry(self.tools.data, ws) {
+        Ok(r) => r
+        Err(_) => return None
+      }
+      let local = match load_local(self.tools.data, ws) {
+        Ok(l) => local_over(self.tools.data, l, registry)
+        Err(_) => return None
+      }
+      let entry = match reg::find_entry(registry, plugin_id) {
+        Some(e) => e
+        None => return None
+      }
+      if !entry.enabled || reg::quarantine_of(local, plugin_id).is_some() {
+        return None
+      }
+      match provider_of(entry, "runtime") {
+        Some(m) => Some((entry, m))
+        None => None
+      }
+    }
+  }
+}
+
+/// Fail-closed check whether `plugin_id` in `ws` is installed, usable, and declares runtime capability `cap`.
+pub fn RuntimeDriver::has_capability(
+  self : RuntimeDriver,
+  ws : String,
+  plugin_id : String,
+  cap : String,
+  policy~ : Option[reg::SafeModePolicy] = None,
+) -> Bool {
+  match self.resolve_info(ws, plugin_id, policy) {
+    Some((_, m)) =>
+    match m.contributes.runtime {
+      Some(rt) => rt.capabilities.contains(cap)
+      None => false
+    }
+    None => false
+  }
+}
+
+/// Fail-closed check whether `plugin_id` in `ws` is installed, usable, and declares runtime transport `transport`.
+pub fn RuntimeDriver::has_transport(
+  self : RuntimeDriver,
+  ws : String,
+  plugin_id : String,
+  transport : String,
+  policy~ : Option[reg::SafeModePolicy] = None,
+) -> Bool {
+  match self.resolve_info(ws, plugin_id, policy) {
+    Some((_, m)) => proto::runtime_has_transport(m, transport)
+    None => false
+  }
+}
+
+/// Stable warm-pool signature digest over `wasm_sha256`, `manifest_sha256`, and `granted_caps` (empty when unusable).
+pub fn RuntimeDriver::fingerprint(
+  self : RuntimeDriver,
+  ws : String,
+  plugin_id : String,
+  policy~ : Option[reg::SafeModePolicy] = None,
+) -> String {
+  match self.resolve_info(ws, plugin_id, policy) {
+    Some((e, _)) => e.wasm_sha256 + "|" + e.manifest_sha256 + "|" + e.granted_caps
+    None => ""
+  }
+}
+
+pub struct RuntimeSession {
+  tools : PluginTools
+  ws : String
+  policy_now : () -> reg::SafeModePolicy
+  pub id : String
+  pub session_id : String
+  m : proto::Manifest
+  sha : String
+  manifest_sha : String
+  granted_caps : String
+  wire : Wire
+  env : CallEnv
+  plugin_config : proto::Json
+  hard_stop : host_runtime::CancelToken
+  net_for_wake : Option[(Int) -> Result[Net, String]]
+  hooks : RuntimeHooks
+  given : Array[String]
+  timers : Array[RuntimeTimer]
+  body_slots : Map[String, String]
+  blob_prefix : String
+  mut next_blob_seq : Int64
+  mut next_stream_id : Int64
+  mut active_stream : Option[RuntimeHttpStream]
+  mut in_eof_callback : Bool
+  mut stream_reopens : Int
+  mut reopen_limited : Bool
+  mut turn_abort_stop : Option[host_runtime::CancelToken]
+  mut turn_stop : Option[host_runtime::CancelToken]
+  mut turn_net : Option[Net]
+  mut turn_wake : Int
+  mut wake_detach_pending : Bool
+  mut turn_cancel_end_pending : Bool
+  mut on_turn_dispatch : Option[() -> Unit]
+  mut inst : Option[wasm_vm::WasmInstance]
+  mut current_turn : Option[String]
+  mut seq : Int64
+  mut emits : Int
+  mut closed : Bool
+  pub mut memory_released : Bool
+  pub mut quarantined : Bool
+  pub mut compile_count : Int
+  pub mut init_count : Int
+  pub mut invoke_count : Int
+  pub mut last_fuel_used : Int64
+}
+
+fn max_i64(a : Int64, b : Int64) -> Int64 {
+  if a > b { a } else { b }
+}
+
+/// Opens a resident `provider.runtime` session: checks authorization, API version, and quarantine, compiles and
+/// instantiates once under `sandbox_16mib()` with a live clock linker, runs `monoid_plugin_init`, and sends
+/// `OP_RUNTIME_OPEN`.
+pub fn RuntimeDriver::open_session(
+  self : RuntimeDriver,
+  ws : String,
+  policy_now : () -> reg::SafeModePolicy,
+  plugin_id : String,
+  session_id : String,
+  cwd : String,
+  model : String,
+  wire : Wire,
+  env : CallEnv,
+  hooks : RuntimeHooks,
+  resume_id~ : String = "",
+  mcp_servers~ : Option[proto::Json] = None,
+  plugin_config~ : Option[proto::Json] = None,
+  transport~ : Option[String] = None,
+  hard_stop~ : Option[host_runtime::CancelToken] = None,
+  via~ : Option[(String) -> String] = None,
+  net_for_wake~ : Option[(Int) -> Result[Net, String]] = None,
+) -> Result[RuntimeSession, (String, String)] {
+  let rk = match reckon(self.tools.data, ws, (policy_now)(), tally=Some(self.tools.tally)) {
+    Ok(r) => r
+    Err(why) => return Err(("registry_error", why))
+  }
+  let (entry, m) = resolve_runtime_entry(rk, plugin_id)?
+  match rk.usable(plugin_id) {
+    Ok(_) => ()
+    Err(why) => {
+      let (code, detail) = runtime_refusal_code(rk, entry)
+      return Err((if code != "" { code } else { "unauthorized" }, if detail != "" { detail } else { why }))
+    }
+  }
+  let chosen_transport = match transport {
+    Some(t) if t != "" => {
+      if !proto::runtime_has_transport(m, t) {
+        return Err(("unsupported_transport", "plugin `" + plugin_id + "` does not declare `" + t + "`"))
+      }
+      t
+    }
+    _ =>
+    match m.contributes.runtime {
+      Some(rt) if rt.transports.length() > 0 => rt.transports[0]
+      _ => "stdio"
+    }
+  }
+  let (_, wasm) = match load_entry(self.tools.data, rk, plugin_id) {
+    Ok(pair) => pair
+    Err(why) => return Err(("load_failed", why))
+  }
+  let session_nonce = match station_sys::random_hex(8) {
+    Ok(h) => h
+    Err(e) => return Err(("rng_failed", e))
+  }
+  let fuel = least(m.limits.fuel_per_call, RUNTIME_HOST_FUEL_MOST)
+  let cfg = runtime_sandbox_cfg(m, fuel)
+  let mut compiled = 0
+  let module = match wasm_vm::compile(wasm, cfg) {
+    Ok(mod_) => {
+      compiled = compiled + 1
+      mod_
+    }
+    Err(e) => {
+      let _ = self.tools.kept(ws, plugin_id, entry.wasm_sha256, Ran::Trapped("the module does not load: " + e))
+      return Err(("plugin_failed", "the module does not load: " + e))
+    }
+  }
+  let inst = match wasm_vm::instantiate(module, linker_with_clock(m, proto::OpClass::Runtime, env.clock), cfg) {
+    Ok(i) => i
+    Err(e) => {
+      let _ = self.tools.kept(ws, plugin_id, entry.wasm_sha256, Ran::Trapped("the module does not start: " + e))
+      return Err(("plugin_failed", "the module does not start: " + e))
+    }
+  }
+  let s = RuntimeSession::{
+    tools: self.tools,
+    ws,
+    policy_now,
+    id: plugin_id,
+    session_id,
+    m,
+    sha: entry.wasm_sha256,
+    manifest_sha: entry.manifest_sha256,
+    granted_caps: entry.granted_caps,
+    wire,
+    env,
+    plugin_config: plugin_config.unwrap_or(proto::obj([])),
+    hard_stop: hard_stop.unwrap_or(env.stop),
+    net_for_wake: match net_for_wake {
+      Some(f) => Some(f)
+      None => match via {
+        Some(via_fn) => Some(fn(wake : Int) { system_net(wake, via_fn) })
+        None => None
+      }
+    },
+    hooks,
+    given: [],
+    timers: [],
+    body_slots: Map::new(),
+    blob_prefix: BLOB_PREFIX + session_nonce + ":",
+    next_blob_seq: 0L,
+    next_stream_id: 1L,
+    active_stream: None,
+    in_eof_callback: false,
+    stream_reopens: 0,
+    reopen_limited: false,
+    turn_abort_stop: None,
+    turn_stop: None,
+    turn_net: None,
+    turn_wake: -1,
+    wake_detach_pending: false,
+    turn_cancel_end_pending: false,
+    on_turn_dispatch: None,
+    inst: Some(inst),
+    current_turn: None,
+    seq: 0L,
+    emits: 0,
+    closed: false,
+    memory_released: false,
+    quarantined: false,
+    compile_count: compiled,
+    init_count: 0,
+    invoke_count: 0,
+    last_fuel_used: 0L,
+  }
+  inst.set_fuel(fuel)
+  match inst.call("monoid_plugin_abi", []) {
+    Ok(r) if r == [1L] => ()
+    Ok(_) => {
+      s.release()
+      return Err(("abi", "the module speaks another monoid-plugin ABI"))
+    }
+    Err(t) => {
+      let _ = s.tools.kept(ws, plugin_id, s.sha, Ran::Trapped(t.to_string()))
+      s.release()
+      return Err(("plugin_failed", t.to_string()))
+    }
+  }
+  match s.call_export("monoid_plugin_init", [], "{}", s.now() + RUNTIME_OP_MS, s.env.stop, fuel) {
+    Ok(ans) =>
+    match proto::parse_result(ans) {
+      Ok(proto::InvokeResult::Done(_)) => s.init_count = s.init_count + 1
+      Ok(proto::InvokeResult::Err(code, msg)) => {
+        s.release()
+        return Err((code, msg))
+      }
+      _ => {
+        s.release()
+        return Err(("bad_init", "the plugin's init did not answer"))
+      }
+    }
+    Err(e) => {
+      s.release()
+      return Err(runtime_split_err(e))
+    }
+  }
+  let fs : Array[(String, proto::Json)] = [
+    ("sessionId", proto::js(session_id)),
+    ("cwd", proto::js(cwd)),
+    ("model", proto::js(model)),
+    ("transport", proto::js(chosen_transport)),
+  ]
+  if resume_id.length() > 0 {
+    fs.push(("resumeId", proto::js(resume_id)))
+  }
+  if s.has_cap("mcp") {
+    match mcp_servers {
+      Some(ms) => fs.push(("mcpServers", ms))
+      None => ()
+    }
+  }
+  s.begin_turn_cancel(s.env.stop)
+  match s.control_op(proto::OP_RUNTIME_OPEN, fs, RUNTIME_OP_MS, s.turn_stop_tok(), s.turn_net_now()) {
+    Ok(_) => {
+      s.end_turn_cancel()
+      Ok(s)
+    }
+    Err(e) => {
+      s.release()
+      Err(runtime_split_err(e))
+    }
+  }
+}
+
+fn RuntimeSession::now(self : RuntimeSession) -> Int64 {
+  (self.env.clock)()
+}
+
+fn RuntimeSession::fuel_budget(self : RuntimeSession) -> Int64 {
+  least(self.m.limits.fuel_per_call, RUNTIME_HOST_FUEL_MOST)
+}
+
+fn RuntimeSession::fuel_for_raw(self : RuntimeSession, payload_len : Int) -> Int64 {
+  least(max_i64(self.fuel_budget(), payload_len.to_int64() * RUNTIME_FUEL_PER_BYTE), RUNTIME_HOST_FUEL_MOST)
+}
+
+pub fn RuntimeSession::has_cap(self : RuntimeSession, cap : String) -> Bool {
+  match self.m.contributes.runtime {
+    Some(rt) => rt.capabilities.contains(cap)
+    None => false
+  }
+}
+
+pub fn RuntimeSession::clear_timers(self : RuntimeSession) -> Unit {
+  self.timers.clear()
+}
+
+fn RuntimeSession::framing(self : RuntimeSession) -> String {
+  match self.m.contributes.runtime {
+    Some(rt) => rt.framing
+    None => "ndjson"
+  }
+}
+
+fn RuntimeSession::remember_given(self : RuntimeSession, values : Array[String]) -> Unit {
+  for v in values {
+    if v.length() > 0 && !self.given.contains(v) {
+      self.given.push(v)
+    }
+  }
+  if self.given.length() > GIVEN_MOST {
+    let keep : Array[String] = []
+    let start = self.given.length() - GIVEN_MOST
+    for i in start..<self.given.length() {
+      keep.push(self.given[i])
+    }
+    self.given.clear()
+    for v in keep {
+      self.given.push(v)
+    }
+  }
+}
+
+fn RuntimeSession::emit_error(self : RuntimeSession, code : String, msg : String) -> Unit {
+  (self.hooks.emit)(
+    proto::obj([
+      ("type", proto::js("error")),
+      ("code", proto::js(code)),
+      ("message", proto::js(proto::redact_secrets(self.given, msg))),
+    ]),
+  )
+}
+
+fn RuntimeSession::fail_and_release(self : RuntimeSession, code : String, msg : String) -> Unit {
+  if !self.closed {
+    let turn = self.current_turn
+    self.current_turn = None
+    self.release()
+    self.emit_error(code, msg)
+    match turn {
+      Some(tid) => (self.hooks.emit)(proto::obj([("type", proto::js("turn.ended")), ("turnId", proto::js(tid)), ("stopReason", proto::js("error"))]))
+      None => ()
+    }
+  }
+}
+
+fn RuntimeSession::check_still_allowed(self : RuntimeSession) -> Result[Unit, String] {
+  if self.closed {
+    return Err("closed: the runtime session is closed")
+  }
+  let rk = match reckon(self.tools.data, self.ws, (self.policy_now)(), tally=Some(self.tools.tally)) {
+    Ok(r) => r
+    Err(why) => {
+      self.fail_and_release("plugin_changed", why)
+      return Err("plugin_changed: " + why)
+    }
+  }
+  let (entry, _) = match resolve_runtime_entry(rk, self.id) {
+    Ok(pair) => pair
+    Err((_, why)) => {
+      self.fail_and_release("plugin_changed", why)
+      return Err("plugin_changed: " + why)
+    }
+  }
+  match rk.usable(self.id) {
+    Ok(_) => ()
+    Err(why) => {
+      self.fail_and_release("plugin_changed", why)
+      return Err("plugin_changed: " + why)
+    }
+  }
+  if entry.wasm_sha256 != self.sha || entry.manifest_sha256 != self.manifest_sha || entry.granted_caps != self.granted_caps {
+    let why = "plugin `" + self.id + "` changed while session was open"
+    self.fail_and_release("plugin_changed", why)
+    return Err("plugin_changed: " + why)
+  }
+  Ok(())
+}
+
+pub fn RuntimeSession::is_closed(self : RuntimeSession) -> Bool {
+  self.closed
+}
+
+/// Unconditionally closes any active HTTP stream, detaches turn cancel wakes, drops timers and pending body slots,
+/// and releases Wasm linear memory.
+pub fn RuntimeSession::release(self : RuntimeSession) -> Unit {
+  self.closed = true
+  self.close_active_stream()
+  self.end_turn_cancel_force()
+  self.timers.clear()
+  self.body_slots.clear()
+  match self.inst {
+    Some(i) => {
+      let _ = i.release_memory()
+      self.memory_released = true
+      self.inst = None
+    }
+    None => ()
+  }
+}
+
+pub fn RuntimeSession::turn_start(
+  self : RuntimeSession,
+  turn_id : String,
+  input : String,
+  turn_stop~ : Option[host_runtime::CancelToken] = None,
+  abort_stop~ : Option[host_runtime::CancelToken] = None,
+  on_dispatch~ : Option[() -> Unit] = None,
+) -> Result[proto::Json, String] {
+  self.check_still_allowed()?
+  if self.current_turn.is_some() {
+    return Err("turn_busy: a turn is already active")
+  }
+  if input.length() > proto::MAX_RUNTIME_IO_BYTES {
+    let why = "prompt exceeds " + proto::MAX_RUNTIME_IO_BYTES.to_string() + " bytes"
+    self.emit_error("input_too_large", why)
+    return Err("input_too_large: " + why)
+  }
+  self.close_active_stream()
+  self.clear_timers()
+  self.stream_reopens = 0
+  match (turn_stop, abort_stop) {
+    (Some(tok), _) => self.begin_turn_cancel(tok, abort_stop=abort_stop)
+    (None, Some(a)) => self.begin_turn_cancel(a, abort_stop=Some(a))
+    (None, None) => ()
+  }
+  self.on_turn_dispatch = on_dispatch
+  self.current_turn = Some(turn_id)
+  let out = self.control_op(
+    proto::OP_RUNTIME_TURN_START,
+    [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id)), ("input", proto::js(input))],
+    RUNTIME_OP_MS,
+    self.turn_stop_tok(),
+    self.turn_net_now(),
+  )
+  self.on_turn_dispatch = None
+  match out {
+    Ok(_) => out
+    Err(_) => {
+      if self.current_turn == Some(turn_id) {
+        self.current_turn = None
+      }
+      if self.active_stream.is_none() {
+        self.end_turn_cancel()
+      }
+      out
+    }
+  }
+}
+
+pub fn RuntimeSession::steer(self : RuntimeSession, turn_id : String, input : String) -> Result[proto::Json, String] {
+  self.check_still_allowed()?
+  if !self.has_cap("steer") {
+    return Err("unsupported_capability: runtime does not declare `steer`")
+  }
+  if input.length() > proto::MAX_RUNTIME_IO_BYTES {
+    let why = "steer input exceeds " + proto::MAX_RUNTIME_IO_BYTES.to_string() + " bytes"
+    self.emit_error("input_too_large", why)
+    return Err("input_too_large: " + why)
+  }
+  self.control_op(
+    proto::OP_RUNTIME_STEER,
+    [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id)), ("input", proto::js(input))],
+    RUNTIME_OP_MS,
+    self.turn_stop_tok(),
+    self.turn_net_now(),
+  )
+}
+
+/// Sends `OP_RUNTIME_CANCEL` using `hard_stop` and `env.net` (so graceful shutdown and post-Stop cleanup can still
+/// reach the remote endpoint) and keeps the session alive for trailing frames and subsequent turns.
+pub fn RuntimeSession::cancel(self : RuntimeSession, turn_id : String, reason~ : String = "") -> Result[proto::Json, String] {
+  if self.closed {
+    return Ok(proto::Json::Null)
+  }
+  if !self.has_cap("cancel") {
+    return Err("unsupported_capability: runtime does not declare `cancel`")
+  }
+  let fs : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id))]
+  if reason.length() > 0 {
+    fs.push(("reason", proto::js(reason)))
+  }
+  self.control_op(proto::OP_RUNTIME_CANCEL, fs, STOP_BUDGET_MS, self.hard_stop, self.env.net)
+}
+
+pub fn RuntimeSession::compact(
+  self : RuntimeSession,
+  reason~ : String = "",
+  turn_id~ : String = "",
+  turn_stop~ : Option[host_runtime::CancelToken] = None,
+  abort_stop~ : Option[host_runtime::CancelToken] = None,
+) -> Result[proto::Json, String] {
+  self.check_still_allowed()?
+  if !self.has_cap("compact") {
+    return Err("unsupported_capability: runtime does not declare `compact`")
+  }
+  if turn_id.length() == 0 {
+    return Err("bad_request: compact requires a non-empty turnId")
+  }
+  if self.current_turn.is_some() {
+    return Err("turn_busy: a turn is already active")
+  }
+  self.close_active_stream()
+  self.clear_timers()
+  self.stream_reopens = 0
+  match (turn_stop, abort_stop) {
+    (Some(tok), _) => self.begin_turn_cancel(tok, abort_stop=abort_stop)
+    (None, Some(a)) => self.begin_turn_cancel(a, abort_stop=Some(a))
+    (None, None) => ()
+  }
+  self.current_turn = Some(turn_id)
+  let fs : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id))]
+  if reason.length() > 0 {
+    fs.push(("reason", proto::js(reason)))
+  }
+  let out = self.control_op(proto::OP_RUNTIME_COMPACT, fs, RUNTIME_OP_MS, self.turn_stop_tok(), self.turn_net_now())
+  match out {
+    Ok(_) => out
+    Err(_) => {
+      if self.current_turn == Some(turn_id) {
+        self.current_turn = None
+      }
+      if self.active_stream.is_none() {
+        self.end_turn_cancel()
+      }
+      out
+    }
+  }
+}
+
+/// Sends `OP_RUNTIME_CLOSE` using `hard_stop` and `env.net` if still open, clears trap streak on clean close, and
+/// unconditionally closes any active HTTP stream and releases linear memory.
+pub fn RuntimeSession::close(self : RuntimeSession, reason~ : String = "") -> Result[proto::Json, String] {
+  if self.closed {
+    return Ok(proto::Json::Null)
+  }
+  let fs : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session_id))]
+  if reason.length() > 0 {
+    fs.push(("reason", proto::js(reason)))
+  }
+  let out = self.control_op(proto::OP_RUNTIME_CLOSE, fs, STOP_BUDGET_MS, self.hard_stop, self.env.net)
+  if out is Ok(_) {
+    let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Answered(proto::InvokeResult::Done(proto::Json::Null)))
+  }
+  self.release()
+  out
+}
+
+pub fn RuntimeSession::next_due(self : RuntimeSession) -> Int64 {
+  if self.closed {
+    return -1L
+  }
+  let mut due = -1L
+  for t in self.timers {
+    if due < 0L || t.due < due {
+      due = t.due
+    }
+  }
+  due
+}
+
+pub fn RuntimeSession::fire_due(self : RuntimeSession) -> Result[Unit, String] {
+  let set_before = self.seq
+  let mut first_err : Option[String] = None
+  while !self.closed {
+    let now = self.now()
+    let mut best = -1
+    for i, t in self.timers {
+      if t.due <= now && t.seq <= set_before && (best < 0 || t.due < self.timers[best].due || (t.due == self.timers[best].due && t.seq < self.timers[best].seq)) {
+        best = i
+      }
+    }
+    if best < 0 {
+      break
+    }
+    let t = self.timers[best]
+    let rest = self.timers.copy()
+    self.timers.clear()
+    for i, x in rest {
+      if i != best {
+        self.timers.push(x)
+      }
+    }
+    match self.control_op(
+      proto::OP_RUNTIME_TIMER,
+      [("sessionId", proto::js(self.session_id)), ("timer", proto::ji(t.id))],
+      RUNTIME_OP_MS,
+      self.turn_stop_tok(),
+      self.turn_net_now(),
+    ) {
+      Ok(_) => ()
+      Err(e) =>
+      if first_err.is_none() {
+        first_err = Some(e)
+      }
+    }
+  }
+  match first_err {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}

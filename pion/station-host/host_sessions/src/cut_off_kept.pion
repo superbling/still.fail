@@ -9,7 +9,7 @@ let CUT_OFF_KEPT_MOST : Int = 200
 let CUT_OFF_KEPT_SQL : String = "SELECT s.key AS session_key FROM sessions s INDEXED BY sessions_live JOIN turns t ON t.rowid = (SELECT u.rowid FROM turns u INDEXED BY turns_by_session WHERE u.session_key = s.key ORDER BY u.started_at DESC, u.rowid DESC LIMIT 1) WHERE s.archived_at IS NULL AND t.ended_at >= ?1 AND t.detail = 'other: cut off by restart' AND NOT EXISTS (SELECT 1 FROM cut_off_let_be l WHERE l.session = s.key AND l.turn = t.id) ORDER BY t.ended_at DESC LIMIT ?2"
 let CUT_OFF_AT_SQL : String = "SELECT ended_at FROM turns WHERE session_key = ?1 AND detail = 'other: cut off by restart' ORDER BY started_at DESC LIMIT 1"
 let CUT_OFF_LAST_SQL : String = "SELECT trim(replace(replace(substr(text, 1, 140), char(13), ' '), char(10), ' ')) AS text FROM entries WHERE thread = ?1 AND kind = 'message' AND author_kind = 'agent' AND author = ?2 AND at <= ?3 AND text IS NOT NULL ORDER BY n DESC LIMIT 1"
-let CRASH_RESUMABLE_SQL : String = "SELECT kind, detail, declared, about_n, ended_at FROM turns WHERE session_key = ?1 ORDER BY started_at DESC LIMIT 2"
+let CRASH_RESUMABLE_SQL : String = "SELECT kind, detail, declared, about_n, ended_at FROM turns WHERE session_key = ?1 AND kind != 'title' ORDER BY started_at DESC, rowid DESC LIMIT 2"
 let CUT_OFF_LED_SQL : String = "SELECT 1 AS led FROM opened_chats WHERE child_station = '' AND child = ?1 AND led = 1"
 let CUT_OFF_LET_BE_SQL : String = "INSERT OR REPLACE INTO cut_off_let_be (session, turn, at) SELECT session_key, id, ?2 FROM turns WHERE session_key = ?1 ORDER BY started_at DESC LIMIT 1"
 
@@ -33,10 +33,11 @@ fn seed_cut_off_kept(db : sql_db::Db, owner : TurnOwner, now : Int64) -> Unit {
   for k in cut_off_kept(db, now) { owner.interrupted.set(k, true) }
 }
 
-// Whether a crash's cut off of `key` is taken up again by itself where the station is set to (store.ts
+// Whether a crash's cut off of `key` is taken up again by itself unless the station is set not to (store.ts
 // `crashResumable`, adopt_turn.pion): its latest turn under way, saying no state it ends in but a wait (about a post or
-// not) and asking nothing, and not the resume of one a restart cut off (a crash it brings on itself, left for a person).
-fn crash_resumable(db : sql_db::Db, key : String) -> Bool {
+// not) and asking nothing, and not the resume of one a restart cut off (a crash it brings on itself, left for a person;
+// a stop of the station, `by_stop`, is none of its doing, and leaves it only after some in a row: stop_resumes.pion).
+fn crash_resumable(db : sql_db::Db, key : String, by_stop~ : Bool = false) -> Bool {
   let rows = match db.all(CRASH_RESUMABLE_SQL, [base_codec::json_str(key)]) { Ok(rs) => rs; Err(_) => return false }
   if rows.length() == 0 { return false }
   let last = rows[0]
@@ -45,7 +46,7 @@ fn crash_resumable(db : sql_db::Db, key : String) -> Bool {
   match (sql_db::row_val(last, "declared"), sql_db::row_val(last, "about_n")) { (Str("waiting"), _) | (Null, Null) => (); _ => return false }
   let loop = rows.length() > 1 && sql_db::row_val(last, "kind") is Str("resume") &&
   sql_db::row_val(rows[1], "detail") is Str("other: cut off by restart")
-  !loop
+  !loop || (by_stop && match stop_resumes_of(db, key) { Ok(n) => n < STOP_RESUMES_MOST; Err(_) => false })
 }
 
 // Whether an agent leads session `key` (chat_create for me): taken up after its leader.

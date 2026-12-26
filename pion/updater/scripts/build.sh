@@ -169,7 +169,7 @@ if [ "$target" = "linux-x64" ] || [ "$target" = "win32-x64" ]; then
 fi
 
 "${cc[@]}" -std=c11 -O2 "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" \
-  -DPION_RT_WITH_MATH -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
+  -DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
 
 # The archive also carries `updater_sys`'s natives (its pion.toml's `c_sources`), compiled by the same `target-cc.sh`.
 objs=("$work/libupdater_cli.a" "$work/pion_rt.o")

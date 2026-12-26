@@ -296,7 +296,7 @@ async function installing(h: Harness) {
 test("an app hears how the install gets on, after the machine joined too, and reads it where it was away", async () => {
   const h = await harness();
   try {
-    const { alice, bob, arrive, say, path, heard } = await installing(h);
+    const { alice, bob, arrive, say, path, heard, pairing, made, ws } = await installing(h);
     const { install } = await arrive();
     assert.match(install!, /^[0-9a-f]{32}$/);
     assert.deepEqual(await heard(), [{ run: 1, k: 0, step: "installing" }]);
@@ -312,24 +312,12 @@ test("an app hears how the install gets on, after the machine joined too, and re
     assert.equal(await say(install, 4, "done"), 200);
     assert.deepEqual(await heard(), [{ run: 1, k: 3, step: "failed", reason: "busy" }]);
     assert.deepEqual(await (await alice("GET", `${path}/install`)).json(), { run: 1, k: 3, step: "failed", reason: "busy" });
-  } finally {
-    await h.close();
-  }
-});
-
-test("nothing of an install goes to the cloud's log, while the app hears every step", async () => {
-  const sent: string[] = [];
-  const h = await harness({ telemetry: async (request) => (sent.push(`${new URL(request.url).pathname} ${await request.text()}`), Response.json({})) });
-  try {
-    const { arrive, say, heard } = await installing(h);
-    const { install } = await arrive();
-    assert.equal(await say(install, 1, "waiting"), 200);
-    assert.equal(await say(install, 2, "failed", { reason: "network" }), 200);
-    const again = (await arrive()).install;
-    assert.equal(await say(again, 1, "done"), 200);
-    assert.deepEqual((await heard()).map((told) => told.step), ["installing", "waiting", "failed", "installing", "done"]);
-    await h.settled();
-    assert.deepEqual(sent, []);
+    // Every step is in the log by its workspace, and nothing that says who, which machine or what code.
+    assert.deepEqual(await pairing.logged(), [
+      { ws, pairing: made.id, run: 1, os: "macOS", step: "installing", reason: undefined, sec: 0 },
+      { ws, pairing: made.id, run: 1, os: "macOS", step: "waiting", reason: undefined, sec: 0 },
+      { ws, pairing: made.id, run: 1, os: "macOS", step: "failed", reason: "busy", sec: 0 },
+    ]);
   } finally {
     await h.close();
   }
@@ -338,7 +326,7 @@ test("nothing of an install goes to the cloud's log, while the app hears every s
 test("of a pairing's installs the last to come is shown, by the cloud's own order", async () => {
   const h = await harness();
   try {
-    const { alice, arrive, say, path, heard } = await installing(h);
+    const { alice, arrive, say, path, heard, pairing } = await installing(h);
     const first = (await arrive()).install;
     const second = (await arrive()).install;
     assert.notEqual(first, second);
@@ -347,6 +335,7 @@ test("of a pairing's installs the last to come is shown, by the cloud's own orde
     assert.equal(await say(first, 900, "failed", { reason: "network" }), 200);
     assert.deepEqual(await heard(), [{ run: 2, k: 1, step: "waiting" }]);
     assert.deepEqual(await (await alice("GET", `${path}/install`)).json(), { run: 2, k: 1, step: "waiting" });
+    assert.deepEqual((await pairing.logged()).map((l: any) => [l.run, l.step]), [[1, "installing"], [2, "installing"], [2, "waiting"], [1, "failed"]]);
   } finally {
     await h.close();
   }
@@ -412,4 +401,303 @@ test("how an install gets on is let go of at the pairing's deadline, and a new p
   } finally {
     await h.close();
   }
+});
+
+test("alarm scheduling for a surviving install preserves a newer pairing opened during setAlarm", async () => {
+  const h = await harness();
+  try {
+    const { alice, arrive, path, heard, pairing, tokens, ws, made, sock } = await installing(h);
+    // Pairing 1 leaves a long-lived install (T+45m) behind when ended.
+    await arrive();
+    await heard();
+    assert.equal((await alice("DELETE", path)).status, 200);
+
+    const later = async (seconds: number) => void (await post(h, "/__test/later", { seconds }));
+    await later(5 * 60);
+
+    // Pairing 2 opens on the same slot (expires at T+20m, earlier than pairing 1's install at T+45m).
+    const p2Id = "b".repeat(32);
+    const p2 = (await pairing.open(p2Id, tokens.subject, ws, false)) as { expires_at: number } | null;
+    assert.ok(p2 !== null);
+    const m2 = await machine(h, made.slot);
+    assert.equal(m2.status, 101);
+
+    // Advance to pairing 2's expiry while pairing 1's install still has 25 minutes left.
+    await later(15 * 60);
+
+    await pairing.holdNextAlarm();
+    const ringing = pairing.rings();
+    await pairing.alarmHeld();
+
+    // While alarm() awaits scheduleAlarm(install1.expires), pairing 3 opens on the freed slot (expires at T+35m < T+45m).
+    const p3Id = "c".repeat(32);
+    const p3 = (await pairing.open(p3Id, tokens.subject, ws, false)) as { expires_at: number } | null;
+    assert.ok(p3 !== null);
+    const m3 = await machine(h, made.slot);
+    assert.equal(m3.status, 101);
+
+    await pairing.letAlarm();
+    await ringing;
+
+    // Pairing 2 expired cleanly, while pairing 3, its machine socket, and its earlier alarm stay intact.
+    assert.equal(await m2.closed, 4410);
+    assert.equal(await pairing.getAlarm(), p3.expires_at * 1000);
+    assert.equal((await pairing.read(tokens.subject, p3Id)).expires_at, p3.expires_at);
+    assert.equal((await pairing.say(tokens.subject, p3Id, 1, { t: "share" })).sent, true);
+    assert.deepEqual(await m3.message!(), { t: "share" });
+
+    await h.heard(sock.ws);
+    assert.ok(sock.frames.some((f) => f.id === p2Id && f.event === "expired"));
+    assert.ok(!sock.frames.some((f) => f.id === p3Id && f.event === "expired"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("alarm still delivers pairing expired and rethrows when a simultaneous install over notification fails", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { arrive, heard, pairing, made, sock } = await installing(h);
+  // Pairing and its active install share the same 45-minute deadline.
+  await arrive();
+  await heard();
+  sock.frames.length = 0;
+
+  const m = await machine(h, made.slot);
+  assert.equal(m.status, 101);
+
+  await post(h, "/__test/later", { seconds: 45 * 60 });
+  await pairing.failNextTell();
+  assert.equal(await pairing.ringsCatching(), "tell_failed");
+
+  assert.equal(await m.closed, 4410);
+  assert.equal((await machine(h, made.slot)).status, 404);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 1);
+});
+
+test("alarm still delivers pairing expired and rethrows when scheduleAlarm throws for a surviving install", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { alice, arrive, path, heard, pairing, tokens, ws, made, sock } = await installing(h);
+  // Pairing 1 leaves a long-lived install (T+45m) behind when ended.
+  await arrive();
+  await heard();
+  assert.equal((await alice("DELETE", path)).status, 200);
+  const install1Ends = made.expires_at + 30 * 60;
+
+  await post(h, "/__test/later", { seconds: 5 * 60 });
+  const p2Id = "b".repeat(32);
+  const p2 = (await pairing.open(p2Id, tokens.subject, ws, false)) as { expires_at: number } | null;
+  assert.ok(p2 !== null);
+  const m2 = await machine(h, made.slot);
+  assert.equal(m2.status, 101);
+  sock.frames.length = 0;
+
+  // Advance to pairing 2's expiry while install 1 still survives.
+  await post(h, "/__test/later", { seconds: 15 * 60 });
+  await pairing.failNextAlarm();
+  assert.equal(await pairing.ringsCatching(), "alarm_failed");
+
+  assert.equal(await m2.closed, 4410);
+  assert.equal(await pairing.getAlarm(), null);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === p2Id && f.event === "expired").length, 1);
+
+  // DO alarm retry schedules the surviving install's alarm without duplicating the expired event.
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), install1Ends * 1000);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === p2Id && f.event === "expired").length, 1);
+});
+
+test("alarm schedules an immediate wake when another install expires during tell", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { alice, arrive, path, heard, pairing, tokens, ws, made, sock } = await installing(h);
+  const later = async (seconds: number) =>
+    ((await (await post(h, "/__test/later", { seconds })).json()) as { now: number }).now;
+
+  // Install 1 expires at T+45m.
+  await arrive();
+  await heard();
+  assert.equal((await alice("DELETE", path)).status, 200);
+
+  // Two seconds later, pairing 2 leaves install 2 expiring at T+45m+2s.
+  await later(2);
+  const p2Id = "b".repeat(32);
+  assert.ok((await pairing.open(p2Id, tokens.subject, ws, false)) !== null);
+  assert.ok((await pairing.arrived("studio-2", "Linux", true))?.install);
+  await h.heard(sock.ws);
+  sock.installs.length = 0;
+  await pairing.end(tokens.subject, p2Id);
+
+  // Advance to install 1's expiry while install 2 still has 2 seconds left.
+  await later(45 * 60 - 2);
+  await pairing.holdNextTell();
+  const ringing = pairing.rings();
+  await pairing.tellHeld();
+
+  // While alarm() awaits install 1's tell(), the clock crosses past install 2's expiry.
+  const nowAfterTell = await later(5);
+  await pairing.letTell();
+  await ringing;
+
+  // Install 2 stays in KV and must be scheduled for an immediate wake at now, not dropped to null.
+  assert.equal(await pairing.getAlarm(), nowAfterTell * 1000);
+  await h.heard(sock.ws);
+  assert.deepEqual(
+    sock.installs.splice(0).map(({ id, run, step }) => ({ id, run, step })),
+    [{ id: made.id, run: 1, step: "over" }],
+  );
+
+  // The immediate alarm clears install 2, sends its over notification, and leaves no pending alarm.
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), null);
+  await h.heard(sock.ws);
+  assert.deepEqual(
+    sock.installs.splice(0).map(({ id, run, step }) => ({ id, run, step })),
+    [{ id: p2Id, run: 1, step: "over" }],
+  );
+});
+
+test("alarm persists pending pairing expiry across transient Account DO failures without disturbing a new pairing", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { arrive, heard, pairing, tokens, ws, made, sock } = await installing(h);
+  const later = async (seconds: number) =>
+    ((await (await post(h, "/__test/later", { seconds })).json()) as { now: number }).now;
+  // Pairing 1 and its active install share the same 45-minute deadline.
+  await arrive();
+  await heard();
+  sock.frames.length = 0;
+
+  const m1 = await machine(h, made.slot);
+  assert.equal(m1.status, 101);
+
+  const nowAtExpiry = await later(45 * 60);
+  // Transient Account DO failure rejects both install over and pairing expired during the first alarm run.
+  await pairing.failNextTell(2);
+  assert.equal(await pairing.ringsCatching(), "tell_failed");
+
+  assert.equal(await m1.closed, 4410);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 0);
+  const retryAt = (nowAtExpiry + 2) * 1000;
+  assert.equal(await pairing.getAlarm(), retryAt);
+
+  // A new live pairing opens and arrives on the freed slot during backoff; it stays intact and preserves retryAt.
+  const p2Id = "b".repeat(32);
+  const p2 = (await pairing.open(p2Id, tokens.subject, ws, false)) as { expires_at: number } | null;
+  assert.ok(p2 !== null);
+  const m2 = await machine(h, made.slot);
+  assert.equal(m2.status, 101);
+  assert.equal(await pairing.getAlarm(), retryAt);
+  await later(1);
+  assert.equal((await post(h, "/v1/pair/arrived", { slot: made.slot, host: "studio-2", os: "Linux" })).status, 200);
+  const p2AfterArrived = (await pairing.read(tokens.subject, p2Id)).expires_at;
+  assert.equal(await pairing.getAlarm(), retryAt);
+
+  // An early alarm before retryAt does not retry early and keeps retryAt intact.
+  await pairing.rings();
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 0);
+  assert.equal(await pairing.getAlarm(), retryAt);
+
+  // Once backoff elapses and the Account DO recovers, retry delivers pairing 1's expired event once and schedules pairing 2's deadline.
+  await later(1);
+  await pairing.rings();
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 1);
+  assert.equal(sock.frames.filter((f) => f.id === p2Id && f.event === "expired").length, 0);
+  assert.equal((await pairing.read(tokens.subject, p2Id)).expires_at, p2AfterArrived);
+  assert.equal((await pairing.say(tokens.subject, p2Id, 1, { t: "share" })).sent, true);
+  assert.deepEqual(await m2.message!(), { t: "share" });
+  assert.equal(await pairing.getAlarm(), p2AfterArrived * 1000);
+
+  // A subsequent alarm does not duplicate pairing 1's expired event.
+  await pairing.rings();
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 1);
+  assert.equal(await pairing.getAlarm(), p2AfterArrived * 1000);
+});
+
+test("alarm preserves multiple back-to-back pending pairing expiries until each succeeds", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { pairing, tokens, ws, made, sock } = await installing(h);
+  const later = async (seconds: number) =>
+    ((await (await post(h, "/__test/later", { seconds })).json()) as { now: number }).now;
+
+  // Pairing 1 expires while tell() fails; backoff schedules retry in 2s.
+  const atFirst = await later(15 * 60);
+  await pairing.failNextTell(1);
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), (atFirst + 2) * 1000);
+
+  // Pairing 2 opens on the same freed slot and also expires while tell() fails for both pending expiries.
+  const p2Id = "b".repeat(32);
+  assert.ok((await pairing.open(p2Id, tokens.subject, ws, false)) !== null);
+  const atSecond = await later(15 * 60);
+  await pairing.failNextTell(2);
+  await pairing.rings();
+  // Pairing 1 is on attempt 2 (+4s) while pairing 2 is on attempt 1 (+2s), so the next alarm is at +2s.
+  assert.equal(await pairing.getAlarm(), (atSecond + 2) * 1000);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.event === "expired").length, 0);
+
+  // At +2s, only pairing 2 is due: it succeeds and leaves pairing 1 scheduled for +4s.
+  await later(2);
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), (atSecond + 4) * 1000);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 0);
+  assert.equal(sock.frames.filter((f) => f.id === p2Id && f.event === "expired").length, 1);
+
+  // At +4s, pairing 1 succeeds without duplicating pairing 2, then clears the alarm.
+  await later(2);
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), null);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 1);
+  assert.equal(sock.frames.filter((f) => f.id === p2Id && f.event === "expired").length, 1);
+
+  await pairing.rings();
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 1);
+  assert.equal(sock.frames.filter((f) => f.id === p2Id && f.event === "expired").length, 1);
+});
+
+test("alarm backs off exponentially and drops pending pairing expiry after max attempts without spinning", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { pairing, made, sock } = await installing(h);
+  const later = async (seconds: number) =>
+    ((await (await post(h, "/__test/later", { seconds })).json()) as { now: number }).now;
+
+  let now = await later(15 * 60);
+  // Sustained Account DO outage across all 6 attempts (initial + 5 exponential retries: 2s, 4s, 8s, 16s, 32s).
+  await pairing.failNextTell(10);
+  for (const delay of [2, 4, 8, 16, 32]) {
+    await pairing.rings();
+    assert.equal(await pairing.getAlarm(), (now + delay) * 1000);
+    // An early wakeup before retryAt must neither spin nor consume an attempt.
+    now = await later(1);
+    await pairing.rings();
+    assert.equal(await pairing.getAlarm(), (now + delay - 1) * 1000);
+    now = await later(delay - 1);
+  }
+
+  // Final (6th) failed attempt drops the entry and stops scheduling alarms.
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), null);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 0);
+
+  // Even after tell() recovers, nothing remains to deliver or spin.
+  await pairing.failNextTell(0);
+  await pairing.rings();
+  assert.equal(await pairing.getAlarm(), null);
+  await h.heard(sock.ws);
+  assert.equal(sock.frames.filter((f) => f.id === made.id && f.event === "expired").length, 0);
 });

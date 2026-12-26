@@ -223,14 +223,18 @@ test "profile_status process cache: T5 nothing kept or taken while a commit is u
     let mut ok = false
     let wrote = AtomicInt::new(0)
     scope(w, fn(s : Scope) -> Unit {
+      // (begun here, held until `go`: only the scope's own callback starts its threads)
+      let go : Channel[Unit] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        if go.recv() is None { return }
+        let wr = pspc_attach(target)
+        jno_must_run(wr, "UPDATE profile_status SET check_json='{\"state\":\"committing\"}' WHERE profile='p0'", [])
+        wr.close()
+        wrote.store(1)
+      })
       let r = blocker.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
         pspc_noise(t, 20000)
-        spawn(s, fn() -> Unit {
-          let wr = pspc_attach(target)
-          jno_must_run(wr, "UPDATE profile_status SET check_json='{\"state\":\"committing\"}' WHERE profile='p0'", [])
-          wr.close()
-          wrote.store(1)
-        })
+        let _ = go.send(())
         let end = clock_monotonic_us() + 5000000L
         while !sql_db::profile_status_committing() && clock_monotonic_us() < end { () }
         sched_must(sql_db::profile_status_committing(), "the writer is committing")
@@ -241,6 +245,7 @@ test "profile_status process cache: T5 nothing kept or taken while a commit is u
         sched_must(pspc_reads(reader, mark) == 3, "read every time while a commit is under way, nothing kept")
         Err(sql_db::sql_error(1, "let the writer go"))
       })
+      go.close()
       // (the blocker's transaction rolled back: the writer goes on, and the scope joins it)
       ok = r.is_err() && blocker.autocommit()
     })

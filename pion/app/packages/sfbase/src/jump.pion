@@ -8,8 +8,70 @@ import "utf16"
 // it once the message is in, goes there and flashes it.
 
 ///|
-/// The message each chat is to go to once its list is in place (Screen.Chat.at: a notification's), by chat.
-// moved to 00_init_order.pion: go_tos
+/// Each chat has one destination. No entry means the reader owns the scroll.
+/// The same generation orders page requests and the scroll once the page is ready.
+#derive(Eq)
+pub enum ChatDestination {
+  Message(Double)
+  Find(Double)
+  Quote(String)
+  Latest
+}
+
+pub fn message_target(chat : String) -> Option[Double] {
+  match go_tos.get(chat) {
+    Some(ChatDestination::Message(seq)) | Some(ChatDestination::Find(seq)) => Some(seq)
+    _ => None
+  }
+}
+
+pub fn chat_generation(chat : String) -> Int {
+  go_tos_rev.get(chat).unwrap_or(0)
+}
+
+/// A local scroll can supersede a pending Find without replacing a notification's target.
+pub fn advance_chat_generation(chat : String) -> Int {
+  let gen = chat_generation(chat) + 1
+  go_tos_rev.set(chat, gen)
+  gen
+}
+
+fn navigate(chat : String, target : ChatDestination) -> Int {
+  if target is Latest {
+    place_forget(chat)
+    go_to_around.remove(chat)
+    go_to_elsewhere.remove(chat)
+    go_to_passages.remove(chat)
+    go_to_words.remove(chat)
+    go_to_asks.remove(chat)
+    go_back_offsets.remove(chat)
+    go_back_pieces.remove(chat)
+  }
+  let gen = advance_chat_generation(chat)
+  show_destination(chat, target)
+  gen
+}
+
+fn show_destination(chat : String, target : ChatDestination) -> Unit {
+  go_tos.set(chat, target)
+  go_tos_said.set(go_tos_said.untracked() + 1)
+}
+
+/// Closing Find withdraws its selection. The core may still be loading its page.
+pub fn forget_find(chat : String) -> Unit {
+  if go_tos.get(chat) is Some(ChatDestination::Find(_)) {
+    go_tos.remove(chat)
+    go_to_words.remove(chat)
+  }
+}
+
+pub fn take_latest(chat : String) -> Bool {
+  if go_tos.get(chat) is Some(ChatDestination::Latest) {
+    go_tos.remove(chat)
+    return true
+  }
+  false
+}
 
 ///|
 /// Told as a chat is given a message to go to (go_to, go_back_to): what goes there as it is told (a chat's page made as
@@ -26,18 +88,15 @@ import "utf16"
 /// kept already, for the way to the newest to go back to first.
 /// Gone to for what it asks (`ask`: a notice's, a row of 待处理): while it still waits on its person, its card is what is
 /// brought before the eyes, never a long report's top with the card screens under it (go_to_asks).
-pub fn go_to(r : ChatRef, seq : Double, passage? : String, keep_place? : Bool, ask? : Bool) -> Unit {
-  let passage = match passage { Some(v) => v, None => "" }
-  let keep_place = match keep_place { Some(v) => v, None => true }
-
+pub fn go_to(r : ChatRef, seq : Double, passage? : String, keep_place? : Bool, ask? : Bool, find? : Bool) -> Unit {
   let k = r.station + "\u{1}" + r.session
-  if keep_place {
-    keep_place_of(k)
-  }
-  if ask.unwrap_or(false) { go_to_asks.set(k, seq) } else { go_to_asks.remove(k) }
-  go_tos.set(k, seq)
-  go_tos_rev.set(k, collections::ordered_map_get_mapkey(go_tos_rev, k).unwrap_or(0) + 1)
-  go_tos_said.set(go_tos_said.untracked() + 1)
+  prepare_message(k, seq, passage.unwrap_or(""), keep_place.unwrap_or(true), ask.unwrap_or(false))
+  navigate(k, if find.unwrap_or(false) { ChatDestination::Find(seq) } else { ChatDestination::Message(seq) }) |> ignore
+}
+
+fn prepare_message(k : String, seq : Double, passage : String, keep_place : Bool, ask : Bool) -> Unit {
+  if keep_place { keep_place_of(k) }
+  if ask { go_to_asks.set(k, seq) } else { go_to_asks.remove(k) }
   if utf16::trim(passage, chars=" \n\t") != "" {
     go_to_passages.set(k, passage)
   } else {
@@ -69,15 +128,28 @@ pub fn go_to_quoted(src : Source, r : ChatRef, thread : Option[Double], shown : 
     Some(v) => chat_thread_station(r, v)
     Option::None => r.station
   }
+  let chat = r.station + "\u{1}" + r.session
+  let rd = reading_of(chat)
+  let page = ChatDestination::Quote(ts)
+  navigate(chat, page) |> ignore
+  let gen = rd.begin_page(chat, page)
+  let finish = fn() {
+    guard rd.end_page(chat, page, gen) && chat_generation(chat) == gen && go_tos.get(chat) == Some(page) else { return false }
+    go_tos.remove(chat)
+    true
+  }
   act(src, sf::t("web-main.quote.jump"), "", "chat.around", codec::Json::Object(collections::ordered_map_from_array([("station", codec::Json::String(station)), ("thread", codec::Json::Number(th, Option::None)), ("ts", codec::Json::String(ts))])), ok=fn(v) {
+    guard finish() else { return }
     match v {
       codec::Json::Object(o) if collections::ordered_map_get_mapkey(o, "seq") is Some(codec::Json::Number(seq, _)) => {
-        go_to_around.set(r.station + "\u{1}" + r.session, seq)
-        go_to(r, seq, passage=passage)
+        // Resolve the original click. A search started since then still owns its turn.
+        go_to_around.set(chat, seq)
+        prepare_message(chat, seq, passage, true, false)
+        show_destination(chat, ChatDestination::Message(seq))
       }
       _ => gone()
     }
-  })
+  }, failed=fn() { finish() |> ignore })
 }
 
 ///|
@@ -178,7 +250,6 @@ pub fn go_back_to(r : ChatRef) -> Bool {
     Some((seq, off)) => {
       let piece = collections::ordered_map_get_mapkey(places_back_pieces, k)
       place_forget(k)
-      go_tos.set(k, seq)
       go_to_passages.remove(k) |> ignore
       go_to_asks.remove(k)
       go_to_words.remove(k) |> ignore
@@ -187,8 +258,7 @@ pub fn go_back_to(r : ChatRef) -> Bool {
         Some(p) => go_back_pieces.set(k, p)
         Option::None => go_back_pieces.remove(k)
       }
-      go_tos_rev.set(k, collections::ordered_map_get_mapkey(go_tos_rev, k).unwrap_or(0) + 1)
-      go_tos_said.set(go_tos_said.untracked() + 1)
+      navigate(k, ChatDestination::Message(seq)) |> ignore
       true
     }
     Option::None => false

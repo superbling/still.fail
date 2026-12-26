@@ -16,7 +16,7 @@ extern "C" fn ww_supported() -> Int = "sqn_wal_supported"
 
 /// Whether this system has the worker at all (`unix-excl` on Unix, `win32` on Windows): elsewhere a test checks the fallback instead.
 fn ww_can() -> Bool {
-  ww_supported() != 0 && (sqlite_ffi::has_vfs("unix-excl") || sqlite_ffi::has_vfs("win32"))
+  unsafe { ww_supported() } != 0 && (sqlite_ffi::has_vfs("unix-excl") || sqlite_ffi::has_vfs("win32"))
 }
 
 /// The quiet checkpoint asked till it gives every frame back (what is owed then cleared): where the worker is at it,
@@ -26,7 +26,7 @@ fn ww_passive_home(db : sql::Sql) -> Unit {
   match db.wal_checkpoint("PRAGMA wal_checkpoint(PASSIVE)") {
     sql::WalCheckpoint::Complete(_) => ()
     sql::WalCheckpoint::Busy(_, _) if h > 0L => {
-      must(ww_settle(h, 1) == 1, "the worker gave it back")
+      must(unsafe { ww_settle(h, 1) } == 1, "the worker gave it back")
       must(db.wal_checkpoint("PRAGMA wal_checkpoint(PASSIVE)") is sql::WalCheckpoint::Complete(_), "home after the worker")
     }
     _ => panic("the quiet checkpoint: neither home nor the worker at it")
@@ -45,10 +45,10 @@ fn ww_without(r : Rig) -> Unit {
 
 /// The worker's count `i` for slot `h` (frames, commits, whole at, given back, runs, wholes, the hook's own, fallen back).
 fn ww_stat(h : Int64, i : Int) -> Int64 {
-  let out = ptr_alloc(96L)
-  must(ww_stats(h, out) == 0, "stats of a slot held")
-  let v = ptr_read_i64(out, i.to_int64() * 8L)
-  ptr_free(out)
+  let out = unsafe { ptr_alloc(96L) }
+  must(unsafe { ww_stats(h, out) } == 0, "stats of a slot held")
+  let v = unsafe { ptr_read_i64(out, i.to_int64() * 8L) }
+  unsafe { ptr_free(out) }
   v
 }
 
@@ -73,7 +73,7 @@ fn ww_open(r : Rig, name : String) -> (sql::Sql, Int64) {
 /// Whether another process reads `path` (Python's SQLite, its default VFS): 0 it reads, 1 the database is locked.
 fn ww_other_reads(path : String) -> Int {
   let cmd = "python3 -c \"import sqlite3,sys\ntry:\n sqlite3.connect(sys.argv[1], timeout=0).execute('select count(*) from t').fetchall()\nexcept sqlite3.OperationalError as e:\n sys.exit(1 if 'locked' in str(e) else 2)\" '" + path + "'"
-  let rc = ww_system(cmd.as_cstr())
+  let rc = unsafe { ww_system(cmd.as_cstr()) }
   let _ = cmd.length()
   rc / 256
 }
@@ -112,23 +112,23 @@ fn ww_case_0() -> Unit {
   // (a directory SQLite would misread in a URI: escaped, and the files are where the path says)
   let r = rig("-w%3F?#x")
   let path = r.dir + "/databases/acct.db"
-  let threads = ww_threads()
+  let threads = unsafe { ww_threads() }
   let (db, h) = ww_open(r, "acct")
   must(sql::col_text(ok(db.all("PRAGMA locking_mode"))[0], 0) == "normal", "normal locking")
   must(sql::col_int(ok(db.all("PRAGMA wal_autocheckpoint"))[0], 0) == 0, "SQLite's own checkpoint off")
   must(sql::col_int(ok(db.all("SELECT count(*) FROM t"))[0], 0) == 0, "read")
   must(file_size(path) > 0L && file_size(path + "-shm") < 0L, "the file where its path says, no -shm")
-  must(ww_threads() == threads, "no thread for a cold read")
+  must(unsafe { ww_threads() } == threads, "no thread for a cold read")
   must(ww_other_reads(path) == 1, "another process: database is locked")
   ww_put(db, 0, 2100)
-  must(ww_threads() == threads + 1, "a commit past the threshold starts it")
-  must(ww_settle(h, 0) == 1, "given back whole by the worker")
+  must(unsafe { ww_threads() } == threads + 1, "a commit past the threshold starts it")
+  must(unsafe { ww_settle(h, 0) } == 1, "given back whole by the worker")
   must(ww_stat(h, 6) == 0L, "none in a commit")
   // the quiet checkpoint with everything home: run, nothing to copy, what is owed cleared
   let _ = ok(db.run_typed("INSERT INTO t (k, v) VALUES (?, ?)", params=[sql::SqlParam::Int(-1), sql::SqlParam::Text("x")]))
   must(db.wal_checkpoint("PRAGMA wal_checkpoint(PASSIVE)") is sql::WalCheckpoint::Busy(_, _), "a commit not home yet: busy while the worker is at it")
   must(db.wal_dirty_writes() > 0L, "still owed")
-  must(ww_settle(h, 0) == 1, "the worker gave it back")
+  must(unsafe { ww_settle(h, 0) } == 1, "the worker gave it back")
   match db.wal_checkpoint("PRAGMA wal_checkpoint(PASSIVE)") {
     sql::WalCheckpoint::Complete(_) => db.clear_wal_dirty_writes()
     _ => panic("sql_native: home already: complete")
@@ -194,15 +194,15 @@ test "where the worker cannot, the core checkpoints itself: its quiet one runs, 
 
 fn ww_case_2() -> Unit {
   let r = rig()
-  ww_fail(2)
+  unsafe { ww_fail(2) }
   let (db, h) = ww_open(r, "acct")
   ww_put(db, 0, 2100)
-  must(ww_settle(h, 0) == -1, "its connection not opened: fallen back")
+  must(unsafe { ww_settle(h, 0) } == -1, "its connection not opened: fallen back")
   must(db.wal_checkpoint("PRAGMA wal_checkpoint(PASSIVE)") is sql::WalCheckpoint::Complete(_), "the quiet one runs")
   ww_put(db, 5000, 4100)
   must(ww_stat(h, 6) >= 1L, "the hook's own past 4000")
   db.close()
-  ww_fail(0)
+  unsafe { ww_fail(0) }
   close_all()
   let _ = ok(sql::delete_db(r.sh, "acct"))
   r.done()
@@ -242,7 +242,7 @@ test "a turn's slowest commit says its WAL worker: its counts where it has one, 
     let (db, h) = ww_open(r, "acct")
     let _ = ww_wal_said(r)
     ww_put(db, 0, 2100)
-    must(ww_settle(h, 0) == 1, "given back whole by the worker")
+    must(unsafe { ww_settle(h, 0) } == 1, "given back whole by the worker")
     let w = ww_wal_said(r)
     let text = base_codec::json_stringify(w)
     must(ww_said(w, "walWorker") == Some(1L), "a worker: " + text)

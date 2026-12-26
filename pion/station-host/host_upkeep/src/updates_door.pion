@@ -186,15 +186,15 @@ pub enum UpdatesAsk {
   RuntimeMissing(String)
   // A turn's Codex is too old for its model: updated, or already newer than what it ran on.
   OldCodex(OldCodexAsk)
-  CheckNow(String, Channel[Result[Unit, (Int, String, Option[String])]])
-  PutChannel(String, String, Channel[Result[Unit, (Int, String, Option[String])]])
-  PutAuto(Bool, String, Channel[Result[Unit, (Int, String, Option[String])]])
+  CheckNow(String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
+  PutChannel(String, String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
+  PutAuto(Bool, String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
   // The wait conditions as asked (`wait`: their specs, None to clear them).
-  PutWait(Option[ImmArray[String]], String, Channel[Result[Unit, (Int, String, Option[String])]])
+  PutWait(Option[ImmArray[String]], String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
   // One updated (or a runtime installed): its id, the release to go back to, whether a repair is asked.
-  UpdateOne(String, Option[String], Bool, String, Channel[Result[Unit, (Int, String, Option[String])]])
-  UninstallOne(String, String, Channel[Result[Unit, (Int, String, Option[String])]])
-  CancelRuntime(String, String, Channel[Result[Unit, (Int, String, Option[String])]])
+  UpdateOne(String, Option[String], Bool, String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
+  UninstallOne(String, String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
+  CancelRuntime(String, String, host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]])
   // `stillfail-station channel` or `replace --wait` asked the running station (the launcher's `hup`).
   Hup
   // What the actor's own work came to waits for it (kept under its lock).
@@ -206,7 +206,7 @@ pub enum UpdatesAsk {
 pub struct UpdatesDoor {
   input : Channel[UpdatesAsk]
   // Counting semaphore matching `input` capacity so wakes use non-blocking try_send.
-  slots : Channel[Int]
+  slots : host_runtime::WaitChan[Int]
   // Rung by the actor's own work and the hold-cleared and config-written listeners (a handle shared with them, never a
   // closure): `recv` says it once as `Woken`. Its bell is also rung after each ask is put in `input`, so `recv` waits
   // on the bell alone.
@@ -229,7 +229,7 @@ pub struct UpdatesDoor {
 pub fn UpdatesDoor::new() -> UpdatesDoor {
   let cap = 64
   let input : Channel[UpdatesAsk] = Channel::new(cap)
-  let slots : Channel[Int] = Channel::new(cap)
+  let slots : host_runtime::WaitChan[Int] = host_runtime::WaitChan::new(cap)
   for _ in 0..<cap {
     let _ = slots.send(0)
   }
@@ -293,29 +293,26 @@ pub let UPDATES_LEFT : String = "station stopping: this may already have been do
 
 /// Asks the actor `make(reply)`, allowing at most `ms` for a slot and the answer together (a check reads a feed for its 15 s, then the
 /// runtimes their 20 s), and no longer than `stop`: what was asked by then goes on (`UPDATES_LEFT`).
-pub fn UpdatesDoor::ask(self : UpdatesDoor, ms : Int64, make : (Channel[Result[Unit, (Int, String, Option[String])]]) -> UpdatesAsk, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Result[Unit, (Int, String, Option[String])] {
+pub fn UpdatesDoor::ask(self : UpdatesDoor, ms : Int64, make : (host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]]) -> UpdatesAsk, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Result[Unit, (Int, String, Option[String])] {
   if self.stopped.load() != 0 { return Err((503, "station stopping", None)) }
-  let reply : Channel[Result[Unit, (Int, String, Option[String])]] = Channel::new(1)
+  let reply : host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]] = host_runtime::WaitChan::new(1)
   let msg = make(reply)
-  let deadline = if ms < 0L {
-    if self.slots.recv().is_none() { return Err((503, "station stopping", None)) }
-    0L
-  } else {
-    let until = clock_monotonic_us() / 1000L + ms
-    match host_runtime::wait_until(self.slots, stop, ms) {
-      Got(_) => ()
-      Closed | Stopped => return Err((503, "station stopping", None))
-      Late => return Err((504, "the station's updates did not answer in time", None))
-    }
-    until
+  let start = clock_monotonic_us()
+  let slot = if ms < 0L { self.slots.recv_unless(stop) } else { self.slots.recv_until(stop, ms) }
+  match slot {
+    Got(_) => ()
+    Closed | Stopped => return Err((503, "station stopping", None))
+    Late => return Err((504, "the station's updates did not answer in time", None))
   }
   if !self.input.send(move msg) { return Err((503, "station stopping", None)) }
   let _ = self.wake_bell.bell.try_send(true)
-  if ms < 0L {
-    return match reply.recv() { Some(r) => r; None => Err((503, "station stopping", None)) }
+  let answer = if ms < 0L { reply.recv_unless(stop) } else { reply.recv_until(stop, ms - (clock_monotonic_us() - start) / 1000L) }
+  match answer {
+    Got(r) => r
+    Closed => Err((503, "station stopping", None))
+    Stopped => Err((503, UPDATES_LEFT, None))
+    Late => Err((504, "the station's updates did not answer in time", None))
   }
-  let left = deadline - clock_monotonic_us() / 1000L
-  match host_runtime::wait_until(reply, stop, if left > 0L { left } else { 0L }) { Got(r) => r; Closed => Err((503, "station stopping", None)); Stopped => Err((503, UPDATES_LEFT, None)); Late => Err((504, "the station's updates did not answer in time", None)) }
 }
 
 pub fn UpdatesDoor::hup(self : UpdatesDoor) -> Unit {

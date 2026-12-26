@@ -68,6 +68,16 @@ fn machines_enter(t : ui::Tester, name : String) -> Unit {
 }
 
 ///|
+/// The screen or terminal the page on top shows, by its id ("" neither).
+fn machines_on_top() -> String {
+  match sfbase::app.nav.top() {
+    .Screen(at) => at.screen
+    .Terminal(at) => at.terminal
+    _ => ""
+  }
+}
+
+///|
 /// Whether 已打开 lists `words` this frame: said between its heading and 机器's (a page over the list says them in its
 /// bar too).
 fn machines_open_lists(t : ui::Tester, words : String) -> Bool {
@@ -95,9 +105,11 @@ fn machines_clean(t : ui::Tester, at : String) -> Unit {
 }
 
 ///|
-/// `base` whose core notes in `calls` what it is asked to end (a terminal, a browser's tab) and does it.
+/// `base` whose core notes in `calls` what it is asked to end (a terminal, a browser's tab) and does it, and each new tab
+/// of a browser it is asked for (`screen.openBrowser` and its station), made as `base` does.
 fn machines_noting(base : sfbase::Source, calls : Array[String]) -> sfbase::Source {
   sfbase::Source::{ ..base, call: fn(name, params, done) {
+    if name == "screen.openBrowser" { calls.push(name + " " + settings::text(Some(params), "station")) }
     if name == "terminal.end" || name == "screen.close" {
       let said = fn(k : String) { settings::text(Some(params), k) }
       calls.push(name + " " + said("station") + " " + said("terminal") + said("screen"))
@@ -119,9 +131,9 @@ fn machines_named_later(base : sfbase::Source, held : Array[() -> Unit]) -> sfba
 
 ///|
 /// `base` with what station ws1/st1 says of what is on it made over as `how` is now: "kept", its fixture's as said in a
-/// run before, no answer in this one yet; "old", that it was too old to say, said in a run before too; "half", that of
-/// its screens alone, its terminals answered; "bare", its answer with no screen on it; "watch", the same to a read-only
-/// member; "refused", the core may not read it; else its fixture's.
+/// run before, no answer in this one yet; "keptbare", the same with nothing on it; "old", that it was too old to say, said
+/// in a run before too; "half", that of its screens alone, its terminals answered; "bare", its answer with no screen on
+/// it; "watch", the same to a read-only member; "refused", the core may not read it; else its fixture's.
 fn machines_saying(base : sfbase::Source, how : signals::Signal[String]) -> sfbase::Source {
   sfbase::Source::{ ..base, topic_read: fn(name, params) {
     let tp = (base.topic_read)(name, params)
@@ -131,6 +143,7 @@ fn machines_saying(base : sfbase::Source, how : signals::Signal[String]) -> sfba
     let screens = name == "screens"
     match how.get() {
       "kept" => over([("confirmed", codec::Json::False)])
+      "keptbare" => over([(name, codec::Json::Array([])), ("confirmed", codec::Json::False)])
       "old" => over([(name, codec::Json::Array([])), ("outdated", codec::Json::True), ("confirmed", codec::Json::False)])
       "half" if screens => over([(name, codec::Json::Array([])), ("outdated", codec::Json::True), ("confirmed", codec::Json::False)])
       "bare" if screens => over([(name, codec::Json::Array([]))])
@@ -382,26 +395,19 @@ test "小屏 远程 before a machine answers in this run: what it last said is o
   let how = signals::signal("kept")
   let calls : Array[String] = []
   let of = fn(base : sfbase::Source) { machines_noting(machines_saying(base, how), calls) }
-  let on_top = fn() {
-    match sfbase::app.nav.top() {
-      .Screen(at) => at.screen
-      .Terminal(at) => at.terminal
-      _ => ""
-    }
-  }
   for x in [("place-remote-ws", false, "iPhone 17 Pro", "sim:iphone"), ("place-remote-ws", true, "收件箱 - Proton Mail", "browser:u_mail"), ("place-remote-ws-one", true, "终端", "term-1")] {
     let (mode, plus, what, opens) = x
     let t = machines_phone(mode, of=of)
     if plus { remote_phone_new(t) }
     launcher_connect(t, "Willow", what)
-    if on_top() != opens { panic(what + ": pressed, on top: " + on_top() + ", said: " + sfbase::toast_words()) }
+    if machines_on_top() != opens { panic(what + ": pressed, on top: " + machines_on_top() + ", said: " + sfbase::toast_words()) }
   }
   let t = machines_phone("place-remote-ws-one", of=of)
   for x in [("kept", "正在连接 Willow，稍等片刻再点", 0), ("", "", 1)] {
     let (state, said, ended) = x
     how.set(state)
     machines_press(t, "终端")
-    if on_top() != "term-1" { panic(state + ": its page") }
+    if machines_on_top() != "term-1" { panic(state + ": its page") }
     t.back()
     t.run_for(ui::move_most_ms)
     t.click(.Button, label="关闭标签 终端")
@@ -410,6 +416,63 @@ test "小屏 远程 before a machine answers in this run: what it last said is o
     t.run_for(ui::move_most_ms)
     if calls.length() != ended || sfbase::toast_words() != said { panic(state + ": asked to end it: " + calls.join("; ") + ", said: " + sfbase::toast_words()) }
   }
+}
+
+///|
+/// Which of 打开浏览器 and 新建终端 are lines under machine `name`'s, its arrow pressed first where they are shut.
+fn machines_more_reads(t : ui::Tester, name : String) -> String {
+  let lines = fn() { collections::arr_filter(["打开浏览器", "新建终端"], fn(w) { !launcher_keys(t, name + " " + w).is_empty() }).join(", ") }
+  if lines() == "" && !launcher_keys(t, "展开 " + name).is_empty() { launcher_unfold(t, name) }
+  lines()
+}
+
+///|
+test "小屏 远程 before a machine answers in this run: 打开浏览器 and 新建终端 are under its line as it last said, and stay as it answers; a new terminal opens at once, a new tab says what it waits for and none is asked for, on 连接远程 its page there still; answered, one is made" {
+  let how = signals::signal("kept")
+  let calls : Array[String] = []
+  let of = fn(base : sfbase::Source) { machines_noting(machines_saying(base, how), calls) }
+  let wait = "正在连接 Willow，稍等片刻再点"
+  for plus in [false, true] {
+    let at = if plus { "连接远程" } else { "the list" }
+    how.set("kept")
+    calls.clear()
+    let t = machines_phone("place-remote-ws-one", of=of)
+    if plus { remote_phone_new(t) }
+    let page = sfbase::app.nav.top()
+    for state in ["", "kept"] {
+      how.set(state)
+      t.run_for(ui::move_most_ms)
+      let lines = machines_more_reads(t, "Willow")
+      if lines != "打开浏览器, 新建终端" { panic(at + ", said as \"" + state + "\": " + lines) }
+    }
+    launcher_connect(t, "Willow", "打开浏览器")
+    if sfbase::toast_words() != wait || !calls.is_empty() { panic(at + ": a new tab, not answered: said " + sfbase::toast_words() + ", asked: " + calls.join("; ")) }
+    if sfbase::app.nav.top() != page { panic(at + ": its page there still") }
+    launcher_connect(t, "Willow", "新建终端")
+    if !(sfbase::app.nav.top() is sfbase::Page::Terminal(_)) { panic(at + ": a new terminal at once, said: " + sfbase::toast_words()) }
+    t.back()
+    t.run_for(ui::move_most_ms)
+    if plus { remote_phone_new(t) }
+    how.set("")
+    t.run_for(ui::move_most_ms)
+    ignore(machines_more_reads(t, "Willow"))
+    launcher_connect(t, "Willow", "打开浏览器")
+    if calls != ["screen.openBrowser ws1/st1"] || !machines_on_top().starts_with("browser:u_") { panic(at + ": answered: " + calls.join("; ") + ", on top: " + machines_on_top()) }
+  }
+}
+
+///|
+test "小屏 远程: a machine that last said nothing is on it opens nothing by itself till it answers, and says so as it is pressed; answered, its line opens a new terminal, 打开浏览器 under it" {
+  let how = signals::signal("keptbare")
+  let t = machines_phone("place-remote-ws-one", of=fn(base) { machines_saying(base, how) })
+  machines_line_reads(t, "not answered", "Willow", "Willow")
+  if machines_more_reads(t, "Willow") != "" { panic("not answered: which of them its line opens is not known: " + machines_more_reads(t, "Willow")) }
+  machines_enter(t, "Willow")
+  if sfbase::toast_words() != "正在连接 Willow，稍等片刻再点" || sfbase::app.nav.top() != .Place("remote") { panic("not answered: " + sfbase::toast_words()) }
+  how.set("bare")
+  t.run_for(ui::move_most_ms)
+  machines_line_reads(t, "answered", "Willow", "Willow, 新建终端")
+  if machines_more_reads(t, "Willow") != "打开浏览器" { panic("answered: under its line: " + machines_more_reads(t, "Willow")) }
 }
 
 ///|
@@ -543,4 +606,74 @@ test "大屏 远程: a terminal shown closed by ⌘W says it goes on as its × d
   ignore(ui::view_action("remote.tab_close"))
   t.run_for(ui::move_most_ms)
   if !sfbase::remote_space_tabs("ws1").is_empty() || sfbase::toast_words() != "" { panic("ended: " + sfbase::toast_words()) }
+}
+
+///|
+test "小屏 远程 as it was (实验性功能 remoteWorkspace off) before a machine answers in this run: a row pressed opens at once, a phone, a browser's tab, a terminal" {
+  let how = signals::signal("kept")
+  for x in [("iPhone 17 Pro", "sim:iphone"), ("收件箱 - Proton Mail", "browser:u_mail"), ("still.fail", "term-2")] {
+    let (row, opens) = x
+    let t = machines_phone("place-remote", of=fn(base) { machines_saying(base, how) })
+    machines_press(t, row)
+    if machines_on_top() != opens { panic(row + ": pressed, on top: " + machines_on_top() + ", said: " + sfbase::toast_words()) }
+  }
+}
+
+///|
+test "小屏 远程 as it was (实验性功能 remoteWorkspace off) before a machine answers in this run: its ＋ is there as it last said; a new terminal opens at once, a new tab says what it waits for and none is asked for; answered, one is made" {
+  let how = signals::signal("kept")
+  let calls : Array[String] = []
+  let t = machines_phone("place-remote", of=fn(base) { machines_noting(machines_saying(base, how), calls) })
+  let add = fn(what : String) {
+    t.click(.Button, label=sf::t("web-pages.remote.newViewOn", args=[("station", "Willow")]))
+    t.run_for(ui::move_most_ms)
+    t.tap_text(what)
+    t.run_for(ui::move_most_ms)
+  }
+  add(sf::t("web-pages.remote.newBrowserTab"))
+  if sfbase::toast_words() != "正在连接 Willow，稍等片刻再点" || !calls.is_empty() || sfbase::app.nav.top() != .Place("remote") { panic("a new tab, not answered: said " + sfbase::toast_words() + ", asked: " + calls.join("; ")) }
+  add(sf::t("web-pages.terminal.new"))
+  if !(sfbase::app.nav.top() is sfbase::Page::Terminal(_)) { panic("a new terminal at once, said: " + sfbase::toast_words()) }
+  t.back()
+  how.set("")
+  t.run_for(ui::move_most_ms)
+  add(sf::t("web-pages.remote.newBrowserTab"))
+  if calls != ["screen.openBrowser ws1/st1"] || !machines_on_top().starts_with("browser:u_") { panic("answered: " + calls.join("; ") + ", on top: " + machines_on_top()) }
+}
+
+///|
+test "大屏 远程 as it was (实验性功能 remoteWorkspace off) before a machine answers in this run: a row pressed, the keys that step through the list and ⌘T each show it beside the list at once; ⌘T on one that has said nothing yet, what it waits for" {
+  new_run()
+  let how = signals::signal("kept")
+  let heard = signals::signal(true)
+  let src = machines_unheard(machines_saying(fixture_app("place-remote"), how), heard)
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=1280.0, h=820.0, platform=0, loc="src/sfapp/remote_machines_wbtest_test.pion:as-it-was")
+  t.host_says_finger(Some(false))
+  t.run_for(first_page_ms + ui::move_most_ms)
+  let shown = fn() {
+    match sfbase::remote_tab_parse(sfbase::remote_tabs_raw(src, "ws1").1) {
+      Some(sfbase::RemoteTab::Screen(at)) => at.station + " " + at.screen
+      Some(sfbase::RemoteTab::Terminal(at)) => at.station + " " + at.terminal
+      Option::None => ""
+    }
+  }
+  let act = fn(name : String) {
+    ignore(ui::view_action(name))
+    t.run_for(ui::move_most_ms)
+  }
+  machines_press(t, "iPhone 17 Pro")
+  if shown() != "ws1/st1 sim:iphone" { panic("a row pressed: " + shown()) }
+  act("remote.tab_next")
+  if shown() == "ws1/st1 sim:iphone" || !shown().starts_with("ws1/st1 ") { panic("the next row: " + shown()) }
+  machines_press(t, "still.fail")
+  if shown() != "ws1/st1 term-2" { panic("a terminal's row pressed: " + shown()) }
+  // (a new one, its tab the terminal's own once the station names it)
+  act("remote.tab_new")
+  if shown() != "ws1/st1 term-9" || sfbase::toast_words() != "" { panic("⌘T: " + shown() + ", said: " + sfbase::toast_words()) }
+  // (nothing said of what is on it: whether it lets in to a terminal is not known)
+  let n = sfbase::remote_tabs_raw(src, "ws1").0.length()
+  heard.set(false)
+  t.run_for(ui::move_most_ms)
+  act("remote.tab_new")
+  if sfbase::toast_words() != "正在连接 Willow，稍等片刻再点" || sfbase::remote_tabs_raw(src, "ws1").0.length() != n { panic("⌘T, nothing heard: " + sfbase::toast_words()) }
 }

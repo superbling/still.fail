@@ -224,10 +224,20 @@ elif [ "$EXPORT_PREBUILT_META" != 1 ] && [ -z "$RT" ]; then
   [ -f "$RT_SRC" ] || [ ! -f "$PIONC_REAL_DIR/../share/pion/runtime/pion_rt.c" ] || RT_SRC="$PIONC_REAL_DIR/../share/pion/runtime/pion_rt.c"
   if [ -f "$RT_SRC" ]; then
     case "$PLATFORM" in windows) RT="$WORK/pion_rt.obj" ;; *) RT="$WORK/pion_rt.o" ;; esac
+    RT_DIR="$(dirname "$RT_SRC")"
+    RT_COMPILE_SRC="$RT_SRC"
+    RT_INC_FLAG=""
+    if [ -f "$RT_DIR/pion_budget_stub.c" ]; then
+      printf '#include "pion_rt.c"\n#include "pion_budget_stub.c"\n' > "$WORK/pion_rt_unit.c"
+      RT_COMPILE_SRC="$WORK/pion_rt_unit.c"
+      RT_INC_DIR="$RT_DIR"
+      [ "$PLATFORM" != windows ] || ! command -v cygpath > /dev/null 2>&1 || RT_INC_DIR="$(cygpath -m "$RT_INC_DIR")"
+      RT_INC_FLAG="-I$RT_INC_DIR"
+    fi
     # -O3, not build-runtime.sh's -O2/-Os: that one holds libpionrt.a under its 64 KB gate, which an app's runtime is not
     # bound by, and the hot paths (RC, allocation, maps, array pushes) carry no PION_MINSIZE to keep them small.
     # shellcheck disable=SC2086 # CC_CMD is a command and its flags
-    $CC_CMD -O3 ${PION_RT_CFLAGS:-} -DPION_RT_WITH_MATH -c "$RT_SRC" -o "$RT" > "$WORK/pion_rt.log" 2>&1 &
+    $CC_CMD -O3 ${PION_RT_CFLAGS:-} -DPION_RT_WITH_MATH ${RT_INC_FLAG:+"$RT_INC_FLAG"} -c "$RT_COMPILE_SRC" -o "$RT" > "$WORK/pion_rt.log" 2>&1 &
     PID_RT=$!
   elif [ "$PLATFORM" = macos ] && [ -f "$PIONC_REAL_DIR/libpionrt.a" ]; then
     RT="$PIONC_REAL_DIR/libpionrt.a"

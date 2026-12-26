@@ -13,6 +13,7 @@
 import "base_codec"
 import "builders_core"
 import "readops_core"
+import "imm_map"
 import "sql_db"
 
 pub let OUTFLOW_THREADS_MAX_FILES : Int = 32
@@ -31,7 +32,7 @@ let OUTFLOW_THREADS_RECHECK_MS : Int64 = 15000L
 struct CachedOutflowThread {
   at : Double
   json : String
-  members : Array[String]
+  members : ImmArray[String]
 }
 
 struct OutflowThreadsFile {
@@ -45,7 +46,7 @@ struct OutflowThreadsFile {
   checked_at_ms : Int64
   /// When it was begun or last used, against the others (the oldest let go first).
   seq : Int
-  by_thread : Map[Int64, CachedOutflowThread]
+  by_thread : imm_map::ImmMap[Int64, CachedOutflowThread]
   bytes : Int
 }
 
@@ -157,6 +158,11 @@ fn own_ext_token_outflow(tok : Option[(String, Int)]) -> Option[(String, Int)] {
   }
 }
 
+fn outflow_threads_none() -> imm_map::ImmMap[Int64, CachedOutflowThread] {
+  let none : Map[Int64, CachedOutflowThread] = Map::new()
+  imm_map::take_imm(none)
+}
+
 fn outflow_threads_empty(
   gen : Int,
   ring_seq : Int,
@@ -173,18 +179,18 @@ fn outflow_threads_empty(
     ext_token,
     checked_at_ms: now_ms,
     seq: OUTFLOW_THREADS_SEQ.fetch_add(1),
-    by_thread: Map::new(),
+    by_thread: outflow_threads_none(),
     bytes: 0,
   }
 }
 
-/// Copies untouched entries from `src` into a new owned map, switching to `Map` lookup when `ts` or `ss`
+/// Copies untouched entries from `src` into a new owned immutable map, switching to `Map` lookup when `ts` or `ss`
 /// exceeds `OUTFLOW_TOUCH_MAP_THRESHOLD`.
 fn outflow_threads_filter(
-  src : Map[Int64, CachedOutflowThread],
+  src : imm_map::ImmMap[Int64, CachedOutflowThread],
   ts : Array[Int64],
   ss : Array[String],
-) -> (Map[Int64, CachedOutflowThread], Int) {
+) -> (imm_map::ImmMap[Int64, CachedOutflowThread], Int) {
   let use_t_map = ts.length() > OUTFLOW_TOUCH_MAP_THRESHOLD
   let use_s_map = ss.length() > OUTFLOW_TOUCH_MAP_THRESHOLD
   let t_set : Map[Int64, Bool] = Map::new()
@@ -199,8 +205,7 @@ fn outflow_threads_filter(
   let check_ss = ss.length() > 0
   let by : Map[Int64, CachedOutflowThread] = Map::new()
   let mut bytes = 0
-  for t in src.keys() {
-    let c = src[t]
+  src.each(fn(t, c) {
     let mut touched = false
     if check_ts {
       touched = if use_t_map { t_set.contains(t) } else { ts.contains(t) }
@@ -218,8 +223,8 @@ fn outflow_threads_filter(
       by.set(t, c)
       bytes = bytes + c.json.length()
     }
-  }
-  (by, bytes)
+  })
+  (imm_map::take_imm(by), bytes)
 }
 
 /// Advances `f` to `(gen0, now_seq)` after touches `(ts, ss)`, returning `(next, by_thread_owned)`.
@@ -344,25 +349,15 @@ fn outflow_threads_apply_and_trim(
     new_bytes = new_bytes + c.json.length().to_int64()
   }
   if new_count <= max_threads && new_bytes >= 0L && new_bytes <= max_bytes_i64 {
-    if by_thread_owned {
-      let by = base.by_thread
-      for id in fresh_own.keys() {
-        by.set(id, fresh_own[id])
-      }
-      return OutflowWritePlan::Keep(OutflowThreadsFile::{ ..base, by_thread: by, bytes: new_bytes.to_int() })
-    }
+    let _ = by_thread_owned
     if fresh_own.length() == 0 {
       return OutflowWritePlan::Keep(OutflowThreadsFile::{ ..base, bytes: new_bytes.to_int() })
     }
-    // Copy-on-write: `base.by_thread` is still shared with `OUTFLOW_THREADS_KEPT`.
-    let by : Map[Int64, CachedOutflowThread] = Map::new()
-    for t in base.by_thread.keys() {
-      by.set(t, base.by_thread[t])
-    }
+    let by = base.by_thread.to_map()
     for id in fresh_own.keys() {
       by.set(id, fresh_own[id])
     }
-    return OutflowWritePlan::Keep(OutflowThreadsFile::{ ..base, by_thread: by, bytes: new_bytes.to_int() })
+    return OutflowWritePlan::Keep(OutflowThreadsFile::{ ..base, by_thread: imm_map::take_imm(by), bytes: new_bytes.to_int() })
   }
   // Fast skip when cache is already full at `max_threads` within byte budget and every new entry is
   // strictly colder than the current minimum (or individually oversized).
@@ -370,14 +365,14 @@ fn outflow_threads_apply_and_trim(
     let mut has_min = false
     let mut min_id = 0L
     let mut min_at = 0.0
-    for t in base.by_thread.keys() {
-      let at = base.by_thread[t].at
+    base.by_thread.each(fn(t, c) {
+      let at = c.at
       if !has_min || outflow_rank_better(min_at, min_id, at, t) {
         has_min = true
         min_id = t
         min_at = at
       }
-    }
+    })
     if has_min {
       let mut all_cold = true
       for id in fresh_own.keys() {
@@ -398,14 +393,14 @@ fn outflow_threads_apply_and_trim(
   }
   let ids : Array[Int64] = []
   let ats : Array[Double] = []
-  for t in base.by_thread.keys() {
+  base.by_thread.each(fn(t, c) {
     let at = match fresh_own.get(t) {
       Some(nc) => nc.at
-      None => base.by_thread[t].at
+      None => c.at
     }
     ids.push(t)
     ats.push(at)
-  }
+  })
   for id in fresh_own.keys() {
     if !base.by_thread.contains(id) {
       ids.push(id)
@@ -420,7 +415,11 @@ fn outflow_threads_apply_and_trim(
     let id = ids[i]
     let c = match fresh_own.get(id) {
       Some(nc) => nc
-      None => base.by_thread[id]
+      None =>
+      match base.by_thread.get(id) {
+        Some(oc) => oc
+        None => continue
+      }
     }
     let sz = c.json.length()
     if sz > max_bytes { continue }
@@ -428,7 +427,7 @@ fn outflow_threads_apply_and_trim(
     kept.set(id, c)
     kept_bytes = kept_bytes + sz
   }
-  OutflowWritePlan::Keep(OutflowThreadsFile::{ ..base, by_thread: kept, bytes: kept_bytes })
+  OutflowWritePlan::Keep(OutflowThreadsFile::{ ..base, by_thread: imm_map::take_imm(kept), bytes: kept_bytes })
 }
 
 /// What is kept under `key` that stands at generation `gen0` (the last commit told then `ring0`): what was kept (with

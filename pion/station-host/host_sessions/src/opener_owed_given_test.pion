@@ -1,0 +1,231 @@
+// What a chat's leader is owed once it was handed to a turn of the leader (opener_owed.pion `given`), and what an agent
+// that went had read of what its turn was written (written_held.pion `written_gone`).
+import "base_codec"
+import "js_json"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+// Leader `p`, of runtime `runtime`, with the end of its chat `c` waiting for it.
+fn og_station(w : World, name : String, runtime~ : String = "claude") -> OoStation {
+  let a = oo_station(w, name)
+  a.chat("p")
+  a.chat("c")
+  jno_must_run(a.db, "UPDATE sessions SET runtime=?1,runtime_session_id='sid',cwd='/w' WHERE key='p'", [base_codec::json_str(runtime)])
+  debug_assert(station_sys::write_file_mode(a.data + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/p\",\"access\":{\"kind\":\"subscription\"}}]}".to_bytes(), 384))
+  a.opened("", "c", "", "p")
+  a.ends("c", "t1")
+  debug_assert(a.heard("p").length() == 1, "told")
+  a
+}
+
+fn og_letters(db : sql_db::Db) -> Unit {
+  debug_assert(db.exec("CREATE TABLE letters (thread INTEGER, n INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, attachments TEXT, at INTEGER, letter TEXT); CREATE TABLE letter_deliveries (session TEXT, thread INTEGER, n INTEGER, delivered_at INTEGER)").is_ok())
+}
+
+// The name Claude Code is written `raw` under, of a turn that begins (`mark`) or as its runner's thread is handed a steer.
+fn og_wire(raw : String, mark~ : String = "") -> String {
+  let lines : Array[String] = []
+  let write = fn(line : String) -> Result[Unit, String] { lines.push(line); Ok(()) }
+  let reads = ClaudeReads::new()
+  let (seq, line) = if mark == "" { unpack_steer(raw) } else { (BEGAN_WITH, raw) }
+  debug_assert(reads.write(seq, line, if mark == "" { steer_mark(raw) } else { mark }, write).is_ok() && lines.length() == 1)
+  match base_codec::json_parse(lines[0]) { Ok(j) => field(j, "uuid"); Err(e) => panic(e) }
+}
+
+// All that waits for `p` is what its turn `turn` begins with. Answers the name it was written under.
+fn OoStation::begins(self : OoStation, turn : String) -> String {
+  r2_seed_turn(self.db, "p", turn, "cc", "input", WID_AT)
+  debug_assert(written_ids_begin(self.db, "p", turn).is_ok())
+  let pending = PendingInput::{ deliveries: [], notices_upto: self.owner.notices.serial, choices: [], widgets: [], moved: false, newest: "" }
+  let name = og_wire(user_line("the notice"), mark=written_mark(turn, Some(pending), first=true, uuid=written_id_for(self.db, "p", turn, pending, WID_AT)))
+  self.owner.active.set("p", Running::{ ..r2_make_run("cc", turn, ["cc"]), pending: Some(pending) })
+  debug_assert(handle_turn_written(self.db, self.owner, "p", turn, WID_AT).is_ok() && self.heard("p").length() == 0, "handed to it")
+  debug_assert(self.owes() == "/c:t1:all_done", "owed till that turn is over: " + self.owes())
+  name
+}
+
+// Station, runner and agent all went in turn `turn` of `p`: the next station, to where its file was read.
+fn OoStation::cut(self : OoStation, w : World, turn : String) -> OoStation {
+  self.engine.close()
+  let next = oo_open(w, self.name, self.data, self.db)
+  let log = fn(why : String) -> Unit { panic(why) }
+  debug_assert(end_cut_off_in_db(self.db, "p", turn, 3000L) is Ok(true))
+  written_ids_left(w, self.db, next.owner, Map::new(), log)
+  next.remote.tell_owed()
+  if next.owner.failover.held_runners.contains("p") { debug_assert(next.heard("p").length() == 0, "nothing said before the file was read") }
+  next.looked()
+  next.remote.tell_owed()
+  next
+}
+
+fn OoStation::looked(self : OoStation) -> Unit {
+  match self.owner.failover.held_runners.get("p") { Some(h) => h.due = self.owner.mono_ms(); None => () }
+  let asked : Array[HeldEndJob] = []
+  let log = fn(why : String) -> Unit { panic(why) }
+  let _ = written_held_tick(self.db, self.owner, fn(j : HeldEndJob) -> Bool { asked.push(j); true }, log)
+  for j in asked { debug_assert(j.end() && written_held_ended(self.db, self.owner, j.key, j.id, true, match j.look { Some(l) => l.run(); None => Map::new() }, log)) }
+}
+
+test "opener_owed: one read by a turn still under way is not said again as the station starts anew" (w : World) {
+  station_sys::set_world(w)
+  let a = og_station(w, "st-a")
+  let _ = a.begins("p1")
+  let b = a.again(w)
+  debug_assert(b.heard("p").length() == 0 && b.owes() == "/c:t1:all_done", "its turn goes on: " + b.heard("p").join("|"))
+  b.owner.active.set("p", r2_make_run("cc", "p1", ["cc"]))
+  let _ = actor_handle_ended_with(None, None, b.engine, b.db, b.owner, "p", "p1", None, b.data, 61000L, 10000L)
+  debug_assert(b.owes() == "", "read: " + b.owes())
+  let c = b.again(w)
+  debug_assert(c.heard("p").length() == 0, "nor after")
+  c.close()
+}
+
+test "opener_owed: all gone as its reader began, the reader's own file says whether it is told again" (w : World) {
+  station_sys::set_world(w)
+  for how in ["had", "never", "never, though it said it read", "unsure", "unsure, spoke since", "unsure, wrote to an agent since", "never, told as the station started"] {
+    let first = og_station(w, "st-a")
+    let a = if how.contains("started") { first.again(w) } else { first }
+    let file = if how.starts_with("never") { "never" } else { how }
+    let name = a.begins("p1")
+    debug_assert(name != "", "named, though no message is in it")
+    // (its input was emptied, the model heard nothing)
+    if how.contains("said") { debug_assert(handle_turn_read(a.db, a.owner, "p", "p1", at_ms=WID_AT).is_ok() && a.owes() == "/c:t1:all_done", "owed still: " + a.owes()) }
+    if file == "had" || file == "never" { wid_file(a.data, wid_answer(1000L) + (if file == "had" { wid_user(name) } else { "" })) }
+    if file == "unsure, spoke since" { jno_must_run(a.db, "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,900,'1.900','message','agent','p','on it',2060)", []) }
+    if file == "unsure, wrote to an agent since" {
+      og_letters(a.db)
+      jno_must_run(a.db, "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(9,1,'1.900','agent','p','on it',2060,'{}')", [])
+    }
+    let b = a.cut(w, "p1")
+    let said = b.heard("p")
+    if file == "never" || file == "unsure" {
+      debug_assert(said.length() == 1 && said[0].contains("words of t1") && said[0].contains("may have read this already") == (file == "unsure"), file + ": " + said.join("|"))
+      debug_assert(b.owes() == "/c:t1:all_done", file)
+    } else {
+      debug_assert(said.length() == 0 && b.owes() == "", file + ": " + said.join("|") + b.owes())
+    }
+    b.close()
+  }
+}
+
+test "opener_owed: a reader whose agent keeps no names is told again, three times at most, and then its chat says so" (w : World) {
+  station_sys::set_world(w)
+  let mut a = og_station(w, "st-a", runtime="codex")
+  for turn in ["p1", "p2"] {
+    let _ = a.begins(turn)
+    a = a.cut(w, turn)
+    let said = a.heard("p")
+    debug_assert(said.length() == 1 && said[0].contains("may have read this already"), turn + ": " + said.join("|"))
+  }
+  let _ = a.begins("p3")
+  a = a.cut(w, "p3")
+  debug_assert(a.heard("p").length() == 0 && a.owes() == "", "no more: " + a.heard("p").join("|") + a.owes())
+  let said = ot_said(a.db, "SELECT text AS said FROM entries WHERE author_kind='station' AND notice LIKE '%openerNotTold%'")
+  debug_assert(said.contains(OWED_HANDED_MOST.to_string() + " times"), "said in the chat that ended: " + said)
+  a.close()
+}
+
+test "opener_owed: its reader's agent alone went, and it is told again only where that never had it" (w : World) {
+  station_sys::set_world(w)
+  for had in [true, false] {
+    let a = og_station(w, "st-a")
+    let name = a.begins("p1")
+    wid_file(a.data, wid_answer(1000L) + (if had { wid_user(name) } else { "" }))
+    let _ = actor_handle_ended_with(Some(w), None, a.engine, a.db, a.owner, "p", "p1", Some(AGENT_EXITED), a.data, 61000L, 10000L, fail_kind=TurnFailKind::Exited)
+    a.remote.tell_owed()
+    debug_assert(a.heard("p").length() == 0 && begins_held(a.owner, "p"), "nothing before the file was read")
+    a.looked()
+    a.remote.tell_owed()
+    debug_assert(a.heard("p").length() == (if had { 0 } else { 1 }) && (a.owes() == "") == had, a.heard("p").join("|") + a.owes())
+    a.close()
+  }
+}
+
+test "opener_owed: its reader's agent went, and the station with it before it looked in what the agent kept" (w : World) {
+  station_sys::set_world(w)
+  let cases = [(AGENT_EXITED + " (code 137)", TurnFailKind::Exited, true), (AGENT_LINE_LOST, TurnFailKind::Other, true), (CODEX_LINK_LOST, TurnFailKind::Network, true), ("Claude" + LOST_AT_WORK, TurnFailKind::Other, true), (AGENT_EXITED + ": " + CODEX_LET_GO, TurnFailKind::Exited, false), ("API Error: 500", TurnFailKind::Overloaded, false)]
+  for c in cases {
+    let (error, kind, gone) = c
+    let a = og_station(w, "st-a")
+    let _ = a.begins("p1")
+    // (what the look would have waited on is the old station's alone)
+    debug_assert(a.db.run("UPDATE turns SET ended_at=3000,outcome='failed',detail=?1 WHERE id='p1'", [base_codec::json_str(failure_detail(kind, error) + (if kind is TurnFailKind::Exited { WORDS_UNREAD } else { "" }))]).is_ok())
+    let b = a.again(w)
+    let said = b.heard("p")
+    debug_assert(said.length() == (if gone { 1 } else { 0 }) && (b.owes() == "") == !gone, error + ": " + said.join("|") + b.owes())
+    if gone { debug_assert(said[0].contains("may have read this already"), said[0]) }
+    b.close()
+  }
+}
+
+test "written gone: a message Claude Code said it read and never kept waits again, for the next message" (w : World) {
+  station_sys::set_world(w)
+  for had in [true, false] {
+    let (dir, db, owner, name) = wid_gone(w, "wid-alone")
+    debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
+    debug_assert(dreg_stamp_of(db, WS_KEY, false, "unread words") == 2150L, "read, it said")
+    wid_file(dir, wid_answer(1000L) + (if had { wid_queued(name) } else { "" }))
+    let engine = r2_test_engine(dir, owner.events)
+    let _ = actor_handle_ended_with(Some(w), None, engine, db, owner, WS_KEY, "t", Some(AGENT_EXITED), dir, 2700L, 10000L, fail_kind=TurnFailKind::Exited)
+    debug_assert(begins_held(owner, WS_KEY), "its file is read first")
+    for j in wl_asked(owner, db) { debug_assert(j.end() && written_held_ended(db, owner, j.key, j.id, true, match j.look { Some(l) => l.run(); None => Map::new() }, fn(why : String) -> Unit { panic(why) })) }
+    debug_assert((dreg_stamp_of(db, WS_KEY, false, "unread words") == -1L) == !had, "waits only where it was not had")
+    debug_assert(!wl_given(w, owner, db), "nothing begins by itself")
+    dreg_insert_incoming(db, WS_KEY, false, 500, "go on", 2800L)
+    let started : Array[String] = []
+    debug_assert(pt_deliver(w, db, owner, WS_KEY, [], started, 2900L).is_ok() && started.length() == 1 && started[0].contains("go on"), "the next message begins")
+    debug_assert(started[0].contains("unread words") == !had, "with it")
+    engine.close()
+    ws_close(dir, db)
+  }
+}
+
+test "written ids: a long conversation is read back to the turn alone" (w : World) {
+  station_sys::set_world(w)
+  let dir = fo_temp("wid-long")
+  // (its name stands before what was said well before the write: never looked for there)
+  let mut early = wid_user("one").replace(wid_iso(WID_AT), wid_iso(WID_AT - LOOK_BEHIND_MS - 1000L))
+  for i in 0..<40 { early += wid_answer(WID_AT - LOOK_BEHIND_MS - 900L + i.to_int64()) }
+  let mut late = ""
+  for i in 0..<40 { late += wid_answer(WID_AT + 1L + i.to_int64()) }
+  wid_file(dir, early + late)
+  debug_assert(wid_look(dir, ["one"], chunk=1024L) == "unsure ", "not read that far back")
+  wid_file(dir, early + wid_user("two") + late)
+  debug_assert(wid_look(dir, ["two"], chunk=1024L) == "had ", "but as far as the turn")
+}
+
+test "written ids: lines a little out of order do not end the look before the turn" (w : World) {
+  station_sys::set_world(w)
+  let dir = fo_temp("wid-order")
+  let at = 1700000000000L
+  let mut late = ""
+  for i in 0..<40 { late += wid_answer(at - 3000L + i.to_int64()) }
+  wid_file(dir, wid_answer(at - 600000L) + wid_user("two").replace(wid_iso(WID_AT), wid_iso(at)) + late)
+  let look = WrittenLook::{ turn: "t", home: dir + "/homes/p", sid: "sid", cwd: "/w", names: ImmArray::from_array([("two", at)]) }
+  for chunk in [256L, 512L, 1024L] { debug_assert(look.run(chunk~).get("two") == Some(true), "found behind it: " + chunk.to_string()) }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "opener_owed: one steered into its reader's turn is looked for by the name it was written under" (w : World) {
+  station_sys::set_world(w)
+  for had in [true, false] {
+    let a = og_station(w, "st-a")
+    og_letters(a.db)
+    r2_seed_turn(a.db, "p", "p1", "cc", "input", WID_AT)
+    debug_assert(written_ids_begin(a.db, "p", "p1").is_ok())
+    let run = Running::{ ..r2_make_run("cc", "p1", ["cc"]), steerable: true, opening: false, queue: steer_queue("claude") }
+    a.owner.active.set("p", run)
+    match pt_deliver(w, a.db, a.owner, "p", [], [], WID_AT) { Ok(_) => (); Err(e) => panic("not steered: " + e) }
+    let raw = wm_taken(run)
+    debug_assert(raw.contains("words of t1"), raw)
+    let name = og_wire(raw)
+    for receipt in [BatchReceipt::Wrote, BatchReceipt::Through] { debug_assert(batch_receipt(a.db, a.owner, "p", "p1", unpack_steer(raw).0, receipt, WID_AT).is_ok()) }
+    debug_assert(a.heard("p").length() == 0 && a.owes() == "/c:t1:all_done", "owed still: " + a.owes())
+    wid_file(a.data, wid_answer(1000L) + (if had { wid_queued(name) } else { "" }))
+    let b = a.cut(w, "p1")
+    let said = b.heard("p")
+    debug_assert(said.length() == (if had { 0 } else { 1 }) && (b.owes() == "") == had && !said.join("").contains("may have read"), said.join("|") + b.owes())
+    b.close()
+  }
+}

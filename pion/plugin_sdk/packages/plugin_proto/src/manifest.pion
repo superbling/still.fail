@@ -36,6 +36,10 @@ pub let MAX_FUEL_PER_CALL : Int64 = 100000000L
 /// back to the policy's own ranking (a plugin is a soft constraint), never to a refusal.
 pub let SCHED_MAX_FUEL_PER_CALL : Int64 = 10000000L
 pub let SCHED_MAX_FUEL_PER_DECISION : Int64 = 16000000L
+/// Sandbox and fuel budget dedicated to `provider.runtime` sessions (other surfaces keep `DEFAULT_*`/`MAX_*`).
+pub let RUNTIME_DEFAULT_MEMORY_PAGES : Int64 = 256L
+pub let RUNTIME_DEFAULT_FUEL_PER_CALL : Int64 = 20000000L
+pub let RUNTIME_MAX_FUEL_PER_CALL : Int64 = 500000000L
 /// The schedule hooks' wire a host speaks: 2 hands a hook a whole batch (`targets`, `accounts`, `candidates` as
 /// index pairs). A manifest says the one its module was built for in `contributes.sched.protocol` (none said: 1, one
 /// object per candidate, from before the key). `parse_manifest` takes any, so a registry that still lists an old
@@ -60,7 +64,13 @@ pub let HOOK_EVENTS : ImmArray[String] = [
   "chat.created", "chat.state_changed", "turn.started", "turn.completed", "job.ended", "card.answered",
 ]
 pub let WORKSPACE_READ : ImmArray[String] = ["projects", "chats.meta", "members.public", "stations.meta"]
-pub let PROVIDER_KINDS : ImmArray[String] = ["credentials", "signal", "stt"]
+pub let PROVIDER_KINDS : ImmArray[String] = ["credentials", "signal", "stt", "runtime"]
+/// How a runtime provider talks to its external agent process (`stdio` subprocess or `http_sse` HTTP stream).
+pub let RUNTIME_TRANSPORTS : ImmArray[String] = ["stdio", "http_sse"]
+/// Wire framing a runtime provider speaks over its transport (`ndjson` or `sse`).
+pub let RUNTIME_FRAMINGS : ImmArray[String] = ["ndjson", "sse"]
+/// Optional capabilities a runtime provider declares.
+pub let RUNTIME_CAPABILITIES : ImmArray[String] = ["cancel", "steer", "compact", "usage", "tools", "mcp"]
 /// How a speech-to-text provider takes audio: as it is spoken (`stream`) or the whole recording once (`batch`).
 pub let STT_MODES : ImmArray[String] = ["stream", "batch"]
 /// The audio encodings a speech-to-text provider may say it takes.
@@ -129,7 +139,7 @@ pub struct ToolContrib {
 
 pub struct ConnectContrib {
   pub kind : String
-  /// `external` (default: authors are `plugin:<id>:<uid>`) or `claimed` (needs `identityClaim`).
+  /// `external` (default), `claimed` (needs `identityClaim`) or `workspace` (owner-approved shared channels).
   pub identity_mode : String
 }
 
@@ -141,6 +151,15 @@ pub struct SttContrib {
   pub max_duration_sec : Int64
 }
 
+/// What a `provider` of kind `runtime` declares (`contributes.provider`'s `label`, `transports`, `framing`,
+/// `capabilities`). Defaults: `label=""`, `transports=["stdio"]`, `framing="ndjson"`, `capabilities=[]`.
+pub struct RuntimeContrib {
+  pub label : String
+  pub transports : Array[String]
+  pub framing : String
+  pub capabilities : Array[String]
+}
+
 pub struct Contributes {
   pub sched : Option[SchedContrib]
   pub views : Array[ViewContrib]
@@ -150,6 +169,8 @@ pub struct Contributes {
   pub provider : Option[String]
   /// Set exactly where `provider` is `stt`.
   pub stt : Option[SttContrib]
+  /// Set exactly where `provider` is `runtime`.
+  pub runtime : Option[RuntimeContrib]
   pub chat : Option[ChatContrib]
 }
 
@@ -706,7 +727,7 @@ fn note_unknown(v : V, unknown : Array[String], name : String, path : String) ->
 
 fn parse_contributes(v : V, j : Json, sched_said : Option[Int64], unknown : Array[String]) -> Contributes {
   let path = "contributes"
-  let empty = Contributes::{ sched: None, views: [], tools: [], connect: None, hook_events: [], provider: None, stt: None, chat: None }
+  let empty = Contributes::{ sched: None, views: [], tools: [], connect: None, hook_events: [], provider: None, stt: None, runtime: None, chat: None }
   let known = ["sched", "views", "tools", "connect", "hooks", "provider", "chat"]
   match j {
     Json::Obj(fields) => {
@@ -876,8 +897,8 @@ fn parse_contributes(v : V, j : Json, sched_said : Option[Int64], unknown : Arra
         v.add("contributes.connect.kind", "invalid", "must match [a-z][a-z0-9-]{0,31}")
       }
       let mode = opt_str(v, c, "identityMode", "contributes.connect", "external")
-      if mode != "external" && mode != "claimed" {
-        v.add("contributes.connect.identityMode", "invalid", "must be `external` or `claimed`")
+      if mode != "external" && mode != "claimed" && mode != "workspace" {
+        v.add("contributes.connect.identityMode", "invalid", "must be `external`, `claimed` or `workspace`")
       }
       connect = Some(ConnectContrib::{ kind, identity_mode: mode })
     }
@@ -906,6 +927,7 @@ fn parse_contributes(v : V, j : Json, sched_said : Option[Int64], unknown : Arra
   }
   let mut provider : Option[String] = None
   let mut stt : Option[SttContrib] = None
+  let mut runtime : Option[RuntimeContrib] = None
   match jget(j, "provider") {
     // (a kind this build does not know, spelled as a name, is a newer host's point: kept by name, nothing else of it read)
     Some(pj) =>
@@ -916,6 +938,11 @@ fn parse_contributes(v : V, j : Json, sched_said : Option[Int64], unknown : Arra
       if check_keys(v, pj, "contributes.provider", ["kind", "mode", "formats", "maxDurationSec"]) {
         provider = Some(k)
         stt = Some(parse_stt(v, pj))
+      }
+      Some(Json::Str(k)) if k == "runtime" =>
+      if check_keys(v, pj, "contributes.provider", ["kind", "label", "transports", "framing", "capabilities"]) {
+        provider = Some(k)
+        runtime = Some(parse_runtime(v, pj))
       }
       _ =>
       if check_keys(v, pj, "contributes.provider", ["kind"]) {
@@ -928,11 +955,42 @@ fn parse_contributes(v : V, j : Json, sched_said : Option[Int64], unknown : Arra
     }
     None => ()
   }
-  let c = Contributes::{ sched, views, tools, connect, hook_events, provider, stt, chat: parse_chat(v, jget(j, "chat")) }
+  let c = Contributes::{ sched, views, tools, connect, hook_events, provider, stt, runtime, chat: parse_chat(v, jget(j, "chat")) }
   if !has_any_surface(c) && unknown.length() == 0 {
     v.add("contributes", "missing", "contribute at least one of sched, views, tools, connect, hooks, provider, chat")
   }
   c
+}
+
+// A runtime provider's `label`, `transports`, `framing` and `capabilities`, each optional.
+fn parse_runtime(v : V, pj : Json) -> RuntimeContrib {
+  let path = "contributes.provider"
+  let label = opt_str(v, pj, "label", path, "")
+  if !is_printable_text(label, 64) {
+    v.add(path + ".label", "invalid", "at most 64 bytes of printable text")
+  }
+  let said_transports = opt_str_list(v, pj, "transports", path, RUNTIME_TRANSPORTS.length())
+  for i, t in said_transports {
+    if !contains_str(RUNTIME_TRANSPORTS, t) {
+      v.add(path + ".transports[" + i.to_string() + "]", "invalid", "unknown runtime transport `" + t + "`")
+    }
+  }
+  match jget(pj, "transports") {
+    Some(Json::Arr(xs)) if xs.length() == 0 => v.add(path + ".transports", "missing", "name at least one transport")
+    _ => ()
+  }
+  let transports = if said_transports.length() > 0 { said_transports } else { ["stdio"] }
+  let framing = opt_str(v, pj, "framing", path, "ndjson")
+  if !contains_str(RUNTIME_FRAMINGS, framing) {
+    v.add(path + ".framing", "invalid", "must be `ndjson` or `sse`")
+  }
+  let capabilities = opt_str_list(v, pj, "capabilities", path, RUNTIME_CAPABILITIES.length())
+  for i, c in capabilities {
+    if !contains_str(RUNTIME_CAPABILITIES, c) {
+      v.add(path + ".capabilities[" + i.to_string() + "]", "invalid", "unknown runtime capability `" + c + "`")
+    }
+  }
+  RuntimeContrib::{ label, transports, framing, capabilities }
 }
 
 // A speech-to-text provider's `mode`, `formats` and `maxDurationSec`, each optional.
@@ -1393,12 +1451,25 @@ fn host_reachable(http : NetCap, ws : NetCap, host : String) -> Bool {
   false
 }
 
-fn parse_limits(v : V, j : Option[Json], sched_only : Bool, has_sched : Bool) -> Limits {
+fn parse_limits(v : V, j : Option[Json], sched_only : Bool, has_sched : Bool, is_runtime : Bool) -> Limits {
   let mem_cap = if sched_only { SCHED_MAX_MEMORY_PAGES } else { MAX_MEMORY_PAGES }
-  let fuel_cap = if sched_only { SCHED_MAX_FUEL_PER_CALL } else { MAX_FUEL_PER_CALL }
-  let fuel_dflt = if has_sched { SCHED_MAX_FUEL_PER_CALL } else { DEFAULT_FUEL_PER_CALL }
+  let mem_dflt = if is_runtime { RUNTIME_DEFAULT_MEMORY_PAGES } else { DEFAULT_MEMORY_PAGES }
+  let fuel_cap = if sched_only {
+    SCHED_MAX_FUEL_PER_CALL
+  } else if is_runtime {
+    RUNTIME_MAX_FUEL_PER_CALL
+  } else {
+    MAX_FUEL_PER_CALL
+  }
+  let fuel_dflt = if has_sched {
+    SCHED_MAX_FUEL_PER_CALL
+  } else if is_runtime {
+    RUNTIME_DEFAULT_FUEL_PER_CALL
+  } else {
+    DEFAULT_FUEL_PER_CALL
+  }
   let dflt = Limits::{
-    max_memory_pages: DEFAULT_MEMORY_PAGES,
+    max_memory_pages: mem_dflt,
     fuel_per_call: fuel_dflt,
     max_async_steps: DEFAULT_ASYNC_STEPS,
     max_concurrent_ops: DEFAULT_CONCURRENT_OPS,
@@ -1410,7 +1481,7 @@ fn parse_limits(v : V, j : Option[Json], sched_only : Bool, has_sched : Bool) ->
         return dflt
       }
       Limits::{
-        max_memory_pages: opt_int(v, l, "maxMemoryPages", "limits", DEFAULT_MEMORY_PAGES, 1L, mem_cap),
+        max_memory_pages: opt_int(v, l, "maxMemoryPages", "limits", mem_dflt, 1L, mem_cap),
         fuel_per_call: opt_int(v, l, "fuelPerCall", "limits", fuel_dflt, 1000L, fuel_cap),
         max_async_steps: opt_int(v, l, "maxAsyncSteps", "limits", DEFAULT_ASYNC_STEPS, 0L, MAX_ASYNC_STEPS),
         max_concurrent_ops: opt_int(v, l, "maxConcurrentOps", "limits", DEFAULT_CONCURRENT_OPS, 1L, MAX_CONCURRENT_OPS),
@@ -1485,13 +1556,19 @@ pub fn parse_manifest_json(j : Json) -> Result[Manifest, Array[Issue]] {
     Some(c) => parse_contributes(v, c, sched_major(api_versions), unknown_points)
     None => {
       v.add("contributes", "missing", "required")
-      Contributes::{ sched: None, views: [], tools: [], connect: None, hook_events: [], provider: None, stt: None, chat: None }
+      Contributes::{ sched: None, views: [], tools: [], connect: None, hook_events: [], provider: None, stt: None, runtime: None, chat: None }
     }
   }
   let capabilities = parse_capabilities(v, id, jget(j, "capabilities"))
   // (a plugin that also contributes a point this build does not know does more than schedule: held to a schedule-only
   // plugin's limits here, it would be refused where a host that knows the point takes it)
-  let limits = parse_limits(v, jget(j, "limits"), is_sched_only(contributes) && unknown_points.length() == 0, contributes.sched.is_some())
+  let limits = parse_limits(
+    v,
+    jget(j, "limits"),
+    is_sched_only(contributes) && unknown_points.length() == 0,
+    contributes.sched.is_some(),
+    contributes.provider == Some("runtime"),
+  )
   match contributes.connect {
     Some(cc) =>
     if cc.identity_mode == "claimed" && !capabilities.identity_claim {
@@ -1504,7 +1581,7 @@ pub fn parse_manifest_json(j : Json) -> Result[Manifest, Array[Issue]] {
       None => v.add("capabilities.identityClaim", "unused", "only a connect plugin can claim identities")
       Some(cc) =>
       if cc.identity_mode != "claimed" {
-        v.add("capabilities.identityClaim", "identity", "an `external` connect claims no identities; use `identityMode: claimed` or drop the grant")
+        v.add("capabilities.identityClaim", "identity", "only a claimed connect can claim identities; use `identityMode: claimed` or drop the grant")
       }
     }
   }

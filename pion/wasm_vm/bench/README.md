@@ -71,7 +71,7 @@ numbers, run `compare.py` on an idle machine:
 
 ```sh
 eval "$(sh pion/station/scripts/ensure-pionc.sh --print-env)"
-PION_WASM_OPT=/path/to/binaryen-version_125/bin/wasm-opt pionc build --release --no-provenance --target wasm32 --wasm-plugin pion/wasm_vm/bench/plugin -o pion/wasm_vm/bench/bench.wasm
+PION_WASM_OPT=/path/to/binaryen-version_134.a/bin/wasm-opt pionc build --release --no-provenance --target wasm32 --wasm-plugin pion/wasm_vm/bench/plugin -o pion/wasm_vm/bench/bench.wasm
 pionc build --release -p wasm_vm_bench -o /tmp/vmbench pion/wasm_vm
 CARGO_TARGET_DIR=/tmp/wasmi_ref_target cargo build --release --manifest-path pion/wasm_vm/bench/wasmi_ref/Cargo.toml
 python3 pion/wasm_vm/bench/compare.py pion/wasm_vm/bench/bench.wasm /tmp/vmbench /tmp/wasmi_ref_target/release/wasm_vm_wasmi_ref 7

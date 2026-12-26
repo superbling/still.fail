@@ -1,0 +1,269 @@
+// Deferred post-commit deletion of retired catalog objects outside `with_catalog_write_lock`.
+// Keyed by `(fence_key, pin_hash)` with hard capacity limits so steady-state commits skip redundant
+// in-lock DELETE RTTs for `self.previous` only when the exact prior root's unlocked delete succeeded.
+import "station_replica"
+
+let CATALOG_CONFIRMED_MAX_FENCES : Int = 64
+let CATALOG_CONFIRMED_MAX_BATCH_KEYS : Int = 4096
+let CATALOG_CONFIRMED_MAX_TOTAL_KEYS : Int = 16384
+
+struct CatalogDeferredDelete {
+  state : station_replica::FenceState
+  keys : Array[String]
+  seq : Int64
+  clear_pending : () -> Result[Bool, String]
+}
+
+// Guards local SQLite upkeep transitions (`sync_pending`, `save_catalog_pin`, `clear_deferred_pending_if_pin`)
+// so an unlocked deferred-delete clear cannot erase a concurrent writer's reservation even when a lost
+// remote fence PUT response leaves `cloud_fence_pins.hash` unchanged.
+// Lock order: `with_catalog_write_lock` -> `CATALOG_PENDING_EPOCH` -> SQLite `db.tx` (never held across network I/O).
+let CATALOG_PENDING_EPOCH : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+fn catalog_pending_epoch(t : station_replica::NormalizedS3Target, ws : String, origin : String) -> Int64 {
+  let fk = catalog_fence_key(t, ws, origin)
+  CATALOG_PENDING_EPOCH.with_lock(fn(m) { m.get(fk).unwrap_or(0L) })
+}
+
+fn clear_deferred_pending_if_pin_tx(
+  db : sql_db::Db,
+  target : station_replica::NormalizedS3Target,
+  target_scope : String,
+  ws : String,
+  origin : String,
+  expected_pin_hash : String,
+  base_pending : CatalogPending,
+) -> Result[Bool, String] {
+  let mut cleared = false
+  let res = catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let args = [base_codec::json_str(target_scope), base_codec::json_str(ws), base_codec::json_str(origin), base_codec::json_str(expected_pin_hash)]
+    if t.first("SELECT 1 FROM cloud_fence_pins WHERE target_scope=?1 AND ws=?2 AND origin=?3 AND hash=?4", args)?.is_some() {
+      update_pending(t, target, ws, origin, base_pending)?
+      cleared = true
+    }
+    Ok(())
+  }))
+  match res { Ok(()) => Ok(cleared); Err(e) => Err(e) }
+}
+
+fn clear_deferred_pending_if_pin(
+  db : sql_db::Db,
+  target : station_replica::NormalizedS3Target,
+  ws : String,
+  origin : String,
+  expected_pin_hash : String,
+  expected_epoch : Int64,
+  base_pending : CatalogPending,
+) -> Result[Bool, String] {
+  if expected_pin_hash == "" { return Ok(false) }
+  let fk = catalog_fence_key(target, ws, origin)
+  let target_scope = delete_target_scope(target)
+  CATALOG_PENDING_EPOCH.with_lock(fn(m) {
+    if m.get(fk).unwrap_or(0L) != expected_epoch { return Ok(false) }
+    clear_deferred_pending_if_pin_tx(db, target, target_scope, ws, origin, expected_pin_hash, base_pending)
+  })
+}
+
+struct CatalogConfirmedDeleted {
+  pin_hash : String
+  keys : ImmArray[String]
+  key_count : Int
+  seq : Int64
+}
+
+struct CatalogConfirmedCache {
+  entries : Map[String, CatalogConfirmedDeleted]
+  mut order : Array[String]
+  mut total_keys : Int
+  mut next_seq : Int64
+}
+
+let CATALOG_CONFIRMED_DELETED : Mutex[CatalogConfirmedCache] = Mutex::new(CatalogConfirmedCache::{
+  entries: Map::new(),
+  order: [],
+  total_keys: 0,
+  next_seq: 0L,
+})
+
+fn catalog_confirmed_without(order : Array[String], fk : String) -> Array[String] {
+  let out : Array[String] = []
+  for item in order {
+    if item != fk { out.push(item) }
+  }
+  out
+}
+
+fn catalog_confirmed_drop_key(c : CatalogConfirmedCache, fk : String) -> Unit {
+  if let Some(prev) = c.entries.get(fk) {
+    c.total_keys -= prev.key_count
+    if c.total_keys < 0 { c.total_keys = 0 }
+    let _ = c.entries.remove(fk)
+    c.order = catalog_confirmed_without(c.order, fk)
+  }
+}
+
+fn catalog_confirmed_evict_oldest(c : CatalogConfirmedCache) -> Unit {
+  if c.order.length() == 0 { return }
+  let oldest = c.order[0]
+  let rest : Array[String] = []
+  for i in 1..<c.order.length() { rest.push(c.order[i]) }
+  c.order = rest
+  if let Some(prev) = c.entries.get(oldest) {
+    c.total_keys -= prev.key_count
+    if c.total_keys < 0 { c.total_keys = 0 }
+    let _ = c.entries.remove(oldest)
+  }
+}
+
+fn catalog_alloc_confirm_seq() -> Int64 {
+  CATALOG_CONFIRMED_DELETED.with_lock(fn(c) {
+    c.next_seq += 1L
+    c.next_seq
+  })
+}
+
+fn catalog_imm_sorted_contains(sorted : ImmArray[String], target : String) -> Bool {
+  let mut lo = 0
+  let mut hi = sorted.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    let v = sorted[mid]
+    if v == target { return true }
+    if v < target { lo = mid + 1 } else { hi = mid }
+  }
+  false
+}
+
+fn catalog_note_confirmed_deleted(
+  t : station_replica::NormalizedS3Target,
+  ws : String,
+  origin : String,
+  pin_hash : String,
+  keys : Array[String],
+  seq : Int64 = 0L,
+) -> Unit {
+  if pin_hash == "" { return }
+  let fk = catalog_fence_key(t, ws, origin)
+  let set : Map[String, Bool] = Map::new()
+  for k in keys {
+    if k != "" { set.set(k, true) }
+  }
+  let count = set.length()
+  if count == 0 || count > CATALOG_CONFIRMED_MAX_BATCH_KEYS {
+    CATALOG_CONFIRMED_DELETED.with_lock(fn(c) {
+      match c.entries.get(fk) {
+        Some(cur) if seq > 0L && cur.seq > seq => ()
+        _ => catalog_confirmed_drop_key(c, fk)
+      }
+    })
+    return
+  }
+  let sorted = set.keys()
+  sorted.sort()
+  let keys_imm = sorted.to_imm()
+  CATALOG_CONFIRMED_DELETED.with_lock(fn(c) {
+    match c.entries.get(fk) {
+      Some(cur) if seq > 0L && cur.seq > seq => return
+      _ => ()
+    }
+    catalog_confirmed_drop_key(c, fk)
+    while c.order.length() > 0 && (c.order.length() >= CATALOG_CONFIRMED_MAX_FENCES || c.total_keys + count > CATALOG_CONFIRMED_MAX_TOTAL_KEYS) {
+      catalog_confirmed_evict_oldest(c)
+    }
+    let eff_seq = if seq > 0L {
+      seq
+    } else {
+      c.next_seq += 1L
+      c.next_seq
+    }
+    c.entries.set(fk, CatalogConfirmedDeleted::{ pin_hash: pin_hash, keys: keys_imm, key_count: count, seq: eff_seq })
+    c.order.push(fk)
+    c.total_keys += count
+  })
+}
+
+fn catalog_unconfirmed_previous(
+  t : station_replica::NormalizedS3Target,
+  ws : String,
+  origin : String,
+  pin_hash : String,
+  previous : Array[String],
+) -> Array[String] {
+  if previous.length() == 0 || pin_hash == "" { return previous }
+  let fk = catalog_fence_key(t, ws, origin)
+  // Hold the global cache lock only for the map lookup; `ImmArray[String]` is Send and immutable.
+  let entry_keys : Option[ImmArray[String]] = CATALOG_CONFIRMED_DELETED.with_lock(fn(c) {
+    match c.entries.get(fk) {
+      Some(e) if e.pin_hash == pin_hash => Some(e.keys)
+      _ => None
+    }
+  })
+  match entry_keys {
+    None => previous
+    Some(sorted) => {
+      let left : Array[String] = []
+      for k in previous {
+        if !catalog_imm_sorted_contains(sorted, k) { left.push(k) }
+      }
+      left
+    }
+  }
+}
+
+fn Catalog::base_pending_work(self : Catalog) -> CatalogPending {
+  let mut compact = false
+  for key in self.root_rows.keys() { if key.starts_with("d:") { compact = true; break } }
+  CatalogPending::{ legacy: self.root_rows.contains("v:pending"), compaction: compact }
+}
+
+fn Catalog::pending_work(self : Catalog) -> CatalogPending {
+  let base = self.base_pending_work()
+  let has_unconf = match self.state {
+    Some(s) => catalog_unconfirmed_previous(self.client.target, self.ws, self.origin, s.pin.hash, self.previous).length() > 0
+    None => false
+  }
+  CatalogPending::{ legacy: base.legacy, compaction: base.compaction || has_unconf }
+}
+
+fn Catalog::arm_deferred_delete(self : Catalog, state : station_replica::FenceState, keys : Array[String],
+  base_pending : CatalogPending) -> Unit {
+  let hash = state.pin.hash
+  let epoch = catalog_pending_epoch(self.client.target, self.ws, self.origin)
+  let clr = self.clear_deferred
+  let clear_fn : () -> Result[Bool, String] = if keys.length() > 0 { fn() { clr(hash, epoch, base_pending) } } else { fn() { Ok(true) } }
+  self.deferred_superseded = false
+  self.deferred_delete = Some(CatalogDeferredDelete::{ state: state, keys: keys, seq: catalog_alloc_confirm_seq(), clear_pending: clear_fn })
+}
+
+/// Runs post-commit `delete_retired` after `with_catalog_write_lock` has been released.
+/// Failure is safe because the retired paths remain persisted in the new root's `"-"` rows.
+fn Catalog::flush_deferred_delete(self : Catalog) -> Result[Unit, String] {
+  self.deferred_superseded = false
+  match self.deferred_delete {
+    None => Ok(())
+    Some(dd) => {
+      self.deferred_delete = None
+      if dd.keys.length() == 0 {
+        catalog_note_confirmed_deleted(self.client.target, self.ws, self.origin, dd.state.pin.hash, [], seq=dd.seq)
+        return Ok(())
+      }
+      catalog_s3(self.fence.ensure_conditions_probed())?
+      let t0 = clock_monotonic_us() / 1000L
+      let res = self.delete_retired(dd.state, dd.keys)
+      self.last_stats.flush_delete_ms = self.last_stats.flush_delete_ms + (clock_monotonic_us() / 1000L - t0)
+      if res.is_ok() {
+        let cleared = (dd.clear_pending)()?
+        if cleared {
+          let obj_keys : Array[String] = []
+          for k in dd.keys {
+            if self.valid_object(k) { obj_keys.push(k) }
+          }
+          catalog_note_confirmed_deleted(self.client.target, self.ws, self.origin, dd.state.pin.hash, obj_keys, seq=dd.seq)
+        } else {
+          self.deferred_superseded = true
+        }
+      }
+      res
+    }
+  }
+}

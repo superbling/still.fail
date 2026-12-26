@@ -60,9 +60,11 @@ struct OcFills {
   mut n : Int
 }
 
+fn oc_kept(cache : Mutex[UsageCache]) -> Int { cache.with_lock(fn(c : UsageCache) -> Int { c.kept.length() }) }
+
 // What the keeper answers through `cache`, counting the reads it made.
-fn oc_answer(cache : UsageCache, reads : sql_db::Db, dir : String, fills : OcFills, args : base_codec::Json) -> String {
-  let got = cache.answer(reads, dir, "w1", true, args, fn() -> Result[(String, Bool), String] {
+fn oc_answer(cache : Mutex[UsageCache], reads : sql_db::Db, dir : String, fills : OcFills, args : base_codec::Json) -> String {
+  let got = usage_answer(cache, reads, dir, "w1", true, args, fn() -> Result[(String, Bool), String] {
     fills.n = fills.n + 1
     comma_read_usage_made(reads, builders_core::ShellClient::new(), dir, base_codec::json_obj([("args", args)]))
   })
@@ -86,7 +88,7 @@ test "comma-outflow-usage-cache: peers fanning in past the latest call share one
   let dir = oc_dir("fan")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let ends = [OC_T0 + 3L * OC_HOUR, OC_T0 + 25L * OC_HOUR, OC_T0 + 2L * OC_HOUR + 1L, OC_T0 + 4L * OC_HOUR + 7L]
   for to in ends {
@@ -110,7 +112,7 @@ test "comma-outflow-usage-cache: an end at or before the latest call is read, it
   let dir = oc_dir("hist")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let _ = oc_answer(cache, reads, dir, fills, oc_args(OC_T0, OC_T0 + 5L * OC_HOUR))
   for to in [OC_T0 + 2L * OC_HOUR, OC_T0 + OC_HOUR + 1L, OC_T0 + 90L * 60000L] {
@@ -138,7 +140,7 @@ test "comma-outflow-usage-cache: a call written on another connection is read at
   let dir = oc_dir("write")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let a = oc_args(OC_T0, OC_T0 + 5L * OC_HOUR)
   let _ = oc_answer(cache, reads, dir, fills, a)
@@ -158,7 +160,7 @@ test "comma-outflow-usage-cache: a people file changed is read at once" (w : Wor
   let dir = oc_dir("people")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let a = oc_args(OC_T0, OC_T0 + 5L * OC_HOUR)
   let first = oc_answer(cache, reads, dir, fills, a)
@@ -189,7 +191,7 @@ test "comma-outflow-usage-cache: an answer that made the usage span, or asked of
   let dir = oc_dir("made")
   let writer = oc_store(dir, false)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let a = oc_args(OC_T0, OC_T0 + 5L * OC_HOUR)
   let made = oc_answer(cache, reads, dir, fills, a)
@@ -212,15 +214,15 @@ test "comma-outflow-usage-cache: at most 16 answers, the least used let go" (w :
   let dir = oc_dir("cap")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   for i in 0..<17 { let _ = oc_answer(cache, reads, dir, fills, oc_args(OC_T0 + i.to_int64(), OC_T0 + 5L * OC_HOUR)) }
-  debug_assert(cache.kept.length() == 16, "16 kept")
+  debug_assert(oc_kept(cache) == 16, "16 kept")
   let _ = oc_answer(cache, reads, dir, fills, oc_args(OC_T0 + 16L, OC_T0 + 6L * OC_HOUR))
   debug_assert(fills.n == 17, "the latest kept")
   let _ = oc_answer(cache, reads, dir, fills, oc_args(OC_T0, OC_T0 + 6L * OC_HOUR))
   debug_assert(fills.n == 18, "the first let go")
-  cache.clear()
+  cache.with_lock(fn(c : UsageCache) -> Unit { c.clear() })
   let _ = oc_answer(cache, reads, dir, fills, oc_args(OC_T0 + 16L, OC_T0 + 6L * OC_HOUR))
   debug_assert(fills.n == 19, "none kept once cleared")
   reads.close()
@@ -250,7 +252,7 @@ test "comma-outflow-usage-cache: a store moved on everywhere but its usage still
   let dir = oc_dir("busy")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let first = usage_data_version(reads)
   for i in 0..<20 {
@@ -281,7 +283,7 @@ test "comma-outflow-usage-cache: usage written, grown, removed or moved to anoth
   let dir = oc_dir("usage")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let mut end = OC_T0 + 5L * OC_HOUR
   let step = fn(what : String, change : () -> Unit) -> Unit {
@@ -317,11 +319,11 @@ test "comma-outflow-usage-cache: an answer read while usage was written is not k
   let dir = oc_dir("race")
   let writer = oc_store(dir, true)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let mut fills = 0
   let answer = fn(to : Int64, beside : () -> Unit) -> String {
     let args = oc_args(OC_T0, to)
-    match cache.answer(reads, dir, "w1", true, args, fn() -> Result[(String, Bool), String] {
+    match usage_answer(cache, reads, dir, "w1", true, args, fn() -> Result[(String, Bool), String] {
       fills = fills + 1
       let got = comma_read_usage_made(reads, builders_core::ShellClient::new(), dir, base_codec::json_obj([("args", args)]))
       beside()
@@ -351,7 +353,7 @@ test "comma-outflow-usage-cache: a store from before the totals is kept by its v
   oc_exec(writer, "DROP TABLE usage_scope_totals", [])
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
   debug_assert(usage_db_sig(reads, "w1", true) is None, "no totals, no sig")
-  let cache = UsageCache::new()
+  let cache = Mutex::new(UsageCache::new())
   let fills = OcFills::{ n: 0 }
   let a = oc_args(OC_T0, OC_T0 + 5L * OC_HOUR)
   let _ = oc_answer(cache, reads, dir, fills, a)
@@ -408,8 +410,8 @@ test "comma-outflow-usage-cache: model-catalog.json prices unpriced models, inva
   oc_call_model(writer, "sol62", OC_T0 + OC_HOUR, "s-cat", "ann@x", "gpt-6.2-sol", 1000000, 0)
   oc_call_model(writer, "shadow", OC_T0 + OC_HOUR, "s-cat", "ann@x", "tier-shadow-high", 1000000, 0)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let ucache = UsageCache::new()
-  let ccache = ChatsCache::new()
+  let ucache = Mutex::new(UsageCache::new())
+  let ccache = Mutex::new(ChatsCache::new())
   let ufills = OcFills::{ n: 0 }
   let cfills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
@@ -451,10 +453,10 @@ test "comma-outflow-usage-cache: model-catalog.json prices unpriced models, inva
   debug_assert(cfills.n == 2, "chats cache must stay warm across catalog update: " + cfills.n.to_string())
 
   // Replacing catalog atomically during fill must not cache stale fingerprint entry.
-  ucache.clear()
+  ucache.with_lock(fn(c : UsageCache) -> Unit { c.clear() })
   let cat2 = "{\"models\":{\"claude-opus-5-6\":{\"cost\":{\"input\":6,\"output\":30,\"cacheRead\":0.3}},\"gpt-6.2-sol\":{\"cost\":{\"input\":3,\"output\":15}},\"tier-shadow\":{\"cost\":{\"input\":9,\"output\":9}},\"tier-shadow-high\":{\"input\":[\"text\"]}}}"
   let mut race_fills = 0
-  let race_got = match ucache.answer(reads, dir, "w1", true, oc_args(OC_T0, OC_T0 + 6L * OC_HOUR), fn() -> Result[(String, Bool), String] {
+  let race_got = match usage_answer(ucache, reads, dir, "w1", true, oc_args(OC_T0, OC_T0 + 6L * OC_HOUR), fn() -> Result[(String, Bool), String] {
     race_fills = race_fills + 1
     let r = comma_read_usage_made(reads, builders_core::ShellClient::new(), dir, base_codec::json_obj([("args", oc_args(OC_T0, OC_T0 + 6L * OC_HOUR))]))
     if race_fills == 1 {
@@ -470,7 +472,7 @@ test "comma-outflow-usage-cache: model-catalog.json prices unpriced models, inva
     Some(v) => debug_assert((v - 14.0).abs() < 1e-9, "mid-fill answer kept cat1 cost=14, got " + v.to_string())
     None => panic("mid-fill answer must price opus 5.6")
   }
-  debug_assert(ucache.kept.length() == 0, "mid-fill catalog replacement must not cache stale fingerprint entry")
+  debug_assert(oc_kept(ucache) == 0, "mid-fill catalog replacement must not cache stale fingerprint entry")
   let after_race = oc_answer(ucache, reads, dir, ufills, oc_args(OC_T0, OC_T0 + 6L * OC_HOUR))
   debug_assert(ufills.n == 3 && after_race == oc_direct(reads, dir, oc_args(OC_T0, OC_T0 + 6L * OC_HOUR)), "cat2 recomputed: " + ufills.n.to_string())
   match oc_row_cost(after_race, "claude-opus-5-6") {

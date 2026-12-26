@@ -1,0 +1,158 @@
+import "base_codec"
+
+// Which of what a turn wrote to Claude Code it has read. Claude Code says that a request of its model goes out (`status`
+// `requesting`), not that all it was written is in it: a message written just as one begins is not, nor any that waits
+// where an answer cut off in the middle is gone on with, or where the context is about to be compacted. One taken as
+// read there would have nothing moved out of its way, would let go of what the turn declared before it, and would be lost
+// with the process. So every line goes under a name (its `uuid`), and is read with the first request since Claude Code
+// said that it took it: as it takes each (`command_lifecycle` `started`), and in the request itself
+// (`user_message_uuids`), which says those of its turn again, but the first 64 alone. What it says as it takes one is
+// acknowledged only with that request (`taking`): a station that took the process up between the two would never hear
+// it. A Claude Code that names none (one from before) reads with each request all it was written.
+
+// What the turn begins with: delivered as it is written, so that it was read is told the runner alone.
+let BEGAN_WITH : Int = -1
+
+struct ClaudeUnread {
+  // (0: the station's own reminder)
+  seq : Int
+  // Empty: it goes under no name, and any request reads it. More than one: it was written more than once.
+  names : Array[String]
+  // Whether what the turn waits on is moved to the background for it.
+  moves : Bool
+  // The turn began with it: nothing else was under way, so any reply answers it too.
+  mut first : Bool
+}
+
+// One for each process: `names`, whether it names what it reads, is found out once, and told the next station: a request
+// of a turn that took nothing under a name (one it began by itself) says no list either.
+struct ClaudeReads {
+  mut names : Bool
+  mut unread : Array[ClaudeUnread]
+  // What it took since its last request, and what all of them had.
+  mut taken : Array[String]
+  mut said : Map[String, Bool]
+}
+
+// What is to be told of it: the runner, by name (`RunnerNames::read`), and the sessions actor, by number.
+struct ClaudeHeard {
+  names : Array[String]
+  receipts : Array[(Int, BatchReceipt)]
+}
+
+fn ClaudeReads::new(names~ : Bool = false) -> ClaudeReads { ClaudeReads::{ names, unread: [], taken: [], said: Map::new() } }
+
+// A turn begins: what one before it left unread was given back as it ended.
+fn ClaudeReads::begin(self : ClaudeReads) -> Unit {
+  self.unread = []
+  self.taken = []
+  self.said = Map::new()
+}
+
+// Writes `line` under the name its `mark` gives, or one of its own. `named` false: as it is.
+fn ClaudeReads::write(self : ClaudeReads, seq : Int, line : String, mark : String, write : (String) -> Result[Unit,String], moves~ : Bool = false, named~ : Bool = true) -> Result[Unit,String] {
+  let name = if !named || !line.starts_with("{") { "" } else { match mark_name(mark) { "" => fresh_id(); given => given } }
+  write(line_named(line, name))?
+  self.unread.push(ClaudeUnread::{ seq, names: if name == "" { [] } else { [name] }, moves, first: seq == BEGAN_WITH })
+  Ok(())
+}
+
+// What the station before this one wrote (`taken_line`), or that this is no more than what the turn began with
+// (`STEER_FIRST`).
+fn ClaudeReads::took_up(self : ClaudeReads, raw : String, moves : Bool) -> ClaudeHeard {
+  if steer_mark(raw) == STEER_FIRST {
+    let upto = unpack_steer(raw).0
+    for u in self.unread { if u.seq > 0 && u.seq <= upto { u.first = true } }
+  }
+  for t in taken_of(raw).unwrap_or([]) {
+    // (read before, as its runner says: the sessions actor knows, and nothing waits for it any more)
+    if t.seq == 0 {
+      self.said.set(t.id, true)
+      let _ = self.heard(fn(u : ClaudeUnread) -> Bool { self.had(u) }, [])
+      continue
+    }
+    self.unread.push(ClaudeUnread::{ seq: t.seq, names: if t.id == "" { [] } else { t.id.split(",") }, moves, first: false })
+  }
+  // (told of late, it may have been read by now)
+  self.heard(fn(u : ClaudeUnread) -> Bool { self.had(u) }, [])
+}
+
+// Says what became of a line.
+fn ClaudeReads::lifecycle(self : ClaudeReads, frame : base_codec::Json) -> Unit {
+  self.names = true
+  if field(frame, "state") == "started" { self.taken.push(field(frame, "command_uuid")) }
+}
+
+// Whether it took a line it has yet to read.
+fn ClaudeReads::taking(self : ClaudeReads) -> Bool {
+  for name in self.taken { for u in self.unread { if u.names.contains(name) { return true } } }
+  false
+}
+
+fn ClaudeReads::requested(self : ClaudeReads, frame : base_codec::Json) -> ClaudeHeard {
+  if prop(frame, "user_message_uuids") is Arr(ids) {
+    self.names = true
+    for id in ids { if id is Str(name) { self.taken.push(name) } }
+  }
+  if !self.names { return self.heard(fn(_ : ClaudeUnread) -> Bool { true }, [""]) }
+  let told : Array[String] = []
+  for name in self.taken { if !self.said.contains(name) { self.said.set(name, true); told.push(name) } }
+  self.taken = []
+  self.heard(fn(u : ClaudeUnread) -> Bool { u.names.length() == 0 || self.had(u) }, told)
+}
+
+fn ClaudeReads::replied(self : ClaudeReads) -> Option[ClaudeHeard] {
+  for u in self.unread { if u.first { return Some(self.heard(fn(v : ClaudeUnread) -> Bool { v.first }, [])) } }
+  None
+}
+
+fn ClaudeReads::had(self : ClaudeReads, u : ClaudeUnread) -> Bool {
+  for name in u.names { if self.said.contains(name) { return true } }
+  false
+}
+
+// Those `read` are unread no more. A number says all up to it was read, so one behind a message still unread is said by
+// itself.
+fn ClaudeReads::heard(self : ClaudeReads, read : (ClaudeUnread) -> Bool, names : Array[String]) -> ClaudeHeard {
+  let left : Array[ClaudeUnread] = []
+  let alone : Array[(Int, BatchReceipt)] = []
+  let mut upto = 0
+  let mut behind = false
+  let mut reminder = false
+  let mut first = false
+  for u in self.unread {
+    if !read(u) {
+      left.push(u)
+      if u.seq > 0 { behind = true }
+      continue
+    }
+    if u.first { first = true }
+    if u.seq == 0 { reminder = true } else if u.seq > 0 { if behind { alone.push((u.seq, BatchReceipt::Echo)) } else { upto = u.seq } }
+  }
+  self.unread = left
+  let receipts : Array[(Int, BatchReceipt)] = []
+  if reminder { receipts.push((0, BatchReceipt::Through)) }
+  if upto > 0 { receipts.push((upto, BatchReceipt::Through)) }
+  for r in alone { receipts.push(r) }
+  // ("" says that all was)
+  if first && !names.contains("") { names.push(READ_FIRST) }
+  ClaudeHeard::{ names, receipts }
+}
+
+// False: the station stopped.
+fn ClaudeHeard::tell(self : ClaudeHeard, input : RunnerInput, names : RunnerNames) -> Bool {
+  for name in self.names { (names.read)(input.turn, name) }
+  for r in self.receipts { if !input.receipt(r.0, r.1) { return false } }
+  true
+}
+
+// Whether the process holds what it has not read: it takes that up by itself once its reply is over.
+fn ClaudeReads::waits(self : ClaudeReads) -> Bool {
+  for u in self.unread { if u.seq != BEGAN_WITH { return true } }
+  false
+}
+
+fn ClaudeReads::moves(self : ClaudeReads) -> Bool {
+  for u in self.unread { if u.moves { return true } }
+  false
+}

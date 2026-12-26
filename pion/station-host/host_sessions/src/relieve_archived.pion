@@ -64,6 +64,55 @@ fn ArchiveSweep::new_from(
   }
 }
 
+// A sweep as it stands between two runs of the worker, every part of it its own.
+struct ArchiveSweepKept {
+  cutoff : Int64
+  age : Int64
+  through : Option[(Int64, String)]
+  after : Option[(Int64, String)]
+  cleared_prefix : Option[(Int64, String)]
+  prefix_open : Bool
+  watermark_gen : Int
+  full_sweep : Bool
+  seen : ImmArray[String]
+  pending : ImmArray[(String, Int64, String)]
+  exhausted : Bool
+}
+
+fn ArchiveSweep::kept(self : ArchiveSweep) -> ArchiveSweepKept {
+  ArchiveSweepKept::{
+    cutoff: self.cutoff,
+    age: self.age,
+    through: self.through,
+    after: self.after,
+    cleared_prefix: self.cleared_prefix,
+    prefix_open: self.prefix_open,
+    watermark_gen: self.watermark_gen,
+    full_sweep: self.full_sweep,
+    seen: self.seen.keys().to_imm(),
+    pending: self.pending.to_imm(),
+    exhausted: self.exhausted,
+  }
+}
+
+fn ArchiveSweepKept::resumed(self : ArchiveSweepKept) -> ArchiveSweep {
+  let seen : Map[String, Bool] = Map::new()
+  for key in self.seen { seen.set(key, true) }
+  ArchiveSweep::{
+    cutoff: self.cutoff,
+    age: self.age,
+    through: self.through,
+    after: self.after,
+    cleared_prefix: self.cleared_prefix,
+    prefix_open: self.prefix_open,
+    watermark_gen: self.watermark_gen,
+    full_sweep: self.full_sweep,
+    seen,
+    pending: self.pending.to_array(),
+    exhausted: self.exhausted,
+  }
+}
+
 enum ArchiveVisit {
   Empty
   Cleared
@@ -422,13 +471,13 @@ fn visit_archive_classified(
 // Only the worker that owns the single slot ever touches the sweep. The
 // sessions actor takes only its next deadline, after the worker yields.
 struct ArchiveProgress {
-  mut scan : Option[ArchiveSweep]
+  mut scan : Option[ArchiveSweepKept]
   mut step : Option[ArchiveStep]
   mut cleared_after : Option[(Int64, String)]
   mut cleared_age : Int64
   mut cleared_gen : Int
   mut cleared_reconciled_ms : Int64
-  mut moved : Option[MovedRooms]
+  mut moved : Option[MovedRoomsKept]
 }
 
 struct EmptyWorkspaceJob {
@@ -447,8 +496,9 @@ struct EmptyWorkspaceJob {
 }
 
 fn EmptyWorkspaceJob::finish(self : EmptyWorkspaceJob, scan : Option[ArchiveSweep], step : ArchiveStep) -> Unit {
+  let kept = match scan { Some(s) => Some(s.kept()); None => None }
   self.progress.with_lock(fn(p) {
-    p.scan = scan
+    p.scan = kept
     p.step = Some(step)
   })
   self.finished.store(1)
@@ -462,6 +512,7 @@ fn EmptyWorkspaceJob::finish_done(
   step : ArchiveStep,
   invalidated : Bool,
 ) -> Unit {
+  let (cleared_prefix, age, watermark_gen, full_sweep) = (scan.cleared_prefix, scan.age, scan.watermark_gen, scan.full_sweep)
   self.progress.with_lock(fn(p) {
     p.scan = None
     p.step = Some(step)
@@ -469,10 +520,10 @@ fn EmptyWorkspaceJob::finish_done(
       p.cleared_after = None
       p.cleared_reconciled_ms = -1L
     } else {
-      p.cleared_after = scan.cleared_prefix
-      p.cleared_age = scan.age
-      p.cleared_gen = scan.watermark_gen
-      if scan.full_sweep {
+      p.cleared_after = cleared_prefix
+      p.cleared_age = age
+      p.cleared_gen = watermark_gen
+      if full_sweep {
         p.cleared_reconciled_ms = self.now
       }
     }
@@ -495,7 +546,7 @@ fn archive_reader(data : String) -> Option[sql_db::Db] {
 
 fn EmptyWorkspaceJob::run(self : EmptyWorkspaceJob, w : World) -> Unit {
   let cur_gen = host_upkeep::archive_watermark_gen()
-  let mut saved : Option[ArchiveSweep] = None
+  let mut saved : Option[ArchiveSweepKept] = None
   let mut cleared_after : Option[(Int64, String)] = None
   let mut cleared_age = 0L
   let mut cleared_gen = 0
@@ -509,7 +560,7 @@ fn EmptyWorkspaceJob::run(self : EmptyWorkspaceJob, w : World) -> Unit {
     cleared_reconciled_ms = p.cleared_reconciled_ms
   })
   let scan = match saved {
-    Some(cur) if cur.age == self.age => cur
+    Some(cur) if cur.age == self.age => cur.resumed()
     _ => {
       let use_watermark = cleared_after is Some(_) &&
       cleared_age == self.age &&
@@ -591,13 +642,13 @@ fn EmptyWorkspaceJob::empty(self : EmptyWorkspaceJob, w : World, key : String, r
 // One step over the rooms moved chats left here (moved_rooms.pion): None with more to do in the pass, else when the next
 // pass is due.
 fn EmptyWorkspaceJob::clear_moved(self : EmptyWorkspaceJob, w : World, db : sql_db::Db) -> Option[Int64] {
-  let mut kept : Option[MovedRooms] = None
+  let mut kept : Option[MovedRoomsKept] = None
   self.progress.with_lock(fn(p) {
     kept = p.moved
     p.moved = None
   })
   // (a changed number of days is another pass)
-  let rooms = match kept { Some(r) if r.age == self.age => r; _ => MovedRooms::new(self.age) }
+  let rooms = match kept { Some(r) if r.age == self.age => r.resumed(); _ => MovedRooms::new(self.age) }
   let cache = SessionPathsCache::new()
   let more = rooms.step(
     db,
@@ -623,7 +674,8 @@ fn EmptyWorkspaceJob::clear_moved(self : EmptyWorkspaceJob, w : World, db : sql_
       )
     },
   )
-  self.progress.with_lock(fn(p) { p.moved = Some(rooms) })
+  let kept_after = rooms.kept()
+  self.progress.with_lock(fn(p) { p.moved = Some(kept_after) })
   if more { None } else { Some(rooms.next_at) }
 }
 

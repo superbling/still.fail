@@ -1,0 +1,69 @@
+// A grouped list's SQL sums count stored alerts, including failed turns this viewer dismissed.
+// Keep the adjustment with the list (whose key includes fails_gone_sig), separate from the sums.
+import "base_codec"
+import "session_state"
+import "sql"
+import "store"
+
+struct GroupDismissals {
+  ids : Map[String, Bool]
+  matched : Array[(String, Option[Int], String, Bool)]
+}
+
+fn ListReads::group_dismissals(
+  list : ListReads, db : sql::Sql, q : store::ChatWindowQuery, f : store::ChatListFilter,
+  gone : Map[String, Array[String]], me : String, memo : RowsMemo,
+) -> sql::SqlResult[GroupDismissals] {
+  if list.dismissals is Some(held) { return sql::SqlResult::Ok(held) }
+  let out = GroupDismissals::{ ids: Map::new(), matched: [] }
+  let turns : Map[String, Bool] = Map::new()
+  let keys : Array[(String, String)] = []
+  for station in q.stations {
+    guard gone.get(station) is Some(xs) else { continue }
+    let mut alerts = false
+    for sum in list.group_sums.get(station).unwrap_or([]) {
+      if sum.alert > 0 { alerts = true; break }
+    }
+    let prefix = station + "/"
+    for key in xs {
+      // An id can itself contain '/' or '@'. Probe each chat once, then match the full turn key.
+      let at = last_index_of_byte(key, 64 as Byte)
+      if at <= prefix.length() || !key.starts_with(prefix) { continue }
+      let id = key.slice(prefix.length(), at)
+      turns.set(key, true)
+      let dk = memo_key(station, id)
+      if out.ids.contains(dk) { continue }
+      out.ids.set(dk, true)
+      if alerts { keys.push((station, id)) }
+    }
+  }
+  let rows = match memo.reading(db, fn() { store::query_chat_group_alerts(db, q, f, keys) }) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+  }
+  memo.json_reads += rows.length()
+  for pair in rows {
+    let (rec, project) = pair
+    guard store::chat_marks_slim_parsed(rec.json) is Some(raw) else { continue }
+    let agents = session_state::raw_sessions_of_row(raw)
+    if session_state::row_state(agents) != Some("failed") || !turns.contains(failure_key_at(rec.station, raw, failure_at_of(agents))) { continue }
+    if j_bool(raw, "unsent") { continue }
+    let group = if project == "" { "unclassified" } else { "project:" + project }
+    let unread = rec.unread == Some(1) && attention(nv_set(raw, "unread", base_codec::json_bool(true)),
+      base_codec::json_obj([("id", base_codec::json_str(me)), ("email", base_codec::json_str(me))]), None, true) == Some("done")
+    out.matched.push((rec.station, j_opt_int(raw, "thread"), group, unread))
+  }
+  list.dismissals = Some(out)
+  sql::SqlResult::Ok(out)
+}
+
+fn GroupDismissals::apply_to(self : GroupDismissals, totals : Map[String, GroupCounts], failed_sends : Map[String, Map[Int, String]]) -> Unit {
+  for hit in self.matched {
+    let (station, thread, group, unread) = hit
+    if thread is Some(t) && failed_sends.get(station) is Some(sends) && sends.contains(t) { continue }
+    if totals.get(group) is Some(g) && g.alert_count > 0 {
+      g.alert_count -= 1
+      if unread { g.unread_count += 1 }
+    }
+  }
+}

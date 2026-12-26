@@ -1,0 +1,360 @@
+// Wave 8-Hotfix-6 Round 6/7 regression tests (zero sleep):
+// - Alternating `P`/`Q` compressed priors across a full 2048 cache open each pack at most once
+//   under lock while preserving exact `b:s:` locators, `previous`, and corrupt-prior fallback.
+// - Transient 503 errors in `live_precheck_adopt_small_priors` propagate `Err(e)` without
+//   retiring or forgetting healthy pack `P`.
+import "crypto"
+import "station_replica"
+import "station_sys"
+
+fn coa_pack_group(writer : Catalog, prefix : String, count : Int, rig : LpuRig,
+  h2_files : Map[String, Int64]) -> (String, String, Array[String], Array[station_replica::BundleItem]) {
+  let items : Array[station_replica::BundleItem] = []
+  let stored : Array[String] = []
+  for i in 0..<count {
+    let line = "0123456789abcdef repetitive payload for alternating P/Q priors.\n"
+    let sb = StringBuilder::new()
+    sb.write_string("%PDF-1.4\n%" + prefix + "-" + hf4_pad8_hex(i) + "\n")
+    while sb.to_string().length() < 32768 { sb.write_string(line) }
+    sb.write_string("%%EOF-" + prefix + "-" + i.to_string() + "\n")
+    let full = sb.to_string().to_bytes()
+    let orig_h = crypto::sha256_hex(full)
+    let (meta, packed) = cas_pack(full)
+    debug_assert(meta.codec != "raw" && meta.stored_sha256 != orig_h, "pdf must compress: " + prefix + i.to_string())
+    let local_path = rig.root + "/" + orig_h
+    debug_assert(station_sys::write_file_atomic(local_path, full), "write pdf")
+    rig.paths.set(orig_h, local_path)
+    h2_files.set(orig_h, full.length().to_int64())
+    stored.push(meta.stored_sha256)
+    items.push(station_replica::BundleItem::{
+      hash: meta.stored_sha256, stored: true, raw_size: full.length(),
+      tier: "T1", expiry: "", session: "", load: fn() { Ok(packed) },
+    })
+  }
+  live_ok(writer.pack(items))
+  let mut pack_loc = ""
+  for s in stored {
+    live_ok(writer.set("c:" + s, Some("b:s:" + s)))
+    let loc = live_ok(writer.get("b:s:" + s)).unwrap_or("")
+    if pack_loc == "" { pack_loc = loc }
+    debug_assert(loc == pack_loc, "all payloads in group must share one pack: " + prefix)
+  }
+  let pack_path = writer.base + "/objects/bundle/" + pack_loc.split(" ")[0] + ".enc"
+  (pack_loc, pack_path, stored, items)
+}
+
+fn coa_empty_plan(cat : Catalog, view : LiveView, target : station_replica::NormalizedS3Target) -> LivePlan {
+  LivePlan::{
+    cat: cat, view: view, base: None, heads: Map::new(), legacy: [], current: None, single: true,
+    inv: LiveInventory::{ present: Map::new(), broken: Map::new() }, meta: Map::new(),
+    need: [], pending: [], partial: false, attachments: 0, local: [], shared: [],
+    hot: false, steps: false, retire_planned: false, prior_objects: Map::new(),
+    old_logs: Map::new(), log_prefix: 0, log_check: Map::new(), log_required: Map::new(),
+    verified_cas: Map::new(), verified_small: Map::new(), verified_c_pages: Map::new(),
+    verified_b_pages: Map::new(), confirmed_broken_paths: Map::new(),
+    confirmed_broken_locators: Map::new(), existing: Map::new(),
+    mod_seq: catalog_mod_seq(target, "w1", ORIGIN),
+    sweep_seq: catalog_sweep_seq(target, "w1", ORIGIN),
+  }
+}
+
+test "hotfix6: alternating P/Q compressed priors across full 2048 cache open each pack at most once under lock" (w : World) {
+  station_sys::set_world(w)
+  let rig = LpuRig::new("hf6-pq-alt")
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let plain_level = lpu_level(rig.target, base_send)
+  let writer = lpu_open(plain_level.client)
+  let h2_files : Map[String, Int64] = Map::new()
+  let (p_loc, pack_p_path, p_stored, p_items) = coa_pack_group(writer, "hf6p", 35, rig, h2_files)
+  let (q_loc, pack_q_path, q_stored, q_items) = coa_pack_group(writer, "hf6q", 35, rig, h2_files)
+
+  // Seed one corrupt prior (missing object) and one `previous`-retired prior to verify fallback semantics.
+  let (broken_h, broken_it) = coc_item("hf6-pq-broken-prior".to_bytes())
+  let (prev_h, prev_it) = coc_item("hf6-pq-prev-prior".to_bytes())
+  live_ok(writer.pack([broken_it]))
+  live_ok(writer.pack([prev_it]))
+  let broken_loc = live_ok(writer.get("b:s:" + broken_h)).unwrap_or("")
+  let broken_path = writer.base + "/objects/bundle/" + broken_loc.split(" ")[0] + ".enc"
+  let prev_loc = live_ok(writer.get("b:s:" + prev_h)).unwrap_or("")
+  let prev_path = writer.base + "/objects/bundle/" + prev_loc.split(" ")[0] + ".enc"
+  live_ok(writer.set("c:" + broken_h, Some("b:s:" + broken_h)))
+  live_ok(writer.set("c:" + prev_h, Some("b:s:" + prev_h)))
+  writer.retired.set(prev_path, true)
+  live_ok(writer.commit([], 1700000000000L))
+  let _ = rig.bucket.objects_in(rig.target.bucket).remove(broken_path)
+  let verify_prev = lpu_open(plain_level.client)
+  debug_assert(verify_prev.previous.contains(prev_path), "prev_path recorded in previous")
+  debug_assert(live_ok(verify_prev.get("b:s:" + prev_h)) == Some(prev_loc), "prev prior intact")
+  debug_assert(live_ok(verify_prev.get("b:s:" + broken_h)) == Some(broken_loc), "broken prior intact")
+
+  let mut unlocked_p_gets = 0
+  let mut unlocked_q_gets = 0
+  let mut locked_p_gets = 0
+  let mut locked_q_gets = 0
+  let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig.target.bucket, url)
+    if coc_is_range_get(method, h) && key.contains("/objects/bundle/") {
+      let locked = catalog_write_locks_held() > 0
+      if key == pack_p_path {
+        if locked { locked_p_gets += 1 } else { unlocked_p_gets += 1 }
+      } else if key == pack_q_path {
+        if locked { locked_q_gets += 1 } else { unlocked_q_gets += 1 }
+      }
+    }
+    base_send(method, url, h, body)
+  }
+  let level = lpu_level(rig.target, send)
+  let plan_cat = lpu_open(level.client)
+  plan_cat.loaded_limit = LIVE_LOADED_LIMIT
+  plan_cat.opened_limit = CATALOG_WARM_OPENED_MAX
+  let _ = coc_fill_synthetic(plan_cat, 80000, CATALOG_WARM_OPENED_MAX)
+  debug_assert(plan_cat.opened.length() == CATALOG_WARM_OPENED_MAX, "plan_cat filled to 2048 with P and Q absent")
+
+  let view = live_ok(LiveView::new(level.client, "w1", ORIGIN, plan_cat))
+  let stager = live_ok(LiveStagedPass::new(view))
+  let carry = LiveCarry::new()
+  let all_items : Array[station_replica::BundleItem] = []
+  let alt_entries : Array[String] = []
+  for i in 0..<35 {
+    all_items.push(p_items[i])
+    all_items.push(q_items[i])
+    alt_entries.push(p_stored[i])
+    alt_entries.push(q_stored[i])
+  }
+  all_items.push(broken_it)
+  all_items.push(prev_it)
+  alt_entries.push(broken_h)
+  alt_entries.push(prev_h)
+  let mut new_locator = ""
+  let mut new_bundle_path = ""
+  let mut new_proof : Option[station_replica::S3Write] = None
+  let packed_set : Map[String, Bool] = Map::new()
+  live_ok(station_replica::pack_bundles(plan_cat.key, plan_cat.ctx("bundles/v1"), all_items, fn(b) {
+    let path = stager.allocate("bundle")
+    let w_proof = live_ok(stager.upload_tracked(path, b.bytes))
+    let d = b.directory.descriptor
+    new_locator = path.slice(path.length() - 68, path.length() - 4) + " " + d.id + " " + d.size.to_string() + " " + d.toc_bytes.unwrap_or(0).to_string()
+    new_bundle_path = path
+    new_proof = Some(w_proof)
+    for e in b.directory.entries { packed_set.set(e.hash, true) }
+    Ok(())
+  }, ca_nonce, ca_zstd_all))
+  debug_assert(packed_set.length() == alt_entries.length(), "all 72 items packed into staged bundle")
+  for h in alt_entries { debug_assert(packed_set.contains(h), "staged bundle contains " + h) }
+  for i in 0..<35 {
+    debug_assert(alt_entries[i * 2] == p_stored[i] && alt_entries[i * 2 + 1] == q_stored[i], "entries alternate P/Q")
+  }
+  let staged = LiveStagedBundle::{
+    path: new_bundle_path, locator: new_locator,
+    proof: match new_proof { Some(p) => p; None => panic("missing proof") },
+    entries: alt_entries, uploaded_at_ms: level.client.catalog_time(),
+  }
+  stager.bundles.push(staged)
+  let prev_set : Map[String, Bool] = Map::new()
+  for p in plan_cat.previous { prev_set.set(p, true) }
+
+  // 1) Unlocked precheck opens P once and Q once (zero churn) and falls back for broken & previous priors.
+  let snap = plan_cat.clone_readonly_snapshot()
+  let snap_inv = LiveInventory::{ present: Map::new(), broken: Map::new() }
+  unlocked_p_gets = 0
+  unlocked_q_gets = 0
+  let snap_pre_broken = live_ok(live_precheck_adopt_small_priors(snap, snap_inv, stager.bundles, false, prev_set))
+  debug_assert(snap_pre_broken.contains(broken_h) && !snap_pre_broken.contains(prev_h),
+    "precheck flags corrupt prior and skips previous-retired prior")
+  debug_assert(live_ok(live_adopt_bundle(snap, snap_inv, staged, false, false, level.client.catalog_time(), carry, prev_set, checked_broken=Some(snap_pre_broken))),
+    "unlocked adopt succeeded")
+  debug_assert(unlocked_p_gets == 1 && unlocked_q_gets == 1,
+    "unlocked precheck must open P and Q once each, got P=" + unlocked_p_gets.to_string() + " Q=" + unlocked_q_gets.to_string())
+  for s in p_stored { debug_assert(live_ok(snap.get("b:s:" + s)) == Some(p_loc), "snap kept P locator") }
+  for s in q_stored { debug_assert(live_ok(snap.get("b:s:" + s)) == Some(q_loc), "snap kept Q locator") }
+  debug_assert(live_ok(snap.get("b:s:" + broken_h)) == Some(new_locator), "snap adopted broken prior")
+  debug_assert(live_ok(snap.get("b:s:" + prev_h)) == Some(new_locator), "snap adopted previous prior")
+
+  // 2) Real `live_commit_pass` under write lock with prioritized seed replay slot active opens P and Q once each.
+  let empty_seed = lpu_open(plain_level.client)
+  empty_seed.opened_limit = CATALOG_WARM_OPENED_MAX
+  let _ = coc_fill_synthetic(empty_seed, 90000, CATALOG_WARM_OPENED_MAX)
+  plan_cat.opened.clear()
+  plan_cat.opened_used.clear()
+  plan_cat.opened_tick = 0L
+  let pw = LivePrewrite::{
+    snap: Some(empty_seed), leaves: Map::new(), head: None, root: None, flush_now_ms: -1L,
+    all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false,
+  }
+  let plan = coa_empty_plan(plan_cat, view, rig.target)
+  let h_commit = w8b_make_head(2L, Map::new(), [])
+  locked_p_gets = 0
+  locked_q_gets = 0
+  let outcome = live_ok(with_catalog_write_lock(rig.target, "w1", ORIGIN, fn() { false }, fn() {
+    live_commit_pass(level, h_commit, false, Map::new(), Map::new(), false, fn(_) {},
+      fn() { Ok(plan_cat) }, plan, stager, carry, Map::new(), fn(f) { f() }, prewrite=Some(pw))
+  }, op="hf6_pq_alt"))
+  match outcome { Committed(_) => (); _ => panic("expected Committed outcome") }
+  debug_assert(locked_p_gets == 1 && locked_q_gets == 1,
+    "locked alternating P/Q must open each pack once, got P=" + locked_p_gets.to_string() +
+    " Q=" + locked_q_gets.to_string())
+  let after = lpu_open(plain_level.client)
+  debug_assert(live_ok(after.get("b:s:" + broken_h)) == Some(new_locator), "committed broken prior adopted")
+  debug_assert(live_ok(after.get("b:s:" + prev_h)) == Some(new_locator), "committed previous prior adopted")
+  for s in p_stored {
+    debug_assert(live_ok(after.get("c:" + s)) == Some("b:s:" + s) && live_ok(after.get("b:s:" + s)) == Some(p_loc), "P entry intact")
+  }
+  for s in q_stored {
+    debug_assert(live_ok(after.get("c:" + s)) == Some("b:s:" + s) && live_ok(after.get("b:s:" + s)) == Some(q_loc), "Q entry intact")
+  }
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(rig.root)
+}
+
+test "hotfix6: transient 503 on prior open_pack propagates error and preserves healthy pack P" (w : World) {
+  station_sys::set_world(w)
+  let rig = LpuRig::new("hf6-503-prior")
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let plain_level = lpu_level(rig.target, base_send)
+  let writer = lpu_open(plain_level.client)
+  let h2_files : Map[String, Int64] = Map::new()
+  let (p_loc, pack_p_path, p_stored, p_items) = coa_pack_group(writer, "hf6503", 10, rig, h2_files)
+  let (broken_h, broken_it) = coc_item("hf6-503-broken-prior".to_bytes())
+  live_ok(writer.pack([broken_it]))
+  let broken_loc = live_ok(writer.get("b:s:" + broken_h)).unwrap_or("")
+  let broken_path = writer.base + "/objects/bundle/" + broken_loc.split(" ")[0] + ".enc"
+  live_ok(writer.set("c:" + broken_h, Some("b:s:" + broken_h)))
+  live_ok(writer.commit([], 1700000000000L))
+  let _ = rig.bucket.objects_in(rig.target.bucket).remove(broken_path)
+
+  let mut fail_503 = true
+  let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig.target.bucket, url)
+    if fail_503 && key == pack_p_path && coc_is_range_get(method, h) {
+      return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "SlowDown".to_bytes() })
+    }
+    base_send(method, url, h, body)
+  }
+  let level = lpu_level(rig.target, send)
+  let stager_cat = lpu_open(plain_level.client)
+  let stager_view = live_ok(LiveView::new(plain_level.client, "w1", ORIGIN, stager_cat))
+  let stager = live_ok(LiveStagedPass::new(stager_view))
+  let all_items : Array[station_replica::BundleItem] = []
+  let entries : Array[String] = []
+  for i in 0..<p_items.length() { all_items.push(p_items[i]); entries.push(p_stored[i]) }
+  entries.push(broken_h)
+  all_items.push(broken_it)
+  let mut new_locator = ""
+  let mut new_bundle_path = ""
+  let mut new_proof : Option[station_replica::S3Write] = None
+  live_ok(station_replica::pack_bundles(stager_cat.key, stager_cat.ctx("bundles/v1"), all_items, fn(b) {
+    let path = stager.allocate("bundle")
+    let w_proof = live_ok(stager.upload_tracked(path, b.bytes))
+    let d = b.directory.descriptor
+    new_locator = path.slice(path.length() - 68, path.length() - 4) + " " + d.id + " " + d.size.to_string() + " " + d.toc_bytes.unwrap_or(0).to_string()
+    new_bundle_path = path
+    new_proof = Some(w_proof)
+    Ok(())
+  }, ca_nonce, ca_zstd_all))
+  let staged = LiveStagedBundle::{
+    path: new_bundle_path, locator: new_locator,
+    proof: match new_proof { Some(p) => p; None => panic("missing proof") },
+    entries: entries, uploaded_at_ms: level.client.catalog_time(),
+  }
+  stager.bundles.push(staged)
+  let carry = LiveCarry::new()
+  let h_commit = w8b_make_head(2L, Map::new(), [])
+
+  // 1) Unlocked precheck propagates 503 instead of marking healthy pack P broken.
+  let c1 = lpu_open(level.client)
+  let r1 = live_precheck_adopt_small_priors(c1, LiveInventory::{ present: Map::new(), broken: Map::new() }, stager.bundles, false, Map::new())
+  match r1 {
+    Err(e) => debug_assert(e.contains("S3 503:"), "expected S3 503 in unlocked precheck, got " + e)
+    Ok(_) => panic("transient 503 must propagate from unlocked live_precheck_adopt_small_priors")
+  }
+
+  // 2) Locked `live_commit_pass` propagates 503 and preserves healthy pack P completely untouched.
+  let c2 = lpu_open(level.client)
+  let v2 = live_ok(LiveView::new(level.client, "w1", ORIGIN, c2))
+  let r2 = with_catalog_write_lock(rig.target, "w1", ORIGIN, fn() { false }, fn() {
+    live_commit_pass(level, h_commit, false, Map::new(), Map::new(), false, fn(_) {},
+      fn() { Ok(c2) }, coa_empty_plan(c2, v2, rig.target), stager, carry, Map::new(), fn(f) { f() })
+  }, op="hf6_503_fail")
+  match r2 {
+    Err(e) => debug_assert(e.contains("S3 503:"), "expected S3 503 in locked commit, got " + e)
+    Ok(_) => panic("transient 503 must propagate from locked live_commit_pass")
+  }
+  let mid = lpu_open(plain_level.client)
+  debug_assert(rig.bucket.objects_in(rig.target.bucket).contains(pack_p_path), "healthy pack P object must stay in S3")
+  debug_assert(!mid.previous.contains(pack_p_path), "healthy pack P must not be retired")
+  for s in p_stored { debug_assert(live_ok(mid.get("b:s:" + s)) == Some(p_loc), "healthy P locator untouched after 503") }
+
+  // 3) Once 503 clears, locked commit succeeds, keeping healthy P intact and adopting only the 404 prior.
+  fail_503 = false
+  let c3 = lpu_open(level.client)
+  let v3 = live_ok(LiveView::new(level.client, "w1", ORIGIN, c3))
+  let r3 = live_ok(with_catalog_write_lock(rig.target, "w1", ORIGIN, fn() { false }, fn() {
+    live_commit_pass(level, h_commit, false, Map::new(), Map::new(), false, fn(_) {},
+      fn() { Ok(c3) }, coa_empty_plan(c3, v3, rig.target), stager, carry, Map::new(), fn(f) { f() })
+  }, op="hf6_503_recover"))
+  match r3 { Committed(_) => (); _ => panic("expected Committed after 503 recovers") }
+  let after = lpu_open(plain_level.client)
+  for s in p_stored { debug_assert(live_ok(after.get("b:s:" + s)) == Some(p_loc), "healthy P locator preserved after recovery") }
+  debug_assert(live_ok(after.get("b:s:" + broken_h)) == Some(new_locator), "404 prior adopted to new bundle after recovery")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(rig.root)
+}
+
+test "hotfix6: live_publish propagates unlocked adopt precheck 503 without entering lock with cold releases" (w : World) {
+  station_sys::set_world(w)
+  let fx = coc_seed_full_with_pack_p("hf6-live-503")
+  let rig = fx.rig
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let mut injected_503 = false
+  let mut unlocked_p_gets = 0
+  let mut locked_bundle_gets = 0
+  let mut locked_bundle_range_gets = 0
+  let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig.target.bucket, url)
+    if key.contains("/objects/bundle/") && method == "GET" {
+      if catalog_write_locks_held() > 0 {
+        locked_bundle_gets += 1
+        if coc_is_range_get(method, h) { locked_bundle_range_gets += 1 }
+      } else if key == fx.pack_p_path && coc_is_range_get(method, h) {
+        if !injected_503 {
+          injected_503 = true
+          return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "SlowDown".to_bytes() })
+        }
+        unlocked_p_gets += 1
+      }
+    }
+    base_send(method, url, h, body)
+  }
+  let level = lpu_level(rig.target, send)
+  let open_cat = fn() -> Result[Catalog, String] { Ok(lpu_open(level.client)) }
+  let sources = fn(hashes : Array[String]) -> Result[Map[String, String], String] {
+    let found : Map[String, String] = Map::new()
+    for h in hashes { if rig.paths.contains(h) { found.set(h, rig.paths[h]) } }
+    Ok(found)
+  }
+
+  // 1) First unlocked TOC Range GET on P hits 503: live_publish must abort before entering the write lock.
+  let got1 = live_publish(level, rig.root, fx.h2, open_cat, sources, fn(_) { () }, true, fn(_) { () }, None, "", fn(_) { () })
+  debug_assert(injected_503, "503 must have been injected on unlocked pack P read")
+  match got1 {
+    Err(e) => debug_assert(e.contains("S3 503:"), "expected S3 503 from live_publish, got " + e)
+    Ok(n) => panic("live_publish must propagate unlocked precheck 503 instead of returning Ok(" + n.to_string() + ")")
+  }
+  debug_assert(locked_bundle_gets == 0 && locked_bundle_range_gets == 0,
+    "503 precheck failure must not enter write lock with cold releases, got gets=" +
+    locked_bundle_gets.to_string() + " range_gets=" + locked_bundle_range_gets.to_string())
+
+  // 2) Retry after 503 clears: live_publish succeeds with 1 unlocked GET on P and 0 locked bundle GETs.
+  unlocked_p_gets = 0
+  locked_bundle_gets = 0
+  locked_bundle_range_gets = 0
+  let got2 = live_publish(level, rig.root, fx.h2, open_cat, sources, fn(_) { () }, true, fn(_) { () }, None, "", fn(_) { () })
+  debug_assert(got2 == Ok(0), "retry live_publish after 503 recovery must succeed")
+  debug_assert(unlocked_p_gets == 1, "retry must fetch pack P once unlocked, got " + unlocked_p_gets.to_string())
+  debug_assert(locked_bundle_gets == 0 && locked_bundle_range_gets == 0,
+    "retry must keep 0 locked bundle GETs, got gets=" + locked_bundle_gets.to_string() +
+    " range_gets=" + locked_bundle_range_gets.to_string())
+  lpu_verify_all(fx.plain_level.client, fx.h2)
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(rig.root)
+}

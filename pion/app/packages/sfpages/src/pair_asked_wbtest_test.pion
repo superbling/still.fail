@@ -1,0 +1,510 @@
+import "codec"
+import "collections"
+import "settings"
+import "sf"
+import "sfbase"
+import "sffixture"
+import "signals"
+import "ui"
+import "view"
+
+// A device's approval asked for: on 设置 › 安全 and on the page in its workspace's place while it waits, in that
+// workspace's safe mode; on 安全 in its person's own lock; on 密钥's two cards. What is pressed turns till the core
+// answers, alone, the step it stands in as it was: the core lets go of the try before at the press, and of what it said
+// with it, and says the new one only once it has read what it has to. Its calls and answers are
+// at_work_wbtest_test.pion's held core's; what it says of the device, the test's own.
+
+///|
+/// A try as the core says it in `state`, over two devices of theirs, one of them showing its code once there is one.
+fn pa_try(state : String, more? : Array[(String, codec::Json)]) -> (String, codec::Json) {
+  let codes = state == "code" || state == "wrong" || state == "checking"
+  let device = fn(id : String, kind : String, name : String, shows : Bool) {
+    settings::obj([("id", settings::str(id)), ("kind", settings::str(kind)), ("nameText", settings::str(name)), ("showing", if shows { codec::Json::True } else { codec::Json::False })])
+  }
+  let said = [("state", settings::str(state)), ("approvers", codec::Json::Array([device("d-phone", "phone", "Pixel 9", codes), device("d-laptop", "computer", "林的 MacBook Pro", false)]))]
+  if codes { said.push(("untilText", settings::str("14:05 前有效"))) }
+  if state == "failed" { said.push(("error", settings::str("配对超时"))) }
+  ("pair", settings::obj(collections::arr_concat(said, more.unwrap_or([]))))
+}
+
+///|
+/// Where a device waiting to be let in to its workspace's safe mode is told so and asks: its page in the workspace's
+/// place, and 设置 › 安全.
+#derive(Eq)
+enum PaAt {
+  Waiting
+  Security
+}
+
+///|
+fn PaAt::said(self : PaAt) -> String {
+  match self {
+    Waiting => "the waiting page"
+    Security => "安全"
+  }
+}
+
+///|
+/// `at` over `core`, on a phone, this device waiting to be let in: `me`, what the core says of it beside that, as the
+/// test has it; `root`, the root its stations keep since safe mode was reset under it.
+fn pa_lock(at : PaAt, core : AwHeld, me : signals::Signal[Array[(String, codec::Json)]], root? : String) -> ui::Tester {
+  let waits = fn(s : sfbase::Source) {
+    sfbase::Source::{ ..s, topic_read: fn(name, params) {
+      let v = s.topic(name, params).get().snapshot()
+      guard name == "lock" && v.value is Some(codec::Json::Object(o)) else { return v }
+      let whole = o.copy()
+      whole.set("me", settings::obj(collections::arr_concat([("device", settings::str("d-me")), ("kind", settings::str("app")), ("confirmed", codec::Json::False), ("waiting", codec::Json::True)], me.get())))
+      if root is Some(r) { whole.set("replacedGenesis", settings::str(r)) }
+      sfbase::Topic::{ ..v, value: Some(codec::Json::Object(whole)) }
+    } }
+  }
+  if at == .Security { return aw_open(core, .Security, "lock-security", over=waits) }
+  sfbase::reset()
+  settings::reset()
+  sffixture::fixture_reset()
+  sf::presenters_reset()
+  sf::set_words(sfbase::fill)
+  let here = sfbase::settings_core(core.over(waits(sffixture::fixture("lock-security"))), rig_workspace)
+  let t = station_part_tester(fn(p) {
+    lock_wait_node(p, here, settings::Here::{ workspace: "ws1", name: rig_workspace.name, sub: "s", email: "lin@example.com", person: "林", picture: "" }) |> ignore
+  }, w=390.0, h=844.0, platform=2)
+  t.run_for(ui::move_most_ms)
+  t
+}
+
+///|
+/// Whose the made-up core's workspace is.
+let pa_account : String = "u1"
+
+///|
+/// `route`'s page over `core` as `mode` has it, this device off its person's own lock: `step`, what the core says of that
+/// beside, as the test has it.
+fn pa_own(core : AwHeld, step : signals::Signal[Array[(String, codec::Json)]], route : settings::Route, mode : String) -> ui::Tester {
+  aw_open(core, route, mode, over=fn(s) {
+    sfbase::Source::{ ..s, topic_read: fn(name, params) {
+      let v = s.topic(name, params).get().snapshot()
+      guard name == "adbShare" else { return v }
+      let own = collections::arr_concat([("sub", settings::str(pa_account)), ("email", settings::str("lin@example.com")), ("standing", settings::str("outside")), ("devices", codec::Json::Array([]))], step.get())
+      sfbase::Topic::{ ..v, value: Some(settings::obj([("personal", codec::Json::Array([settings::obj(own)]))])) }
+    } }
+  })
+}
+
+///|
+/// `call` on its way for the account `sub` and the workspace of that name, asked elsewhere than in the page tested.
+fn pa_elsewhere(call : String, sub : String) -> codec::Json {
+  settings::obj([("call", settings::str(call)), ("params", settings::obj([("sub", settings::str(sub)), ("workspace", settings::str(sub))])), ("since", codec::Json::Number(99.0, Option::None)), ("stage", settings::str("running"))])
+}
+
+///|
+/// The digits in the boxes of `t`'s code.
+fn pa_digits(t : ui::Tester) -> String {
+  collections::arr_map(collections::arr_filter(t.words(), fn(w) { w.5 > 0.0 && ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"].contains(w.0) }), fn(w) { w.0 }).join("")
+}
+
+///|
+/// Where all that `t` says and all that is pressed in it are.
+fn pa_places(t : ui::Tester) -> Array[(Double, Double, Double, Double)] {
+  let buttons = collections::arr_filter(t.semantics(), fn(s) { s.role == view::Role::Button })
+  collections::arr_concat(collections::arr_map(t.words(), fn(w) { (w.1, w.2, w.3, w.4) }), collections::arr_map(buttons, fn(b) { b.rect }))
+}
+
+///|
+/// `label` of `t` pressed by `press`, which asks `core` for one thing more; `gone` done as the core lets go of what it
+/// said before. On every frame from then on all of the page where it was, and `label` alone turning, `beside` waiting;
+/// pressed again, nothing asked.
+fn pa_turns(t : ui::Tester, core : AwHeld, label : String, beside : Array[String], press : () -> Unit, gone : () -> Unit, tag : String) -> Unit {
+  let keys = fn() { collections::arr_map(collections::arr_concat([label], beside), fn(l) { occ_key(t, l) }) }
+  let at = pa_places(t)
+  let n = core.asked.length()
+  if collections::arr_any(keys(), fn(k) { k != (false, false) }) { panic("\{tag}: at rest, one of them at work") }
+  press()
+  gone()
+  aw_still(t, at, fn() { pa_places(t) }, "\{tag}, asked")
+  if core.asked.length() != n + 1 { panic("\{tag}: asked \{core.asked.length() - n} times") }
+  let now = keys()
+  if now[0] != (true, true) { panic("\{tag}: asked, \{label} \{if now[0].1 { "to be pressed" } else { "not turning" }}") }
+  for i in 1..<now.length() {
+    if now[i] != (true, false) { panic("\{tag}: \{label} asked, \{beside[i - 1]} \{if now[i].1 { "turning too" } else { "to be pressed" }}") }
+  }
+  t.click(.Button, label=label)
+  t.run_for(ui::move_most_ms)
+  if core.asked.length() != n + 1 { panic("\{tag}: pressed again at work, asked again") }
+}
+
+///|
+/// `labels` of `t` all to be pressed, none of them turning; `gone` not there.
+fn pa_rests(t : ui::Tester, labels : Array[String], gone : Array[String], tag : String) -> Unit {
+  for l in labels { if occ_key(t, l) != (false, false) { panic("\{tag}: \{l} at work, or not to be pressed") } }
+  for l in gone { if t.query(.Button, label=l) is Some(_) { panic("\{tag}: \{l} there still") } }
+}
+
+///|
+test "a device's approval asked for on its waiting page or on 安全, first or again: what was pressed turns alone till the core says its try, the step as it was on every frame, though the try before is let go of at the press; then the new one's step; refused, the ask's again" {
+  aw_words()
+  let (request, retry, again) = (sf::t("web-pages.security.request"), sf::t("web-pages.security.pairRetry"), sf::t("web-pages.security.pairAgain"))
+  let restart = "我的其它设备都不在了"
+  let alone : Array[String] = []
+  for page in [PaAt::Waiting, .Security] {
+    for c in [("", request, alone), ("none", request, alone), ("none", request, [restart]), ("failed", request, alone), ("finding", retry, alone), ("code", again, alone), ("wrong", again, alone)] {
+      let (before, label, beside) = c
+      for refused in [false, true] {
+        let said = if before == "" { [] } else { [pa_try(before)] }
+        if !beside.is_empty() { said.push(("restartText", settings::str(restart))) }
+        let me = signals::signal(said)
+        let core = aw_held(["lock.pair"])
+        let t = pa_lock(page, core, me)
+        let tag = "\{page.said()}, \{if before == "" { "asked first" } else { "after " + before }}\{if beside.is_empty() { "" } else { ", another way in beside it" }}"
+        pa_turns(t, core, label, beside, fn() { t.click(.Button, label=label) }, fn() { me.set([]) }, tag)
+        if core.asked[0].0 != "lock.pair" { panic("\{tag}: \{core.asked[0].0} asked") }
+        if !refused { me.set([pa_try("finding")]) }
+        (core.answers[0])(refused)
+        t.run_for(ui::move_most_ms)
+        if refused {
+          pa_rests(t, [request], [retry, again], "\{tag}, refused")
+        } else {
+          if !(t.find(sf::t("web-pages.security.pairFinding")) is Some(_)) { panic("\{tag}, its try begun: not looking for their devices") }
+          pa_rests(t, [retry], [request, again], "\{tag}, its try begun")
+        }
+      }
+    }
+  }
+  sfbase::reset()
+}
+
+///|
+test "a try said before the ask that began it is answered: asked again by nothing till that is, what does it there and not turning, not having been pressed; answered, it asks and turns" {
+  aw_words()
+  let (request, retry, again) = (sf::t("web-pages.security.request"), sf::t("web-pages.security.pairRetry"), sf::t("web-pages.security.pairAgain"))
+  for c in [("finding", retry), ("code", again)] {
+    let (state, label) = c
+    let me = signals::signal([])
+    let core = aw_held(["lock.pair"])
+    let t = pa_lock(.Waiting, core, me)
+    t.click(.Button, label=request)
+    me.set([pa_try(state)])
+    t.run_for(ui::move_most_ms)
+    if occ_key(t, label) != (true, false) { panic("\{state}: the ask not answered, \{label} \{if occ_key(t, label).1 { "turning" } else { "to be pressed" }}") }
+    t.click(.Button, label=label)
+    t.run_for(ui::move_most_ms)
+    if core.asked.length() != 1 { panic("\{state}: the ask not answered, asked again") }
+    (core.answers[0])(false)
+    t.run_for(ui::move_most_ms)
+    pa_rests(t, [label], [request], "\{state}, the ask answered")
+    t.click(.Button, label=label)
+    t.run_for(ui::move_most_ms)
+    if core.asked.length() != 2 || occ_key(t, label) != (true, true) { panic("\{state}, the ask answered: \{label} asks nothing, or is not turning") }
+  }
+  sfbase::reset()
+}
+
+///|
+test "an ask on its way, the try before it failed: what the core comes to say of this device that is no try's (their lock begun anew elsewhere, this device made their only one) shows at once in its own words, not held back with that try" {
+  aw_words()
+  let (request, forget) = (sf::t("web-pages.security.request"), "是我做的，继续")
+  for c in [
+    ("begun anew elsewhere", [("replacedTitleText", settings::str("你的受信任设备被重新设置过")), ("replacedNoteText", settings::str("如果不是你做的，不要继续。")), ("forgetText", settings::str(forget))], forget),
+    ("made their only one", [("reboundText", settings::str("在那台机器上运行 \{settings::lock_reset_command()}。"))], sf::t("web-pages.security.resetCopy")),
+  ] {
+    let (tag, said, shows) = c
+    let me = signals::signal([pa_try("failed")])
+    let core = aw_held(["lock.pair"])
+    let t = pa_lock(.Waiting, core, me)
+    t.click(.Button, label=request)
+    me.set([])
+    t.run_for(ui::move_most_ms)
+    if t.find(shows) is Some(_) || occ_key(t, request) != (true, true) { panic("\{tag}: asked, not the ask at work alone") }
+    me.set(said)
+    t.run_for(ui::move_most_ms)
+    if t.find(shows) is None || t.query(.Button, label=request) is Some(_) { panic("\{tag}: said while the ask is on its way, \{shows} not there, or the ask still") }
+  }
+  sfbase::reset()
+}
+
+///|
+test "a new code asked for with some of one typed: those let go of at once and nothing typed till the new one is there; that typed whole, it alone is sent" {
+  aw_words()
+  let again = sf::t("web-pages.security.pairAgain")
+  let me = signals::signal([pa_try("code")])
+  let core = aw_held(["lock.pair", "lock.pairCode"])
+  let t = pa_lock(.Security, core, me)
+  t.type_text("12")
+  if t.ime().1 != "12" { panic("typed: \{t.ime().1}") }
+  t.click(.Button, label=again)
+  me.set([])
+  t.run_for(ui::move_most_ms)
+  t.type_text("3")
+  t.run_for(ui::move_most_ms)
+  if collections::arr_any(t.words(), fn(w) { ["1", "2", "3"].contains(w.0) && w.5 > 0.0 }) { panic("a new code asked for: digits in its boxes") }
+  me.set([pa_try("finding")])
+  (core.answers[0])(false)
+  t.run_for(ui::move_most_ms)
+  me.set([pa_try("code")])
+  t.run_for(ui::move_most_ms)
+  t.type_text("654321")
+  t.run_for(ui::move_most_ms)
+  if collections::arr_map(core.asked, fn(a) { a.0 }) != ["lock.pair", "lock.pairCode"] { panic("asked: " + collections::arr_map(core.asked, fn(a) { a.0 }).join(", ")) }
+  if settings::text(Some(core.asked[1].1), "code") != "654321" { panic("sent: " + settings::text(Some(core.asked[1].1), "code")) }
+  sfbase::reset()
+}
+
+///|
+test "the other ways in to a workspace's safe mode (this device made its person's only trusted one, their lock begun anew elsewhere said theirs, the root reset under it verified), on its waiting page or on 安全: the one pressed turns alone till the core has it, the step as it was on every frame, though what the core said of it is let go of at the press" {
+  aw_words()
+  // (the root the made-up core's stations keep since the reset: asked for another, refused)
+  let root = "7d1f0c3a9b5e4f6a8c2d0e1f3a5b7c9d1e3f5a7b9c0d2e4f6a8b0c1d3e5f7a9b"
+  let (request, verify) = (sf::t("web-pages.security.request"), sf::t("web-pages.security.rootResetGo"))
+  let (restart, forget) = ("我的其它设备都不在了", "是我做的，继续")
+  let replaced = [("replacedTitleText", settings::str("你的受信任设备被重新设置过")), ("replacedNoteText", settings::str("如果不是你做的，不要继续。")), ("forgetText", settings::str(forget))]
+  let rebound = [("reboundText", settings::str("已将这台设备设为你唯一的受信任设备。请另一位 owner 先将你移出再重新添加。"))]
+  let adopts = [("adoptRoot", settings::str(root))]
+  for c in [
+    ("made their only one", "lock.restartOwn", restart, [request], Option::None, [pa_try("none"), ("restartText", settings::str(restart))], [], rebound),
+    ("made their only one, a try failed", "lock.restartOwn", restart, [request], Option::None, [pa_try("failed"), ("restartText", settings::str(restart))], [], rebound),
+    ("theirs", "lock.forgetOwn", forget, [], Option::None, replaced, replaced, []),
+    ("the root verified", "lock.adoptNewRoot", verify, [], Some(root), [], [], [pa_try("finding", more=adopts)]),
+    ("the root verified again", "lock.adoptNewRoot", verify, [], Some(root), [pa_try("failed", more=adopts)], [], [pa_try("finding", more=adopts)]),
+    ("the root verified, made their only one before", "lock.adoptNewRoot", verify, [], Some(root), rebound, rebound, collections::arr_concat(rebound, [pa_try("finding", more=adopts)])),
+  ] {
+    for page in [PaAt::Waiting, .Security] {
+      let (way, call, label, beside, kept, before, during, after) = c
+      let tag = "\{page.said()}, \{way}"
+      let me = signals::signal(before)
+      let core = aw_held([call])
+      let t = pa_lock(page, core, me, root?=kept)
+      pa_turns(t, core, label, beside, fn() {
+        t.click(.Button, label=label)
+        if call == "lock.restartOwn" {
+          // (what it costs, asked first)
+          t.run_for(ui::move_most_ms)
+          if !core.asked.is_empty() { panic("\{tag}: asked before it was confirmed") }
+          t.click(.Button, label=sf::t("android-misc.personal.restart.confirmGo"))
+          me.set(during)
+          t.run_for(ui::move_most_ms)
+        }
+      }, fn() { me.set(during) }, tag)
+      if core.asked[0].0 != call { panic("\{tag}: \{core.asked[0].0} asked") }
+      me.set(after)
+      (core.answers[0])(false)
+      t.run_for(ui::move_most_ms)
+      match call {
+        "lock.adoptNewRoot" => if !(t.find(sf::t("web-pages.security.pairFinding")) is Some(_)) || t.query(.Button, label=verify) is Some(_) { panic("\{tag}: its try begun, not looking for their devices") }
+        "lock.forgetOwn" => pa_rests(t, [request], [forget], "\{tag}, answered")
+        _ => pa_rests(t, [], [request, restart], "\{tag}, answered")
+      }
+    }
+  }
+  sfbase::reset()
+}
+
+///|
+test "a device's approval by its person's own lock asked for on 安全, first or again, or it made their only trusted one, or their lock begun anew elsewhere said theirs: the one pressed turns alone, the page as it was on every frame, though the try before is let go of at the press" {
+  aw_words()
+  let (request, restart, forget) = (sf::t("web-pages.security.request"), sf::t("android-misc.personal.restart"), sf::t("android-misc.personal.forget"))
+  let devices = fn(state : String) { ("approvers", settings::field(Some(pa_try(state).1), "approvers").unwrap_or(codec::Json::Null)) }
+  let theirs = devices("finding")
+  let replaced = ("standing", settings::str("replaced"))
+  for c in [
+    ("asked first", "adb.personalJoin", request, [], [theirs], [theirs]),
+    ("asked first, none of theirs known", "adb.personalJoin", request, [], [], []),
+    ("asked again, none found", "adb.personalJoin", request, [restart], [theirs, pa_try("none")], [theirs]),
+    ("asked again, failed", "adb.personalJoin", request, [restart], [theirs, pa_try("failed")], [theirs]),
+    ("made their only one", "adb.personalRestart", restart, [request], [theirs, pa_try("none")], [theirs, pa_try("none")]),
+    ("theirs", "adb.personalForget", forget, [], [replaced], [replaced]),
+  ] {
+    let (tag, call, label, beside, before, during) = c
+    for refused in [false, true] {
+      let step = signals::signal(before)
+      let core = aw_held([call])
+      let t = pa_own(core, step, .Security, "settings-security-own-off")
+      pa_turns(t, core, label, beside, fn() {
+        t.click(.Button, label=label)
+        if call == "adb.personalRestart" {
+          t.run_for(ui::move_most_ms)
+          if !core.asked.is_empty() { panic("\{tag}: asked before it was confirmed") }
+          t.click(.Button, label=sf::t("android-misc.personal.restart.confirmGo"))
+          t.run_for(ui::move_most_ms)
+        }
+      }, fn() { step.set(during) }, tag)
+      if core.asked[0].0 != call { panic("\{tag}: \{core.asked[0].0} asked") }
+      if !refused && call == "adb.personalJoin" { step.set(collections::arr_concat(during, [pa_try("finding")])) }
+      (core.answers[0])(refused)
+      t.run_for(ui::move_most_ms)
+      if refused {
+        // (refused with none of theirs to ask, or one that failed before: what is left to choose is there; with some,
+        // the ask alone)
+        let left = if call == "adb.personalJoin" && !during.is_empty() { [request] } else if call == "adb.personalJoin" { [request, restart] } else { collections::arr_concat([label], beside) }
+        pa_rests(t, left, if left.contains(restart) { [] } else { [restart] }, "\{tag}, refused")
+      } else if call == "adb.personalJoin" {
+        if !(t.find(sf::t("android-misc.personal.finding")) is Some(_)) { panic("\{tag}, its try begun: not looking for their devices") }
+        pa_rests(t, [], [request, restart], "\{tag}, its try begun")
+      }
+    }
+  }
+  sfbase::reset()
+}
+
+///|
+test "密钥 not to be opened on this device yet (locked, or the vault of a lock before): each of the ways its card offers turns by its own work alone, the others waiting; approval asked for again, the code asked for before stands till the new try is said" {
+  aw_words()
+  let ways = [("adb.personalJoin", sf::t("web-pages.vault.approveOnOtherDevice")), ("vault.recover", sf::t("web-pages.vault.unlockWithRecovery")), ("vault.reset", sf::t("web-pages.vault.resetLostLink"))]
+  let labels = collections::arr_map(ways, fn(w) { w.1 })
+  for mode in ["settings-vault-own-outside", "settings-vault-orphaned-recoverable"] {
+    let step = signals::signal([])
+    let core = aw_held(["adb.personalJoin"])
+    let t = pa_own(core, step, .Vault, mode)
+    let at = pa_places(t)
+    pa_rests(t, labels, [], mode)
+    for w in ways {
+      core.rows.set([settings::obj([("call", settings::str(w.0)), ("params", settings::obj([("workspace", settings::str("ws1")), ("sub", settings::str(pa_account))])), ("since", codec::Json::Number(1.0, Option::None)), ("stage", settings::str("running"))])])
+      aw_still(t, at, fn() { pa_places(t) }, "\{mode}, \{w.0} on its way")
+      for l in labels { if occ_key(t, l) != (true, l == w.1) { panic("\{mode}, \{w.0} on its way: \{l} not \{if l == w.1 { "turning" } else { "waiting alone" }}") } }
+    }
+    core.rows.set([])
+    t.run_for(ui::move_most_ms)
+    let approve = labels[0]
+    let others = [labels[1], labels[2]]
+    pa_turns(t, core, approve, others, fn() { t.click(.Button, label=approve) }, fn() { }, "\{mode}, asked first")
+    step.set([pa_try("finding")])
+    (core.answers[0])(false)
+    t.run_for(ui::move_most_ms)
+    step.set([pa_try("code")])
+    t.run_for(ui::move_most_ms)
+    let cancel = sf::t("common.cancel")
+    pa_rests(t, [approve, cancel], [], "\{mode}, its code asked for")
+    pa_turns(t, core, approve, collections::arr_concat(others, [cancel]), fn() { t.click(.Button, label=approve) }, fn() { step.set([]) }, "\{mode}, asked again")
+    (core.answers[1])(true)
+    t.run_for(ui::move_most_ms)
+    pa_rests(t, labels, [cancel], "\{mode}, asked again and refused")
+  }
+  sfbase::reset()
+}
+
+///|
+test "their own lock's approval asked for again with some of a code typed, on 密钥's cards or, asked in another window, on 安全: those digits let go of and no more taken till the new try's code is there, looking for their devices first or not; that typed whole, it alone is sent" {
+  aw_words()
+  let approve = sf::t("web-pages.vault.approveOnOtherDevice")
+  let boxes = sf::t("android-misc.personal.code")
+  for page in [("settings-vault-own-outside", true), ("settings-vault-orphaned-recoverable", true), ("settings-security-own-off", false)] {
+    for c in [("code", ["finding", "code"]), ("wrong", ["finding", "code"]), ("code", ["code"])] {
+      let (mode, here) = page
+      let (before, after) = c
+      let tag = "\{mode}, \{before}, then \{after.join(", ")}"
+      let step = signals::signal([pa_try(before)])
+      let core = aw_held(["adb.personalJoin", "adb.personalCode", "adb.personalCancel"])
+      let t = pa_own(core, step, if here { settings::Route::Vault } else { settings::Route::Security }, mode)
+      t.click(.TextField, label=boxes)
+      t.type_text("12")
+      t.run_for(ui::move_most_ms)
+      if pa_digits(t) != "12" { panic("\{tag}: 12 typed, \{pa_digits(t)} in its boxes") }
+      if here { t.click(.Button, label=approve) } else { core.rows.set([pa_elsewhere("adb.personalJoin", pa_account)]) }
+      step.set([])
+      t.run_for(ui::move_most_ms)
+      if here { t.click(.Button, label=sf::t("common.cancel")) }
+      t.click(.TextField, label=boxes)
+      t.type_text("3456")
+      t.run_for(ui::move_most_ms)
+      if pa_digits(t) != "" { panic("\{tag}: asked for again, \{pa_digits(t)} in its boxes") }
+      for i in 0..<after.length() {
+        step.set([pa_try(after[i])])
+        if i == 0 { if here { (core.answers[0])(false) } else { core.rows.set([]) } }
+        t.run_for(ui::move_most_ms)
+      }
+      if pa_digits(t) != "" { panic("\{tag}: the new one's code asked for, \{pa_digits(t)} in its boxes") }
+      t.click(.TextField, label=boxes)
+      t.type_text("654321")
+      t.run_for(ui::move_most_ms)
+      let asked = collections::arr_map(core.asked, fn(a) { "\{a.0} \{settings::text(Some(a.1), "code")}" })
+      if asked != (if here { ["adb.personalJoin ", "adb.personalCode 654321"] } else { ["adb.personalCode 654321"] }) { panic("\{tag}: asked " + asked.join(", ")) }
+    }
+  }
+  sfbase::reset()
+}
+
+///|
+test "another account signed in here asking for its own approval, or the like of its own lock: 密钥's cards and 安全 of this one as they were on every frame, nothing turning nor waiting (the like of its own lock asked in another window waited for, not turning); this one's try let go of for that one's, said at once; asked here, it turns as ever" {
+  aw_words()
+  let (approve, recover, reset, cancel) = (sf::t("web-pages.vault.approveOnOtherDevice"), sf::t("web-pages.vault.unlockWithRecovery"), sf::t("web-pages.vault.resetLostLink"), sf::t("common.cancel"))
+  let (request, restart, forget) = (sf::t("web-pages.security.request"), sf::t("android-misc.personal.restart"), sf::t("android-misc.personal.forget"))
+  for c in [
+    ("settings-vault-own-outside", settings::Route::Vault, [pa_try("code")], "adb.personalJoin", approve, [recover, reset], [cancel]),
+    ("settings-vault-orphaned-recoverable", settings::Route::Vault, [pa_try("code")], "adb.personalJoin", approve, [recover, reset], [cancel]),
+    ("settings-security-own-off", settings::Route::Security, [pa_try("none")], "adb.personalJoin", request, [], [restart]),
+    ("settings-security-own-off", settings::Route::Security, [("standing", settings::str("replaced"))], "adb.personalForget", forget, [], []),
+  ] {
+    let (mode, route, before, call, label, beside, tried) = c
+    let tag = "\{mode}, \{label}"
+    let step = signals::signal(before)
+    let core = aw_held([call])
+    let t = pa_own(core, step, route, mode)
+    let at = pa_places(t)
+    let all = collections::arr_concat(collections::arr_concat([label], beside), tried)
+    pa_rests(t, all, [], tag)
+    for theirs in ["adb.personalJoin", "adb.personalForget", "adb.personalRestart", "adb.personalOpen"] {
+      core.rows.set([pa_elsewhere(theirs, "s2")])
+      aw_still(t, at, fn() { pa_places(t) }, "\{tag}, another's \{theirs}")
+      pa_rests(t, all, [], "\{tag}, another's \{theirs}")
+      // (the like of this one's own, asked in another window: waited for on its page of 安全, turning by its own alone)
+      if theirs != call && route is settings::Route::Security {
+        core.rows.set([pa_elsewhere(theirs, pa_account)])
+        t.run_for(ui::move_most_ms)
+        if occ_key(t, label) != (true, false) { panic("\{tag}, its own \{theirs} asked in another window: \{label} turning, or to be pressed") }
+        core.rows.set([pa_elsewhere(theirs, "s2")])
+        t.run_for(ui::move_most_ms)
+      }
+    }
+    if !tried.is_empty() {
+      core.rows.set([pa_elsewhere("adb.personalJoin", "s2")])
+      step.set([])
+      t.run_for(ui::move_most_ms)
+      pa_rests(t, collections::arr_concat([label], beside), tried, "\{tag}, its try let go of for another's")
+    }
+    t.click(.Button, label=label)
+    t.run_for(ui::move_most_ms)
+    if collections::arr_map(core.asked, fn(a) { a.0 }) != [call] || occ_key(t, label) != (true, true) { panic("\{tag}, another's on its way: asked here, nothing asked, or not turning") }
+  }
+  sfbase::reset()
+}
+
+///|
+test "a page moved to an account, or a workspace, whose approval is being asked for: the step of the one before never stands in it" {
+  aw_words()
+  let until = "14:05 前有效"
+  for c in ["密钥, locked", "密钥, of a lock before", "安全, their own lock", "安全, a workspace's safe mode"] {
+    let who = signals::signal("s")
+    let step = fn(of : String) { collections::arr_concat([("sub", settings::str(of)), ("standing", settings::str("outside")), ("device", settings::str("d-me")), ("waiting", codec::Json::True)], if of == "s" { [pa_try("code")] } else { [] }) }
+    let core = aw_held([])
+    core.rows.set([pa_elsewhere("adb.personalJoin", "s2"), pa_elsewhere("lock.pair", "s2")])
+    sfbase::reset()
+    settings::reset()
+    sffixture::fixture_reset()
+    sf::presenters_reset()
+    sf::set_words(sfbase::fill)
+    let made = sffixture::fixture("lock-security")
+    let shown = sfbase::settings_core(core.over(sfbase::Source::{ ..made, topic_read: fn(name, params) {
+      let v = made.topic(name, params).get().snapshot()
+      let value = match name {
+        "adbShare" => settings::obj([("personal", codec::Json::Array([settings::obj(step("s")), settings::obj(step("s2"))]))])
+        "lock" => settings::obj([("me", settings::obj(step(who.get())))])
+        _ => return v
+      }
+      sfbase::Topic::{ ..v, value: Some(value) }
+    } }), rig_workspace)
+    let here = fn() { settings::Here::{ workspace: who.get(), name: "", sub: who.get(), email: "lin@example.com", person: "林", picture: "" } }
+    let nothing = fn() { settings::Read::{ value: Option::None, error: Option::None, version: 0 } }
+    let t = station_part_tester(fn(p) {
+      match c {
+        "密钥, locked" => vault_locked_node(p, shown, here, nothing)
+        "密钥, of a lock before" => vault_orphaned_node(p, shown, here, nothing)
+        "安全, their own lock" => own_step_node(p, shown, here)
+        _ => pair_steps_node(p, shown, fn() { who.get() }, in_card=true)
+      }
+    }, w=390.0, h=1200.0, platform=2)
+    t.run_for(ui::move_most_ms)
+    if t.find(until) is None { panic("\{c}: its code not asked for") }
+    who.set("s2")
+    t.run_for(ui::move_most_ms)
+    if t.find(until) is Some(_) { panic("\{c}: the other's page, with the code of the one before") }
+  }
+  sfbase::reset()
+}

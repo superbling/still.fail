@@ -78,8 +78,8 @@ fn call_policy(call_name : String) -> CallPolicy {
     "decision.close" | "decision.dismiss" => CallPolicy::new(None, defer_marks_push=true, defer_overlay_push=true)
     "inbox.dismiss" | "inbox.snooze" | "inbox.clearRead" => CallPolicy::new(None, defer_marks_push=true)
     "chat.read" => CallPolicy::new(Some("chats"), defer_marks_push=true)
-    "chat.archive" => CallPolicy::new(Some("chats"), defer_marks_push=true, defer_secondary_refreshes=true, drain_mode=CallDrainMode::FrameAlone)
-    "chat.rename" | "chat.pin" | "chat.hide" | "chat.mute" | "chat.keep" | "chat.create" => CallPolicy::new(Some("chats"))
+    "chat.archive" | "chat.pin" => CallPolicy::new(Some("chats"), defer_marks_push=true, defer_secondary_refreshes=true, drain_mode=CallDrainMode::FrameAlone)
+    "chat.rename" | "chat.hide" | "chat.mute" | "chat.keep" | "chat.create" => CallPolicy::new(Some("chats"))
     "client.focus" => CallPolicy::new(None, defer_marks_push=true, drain_mode=CallDrainMode::FrameAlone)
     "inbox.keep" => CallPolicy::new(None, defer_marks_push=true, yield_first=true, drain_mode=CallDrainMode::OwnMarkYield)
     _ => DEFAULT_CALL_POLICY
@@ -268,15 +268,15 @@ fn drain_wake_call(sess : RuntimeSession) -> Unit {
 
 fn initial_profiles_yield(web : Bool) -> () -> Bool {
   if !web { return fn() { app_waits() } }
-  let from = pion_core_mono_us()
+  let from = unsafe { pion_core_mono_us() }
   let mut first = true
-  fn() { if first { first = false; app_waits() } else { app_waits() || pion_core_mono_us() - from >= WAKE_SLICE_US } }
+  fn() { if first { first = false; app_waits() } else { app_waits() || unsafe { pion_core_mono_us() } - from >= WAKE_SLICE_US } }
 }
 
 /// Hand one parsed request the runtime does not answer itself to `sess.core`, then refresh the
 /// runtime topics the call changed (`affected_topic_for_call`, `call_refresh_followers`). `quiet`: a device call
 /// told to another account's slot beside the primary (`tell_other_slots`), its answer said by the primary's alone.
-fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : Bool = false, reread_tried : Bool = false, profiles_yield : Option[() -> Bool] = None) -> Unit {
+fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : Bool = false, reread_tried : Bool = false, profiles_yield : Option[() -> Bool] = None, focus_was_shown : Option[Bool] = None) -> Unit {
   // Which account's database is mounted is the runtime's to change (account_switch.pion): another account switched
   // to, or one signed out, before the core answers anything of it.
   match req {
@@ -337,15 +337,20 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : 
     protocol::CoreRequest::Unsubscribe(id, _, _) => sess.core.router.active_sub_topic(id)
     _ => None
   }
-  let was_hidden = req is protocol::CoreRequest::Call(_, "client.focus", _, _) && !sess.core.attend_shown_now()
-  let prev_focus_ws : Array[String] = match req {
-    protocol::CoreRequest::Call(_, "client.focus", _, _) => sess.core.focus_workspaces()
-    _ => []
+  let is_focus_call = req is protocol::CoreRequest::Call(_, "client.focus", _, _)
+  let classify_focus = is_focus_call && !quiet && slot_dev(sess).held.focus_turn_kind == ""
+  let was_shown = classify_focus && match focus_was_shown {
+    Some(w) => w
+    None => sess.core.attend_shown()
   }
-  let prev_focus_stations : Array[String] = match req {
-    protocol::CoreRequest::Call(_, "client.focus", _, _) => sess.core.focus_stations()
-    _ => []
+  let was_hidden = is_focus_call && !sess.core.attend_shown_now()
+  let prev_focus_ws : Array[String] = if is_focus_call { sess.core.focus_workspaces() } else { [] }
+  let prev_focus_stations : Array[String] = if is_focus_call { sess.core.focus_stations() } else { [] }
+  let focus_win = match req {
+    protocol::CoreRequest::Call(_, "client.focus", params, _) if classify_focus => sync::focus_window_id(params)
+    _ => 0L
   }
+  let prev_focus_chat = if classify_focus { sess.core.focus_window_chat(focus_win) } else { None }
   let previous_lang = sess.core.lang
   let call = chat_call_refresh(sess, req)
   let composer = if quiet { None } else { composer_call_refresh(sess, req) }
@@ -398,7 +403,7 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : 
       }
       match (req, ev) {
         (protocol::CoreRequest::Call(_, "client.device", _, _), protocol::CoreEvent::Ok(_, _, _)) =>
-        sess.core.set_utc_offset(pion_core_utc_offset_min(pion_core_wall_now_ms()))
+        sess.core.set_utc_offset(unsafe { pion_core_utc_offset_min(pion_core_wall_now_ms()) })
         _ => ()
       }
       match sub_topic_opt {
@@ -429,7 +434,7 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : 
   } else {
     true
   }
-  let call_accepted = call_ok || (reply.is_none() && req is protocol::CoreRequest::Call(_, "chat.archive", _, _) && call is Some(c) && c.events > 0)
+  let call_accepted = call_ok || (reply.is_none() && (req is protocol::CoreRequest::Call(_, "chat.archive", _, _) || req is protocol::CoreRequest::Call(_, "chat.pin", _, _)) && call is Some(c) && c.events > 0)
   let defer_secondary = fast_enabled &&
   policy.defer_secondary_refreshes &&
   call_accepted &&
@@ -466,41 +471,65 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : 
       }
       if !quiet { follow_mesh_lookup(sess) }
     } else if call_name == "client.focus" {
-      if (sess.core.focus_workspaces() != prev_focus_ws || sess.core.focus_stations() != prev_focus_stations) && !sess.core.other_workspaces_on() {
-        let autodial_from = pion_core_mono_us()
+      let focus_ws_changed = sess.core.focus_workspaces() != prev_focus_ws
+      if (focus_ws_changed || sess.core.focus_stations() != prev_focus_stations) && !sess.core.other_workspaces_on() {
+        let autodial_from = unsafe { pion_core_mono_us() }
         let _ = reconcile_station_autodial(sess, frame_alone=true)
         read_linked_workspaces(sess, only_unfetched=true)
         sess.core.feedback_sync_linked()
-        sess.telemetry.steps.note_part("focus", "autodial", autodial_from, pion_core_mono_us())
+        sess.telemetry.steps.note_part("focus", "autodial", autodial_from, unsafe { pion_core_mono_us() })
       } else if was_hidden && sess.core.attend_shown_now() && sess.autodial_paused_hidden {
-        let autodial_from = pion_core_mono_us()
+        let autodial_from = unsafe { pion_core_mono_us() }
         let _ = reconcile_station_autodial(sess, frame_alone=true)
-        sess.telemetry.steps.note_part("focus", "autodial", autodial_from, pion_core_mono_us())
+        sess.telemetry.steps.note_part("focus", "autodial", autodial_from, unsafe { pion_core_mono_us() })
       }
       flush_unseen_runtime_topics(sess)
       // (switched to a workspace whose stations wait to be dialed: dialed at once, `focusChanged`; what their links set
       // going, as what the one above dialed, left to the wake after the message)
-      let autodial_moved_from = pion_core_mono_us()
+      let autodial_moved_from = unsafe { pion_core_mono_us() }
       autodial_focus_moved(sess, frame_alone=true)
-      sess.telemetry.steps.note_part("focus", "autodial", autodial_moved_from, pion_core_mono_us())
+      sess.telemetry.steps.note_part("focus", "autodial", autodial_moved_from, unsafe { pion_core_mono_us() })
       // (no page in view: an idle on-demand P2P link let go of sooner, `mesh.ts` `setBackground`)
       let shown = sess.core.attend_shown()
+      if classify_focus {
+        let dev = slot_dev(sess)
+        if dev.held.focus_turn_kind == "" {
+          dev.held.focus_turn_kind = if !was_shown && shown {
+            "show"
+          } else if was_shown && !shown {
+            "hide"
+          } else if focus_ws_changed {
+            "ws_switch"
+          } else if !sync::same_focus_window_chat(prev_focus_chat, sess.core.focus_window_chat(focus_win)) {
+            "chat_switch"
+          } else {
+            "other"
+          }
+        }
+      }
       // (hidden, the app may be stopped at any time: what is written commits now, not at its deadline)
       if !shown && !sess.core.db.is_closed() {
-        let flush_from = pion_core_mono_us()
+        let flush_from = unsafe { pion_core_mono_us() }
+        let notices_from = unsafe { pion_core_mono_us() }
         sess.core.flush_notices_saves()
+        sess.telemetry.steps.note_part("focus", "flush_notices", notices_from, unsafe { pion_core_mono_us() })
+        let heard_from = unsafe { pion_core_mono_us() }
         sess.core.flush_heard_deferred_all()
+        sess.telemetry.steps.note_part("focus", "flush_heard", heard_from, unsafe { pion_core_mono_us() })
+        let commit_from = unsafe { pion_core_mono_us() }
         let _ = sess.core.db.flush_soon()
         sess.core.sync_soon_losses_all()
-        sess.telemetry.steps.note_part("focus", "flush_hidden", flush_from, pion_core_mono_us())
+        sess.telemetry.steps.note_part("focus", "flush_commit", commit_from, unsafe { pion_core_mono_us() })
+        // Keep outer `focus:flush_hidden` intact for existing step assertions and any gap outside the inner parts.
+        sess.telemetry.steps.note_part("focus", "flush_hidden", flush_from, unsafe { pion_core_mono_us() })
       }
       // (and its log checkpointed a little after, if it stays hidden: wal_checkpoint.pion)
-      let fresh_from = pion_core_mono_us()
+      let fresh_from = unsafe { pion_core_mono_us() }
       wal_focus_moved(sess, shown)
       station_mesh_of(sess).set_background(!shown)
       sess.core.fresh_shown(shown)
       if shown { sess.core.fresh_focus() }
-      sess.telemetry.steps.note_part("focus", "fresh", fresh_from, pion_core_mono_us())
+      sess.telemetry.steps.note_part("focus", "fresh", fresh_from, unsafe { pion_core_mono_us() })
     }
     _ => ()
   }
@@ -528,7 +557,8 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : 
       let fast_chat_send = fast_enabled && policy.defer_secondary_refreshes && call_accepted && sess.live_sync_enabled && sess.telemetry.steps.own_mark >= 0L && frame_refreshes_may(sess) && tname == "chat" && clean_send
       if !covered && !(made is Some(names) && names.contains(tname)) {
         if (defer_secondary || fast_chat_send) && tname == "chat" {
-          let chat_from = pion_core_mono_us()
+          let chat_from = unsafe { pion_core_mono_us() }
+          sess.telemetry.steps.chat_refresh_depth += 1
           if !clean_send || !try_fast_chat_send(sess, call, target) {
             if target is Some((station, thread)) {
               let threads : Map[String, Bool] = Map::new()
@@ -539,7 +569,8 @@ fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest, quiet : 
               if ck.is_none() { drop_queued_whole_refresh(sess, tname) }
             }
           }
-          sess.telemetry.steps.note_part("refresh", "chat", chat_from, pion_core_mono_us())
+          sess.telemetry.steps.chat_refresh_depth -= 1
+          sess.telemetry.steps.note_part("refresh", "chat", chat_from, unsafe { pion_core_mono_us() })
         } else if tname == "chat" && target is Some((station, thread)) {
           let threads : Map[String, Bool] = Map::new()
           threads.set(sync::chat_thread_key(station, thread), true)
@@ -753,7 +784,7 @@ fn try_fast_chat_send(sess : RuntimeSession, call : Option[CallRefresh], target 
               stamp.rendered_at_ms = host.now_ms
               stamp.known_cks.set(ck, true)
               drop_chat_stamp(sess, sub.id)
-              let tracked_ok = emit_runtime_chat_view(sess, sub, next_view, changed=true)
+              let tracked_ok = emit_runtime_chat_view_timed(sess, sub, next_view, changed=true)
               if tracked_ok && sub.last_view is Some(core_bus::TypedView::Chat(lv)) {
                 put_chat_stamp(sess, sub.id, ChatStampEntry::{ ..entry, bound_sub: Some(sub), rendered: lv, stamp })
               }

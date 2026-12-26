@@ -1,5 +1,5 @@
 // A connect plugin over a real socket: the real `connect_echo_demo` module run by `ConnectDriver` on the station's
-// sockets (`system_wire`: the shell's TLS, each socket read on a thread of its own by `read_link`), its server a TLS
+// sockets (`system_wire`: the shell's TLS, each socket read on a thread of its own by `with_link_readers`), its server a TLS
 // WebSocket server on this machine whose certificate for `echo.example.com` a test CA made here signed. The resolver
 // answers a public address, which `check_resolved` passes; the dialer takes it to the local server, verifying the name
 // against the test CA. Nothing of the host's policy is opened for loopback.
@@ -201,7 +201,6 @@ fn connect_run(world : World, data : String, door : host_vault::VaultDoor, provi
   let hard = host_runtime::CancelToken::new()
   let wake = host_runtime::subscribe(hard)
   let drained : Channel[String] = Channel::new(1)
-  let reader_ended : Channel[Int64] = Channel::new(2)
   let mut out : Result[String, String] = Err("not run")
   let ca_pem = ca.cert_pem()
   scope(world, fn(s : Scope) -> Unit {
@@ -234,56 +233,52 @@ fn connect_run(world : World, data : String, door : host_vault::VaultDoor, provi
       }
     }
     let secret = fn(key : String, host : String) -> Result[host_plugins::Secret, proto::PolicyError] { tools.connect_secret(world, WS, ECHO, key, host, vault, net_to(broker_port, ca_pem, [], wake=wake), hard, fn(why) { let _ = mv.send(why) }) }
-    let re = reader_ended
-    let wire = host_plugins::system_wire(
-      wake,
-      fn(_u) { "" },
-      fn(_h, _ms) { Ok([PUBLIC_IP]) },
-      fn(_ip, _port, sni, _proxy, ms) { host_native::sock_tls_dial("127.0.0.1", port, sni, ca_pem, wake, ms) },
-      secret,
-      host_plugins::wall_clock,
-      fn(conn, h, first) {
-        let ib = inbox
-        spawn(s, fn() -> Unit {
-          host_plugins::read_link(ib, conn, h, wake, first)
-          let _ = re.send(clock_monotonic_us())
-        })
-      },
-    )
-    let env = host_plugins::CallEnv::{ secret: fn(_p, k, h) { secret(k, h) }, net: host_plugins::Net::{ via: fn(_u) { "" }, resolve: fn(_h, _ms) { Err("unused") }, send: fn(_a, _ms) { Err("unused") } }, stop: hard, now_ms: now, clock: host_plugins::wall_clock }
-    let pc = posted
-    let d = host_plugins::ConnectDriver::new(tools, WS, ECHO, m, m.wasm.sha256, wasm, wire, env, fn(msg) { let _ = pc.send(msg.author + " " + msg.channel + " " + msg.text) })
-    d.run(inbox, stop, drained)
-    let mint = if provided { heard(minted) } else { "" }
-    let head = heard(said)
-    let hello = heard(said)
-    let post = heard(said)
-    let closed = heard(said)
-    host_runtime::cancel(hard)
-    let summary = match replied.recv_timeout(10000L) { Ok(Some(x)) => x; _ => "" }
-    let parts = summary.split("|")
-    let reader_at = match reader_ended.recv_timeout(5000L) { Ok(Some(t)) => t; _ => -1L }
-    out = if provided && (!mint.contains("\r\nauthorization: Bearer " + BROKER_KEY + "\r\n") || !mint.contains("\"host\":\"echo.example.com\"")) {
-      Err("the broker heard: " + mint)
-    } else if !head.contains("\r\nAuthorization: Bot " + BOT + "\r\n") {
-      Err("the upgrade lacks the host's secret: " + head)
-    } else if hello != "text {\"type\":\"hello\",\"client\":\"monoid\"}" {
-      Err("hello: " + hello)
-    } else if parts.length() != 4 || parts[0] != "plugin:" + ECHO + ":alice@example.com room-1 hi from outside" {
-      Err("posted: " + summary)
-    } else if parts[1] != "ok" || post != "text {\"type\":\"send\",\"channel\":\"room-1\",\"text\":\"hello back\"}" {
-      Err("the member's post: " + parts[1] + " / " + post)
-    } else if parts[2] != ECHO || closed != "close" {
-      Err("the stop: drained " + parts[2] + ", server read " + closed)
-    } else if micros(parts[3]) >= 50000L {
-      Err("drained in " + parts[3] + " us (over 50 ms)")
-    } else if reader_at < 0L {
-      Err("the socket's reader never ended")
-    } else if d.conns().length() != 0 || d.pending_timers() != 0 {
-      Err("left a socket or timer")
-    } else {
-      Ok("drained in " + parts[3] + " us")
-    }
+    let mut told_at = 0L
+    host_plugins::with_link_readers(world, host_plugins::LinkInbox::Connect(inbox), wake, fn(readers : host_plugins::LinkReaders) -> Unit {
+      let wire = host_plugins::system_wire(
+        wake,
+        fn(_u) { "" },
+        fn(_h, _ms) { Ok([PUBLIC_IP]) },
+        fn(_ip, _port, sni, _proxy, ms) { host_native::sock_tls_dial("127.0.0.1", port, sni, ca_pem, wake, ms) },
+        secret,
+        host_plugins::wall_clock,
+        fn(conn, h, first) { readers.hand(conn, h, first) },
+      )
+      let env = host_plugins::CallEnv::{ secret: fn(_p, k, h) { secret(k, h) }, net: host_plugins::Net::{ via: fn(_u) { "" }, resolve: fn(_h, _ms) { Err("unused") }, send: fn(_a, _ms) { Err("unused") } }, stop: hard, now_ms: now, clock: host_plugins::wall_clock }
+      let pc = posted
+      let d = host_plugins::ConnectDriver::new(tools, WS, ECHO, m, m.wasm.sha256, wasm, wire, env, fn(msg) { let _ = pc.send(msg.author + " " + msg.channel + " " + msg.text) })
+      d.run(inbox, stop, drained)
+      let mint = if provided { heard(minted) } else { "" }
+      let head = heard(said)
+      let hello = heard(said)
+      let post = heard(said)
+      let closed = heard(said)
+      host_runtime::cancel(hard)
+      told_at = clock_monotonic_us()
+      let summary = match replied.recv_timeout(10000L) { Ok(Some(x)) => x; _ => "" }
+      let parts = summary.split("|")
+      out = if provided && (!mint.contains("\r\nauthorization: Bearer " + BROKER_KEY + "\r\n") || !mint.contains("\"host\":\"echo.example.com\"")) {
+        Err("the broker heard: " + mint)
+      } else if !head.contains("\r\nAuthorization: Bot " + BOT + "\r\n") {
+        Err("the upgrade lacks the host's secret: " + head)
+      } else if hello != "text {\"type\":\"hello\",\"client\":\"monoid\"}" {
+        Err("hello: " + hello)
+      } else if parts.length() != 4 || parts[0] != "plugin:" + ECHO + ":alice@example.com room-1 hi from outside" {
+        Err("posted: " + summary)
+      } else if parts[1] != "ok" || post != "text {\"type\":\"send\",\"channel\":\"room-1\",\"text\":\"hello back\"}" {
+        Err("the member's post: " + parts[1] + " / " + post)
+      } else if parts[2] != ECHO || closed != "close" {
+        Err("the stop: drained " + parts[2] + ", server read " + closed)
+      } else if micros(parts[3]) >= 50000L {
+        Err("drained in " + parts[3] + " us (over 50 ms)")
+      } else if d.conns().length() != 0 || d.pending_timers() != 0 {
+        Err("left a socket or timer")
+      } else {
+        Ok("drained in " + parts[3] + " us")
+      }
+    })
+    // (the readers ended as it returned)
+    if out.is_ok() && clock_monotonic_us() - told_at >= 5000000L { out = Err("the socket's reader never ended") }
   })
   host_native::sock_listen_close(listener)
   host_native::sock_listen_close(broker)

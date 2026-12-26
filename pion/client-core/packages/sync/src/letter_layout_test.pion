@@ -107,8 +107,14 @@ test "letter layout: fresh db is rowid without letter_n, and older db moves step
     let after = ll_has_obj(db, "table", "letter_was")
     if !before && after {
       swapped = true
-      ll_must(!ll_has_obj(db, "index", "letter_n"), "letter_n dropped at swap")
+      ll_must(mt_rows(db, "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'letter_n' AND tbl_name = 'letter'").length() == 0, "letter_n off new letter at swap")
+      ll_must(mt_rows(db, "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'letter_n' AND tbl_name = 'letter_was'").length() == 1, "letter_n kept on letter_was at swap")
+      ll_must(!store::letter_layout_only_index_drop(db), "drain phase is not only_index_drop")
       ll_must(!ll_has_obj(db, "trigger", "letter_copy_put") && !ll_has_obj(db, "trigger", "letter_copy_set") && !ll_has_obj(db, "trigger", "letter_copy_drop"), "copy triggers dropped at swap")
+    }
+    if before && !after {
+      ll_must(!ll_has_obj(db, "index", "letter_n"), "letter_n dropped with empty letter_was")
+      ll_must(stepped is store::MaintStepped::More(false), "drain finishes in one step without trailing index drop")
     }
     ll_same(db, model, "after step " + steps.to_string())
     if stepped is store::MaintStepped::More(false) { break }
@@ -185,7 +191,18 @@ test "letter layout: post-swap downgrade recreating letter_n is dropped in one s
 
   db = css_real_db(sh, "ll-down")
   ll_must(db.tasks_later.contains("letter.layout"), "re-open notices letter_n")
-  ll_must(store::maint_letter_layout(db, None, 4) is store::MaintStepped::More(false), "drops letter_n in one step")
+  ll_must(store::letter_layout_only_index_drop(db), "detects post-swap downgrade letter_n on rowid letter")
+  let core = ClientCore::new("ws", "ws/a", rt, db, SimStation::new(rt).transport(), fn() -> Unit {})
+  core.maint_open()
+  core.maint_only("letter.layout")
+  core.maint_begin()
+  let now = rt.now()
+  ll_must(core.maint_turn(now + store::MAINT_IDLE_MS + 1000L, Some(maint_quiet_of(now, false, false)), false) is None, "skips downgrade letter_n drop while foreground shown")
+  ll_must(ll_has_obj(db, "index", "letter_n"), "letter_n still present while shown")
+  ll_must(core.maint_turn(now, Some(maint_quiet_of(now, true, false)), false) == Some(store::MAINT_IDLE_HIDDEN_MS), "waits for hidden idle before dropping letter_n")
+  ll_must(ll_has_obj(db, "index", "letter_n"), "letter_n still present before hidden idle")
+  let _ = core.maint_turn(now + store::MAINT_IDLE_HIDDEN_MS, Some(maint_quiet_of(now, true, false)), false)
+  ll_must(!store::letter_layout_only_index_drop(db), "cleared after letter_n drop")
   ll_must(!db.tasks_later.contains("letter.layout"), "task cleared")
   ll_must(!ll_has_obj(db, "index", "letter_n"), "letter_n removed")
   ll_must(!ll_text(db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'letter'").contains("WITHOUT ROWID"), "stays rowid")
@@ -360,6 +377,7 @@ test "letter layout: cache.clearAll keeps letter_next level during copy and empt
   ll_must(mt_rows(db, "SELECT 1 FROM letter_was").length() == 0, "letter_was empty after drain clear")
   ll_must(store::maint_letter_layout(db, None, 4) is store::MaintStepped::More(false), "drops empty letter_was")
   ll_must(!ll_has_obj(db, "table", "letter_was"), "letter_was dropped")
+  ll_must(!ll_has_obj(db, "index", "letter_n"), "letter_n dropped with letter_was")
   db.close()
   sh.dispose()
 }

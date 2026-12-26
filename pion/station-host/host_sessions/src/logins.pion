@@ -221,15 +221,20 @@ fn Logins::on_sys(self : Logins, event : Int64, bytes : Bytes) -> Bool {
   if event < LOGIN_EVENTS || event >= LOGIN_EVENTS + 4294967296L { return false }
   let id = match self.events.get(event) { Some(i) => i; None => return true }
   let p = match self.procs.get(id) { Some(p) => p; None => return true }
-  let run = match self.manager.get_run(id) { Some(r) => r; None => return true }
+  let run_opt = self.manager.get_run(id)
   match station_sys::decode_sys_event(bytes) {
     Some(ProcStdout(b)) | Some(ProcStderr(b)) => {
-      let t = (self.now_fn)()
-      run.output(b.to_string())
-      p.child.ack_output(b.length())
-      let _ = self.flush(id)
-      p.quiet_at = t + LOGIN_QUIET_MS
-      p.stall_at = t + LOGIN_STALL_MS
+      match run_opt {
+        Some(run) if run.active() => {
+          let t = (self.now_fn)()
+          run.output(b.to_string())
+          p.child.ack_output(b.length())
+          let _ = self.flush(id)
+          p.quiet_at = t + LOGIN_QUIET_MS
+          p.stall_at = t + LOGIN_STALL_MS
+        }
+        _ => p.child.ack_output(b.length())
+      }
     }
     Some(ProcStdoutEof) => p.out_eof = true
     Some(ProcStderrEof) => p.err_eof = true
@@ -241,13 +246,21 @@ fn Logins::on_sys(self : Logins, event : Int64, bytes : Bytes) -> Bool {
     _ => ()
   }
   if p.exited && p.out_eof && p.err_eof {
-    self.read_opened(id)
-    if run.active() { let _ = run.on_settled(None) }
+    match run_opt {
+      Some(run) if run.active() => {
+        self.read_opened(id)
+        let _ = run.on_settled(None)
+      }
+      _ => ()
+    }
     let _ = self.events.remove(event)
     let _ = p.child.close()
     let _ = station_sys::unlink(p.opened)
     // (one cancelled or out of time ended already, as it was told so)
-    if run.active() { match self.manager.finish_exit(id,p.code,p.signal,(self.now_fn)(),fn(code : String) -> String { login_i18n(self.data,"station.machineLogin.exited",[("code",code)]) }) { Some(v) => self.ended(v); None => () } }
+    match run_opt {
+      Some(run) if run.active() => match self.manager.finish_exit(id,p.code,p.signal,(self.now_fn)(),fn(code : String) -> String { login_i18n(self.data,"station.machineLogin.exited",[("code",code)]) }) { Some(v) => self.ended(v); None => () }
+      _ => ()
+    }
     p.hold.release()
     let _ = self.procs.remove(id)
   }
@@ -263,10 +276,15 @@ fn Logins::delay(self : Logins, now : Int64) -> Int64 {
   let mut best = -1L
   let at = fn(due : Int64) { let left = if due - now < 0L { 0L } else { due - now }; if best < 0L || left < best { best = left } }
   for id in self.procs.keys() {
-    let p = self.procs[id]
-    if p.quiet_at >= 0L { at(p.quiet_at) }
-    if p.stall_at >= 0L { at(p.stall_at) }
-    match self.manager.get_run(id) { Some(run) if run.active() => at(run.expires_at); _ => () }
+    match self.manager.get_run(id) {
+      Some(run) if run.active() => {
+        let p = self.procs[id]
+        if p.quiet_at >= 0L { at(p.quiet_at) }
+        if p.stall_at >= 0L { at(p.stall_at) }
+        at(run.expires_at)
+      }
+      _ => ()
+    }
   }
   for w in self.waits { at(w.deadline) }
   best
@@ -276,13 +294,13 @@ fn Logins::delay(self : Logins, now : Int64) -> Int64 {
 fn Logins::tick(self : Logins, now : Int64) -> Unit {
   for id in self.procs.keys() {
     let p = match self.procs.get(id) { Some(p) => p; None => continue }
-    let run = match self.manager.get_run(id) { Some(r) => r; None => continue }
-    if run.active() && now >= run.expires_at {
+    let run = match self.manager.get_run(id) { Some(r) if r.active() => r; _ => continue }
+    if now >= run.expires_at {
       let _ = p.child.kill(station_sys::SIG_KILL,true)
       match self.manager.finish_timeout(id,login_i18n(self.data,"station.machineLogin.timedOut",[]),now) { Some(v) => self.ended(v); None => () }
       continue
     }
-    if run.active() && p.stall_at >= 0L && now >= p.stall_at {
+    if p.stall_at >= 0L && now >= p.stall_at {
       if !run.waiting && (run.relayed || run.said_done || p.child.secret_helper_active()) {
         let _ = p.child.kill(station_sys::SIG_KILL,true)
         let scr = run.stalled_screen()
@@ -354,16 +372,22 @@ fn Logins::here(self : Logins) -> (String,String) {
   }
 }
 
-// The link that opens a login in a person's client (logins/module.ts `loginLink`): none on a control plane without pages.
-fn Logins::link(self : Logins, ws : Option[String], id : String) -> Option[String] {
-  let cloud = match host_native::cloud_snapshot(self.data) {
-    Ok(raw) => match base_codec::json_parse(raw.raw) { Ok(c) => c; _ => return None }
-    Err(_) => return None
+// The link that opens a login in a person's client (logins/module.ts `loginLink`), on this station or on `station`: none
+// on a control plane without pages.
+fn Logins::link(self : Logins, ws : Option[String], id : String, station~ : String = "") -> Option[String] {
+  match host_native::cloud_snapshot(self.data) {
+    Ok(raw) => match base_codec::json_parse(raw.raw) { Ok(cloud) => login_link(cloud,ws,station,id); _ => None }
+    Err(_) => None
   }
+}
+
+// `station` "": the one `cloud` (mesh/cloud.json) is of.
+fn login_link(cloud : base_codec::Json, ws : Option[String], station : String, id : String) -> Option[String] {
   let origin = field(cloud,"origin")
   if origin == "" || field(cloud,"provider") == "comma" || field(cloud,"station") == "" { return None }
   let at = match ws { Some(w) if w != "" => w; _ => field(cloud,"workspace") }
-  Some(origin + "/w/" + at + "/s/" + field(cloud,"station") + "/login/" + station_common::encode_uri_component(id))
+  let on = if station != "" { station } else { field(cloud,"station") }
+  Some(origin + "/w/" + at + "/s/" + station_common::encode_uri_component(on) + "/login/" + station_common::encode_uri_component(id))
 }
 
 // What the agent is told of a login (tool.ts `told`).
@@ -388,7 +412,11 @@ fn Logins::tell(self : Logins, id : String, view : station_devices::LoginView, t
 // A login ended: kept in the history, the calls waiting on it answered, the agent it is for told.
 fn Logins::ended(self : Logins, view : station_devices::LoginView) -> Unit {
   let id = view.id
-  if let Some(p) = self.procs.get(id) { p.hold.release() }
+  if let Some(p) = self.procs.get(id) {
+    p.quiet_at = -1L
+    p.stall_at = -1L
+    p.hold.release()
+  }
   let view = self.close_machine_page(view)
   self.record(view)
   let _ = self.wake(id)
@@ -430,8 +458,26 @@ fn Logins::save_history(self : Logins) -> Unit {
 // The record of an ended login, newest first (index.ts `#record`): no page, code or output.
 fn Logins::record(self : Logins, view : station_devices::LoginView) -> Unit {
   let kept = login_json(view,true)
+  let extra : Array[(String,String)] = []
+  match view.again { Some(next_id) if next_id != "" => extra.push((view.id,next_id)); _ => () }
+  for h in self.history {
+    let hid = field(h,"id")
+    let hagain = field(h,"again")
+    if hid != "" && hagain != "" { extra.push((hid,hagain)) }
+  }
+  let keep_again = self.manager.active_again_ancestors(extra)
   let next : Array[base_codec::Json] = [kept]
-  for h in self.history { if field(h,"id") != view.id && next.length() < LOGIN_HISTORY_MOST { next.push(h) } }
+  let mut kept_regular = 1
+  for h in self.history {
+    let hid = field(h,"id")
+    if hid == view.id { continue }
+    if kept_regular < LOGIN_HISTORY_MOST {
+      next.push(h)
+      kept_regular = kept_regular + 1
+    } else if keep_again.contains(hid) {
+      next.push(h)
+    }
+  }
   self.history = next
   self.save_history()
 }

@@ -14,10 +14,12 @@ Protocol (mirrors `AFK-surf/pion` `compiler/src/cli/main.pion` `drv_exec_test_ba
     and `ended_with_tok` is True.
 
 Hardening guarantees:
-  - Parses `[targets]` in `pion.toml` to exclude non-native `.pion` files during
-    discovery, AND cross-checks the discovered ordered test list against the
-    one `pionc test --no-run --json` reports for the linked testbin (exiting 2 on
-    any mismatch).
+  - Reads the ordered `(tests, files)` pair directly from
+    `pionc test --release --no-run --json` (`binaries[0]["tests"]` and
+    `binaries[0]["files"]`, normalized to match legacy `src/*.pion` basenames)
+    with no source regex scan or `[targets]` parsing, failing closed (exit 2)
+    on missing/malformed/mismatched lists or any drift across variants or
+    `--save-testbin` / `--reuse-testbin` metadata.
   - Fails loudly (exit 2) if `pkg_dir` or `pion.toml` is missing, the package has
     0 tests, filters match 0 tests, the requested shard has 0 tests, or any entry
     in `--known-fail-file` does not exist in the unsharded filtered test set.
@@ -35,7 +37,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-import glob
 import hashlib
 import heapq
 import json
@@ -224,57 +225,49 @@ def _handle_signal(signum: int, _frame) -> None:
     raise _SignalCancel(signum)
 
 
-# A test may take the test binary's World: `test "name" (w : World) {`.
-TEST_RE = re.compile(r'^test\s+"((?:\\.|[^"\\])*)"(?:\s*\([^)]*\))?\s*\{', re.M)
 PANIC_PREFIX_RE = re.compile(r"^pion panic at [^\n:]+:\d+:\s*")
 
 
-def parse_non_native_src_files(pkg_dir: str) -> set[str]:
-    """Return `src/<fn>` filenames excluded from `native` by `[targets]` in `pion.toml`."""
-    toml_path = os.path.join(pkg_dir, "pion.toml")
-    with open(toml_path, encoding="utf-8") as f:
-        text = f.read()
-    m = re.search(r"^\[targets\]\s*\n([\s\S]*?)(?=^\[|\Z)", text, re.M)
-    if not m:
-        return set()
-    excluded: set[str] = set()
-    for line in m.group(1).splitlines():
-        line = line.split("#", 1)[0].strip()
-        if not line or "=" not in line:
-            continue
-        k_raw, v_raw = line.split("=", 1)
-        k = k_raw.strip().strip('"').strip("'")
-        targets = re.findall(r'"([^"]+)"', v_raw)
-        if targets and "native" not in targets:
-            if k.startswith("src/"):
-                excluded.add(k[len("src/"):])
-            else:
-                excluded.add(k)
-    return excluded
+def normalize_test_file(raw: str) -> str:
+    """Normalize a compiler-reported test source path to match legacy `src/*.pion` basenames."""
+    norm = raw.replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if norm.startswith("src/"):
+        norm = norm[len("src/"):]
+    return norm
 
 
-def discover_tests(pkg_dir: str) -> list[tuple[int, str, str]]:
-    if not os.path.isdir(pkg_dir) or not os.path.isfile(os.path.join(pkg_dir, "pion.toml")):
-        sys.stderr.write(f"FAIL: missing Pion package or pion.toml in {pkg_dir}\n")
+def validate_test_list(
+    pkg_dir: str,
+    compiled_names: object,
+    compiled_files: object,
+    source: str,
+) -> tuple[list[str], list[str]]:
+    if not isinstance(compiled_names, list) or not all(isinstance(x, str) for x in compiled_names):
+        sys.stderr.write(f"FAIL: {source} reported no valid test list for {pkg_dir}: {compiled_names!r}\n")
         sys.exit(2)
-    excluded = parse_non_native_src_files(pkg_dir)
-    out: list[tuple[int, str, str]] = []
-    idx = 0
-    for path in sorted(glob.glob(os.path.join(pkg_dir, "src", "*.pion"))):
-        fn = os.path.basename(path)
-        if fn in excluded:
-            continue
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-        for m in TEST_RE.finditer(text):
-            raw = m.group(1)
-            try:
-                name = json.loads(f'"{raw}"')
-            except Exception:
-                name = raw
-            out.append((idx, fn, name))
-            idx += 1
-    return out
+    if not isinstance(compiled_files, list) or not all(isinstance(x, str) and x for x in compiled_files):
+        sys.stderr.write(f"FAIL: {source} reported no valid file list for {pkg_dir}: {compiled_files!r}\n")
+        sys.exit(2)
+    if len(compiled_files) != len(compiled_names):
+        sys.stderr.write(
+            f"FAIL: {source} reported mismatched tests ({len(compiled_names)}) "
+            f"and files ({len(compiled_files)}) lists for {pkg_dir}\n"
+        )
+        sys.exit(2)
+    for idx, raw_file in enumerate(compiled_files):
+        if not normalize_test_file(raw_file):
+            sys.stderr.write(f"FAIL: {source} reported empty normalized file at idx {idx} for {pkg_dir}: {raw_file!r}\n")
+            sys.exit(2)
+    return compiled_names, compiled_files
+
+
+def make_all_tests(compiled_names: list[str], compiled_files: list[str]) -> list[tuple[int, str, str]]:
+    return [
+        (idx, normalize_test_file(raw_file), name)
+        for idx, (raw_file, name) in enumerate(zip(compiled_files, compiled_names))
+    ]
 
 
 def parse_batch_tokens(out: str, tok: str) -> tuple[int, bool, str]:
@@ -373,11 +366,12 @@ def build_and_find_testbin(
     pionc: str,
     pkg_dir: str,
     out_bin: str,
-    all_tests: list[tuple[int, str, str]],
     defines: dict[str, str] | None = None,
-) -> tuple[str, dict[str, str]]:
+    expected_test_list: tuple[list[str], list[str]] | None = None,
+) -> tuple[str, dict[str, str], list[str], list[str]]:
     """Link `<pkg_dir>`'s testbin with `pionc test --release --no-run --json [-D K=V ...] -o <out_bin>` (pionc's own
-    build-only contract, on the real CAS) and cross-check the compiler's ordered test list against `all_tests`."""
+    build-only contract, on the real CAS), validate its ordered `(tests, files)` lists, and when
+    `expected_test_list` is given require an exact match."""
     env = os.environ.copy()
     define_args: list[str] = []
     for key, val in sorted((defines or {}).items()):
@@ -415,26 +409,27 @@ def build_and_find_testbin(
     if not isinstance(bin_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in bin_env.items()):
         sys.stderr.write(f"FAIL: pionc reported a malformed env for {pkg_dir}'s testbin: {bin_env!r}\n")
         sys.exit(2)
-    compiled_names = bins[0].get("tests")
-    if not isinstance(compiled_names, list) or not all(isinstance(x, str) for x in compiled_names):
-        sys.stderr.write(f"FAIL: pionc reported no test list for {pkg_dir}: {compiled_names!r}\n")
-        sys.exit(2)
+    compiled_names, compiled_files = validate_test_list(
+        pkg_dir, bins[0].get("tests"), bins[0].get("files"), "pionc"
+    )
 
-    # Cross-check the compiler's ordered test list against source-discovered `all_tests`.
-    discovered_names = [name for _, _, name in all_tests]
-    if discovered_names != compiled_names:
-        sys.stderr.write(
-            f"FAIL: test index order mismatch between discover_tests ({len(discovered_names)}) "
-            f"and pionc's test list ({len(compiled_names)}) for {pkg_dir}\n"
-        )
-        for i in range(max(len(discovered_names), len(compiled_names))):
-            d = discovered_names[i] if i < len(discovered_names) else "<EOF>"
-            m = compiled_names[i] if i < len(compiled_names) else "<EOF>"
-            if d != m:
-                sys.stderr.write(f"  first diff at idx {i}: discovered={d!r} vs pionc={m!r}\n")
-                break
-        sys.exit(2)
-    return binary, bin_env
+    if expected_test_list is not None:
+        exp_names, exp_files = expected_test_list
+        if compiled_names != exp_names or compiled_files != exp_files:
+            sys.stderr.write(
+                f"FAIL: test list mismatch across testbin variants for {pkg_dir} "
+                f"(expected {len(exp_names)} tests, got {len(compiled_names)} tests with defines={defines or {}})\n"
+            )
+            for i in range(max(len(exp_names), len(compiled_names))):
+                en = exp_names[i] if i < len(exp_names) else "<EOF>"
+                ef = exp_files[i] if i < len(exp_files) else "<EOF>"
+                cn = compiled_names[i] if i < len(compiled_names) else "<EOF>"
+                cf = compiled_files[i] if i < len(compiled_files) else "<EOF>"
+                if (en, ef) != (cn, cf):
+                    sys.stderr.write(f"  first diff at idx {i}: expected={(ef, en)!r} vs got={(cf, cn)!r}\n")
+                    break
+            sys.exit(2)
+    return binary, bin_env, compiled_names, compiled_files
 
 
 def parse_fps_list(raw: str | None) -> list[int | None]:
@@ -575,10 +570,12 @@ def save_testbin(
     src_bin: str,
     dst_bin: str,
     pkg_dir: str,
-    all_tests: list[tuple[int, str, str]],
+    tests: list[str],
+    files: list[str],
     bin_env: dict[str, str],
 ) -> None:
     """Save a compiled testbin + companion metadata for same-job reuse across steps."""
+    validate_test_list(pkg_dir, tests, files, "--save-testbin")
     os.makedirs(os.path.dirname(os.path.abspath(dst_bin)), exist_ok=True)
     tmp_bin = f"{dst_bin}.tmp.{os.getpid()}"
     shutil.copy2(src_bin, tmp_bin)
@@ -587,7 +584,8 @@ def save_testbin(
     meta = {
         "pkg_dir": os.path.abspath(pkg_dir),
         "binary_sha256": sha256_file(dst_bin),
-        "tests": [name for _, _, name in all_tests],
+        "tests": tests,
+        "files": files,
         "env": bin_env,
     }
     tmp_meta = f"{testbin_meta_path(dst_bin)}.tmp.{os.getpid()}"
@@ -599,9 +597,8 @@ def save_testbin(
 def verify_reused_testbin(
     bin_path: str,
     pkg_dir: str,
-    all_tests: list[tuple[int, str, str]],
-) -> tuple[str, dict[str, str]]:
-    """Verify a same-job saved testbin matches `pkg_dir`, `binary_sha256`, and discovered `tests`."""
+) -> tuple[str, dict[str, str], list[str], list[str]]:
+    """Verify a same-job saved testbin matches `pkg_dir`, `binary_sha256`, and metadata schema."""
     if not (os.path.isfile(bin_path) and os.access(bin_path, os.X_OK)):
         sys.stderr.write(f"FAIL: --reuse-testbin binary not found or not executable: {bin_path}\n")
         sys.exit(2)
@@ -609,8 +606,15 @@ def verify_reused_testbin(
     if not os.path.isfile(mp):
         sys.stderr.write(f"FAIL: --reuse-testbin companion metadata missing: {mp}\n")
         sys.exit(2)
-    with open(mp, encoding="utf-8") as f:
-        meta = json.load(f)
+    try:
+        with open(mp, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        sys.stderr.write(f"FAIL: --reuse-testbin companion metadata unreadable or invalid JSON ({e}): {mp}\n")
+        sys.exit(2)
+    if not isinstance(meta, dict):
+        sys.stderr.write(f"FAIL: --reuse-testbin companion metadata must be a JSON object: {mp}\n")
+        sys.exit(2)
     if meta.get("pkg_dir") != os.path.abspath(pkg_dir):
         sys.stderr.write(
             f"FAIL: --reuse-testbin pkg_dir mismatch: saved={meta.get('pkg_dir')!r} vs requested={os.path.abspath(pkg_dir)!r}\n"
@@ -623,19 +627,12 @@ def verify_reused_testbin(
             f"FAIL: --reuse-testbin binary_sha256 mismatch: saved={saved_sha!r} vs actual={actual_sha!r}\n"
         )
         sys.exit(2)
-    discovered_names = [name for _, _, name in all_tests]
-    saved_names = meta.get("tests")
-    if saved_names != discovered_names:
-        sys.stderr.write(
-            f"FAIL: --reuse-testbin test list mismatch: saved={len(saved_names) if isinstance(saved_names, list) else -1} "
-            f"vs discovered={len(discovered_names)}\n"
-        )
-        sys.exit(2)
+    saved_names, saved_files = validate_test_list(pkg_dir, meta.get("tests"), meta.get("files"), "--reuse-testbin")
     saved_env = meta.get("env")
     if not isinstance(saved_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in saved_env.items()):
         sys.stderr.write(f"FAIL: --reuse-testbin companion metadata has no testbin env: {mp}\n")
         sys.exit(2)
-    return bin_path, saved_env
+    return bin_path, saved_env, saved_names, saved_files
 
 
 def build_chunks(
@@ -881,77 +878,11 @@ def _main_impl() -> int:
             sys.stderr.write(f"FAIL: invalid --motion-shard: {e}\n")
             return 2
 
+    if not os.path.isdir(args.pkg_dir) or not os.path.isfile(os.path.join(args.pkg_dir, "pion.toml")):
+        sys.stderr.write(f"FAIL: missing Pion package or pion.toml in {args.pkg_dir}\n")
+        return 2
+
     pionc = os.environ.get("PIONC", "pionc")
-    all_tests = discover_tests(args.pkg_dir)
-    if not all_tests:
-        sys.stderr.write(f"FAIL: 0 tests discovered in {args.pkg_dir}\n")
-        return 2
-
-    selected = select_tests(
-        all_tests,
-        args.pkg_dir,
-        args.include_file,
-        args.include_file_substr,
-        args.include_name_substr,
-        args.exclude_file_substr,
-    )
-
-    known_fails = load_known_fails(args.known_fail_file)
-    selected_names = {name for _, _, name in selected}
-    stale_known = sorted(name for name in known_fails if name not in selected_names)
-    if stale_known:
-        sys.stderr.write(
-            f"FAIL: --known-fail-file contains {len(stale_known)} test name(s) not present in selected tests "
-            f"for {args.pkg_dir}: {stale_known}\n"
-        )
-        return 2
-
-    shard_tests = partition_tests(selected, shards, n, tests_w, files_w)
-    print(
-        f"Shard {args.shard} for {args.pkg_dir}: {len(shard_tests)}/{len(selected)} tests "
-        f"(total pkg tests={len(all_tests)}, jobs={args.jobs}, chunk={args.chunk_size}, known_fails={len(known_fails)})",
-        flush=True,
-    )
-    if not shard_tests:
-        if args.allow_empty_shard:
-            return 0
-        sys.stderr.write(f"FAIL: shard {args.shard} selected 0 tests (only {len(selected)} selected tests total)\n")
-        return 2
-
-    motion_shard_tests: list[tuple[int, str, str]] = []
-    motion_known_fails: dict[str, dict] = {}
-    motion_chunk_size = args.motion_chunk_size if args.motion_chunk_size is not None else args.chunk_size
-    if motion_fps_passes:
-        motion_selected = select_tests(
-            all_tests,
-            args.pkg_dir,
-            args.motion_include_file,
-            args.motion_include_file_substr,
-            args.motion_include_name_substr,
-            args.motion_exclude_file_substr,
-            flag_prefix="motion-",
-        )
-        motion_known_fails = load_known_fails(args.motion_known_fail_file)
-        motion_selected_names = {name for _, _, name in motion_selected}
-        stale_motion_known = sorted(name for name in motion_known_fails if name not in motion_selected_names)
-        if stale_motion_known:
-            sys.stderr.write(
-                f"FAIL: --motion-known-fail-file contains {len(stale_motion_known)} test name(s) not present in selected motion tests "
-                f"for {args.pkg_dir}: {stale_motion_known}\n"
-            )
-            return 2
-        motion_shard_tests = partition_tests(motion_selected, motion_shards, mn, m_tests_w, m_files_w)
-        print(
-            f"Motion shard {motion_spec} for {args.pkg_dir}: {len(motion_shard_tests)}/{len(motion_selected)} tests "
-            f"(fps={','.join(str(x) for x in motion_fps_passes)}, jobs={args.jobs}, chunk={motion_chunk_size}, known_fails={len(motion_known_fails)})",
-            flush=True,
-        )
-        if not motion_shard_tests and not args.allow_empty_shard:
-            sys.stderr.write(
-                f"FAIL: motion shard {motion_spec} selected 0 tests (only {len(motion_selected)} selected motion tests total)\n"
-            )
-            return 2
-
     any_failed = False
     t_all = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="pion-shard-") as tmp_dir:
@@ -969,29 +900,12 @@ def _main_impl() -> int:
         def variant_key(d: dict[str, str]) -> tuple[tuple[str, str], ...]:
             return tuple(sorted(d.items()))
 
-        variants: dict[tuple[tuple[str, str], ...], dict[str, str]] = {}
+        normal_variants: dict[tuple[tuple[str, str], ...], dict[str, str]] = {}
         for fps in fps_passes:
             d = pass_defines(fps, args.judge)
-            variants.setdefault(variant_key(d), d)
-        if motion_shard_tests:
-            for mfps in motion_fps_passes:
-                d = pass_defines(mfps, True)
-                variants.setdefault(variant_key(d), d)
-        built: dict[tuple[tuple[str, str], ...], tuple[str, dict[str, str]]] = {}
-        to_build: list[tuple[tuple[tuple[str, str], ...], dict[str, str]]] = []
-        for key, d in variants.items():
-            if not d and args.reuse_testbin:
-                built[key] = verify_reused_testbin(args.reuse_testbin, args.pkg_dir, all_tests)
-            else:
-                to_build.append((key, d))
-        t_build = time.monotonic()
-        # The first testbin is linked alone: what pionc learns of the package's tests (its `testmeta`, which CI's saved
-        # CAS drops with `--drop-testbin`) does not depend on the defines, so the rest find it made instead of each
-        # making it again side by side (3 variants: 31-33 CPU-s side by side, 10-11 CPU-s first-then-rest).
-        def link(i: int, d: dict[str, str]) -> tuple[str, dict[str, str], str]:
-            b, bin_env = build_and_find_testbin(pionc, args.pkg_dir, os.path.join(tmp_dir, f"testbin{i}"), all_tests, d)
-            return b, bin_env, sha256_file(b)
+            normal_variants.setdefault(variant_key(d), d)
 
+        built: dict[tuple[tuple[str, str], ...], tuple[str, dict[str, str]]] = {}
         # Builds whose defines differ must differ: one that came out the same was a run its switch never reached.
         by_sha: dict[str, tuple[tuple[str, str], ...]] = {}
 
@@ -1005,18 +919,129 @@ def _main_impl() -> int:
             by_sha[sha] = key
             built[key] = (b, bin_env)
 
-        for key, (b, bin_env) in list(built.items()):
-            record_variant(key, b, bin_env, sha256_file(b))
+        linked_variants: list[tuple[tuple[tuple[str, str], ...], dict[str, str]]] = []
+        next_bin_idx = 0
+        t_build: float | None = None
+        first_key, first_d = next(iter(normal_variants.items()))
+        if not first_d and args.reuse_testbin:
+            b0, env0, ref_names, ref_files = verify_reused_testbin(args.reuse_testbin, args.pkg_dir)
+            record_variant(first_key, b0, env0, sha256_file(b0))
+        else:
+            t_build = time.monotonic()
+            b0, env0, ref_names, ref_files = build_and_find_testbin(
+                pionc, args.pkg_dir, os.path.join(tmp_dir, f"testbin{next_bin_idx}"), first_d
+            )
+            next_bin_idx += 1
+            record_variant(first_key, b0, env0, sha256_file(b0))
+            linked_variants.append((first_key, first_d))
 
-        overlap_links = len(to_build) > 1 and args.jobs >= 2 and not (args.save_testbin or args.build_only)
-        if to_build:
-            key0, d0 = to_build[0]
-            b0, env0, sha0 = link(0, d0)
+        if not ref_names:
+            sys.stderr.write(f"FAIL: 0 tests reported in {args.pkg_dir}\n")
+            return 2
+
+        all_tests = make_all_tests(ref_names, ref_files)
+        selected = select_tests(
+            all_tests,
+            args.pkg_dir,
+            args.include_file,
+            args.include_file_substr,
+            args.include_name_substr,
+            args.exclude_file_substr,
+        )
+
+        known_fails = load_known_fails(args.known_fail_file)
+        selected_names = {name for _, _, name in selected}
+        stale_known = sorted(name for name in known_fails if name not in selected_names)
+        if stale_known:
+            sys.stderr.write(
+                f"FAIL: --known-fail-file contains {len(stale_known)} test name(s) not present in selected tests "
+                f"for {args.pkg_dir}: {stale_known}\n"
+            )
+            return 2
+
+        shard_tests = partition_tests(selected, shards, n, tests_w, files_w)
+        print(
+            f"Shard {args.shard} for {args.pkg_dir}: {len(shard_tests)}/{len(selected)} tests "
+            f"(total pkg tests={len(all_tests)}, jobs={args.jobs}, chunk={args.chunk_size}, known_fails={len(known_fails)})",
+            flush=True,
+        )
+        if not shard_tests:
+            if args.allow_empty_shard:
+                return 0
+            sys.stderr.write(f"FAIL: shard {args.shard} selected 0 tests (only {len(selected)} selected tests total)\n")
+            return 2
+
+        motion_shard_tests: list[tuple[int, str, str]] = []
+        motion_known_fails: dict[str, dict] = {}
+        motion_chunk_size = args.motion_chunk_size if args.motion_chunk_size is not None else args.chunk_size
+        if motion_fps_passes:
+            motion_selected = select_tests(
+                all_tests,
+                args.pkg_dir,
+                args.motion_include_file,
+                args.motion_include_file_substr,
+                args.motion_include_name_substr,
+                args.motion_exclude_file_substr,
+                flag_prefix="motion-",
+            )
+            motion_known_fails = load_known_fails(args.motion_known_fail_file)
+            motion_selected_names = {name for _, _, name in motion_selected}
+            stale_motion_known = sorted(name for name in motion_known_fails if name not in motion_selected_names)
+            if stale_motion_known:
+                sys.stderr.write(
+                    f"FAIL: --motion-known-fail-file contains {len(stale_motion_known)} test name(s) not present in selected motion tests "
+                    f"for {args.pkg_dir}: {stale_motion_known}\n"
+                )
+                return 2
+            motion_shard_tests = partition_tests(motion_selected, motion_shards, mn, m_tests_w, m_files_w)
+            print(
+                f"Motion shard {motion_spec} for {args.pkg_dir}: {len(motion_shard_tests)}/{len(motion_selected)} tests "
+                f"(fps={','.join(str(x) for x in motion_fps_passes)}, jobs={args.jobs}, chunk={motion_chunk_size}, known_fails={len(motion_known_fails)})",
+                flush=True,
+            )
+            if not motion_shard_tests and not args.allow_empty_shard:
+                sys.stderr.write(
+                    f"FAIL: motion shard {motion_spec} selected 0 tests (only {len(motion_selected)} selected motion tests total)\n"
+                )
+                return 2
+
+        variants = dict(normal_variants)
+        if motion_shard_tests:
+            for mfps in motion_fps_passes:
+                d = pass_defines(mfps, True)
+                variants.setdefault(variant_key(d), d)
+
+        remaining_to_build: list[tuple[tuple[tuple[str, str], ...], dict[str, str]]] = [
+            (key, d) for key, d in variants.items() if key not in built
+        ]
+        # The first testbin is linked alone: what pionc learns of the package's tests (its `testmeta`, which CI's saved
+        # CAS drops with `--drop-testbin`) does not depend on the defines, so the rest find it made instead of each
+        # making it again side by side (3 variants: 31-33 CPU-s side by side, 10-11 CPU-s first-then-rest).
+        ref_test_list = (ref_names, ref_files)
+
+        def link(idx: int, d: dict[str, str]) -> tuple[str, dict[str, str], str]:
+            b, bin_env, _, _ = build_and_find_testbin(
+                pionc, args.pkg_dir, os.path.join(tmp_dir, f"testbin{idx}"), d, ref_test_list
+            )
+            return b, bin_env, sha256_file(b)
+
+        if not linked_variants and remaining_to_build:
+            t_build = time.monotonic()
+            key0, d0 = remaining_to_build.pop(0)
+            b0, env0, sha0 = link(next_bin_idx, d0)
+            next_bin_idx += 1
             record_variant(key0, b0, env0, sha0)
-        if len(to_build) > 1 and not overlap_links:
-            bex = concurrent.futures.ThreadPoolExecutor(max_workers=len(to_build) - 1)
+            linked_variants.append((key0, d0))
+
+        all_linked = linked_variants + remaining_to_build
+        overlap_links = bool(remaining_to_build) and args.jobs >= 2 and not (args.save_testbin or args.build_only)
+        if remaining_to_build and not overlap_links:
+            bex = concurrent.futures.ThreadPoolExecutor(max_workers=len(remaining_to_build))
             try:
-                futs = {key: bex.submit(link, i, d) for i, (key, d) in enumerate(to_build) if i > 0}
+                futs = {
+                    key: bex.submit(link, next_bin_idx + offset, d)
+                    for offset, (key, d) in enumerate(remaining_to_build)
+                }
                 for key, fut in futs.items():
                     b, bin_env, sha = fut.result()
                     record_variant(key, b, bin_env, sha)
@@ -1027,15 +1052,15 @@ def _main_impl() -> int:
                 raise
             else:
                 bex.shutdown(wait=True)
-        if to_build and not overlap_links:
+        if all_linked and not overlap_links:
             print(
-                f"Linked {len(to_build)} testbin(s) for {args.pkg_dir} in {time.monotonic() - t_build:.1f}s: "
-                + ", ".join(" ".join(f"-D {k}={v}" for k, v in key) or "(no defines)" for key, _ in to_build),
+                f"Linked {len(all_linked)} testbin(s) for {args.pkg_dir} in {time.monotonic() - (t_build or t_all):.1f}s: "
+                + ", ".join(" ".join(f"-D {k}={v}" for k, v in key) or "(no defines)" for key, _ in all_linked),
                 flush=True,
             )
         if args.save_testbin:
             testbin, bin_env = built[variant_key({})]
-            save_testbin(testbin, args.save_testbin, args.pkg_dir, all_tests, bin_env)
+            save_testbin(testbin, args.save_testbin, args.pkg_dir, ref_names, ref_files, bin_env)
         if args.build_only:
             print(f"Build only: ran no test of {args.pkg_dir}", flush=True)
             return 0
@@ -1127,12 +1152,11 @@ def _main_impl() -> int:
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
         try:
             if overlap_links:
-                bex_ov = concurrent.futures.ThreadPoolExecutor(max_workers=len(to_build) - 1)
-                for i, (key, d) in enumerate(to_build):
-                    if i > 0:
-                        link_futs[bex_ov.submit(link, i, d)] = key
+                bex_ov = concurrent.futures.ThreadPoolExecutor(max_workers=len(remaining_to_build))
+                for offset, (key, d) in enumerate(remaining_to_build):
+                    link_futs[bex_ov.submit(link, next_bin_idx + offset, d)] = key
                 print(
-                    f"Linked 1/{len(to_build)} testbin(s) for {args.pkg_dir} in {time.monotonic() - t_build:.1f}s; "
+                    f"Linked {len(linked_variants)}/{len(all_linked)} testbin(s) for {args.pkg_dir} in {time.monotonic() - (t_build or t_all):.1f}s; "
                     f"overlapping {len(link_futs)} remaining link(s) with up to {max(1, args.jobs - len(link_futs))} chunk worker(s)",
                     flush=True,
                 )
@@ -1154,8 +1178,8 @@ def _main_impl() -> int:
                         enqueue_variant(key)
                         if not link_futs:
                             print(
-                                f"Linked {len(to_build)} testbin(s) for {args.pkg_dir} in {time.monotonic() - t_build:.1f}s (overlapped): "
-                                + ", ".join(" ".join(f"-D {k}={v}" for k, v in k2) or "(no defines)" for k2, _ in to_build),
+                                f"Linked {len(all_linked)} testbin(s) for {args.pkg_dir} in {time.monotonic() - (t_build or t_all):.1f}s (overlapped): "
+                                + ", ".join(" ".join(f"-D {k}={v}" for k, v in k2) or "(no defines)" for k2, _ in all_linked),
                                 flush=True,
                             )
                     else:

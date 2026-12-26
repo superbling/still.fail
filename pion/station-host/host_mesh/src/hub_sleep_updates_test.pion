@@ -1,0 +1,64 @@
+// A serverless station updating itself or a runtime does not sleep half way (`PlaneInbox::busy_updates`).
+import "base_codec"
+import "station_sys"
+
+fn su_plane(w : World, slept : AtomicInt) -> Plane {
+  station_sys::set_world(w)
+  let id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let p = hp_make_plane(id, "ws1", "[{\"id\":\"" + id + "\",\"name\":\"b\"}]", MemFs::{ files: Map::new() }, "/hub-sleep-updates", "serverless", false, true, on_sleep=Some(fn() -> Bool { slept.store(1); true }))
+  p.hub.sleep = hub_sleeping_of("serverless", 1000L)
+  p.hub.cursor_path = "/hub-sleep-updates/mesh/hub-cursor.json"
+  p.inbox.busy_sessions(0, 0, false)
+  p
+}
+
+// The id of the `sleep.req` sent since the last look; none sent: "".
+fn su_asked(p : Plane) -> String {
+  let mut id = ""
+  for f in hp_drain_outbox(p) { if hub_text(f, "type") == "sleep.req" { id = hub_text(f, "id") } }
+  id
+}
+
+fn su_let(p : Plane, id : String, now : Int64) -> Unit {
+  p.hub_peer_frame(base_codec::json_obj([("type", base_codec::json_str("sleep.ok")), ("id", base_codec::json_str(id)), ("sleepSeq", base_codec::json_int(0))]), now, now / 1000L)
+}
+
+test "hub sleep: an update under way is work" {
+  let p = PlaneInbox::new()
+  p.busy_sessions(0, 0, false)
+  debug_assert(!p.busy.any(), "idle")
+  p.busy_updates(true)
+  debug_assert(p.busy.any(), "updating")
+  p.busy_sessions(0, 0, false)
+  debug_assert(p.busy.any(), "the sessions' own word does not clear it")
+  p.busy_updates(false)
+  debug_assert(!p.busy.any(), "idle once it ended")
+}
+
+test "hub sleep: a station updating never asks to sleep, and does once the update ended" (w : World) {
+  let slept = AtomicInt::new(0)
+  let p = su_plane(w, slept)
+  p.inbox.busy_updates(true)
+  for i in 0..<15 { p.hub_answers_tick(1000L + i.to_int64() * 1000L, 1L + i.to_int64()) }
+  debug_assert(su_asked(p) == "", "not asked while updating")
+  p.inbox.busy_updates(false)
+  p.hub_answers_tick(20000L, 20L)
+  debug_assert(su_asked(p) == "", "idle from now, not from before the update")
+  p.hub_answers_tick(21100L, 21L)
+  let id = su_asked(p)
+  debug_assert(id != "", "asked once idle long enough")
+  su_let(p, id, 21200L)
+  debug_assert(slept.load() == 1 && p.hub.sleep_committed, "asleep")
+}
+
+test "hub sleep: an update begun while asking to sleep keeps the station awake" (w : World) {
+  let slept = AtomicInt::new(0)
+  let p = su_plane(w, slept)
+  p.hub_answers_tick(1000L, 1L)
+  p.hub_answers_tick(2100L, 2L)
+  let id = su_asked(p)
+  debug_assert(id != "", "asked")
+  p.inbox.busy_updates(true)
+  su_let(p, id, 2200L)
+  debug_assert(slept.load() == 0 && !p.hub.sleep_committed, "let, but awake")
+}

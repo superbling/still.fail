@@ -62,12 +62,13 @@ fn suggest_chat_payload(title : String, said : Array[base_codec::Json]) -> Strin
   ]))
 }
 
-// Whether this station has reply suggestions turned off for `viewer` (fail-open if the row or table cannot be read).
-fn suggest_disabled_for(db : sql_db::Db, ws : String, sub : String) -> Bool {
+// Whether `sub` turned suggestions on having read what is sent for them: nobody else's chat goes to a model, nor
+// anyone's whose choice cannot be read.
+fn suggest_chosen_by(db : sql_db::Db, ws : String, sub : String) -> Bool {
   if sub == "" { return false }
   match db.first("SELECT json FROM reply_suggest_prefs WHERE ws=?1 AND sub=?2", [base_codec::json_str(ws), base_codec::json_str(sub)]) {
     Ok(Some(r)) => match base_codec::json_parse(text_column(r, "json")) {
-      Ok(j) => base_codec::json_get(j, "enabled") is Some(base_codec::Json::Bool(false))
+      Ok(j) => match reply_suggest_of(j) { Ok(p) => p.enabled && p.told; Err(_) => false }
       Err(_) => false
     }
     _ => false
@@ -77,7 +78,7 @@ fn suggest_disabled_for(db : sql_db::Db, ws : String, sub : String) -> Bool {
 fn SuggestJob::chat(self : SuggestJob, w : World, reads : Option[IndexStop]) -> Result[String, String] {
   let id = sql_db::int64_to_json(self.thread)
   let db = stopped_store_open(self.data, 5000, reads)?
-  if suggest_disabled_for(db, self.ask.viewer.workspace, self.ask.viewer.sub) {
+  if !suggest_chosen_by(db, self.ask.viewer.workspace, self.ask.viewer.sub) {
     db.close()
     return Ok("")
   }
@@ -95,16 +96,181 @@ fn SuggestJob::chat(self : SuggestJob, w : World, reads : Option[IndexStop]) -> 
   }
 }
 
+// Whether the chat may go to its Garden now: that Garden says its owner has suggestions on, asked with nothing of the
+// chat before each one and never kept, so none is sent from the moment they are off. A Garden that does not say has them
+// off. The workspace's Garden and token are looked at after its word: one connected in its place meanwhile is sent
+// nothing on it, and neither is the one let go of.
+fn SuggestJob::taken_now(self : SuggestJob, w : World, stop : host_runtime::CancelToken) -> Bool {
+  if host_upkeep::garden_suggests_on(w, self.garden.origin, self.garden.token, stop) != Some(true) { return false }
+  match suggest_garden(self.data, self.ask.viewer.workspace) {
+    Some(g) => garden_mark(g) == garden_mark(self.garden) && g.token == self.garden.token
+    None => false
+  }
+}
+
 fn SuggestJob::run(self : SuggestJob, w : World, stop : host_runtime::CancelToken, reads : Option[IndexStop]) -> Unit {
+  let none = fn() -> Unit { self.ask.answer(200, "application/json", suggest_reply([])) }
+  if !self.taken_now(w, stop) { none(); return }
+  // (read after that wait: a member who turned them off meanwhile is heard)
   let body = match self.chat(w, reads) {
     Ok(b) => b
     Err(_) if index_stop_said(reads) => { self.ask.answer(503, "application/json", READ_STOPPED_BODY); return }
     Err(e) => { self.ask.answer(500, "application/json", said_body(e)); return }
   }
-  if body == "" { self.ask.answer(200, "application/json", suggest_reply([])); return }
+  if body == "" { none(); return }
   match host_upkeep::garden_suggest(w, self.garden.origin, self.garden.token, body, stop) {
     Ok(items) => self.ask.answer(200, "application/json", suggest_reply(items))
     // (a suggestion is only ever offered: why there is none is Garden's to log, never a person's to read)
     Err(_) => self.ask.answer(503, "application/json", said_body("suggestions are not available now"))
   }
+}
+
+// ── whether the workspace's Garden offers suggestions at all (`garden` of `GET /reply-suggest`) ──
+
+// How long Garden's word stands before a read asks it again: nothing tells of its owner turning them on or off.
+let SUGGEST_OFFER_STANDS_MS : Int64 = 60000L
+
+struct SuggestOffer {
+  // Whose word it is (`garden_mark`): one connected in its place starts with none.
+  mark : String
+  mut on : Option[Bool]
+  mut at : Int64
+  mut asking : Bool
+}
+
+// What each workspace's Garden last said, in memory. A read answers of it at once and waits for no Garden: what a person
+// chose is on its way behind that read (the core's `reply_suggest_carry`), and Garden is asked once at a time.
+struct SuggestOffers {
+  kept : Mutex[Map[String, SuggestOffer]]
+}
+
+struct SuggestOfferedJob {
+  workspace : String
+  garden : station_cloud::CloudGarden
+  offers : SuggestOffers
+  box : host_runtime::Mailbox[Request]
+}
+
+fn garden_mark(g : station_cloud::CloudGarden) -> String {
+  g.origin + "\u{0}" + g.tenant_slug
+}
+
+fn SuggestOffers::new() -> SuggestOffers {
+  SuggestOffers::{ kept: Mutex::new(Map::new()) }
+}
+
+// What is known of `ws`'s Garden `mark`, and whether the caller is to ask it now.
+fn SuggestOffers::read(self : SuggestOffers, ws : String, mark : String, now : Int64) -> (Option[Bool], Bool) {
+  self.kept.with_lock(fn(kept) {
+    let o = match kept.get(ws) {
+      Some(o) if o.mark == mark => o
+      _ => {
+        let fresh = SuggestOffer::{ mark, on: None, at: 0L, asking: false }
+        kept.set(ws, fresh)
+        fresh
+      }
+    }
+    let ask = !o.asking && (o.on.is_none() || now - o.at >= SUGGEST_OFFER_STANDS_MS)
+    if ask { o.asking = true }
+    (o.on, ask)
+  })
+}
+
+// Garden `mark` was asked for `ws`, `on` its word (none: it did not say, and what it said before stands). Whether that
+// is news to the workspace's members; never where another Garden is connected since.
+fn SuggestOffers::said(self : SuggestOffers, ws : String, mark : String, on : Option[Bool], now : Int64) -> Bool {
+  self.kept.with_lock(fn(kept) {
+    match kept.get(ws) {
+      Some(o) if o.mark == mark => {
+        o.asking = false
+        if on.is_none() { return false }
+        let news = o.on != on
+        o.on = on
+        o.at = now
+        news
+      }
+      _ => false
+    }
+  })
+}
+
+// A person's choice as read, and beside it what their workspace's Garden is known to say of suggestions.
+fn Remoting::reply_suggest_read(self : Remoting, said : host_http::Reply, ws : String) -> host_http::Reply {
+  if said.status != 200 { return said }
+  let garden = match suggest_garden(self.data, ws) { Some(g) => g; None => return said }
+  let mark = garden_mark(garden)
+  let (on, ask) = self.offers.read(ws, mark, clock_monotonic_us() / 1000L)
+  if ask {
+    let job = SuggestOffered(SuggestOfferedJob::{ workspace: ws, garden, offers: self.offers, box: self.box })
+    let begun = match self.suggests { Some(p) => p.submit(job); None => false }
+    if !begun { let _ = self.offers.said(ws, mark, None, 0L) }
+  }
+  reply(200, suggest_offered_body(said.body, garden, on))
+}
+
+fn SuggestOfferedJob::run(self : SuggestOfferedJob, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let on = host_upkeep::garden_suggests_on(w, self.garden.origin, self.garden.token, stop)
+  // (its members read again only as the word changes: a read that changed nothing would ask for the next for ever)
+  if self.offers.said(self.workspace, garden_mark(self.garden), on, clock_monotonic_us() / 1000L) {
+    if self.box.send(Request::GardenMoved(self.workspace)) { wake() }
+  }
+}
+
+// `garden: {origin, tenant_slug, suggests}` put to the choice, naming the Garden workspace asked: one connected in its
+// place is not taken for it. No `suggests` while it has not said; no `garden` where there is none.
+fn suggest_offered_body(said : String, g : station_cloud::CloudGarden, on : Option[Bool]) -> String {
+  match base_codec::json_parse(said) {
+    Ok(Obj(fields)) => {
+      let out = fields.copy()
+      let garden = [("origin", base_codec::json_str(g.origin)), ("tenant_slug", base_codec::json_str(g.tenant_slug))]
+      match on { Some(suggests) => garden.push(("suggests", base_codec::json_bool(suggests))); None => () }
+      out.push(("garden", base_codec::json_obj(garden)))
+      base_codec::json_stringify(base_codec::json_obj(out))
+    }
+    _ => said
+  }
+}
+
+// The Garden workspaces this station's are connected to, as last told: one connected, changed or let go of is told to
+// its members, who read again what it offers (the catalog's thread, as cloud.json changes: releases_catalog.pion).
+struct GardenTell {
+  mut marks : Map[String, String]
+  mut pending : Array[String]
+}
+
+fn garden_marks(state : Option[station_cloud::CloudState]) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for pair in host_upkeep::active_garden_bindings(state) {
+    let (ws, g) = pair
+    out.set(ws, garden_mark(g))
+  }
+  out
+}
+
+fn GardenTell::new(state : Option[station_cloud::CloudState]) -> GardenTell {
+  GardenTell::{ marks: garden_marks(state), pending: [] }
+}
+
+fn GardenTell::moved(self : GardenTell, state : Option[station_cloud::CloudState]) -> Unit {
+  let now = garden_marks(state)
+  for ws in now.keys() { if self.marks.get(ws) != now.get(ws) && !self.pending.contains(ws) { self.pending.push(ws) } }
+  for ws in self.marks.keys() { if !now.contains(ws) && !self.pending.contains(ws) { self.pending.push(ws) } }
+  self.marks = now
+}
+
+fn GardenTell::flush(self : GardenTell, box : Option[host_runtime::Mailbox[Request]]) -> Unit {
+  if self.pending.length() == 0 { return }
+  let left : Array[String] = []
+  match box {
+    Some(b) => {
+      for ws in self.pending { if b.try_send(Request::GardenMoved(ws)) { wake() } else { left.push(ws) } }
+    }
+    None => return
+  }
+  self.pending = left
+}
+
+fn MemberEvents::tell_garden_moved(self : MemberEvents, ws : String) -> Unit {
+  let of = base_codec::json_obj([("workspace", base_codec::json_str(ws))])
+  self.tell("replySuggest", of, of, Some("replySuggest\u{0}" + ws))
 }

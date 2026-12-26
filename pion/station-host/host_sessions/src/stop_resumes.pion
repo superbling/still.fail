@@ -1,0 +1,34 @@
+import "base_codec"
+import "sql_db"
+
+// A turn a stop of the station cut off (the machine shut down or restarted, its service stopped; never an update, whose
+// next process takes everything up) goes on by itself in the next process as one a crash cut off does (crash_resumes.pion).
+// But a stop is nothing a turn brings on itself, so it may go on so more than once: `STOP_RESUMES_MOST` times in a row,
+// then a person is left to, lest a machine that restarts over and over runs the same turn for ever.
+
+let STOP_RESUMES_MOST : Int = 3
+
+// How many times in a row each chat went on so, and when it last did.
+let STOP_RESUMES_DDL : String = "CREATE TABLE IF NOT EXISTS stop_resumes (session TEXT PRIMARY KEY NOT NULL, count INTEGER NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID"
+
+// How many times in a row `key` went on after a stop. None are counted from before a turn of it that completed or a
+// person's message in it: read of what the store holds, so nothing has to clear it. An update's restart does neither.
+fn stop_resumes_of(db : sql_db::Db, key : String) -> Result[Int, sql_db::SqlError] {
+  if !db.has_schema("table", "stop_resumes")? { return Ok(0) }
+  let k = base_codec::json_str(key)
+  let row = match db.first("SELECT count,at FROM stop_resumes WHERE session=?1", [k])? { Some(r) => r; None => return Ok(0) }
+  let at = int_column(row, "at")
+  let since = [k, sql_db::int64_to_json(at)]
+  if db.first("SELECT 1 FROM turns WHERE session_key=?1 AND started_at>=?2 AND outcome='completed' AND kind!='title' LIMIT 1", since)?.is_some() { return Ok(0) }
+  // (each thread's last by its number, entries_people_by_n: never a walk of a long chat)
+  if db.first("SELECT 1 FROM thread_sessions j WHERE j.session=?1 AND j.left_at IS NULL AND (SELECT e.at FROM entries e WHERE e.thread=j.thread AND e.author_kind='person' AND e.kind='message' ORDER BY e.n DESC LIMIT 1)>?2 LIMIT 1", since)?.is_some() { return Ok(0) }
+  Ok(int_column(row, "count").to_int())
+}
+
+// One more, in the write that ends the turn as cut off (`end_cut_off_in_db`): never one without the other.
+fn stop_resume_counted(t : sql_db::Db, key : String, at : Int64) -> Result[Unit, sql_db::SqlError] {
+  let count = stop_resumes_of(t, key)? + 1
+  t.exec(STOP_RESUMES_DDL)?
+  let _ = t.run("INSERT OR REPLACE INTO stop_resumes(session,count,at) VALUES(?1,?2,?3)", [base_codec::json_str(key), base_codec::json_int(count), sql_db::int64_to_json(at)])?
+  Ok(())
+}

@@ -10,6 +10,7 @@
 // read from here where `sql_db::Db::usage_15m_cache_gens` says none: within a transaction but a read snapshot with
 // nothing written, of a store with no file of its own, or while a commit that may change past days is under way.
 import "base_codec"
+import "imm_map"
 import "readops_core"
 import "sql_db"
 
@@ -60,17 +61,17 @@ struct KeptToday {
   done_q : Int64
   done_calls : Int64
   done_tokens : Int64
-  done_groups : Array[KeptGroup]
-  done_slots : Array[KeptGroupSlot]
-  done_ids : Map[String, Int]
-  done_quarters : Map[Int64, QuarterRows]
-  done_sigs : Map[Int64, (Int64, Int64)]
+  done_groups : ImmArray[KeptGroup]
+  done_slots : Mutex[Array[KeptGroupSlot]]
+  done_ids : imm_map::ImmMap[String, Int]
+  done_quarters : imm_map::ImmMap[Int64, KeptQuarter]
+  done_sigs : imm_map::ImmMap[Int64, (Int64, Int64)]
   done_quarter_rows : Int
   cur_q : Int64
   cur_calls : Int64
   cur_tokens : Int64
   cur_valid : Bool
-  cur_groups : Array[KeptGroup]
+  cur_groups : ImmArray[KeptGroup]
 }
 
 /// What says the past days are as they were: the quarter today begins with, the calls and tokens of every quarter
@@ -105,9 +106,9 @@ struct UsageKept {
   sess_gen : Int
   sig : HistSig
   /// By local day read, its groups in `usage_order` (`[]`: none).
-  days : Map[Int64, Array[KeptGroup]]
+  days : imm_map::ImmMap[Int64, ImmArray[KeptGroup]]
   /// Calls and tokens for exactly the same days, including empty ones.
-  day_sigs : Map[Int64, (Int64, Int64)]
+  day_sigs : imm_map::ImmMap[Int64, (Int64, Int64)]
   rows : Int
   /// Today's incrementally maintained quarters, if bounded.
   today : Option[KeptToday]
@@ -276,14 +277,14 @@ fn sessions_stand(
   if past.length() == 0 && done.length() == 0 && !today { Ok(SessionsCheck::AllStand) } else { Ok(SessionsCheck::Touched(past, done, today)) }
 }
 
-fn covers_days(days : Map[Int64, Array[KeptGroup]], lo : Int64, hi : Int64) -> Bool {
+fn covers_days(days : imm_map::ImmMap[Int64, ImmArray[KeptGroup]], lo : Int64, hi : Int64) -> Bool {
   for d in lo..<hi {
     if !days.contains(d) { return false }
   }
   true
 }
 
-fn day_sig(groups : Array[KeptGroup]) -> (Int64, Int64) {
+fn day_sig(groups : ImmArray[KeptGroup]) -> (Int64, Int64) {
   let mut calls = 0L
   let mut tokens = 0L
   for g in groups {
@@ -296,7 +297,7 @@ fn day_sig(groups : Array[KeptGroup]) -> (Int64, Int64) {
 /// Check all candidate days, even outside this request, before publishing the new aggregate.
 fn validate_kept_days(
   conn : sql_db::Db, viewer : Option[Viewer], off_q : Int64,
-  days : Map[Int64, Array[KeptGroup]], sigs : Map[Int64, (Int64, Int64)],
+  days : Map[Int64, ImmArray[KeptGroup]], sigs : Map[Int64, (Int64, Int64)],
 ) -> Result[Unit, sql_db::SqlError] {
   if days.length() == 0 { return Ok(()) }
   let keys = days.keys()
@@ -308,7 +309,7 @@ fn validate_kept_days(
   }
   validate_kept_totals(conn, viewer, lo * 96L - off_q, (hi + 1L) * 96L - off_q, Some(off_q), sigs)?
   for d in keys {
-    if !sigs.contains(d) { let _ = days.remove(d) }
+    if !sigs.contains(d) { days.remove(d) }
   }
   Ok(())
 }
@@ -336,9 +337,7 @@ fn validate_kept_totals(
     totals.set(d, (calls + cur.raw_i64(1), tokens + cur.raw_i64(2)))
   })?
   for d in sigs.keys() {
-    if sigs[d] != totals.get(d).unwrap_or((0L, 0L)) {
-      let _ = sigs.remove(d)
-    }
+    if sigs.get(d) != Some(totals.get(d).unwrap_or((0L, 0L))) { sigs.remove(d) }
   }
   Ok(())
 }
@@ -503,10 +502,15 @@ fn kept_group(k : KeptGroup) -> Group {
     cache_write_long: k.cache_write_long.to_double(), output: k.output.to_double() }
 }
 
-fn kept_arr(rows : Array[UsageTotal]) -> Array[KeptGroup] {
+fn kept_arr(rows : Array[UsageTotal]) -> ImmArray[KeptGroup] {
   let out : Array[KeptGroup] = []
   for t in rows { out.push(kept_of(t)) }
-  out
+  out.take_imm()
+}
+
+fn no_groups() -> ImmArray[KeptGroup] {
+  let none : Array[KeptGroup] = []
+  none.take_imm()
 }
 
 fn kept_order(a : KeptGroup, b : KeptGroup) -> Int {
@@ -541,7 +545,7 @@ fn kept_add(a : KeptGroup, b : KeptGroup) -> KeptGroup {
   }
 }
 
-fn merge_kept_into(a : Array[KeptGroup], b : Array[KeptGroup]) -> Array[KeptGroup] {
+fn merge_kept_into(a : ImmArray[KeptGroup], b : ImmArray[KeptGroup]) -> ImmArray[KeptGroup] {
   if a.length() == 0 { return b }
   if b.length() == 0 { return a }
   let out : Array[KeptGroup] = []
@@ -569,10 +573,10 @@ fn merge_kept_into(a : Array[KeptGroup], b : Array[KeptGroup]) -> Array[KeptGrou
     out.push(b[j])
     j = j + 1
   }
-  out
+  out.take_imm()
 }
 
-fn merge_kept_groups(a : Array[KeptGroup], b : Array[KeptGroup], out : Array[Group]) -> Unit {
+fn merge_kept_groups(a : ImmArray[KeptGroup], b : ImmArray[KeptGroup], out : Array[Group]) -> Unit {
   let mut i = 0
   let mut j = 0
   while i < a.length() && j < b.length() {
@@ -618,25 +622,42 @@ struct KeptGroupSlot {
   mut output : Int64
 }
 
-/// One slot index and six counters per source row. Published arrays are immutable.
+/// No slots yet. They are changed under their lock while they are made, and never once an entry keeps them.
+fn no_slots() -> Mutex[Array[KeptGroupSlot]] { Mutex::new([]) }
+
+fn slots_length(slots : Mutex[Array[KeptGroupSlot]]) -> Int { slots.with_lock(fn(ss) { ss.length() }) }
+
+/// One slot index and six counters per source row, of a quarter being read.
 struct QuarterRows {
   gids : Array[Int]
   vals : Array[Int64]
+}
+
+/// A quarter's rows as kept.
+struct KeptQuarter {
+  gids : ImmArray[Int]
+  vals : ImmArray[Int64]
+}
+
+fn QuarterRows::kept(self : QuarterRows) -> KeptQuarter {
+  KeptQuarter::{ gids: self.gids.to_imm(), vals: self.vals.to_imm() }
 }
 
 fn empty_quarter_rows() -> QuarterRows {
   QuarterRows::{ gids: [], vals: [] }
 }
 
-fn add_quarter_row(rows : QuarterRows, slots : Array[KeptGroupSlot], gid : Int, calls : Int64, input : Int64, read : Int64, write : Int64, long_write : Int64, output : Int64) -> Unit {
-  let s = slots[gid]
-  s.count = s.count + 1
-  s.calls = s.calls + calls
-  s.input = s.input + input
-  s.cache_read = s.cache_read + read
-  s.cache_write = s.cache_write + write
-  s.cache_write_long = s.cache_write_long + long_write
-  s.output = s.output + output
+fn add_quarter_row(rows : QuarterRows, slots : Mutex[Array[KeptGroupSlot]], gid : Int, calls : Int64, input : Int64, read : Int64, write : Int64, long_write : Int64, output : Int64) -> Unit {
+  slots.with_lock(fn(ss) {
+    let s = ss[gid]
+    s.count = s.count + 1
+    s.calls = s.calls + calls
+    s.input = s.input + input
+    s.cache_read = s.cache_read + read
+    s.cache_write = s.cache_write + write
+    s.cache_write_long = s.cache_write_long + long_write
+    s.output = s.output + output
+  })
   rows.gids.push(gid)
   let v = rows.vals
   v.push(calls)
@@ -647,47 +668,51 @@ fn add_quarter_row(rows : QuarterRows, slots : Array[KeptGroupSlot], gid : Int, 
   v.push(output)
 }
 
-fn subtract_quarter(rows : QuarterRows, slots : Array[KeptGroupSlot]) -> Unit {
+fn subtract_quarter(rows : KeptQuarter, slots : Mutex[Array[KeptGroupSlot]]) -> Unit {
   let v = rows.vals
-  for i in 0..<rows.gids.length() {
-    let s = slots[rows.gids[i]]
-    let j = i * 6
-    s.count = s.count - 1
-    s.calls = s.calls - v[j]
-    s.input = s.input - v[j + 1]
-    s.cache_read = s.cache_read - v[j + 2]
-    s.cache_write = s.cache_write - v[j + 3]
-    s.cache_write_long = s.cache_write_long - v[j + 4]
-    s.output = s.output - v[j + 5]
-  }
+  slots.with_lock(fn(ss) {
+    for i in 0..<rows.gids.length() {
+      let s = ss[rows.gids[i]]
+      let j = i * 6
+      s.count = s.count - 1
+      s.calls = s.calls - v[j]
+      s.input = s.input - v[j + 1]
+      s.cache_read = s.cache_read - v[j + 2]
+      s.cache_write = s.cache_write - v[j + 3]
+      s.cache_write_long = s.cache_write_long - v[j + 4]
+      s.output = s.output - v[j + 5]
+    }
+  })
 }
 
-fn slot_groups(slots : Array[KeptGroupSlot]) -> Array[KeptGroup] {
+fn slot_groups(slots : Mutex[Array[KeptGroupSlot]]) -> ImmArray[KeptGroup] {
   let groups : Array[KeptGroup] = []
-  for s in slots {
-    // A row can have zero calls and tokens. Only its presence decides membership.
-    if s.count > 0 {
-      groups.push(KeptGroup::{
-        day: s.day, session: s.session, thread: s.thread, person: s.person, profile: s.profile, runtime: s.runtime, model: s.model, fast: s.fast,
-        calls: s.calls, input: s.input, cache_read: s.cache_read, cache_write: s.cache_write, cache_write_long: s.cache_write_long, output: s.output,
-      })
+  slots.with_lock(fn(ss) {
+    for s in ss {
+      // A row can have zero calls and tokens. Only its presence decides membership.
+      if s.count > 0 {
+        groups.push(KeptGroup::{
+          day: s.day, session: s.session, thread: s.thread, person: s.person, profile: s.profile, runtime: s.runtime, model: s.model, fast: s.fast,
+          calls: s.calls, input: s.input, cache_read: s.cache_read, cache_write: s.cache_write, cache_write_long: s.cache_write_long, output: s.output,
+        })
+      }
     }
-  }
-  readops_core::stable_sort(groups, kept_order)
+  })
+  readops_core::stable_sort(groups, kept_order).to_imm()
 }
 
 struct CompletedQuarters {
-  groups : Array[KeptGroup]
-  slots : Array[KeptGroupSlot]
-  ids : Map[String, Int]
-  quarters : Map[Int64, QuarterRows]
-  sigs : Map[Int64, (Int64, Int64)]
+  groups : ImmArray[KeptGroup]
+  slots : Mutex[Array[KeptGroupSlot]]
+  ids : imm_map::ImmMap[String, Int]
+  quarters : imm_map::ImmMap[Int64, KeptQuarter]
+  sigs : imm_map::ImmMap[Int64, (Int64, Int64)]
   rows : Int
   hit : Bool
 }
 
-fn merged_only(groups : Array[KeptGroup], hit : Bool) -> CompletedQuarters {
-  CompletedQuarters::{ groups: groups, slots: [], ids: Map::new(), quarters: Map::new(), sigs: Map::new(), rows: 0, hit: hit }
+fn merged_only(groups : ImmArray[KeptGroup], hit : Bool) -> CompletedQuarters {
+  CompletedQuarters::{ groups: groups, slots: no_slots(), ids: imm_map::empty(), quarters: imm_map::empty(), sigs: imm_map::empty(), rows: 0, hit: hit }
 }
 
 fn in_spans(q : Int64, spans : Array[(Int64, Int64)]) -> Bool {
@@ -697,21 +722,32 @@ fn in_spans(q : Int64, spans : Array[(Int64, Int64)]) -> Bool {
   false
 }
 
-/// Copy mutable totals before subtraction. An unchanged quarter inside a coalesced span is also read again.
+/// The slots kept, copied before subtraction for their totals change. An unchanged quarter inside a coalesced span is also read again.
 fn copy_kept_quarters(
-  td : KeptToday, spans : Array[(Int64, Int64)], slots : Array[KeptGroupSlot], ids : Map[String, Int],
-  quarters : Map[Int64, QuarterRows], sigs : Map[Int64, (Int64, Int64)],
-) -> Unit {
-  for s in td.done_slots { slots.push(KeptGroupSlot::{ ..s, count: s.count }) }
-  for id in td.done_ids.keys() { ids.set(id, td.done_ids[id]) }
-  for q in td.done_quarters.keys() {
-    if !sigs.contains(q) || in_spans(q, spans) {
-      subtract_quarter(td.done_quarters[q], slots)
-      let _ = sigs.remove(q)
-    } else {
-      quarters.set(q, td.done_quarters[q])
+  td : KeptToday, spans : Array[(Int64, Int64)], ids : Map[String, Int],
+  quarters : Map[Int64, KeptQuarter], sigs : Map[Int64, (Int64, Int64)],
+) -> Mutex[Array[KeptGroupSlot]] {
+  let slots = td.done_slots.with_lock(fn(ss) {
+    let copy : Array[KeptGroupSlot] = []
+    for s in ss {
+      copy.push(KeptGroupSlot::{
+        day: s.day, session: s.session, thread: s.thread, person: s.person, profile: s.profile, runtime: s.runtime, model: s.model, fast: s.fast,
+        count: s.count, calls: s.calls, input: s.input, cache_read: s.cache_read, cache_write: s.cache_write, cache_write_long: s.cache_write_long,
+        output: s.output,
+      })
     }
-  }
+    Mutex::new(move copy)
+  })
+  td.done_ids.each(fn(id, gid) { ids.set(id, gid) })
+  td.done_quarters.each(fn(q, rows) {
+    if !sigs.contains(q) || in_spans(q, spans) {
+      subtract_quarter(rows, slots)
+      sigs.remove(q)
+    } else {
+      quarters.set(q, rows)
+    }
+  })
+  slots
 }
 
 fn completed_quarters(
@@ -733,10 +769,8 @@ fn completed_quarters(
         let suffix = usage_totals_span(conn, td.done_q * quarter_ms(), hi * quarter_ms(), offset, viewer)?
         return Ok(merged_only(merge_kept_into(td.done_groups, kept_arr(suffix)), true))
       }
-      if td.done_slots.length() <= kept_max_today_rows() * 2 {
-        for q in td.done_sigs.keys() {
-          if lo <= q && q < hi && !touched.contains(q) { sigs.set(q, td.done_sigs[q]) }
-        }
+      if slots_length(td.done_slots) <= kept_max_today_rows() * 2 {
+        td.done_sigs.each(fn(q, s) { if lo <= q && q < hi && !touched.contains(q) { sigs.set(q, s) } })
         if !same && !appended && sigs.length() > 0 {
           validate_kept_totals(conn, viewer, lo, hi, None, sigs)?
         }
@@ -757,13 +791,13 @@ fn completed_quarters(
     runs.push((first, q))
   }
   let spans = if runs.length() > 4 { [(runs[0].0, runs[runs.length() - 1].1)] } else { runs }
-  let slots : Array[KeptGroupSlot] = []
+  let mut slots = no_slots()
   let ids : Map[String, Int] = Map::new()
-  let quarters : Map[Int64, QuarterRows] = Map::new()
+  let quarters : Map[Int64, KeptQuarter] = Map::new()
   // A full span overwrites every signature. Start with empty slots, even if some buckets matched.
   if sigs.length() > 0 && !(spans.length() == 1 && spans[0] == (lo, hi)) {
     match prev {
-      Some(td) => copy_kept_quarters(td, spans, slots, ids, quarters, sigs)
+      Some(td) => slots = copy_kept_quarters(td, spans, ids, quarters, sigs)
       None => ()
     }
   }
@@ -771,12 +805,13 @@ fn completed_quarters(
     usage_totals_span_into(conn, span.0, span.1, offset, viewer, slots, ids, quarters, sigs)?
   }
   let groups = slot_groups(slots)
+  let done_quarters = imm_map::take_imm(quarters)
   let mut rows = 0
-  for k in quarters.keys() { rows += quarters[k].gids.length() }
-  if rows > kept_max_today_rows() * 4 || slots.length() > kept_max_today_rows() * 2 {
+  done_quarters.each(fn(_, q) { rows += q.gids.length() })
+  if rows > kept_max_today_rows() * 4 || slots_length(slots) > kept_max_today_rows() * 2 {
     return Ok(merged_only(groups, hit))
   }
-  Ok(CompletedQuarters::{ groups: groups, slots: slots, ids: ids, quarters: quarters, sigs: sigs, rows: rows, hit: hit })
+  Ok(CompletedQuarters::{ groups: groups, slots: slots, ids: imm_map::take_imm(ids), quarters: done_quarters, sigs: imm_map::take_imm(sigs), rows: rows, hit: hit })
 }
 
 /// The start of local day `d` at `off_q` quarters east, in ms.
@@ -879,17 +914,21 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
     }
     let tsig = today_sigs(conn, viewer, day_q0, max_q, prev_done_q)?
     let sig = tsig.past
-    // Published maps are immutable. A full hit shares both maps. Copy before any fill or invalidation.
+    // What is kept is never changed. A full hit shares both maps (no draft). Any fill or invalidation is of a copy.
     let mut touched_qs : Map[Int64, Bool] = Map::new()
     let mut touched_cur = false
-    let (days, day_sigs, prev_today) : (Map[Int64, Array[KeptGroup]], Map[Int64, (Int64, Int64)], Option[KeptToday]) = match was {
+    let mut whole_hit : Option[UsageKept] = None
+    let (days, day_sigs, prev_today) : (Map[Int64, ImmArray[KeptGroup]], Map[Int64, (Int64, Int64)], Option[KeptToday]) = match was {
       Some(k) if k.gen == gen0 && k.sig.since == sig.since => {
         let check = sessions_stand(conn, viewer, k.sess_gen, sess0, tail_day, off_q, max_q)?
         match check {
           SessionsCheck::Overflow => (Map::new(), Map::new(), None)
-          SessionsCheck::AllStand if sig_same(k.sig, sig) && covers_days(k.days, d_lo, d_hi) => (k.days, k.day_sigs, k.today)
+          SessionsCheck::AllStand if sig_same(k.sig, sig) && covers_days(k.days, d_lo, d_hi) => {
+            whole_hit = Some(k)
+            (Map::new(), Map::new(), k.today)
+          }
           _ => {
-            let days : Map[Int64, Array[KeptGroup]] = Map::new()
+            let days : Map[Int64, ImmArray[KeptGroup]] = Map::new()
             let day_sigs : Map[Int64, (Int64, Int64)] = Map::new()
             let touched : Map[Int64, Bool] = match check {
               SessionsCheck::Touched(tp, tq, tc) => {
@@ -899,12 +938,8 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
               }
               _ => Map::new()
             }
-            for d in k.days.keys() {
-              if d < tail_day && !touched.contains(d) {
-                days.set(d, k.days[d])
-                day_sigs.set(d, k.day_sigs[d])
-              }
-            }
+            k.days.each(fn(d, gs) { if d < tail_day && !touched.contains(d) { days.set(d, gs) } })
+            k.day_sigs.each(fn(d, s) { if d < tail_day && !touched.contains(d) { day_sigs.set(d, s) } })
             // At midnight check the old boundary first. Yesterday still needs a whole-day read.
             if !sig_same(k.sig, sig) && !(k.sig.tail_q0 < day_q0 && sig_same(hist_sig(conn, viewer, k.sig.tail_q0)?, k.sig)) {
               validate_kept_days(conn, viewer, off_q, days, day_sigs)?
@@ -918,7 +953,7 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
     // Bound the number of scans for scattered changes. Count only the days that were missing.
     let runs : Array[(Int64, Int64)] = []
     let mut filled = 0
-    let mut d = d_lo
+    let mut d = if whole_hit is Some(_) { d_hi } else { d_lo }
     while d < d_hi {
       if days.contains(d) {
         d += 1L
@@ -945,23 +980,27 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
       }
       for x in m_lo..<d {
         let arr = match by_day.get(x) {
-          Some(a) => a
-          None => []
+          Some(a) => a.to_imm()
+          None => no_groups()
         }
         days.set(x, arr)
         day_sigs.set(x, day_sig(arr))
       }
     }
+    let (days, day_sigs) = match whole_hit {
+      Some(k) => (k.days, k.day_sigs)
+      None => (imm_map::take_imm(days), imm_map::take_imm(day_sigs))
+    }
     let lo_ms = day_ms(d_lo, off_q)
     // (none before the oldest quarter where the read begins there)
     let leading = if !clamped && from < lo_ms { usage_totals_span(conn, from, lo_ms, offset, viewer)? } else { [] }
-    let mut today_pair : Option[(Array[KeptGroup], Array[KeptGroup])] = None
+    let mut today_pair : Option[(ImmArray[KeptGroup], ImmArray[KeptGroup])] = None
     let mut keep_today : Option[KeptToday] = prev_today
     // A history-only read also advances sess_gen. Never publish a stale quarter under it.
     if !can_use_today {
       keep_today = match prev_today {
         Some(td) if touched_qs.length() == 0 && td.done_q == max_q && touched_cur =>
-        Some(KeptToday::{ ..td, cur_valid: false, cur_groups: [] })
+        Some(KeptToday::{ ..td, cur_valid: false, cur_groups: no_groups() })
         _ if touched_qs.length() > 0 || touched_cur => None
         _ => prev_today
       }
@@ -976,13 +1015,13 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
       let done = completed_quarters(conn, viewer, offset, day_q0, max_q, tsig, prev_td, touched_qs)?
       let done_groups = done.groups
       // The newest quarter as kept whole, if it stands.
-      let prev_cur : Option[Array[KeptGroup]] = match prev_td {
+      let prev_cur : Option[ImmArray[KeptGroup]] = match prev_td {
         Some(td) if !touched_cur && td.cur_valid && td.cur_q == max_q && td.cur_calls == tsig.cur_calls && td.cur_tokens == tsig.cur_tokens =>
         Some(td.cur_groups)
         _ => None
       }
       // What the ask reads of the newest quarter, and what is kept of it whole.
-      let (cur_out, cur_valid, cur_groups) : (Array[KeptGroup], Bool, Array[KeptGroup]) = if full_cur {
+      let (cur_out, cur_valid, cur_groups) : (ImmArray[KeptGroup], Bool, ImmArray[KeptGroup]) = if full_cur {
         let cg = match prev_cur {
           Some(cg) => cg
           None => kept_arr(usage_totals_span(conn, max_q * qms, (max_q + 1L) * qms, offset, viewer)?)
@@ -990,10 +1029,10 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
         (cg, true, cg)
       } else {
         // (up to `to` within it, by `usage` alone: none of the quarters before it read again)
-        let part = if to <= max_q * qms { [] } else { kept_arr(usage_totals_span(conn, max_q * qms, to, offset, viewer)?) }
+        let part = if to <= max_q * qms { no_groups() } else { kept_arr(usage_totals_span(conn, max_q * qms, to, offset, viewer)?) }
         match prev_cur {
           Some(cg) => (part, true, cg)
-          None => (part, false, [])
+          None => (part, false, no_groups())
         }
       }
       today_hit = done.hit
@@ -1033,7 +1072,10 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
     for t in leading { out.push(group_of(t)) }
     let mut x = d_lo
     while x < d_hi {
-      for k in days[x] { out.push(kept_group(k)) }
+      match days.get(x) {
+        Some(gs) => { for k in gs { out.push(kept_group(k)) } }
+        None => ()
+      }
       x = x + 1L
     }
     match today_pair {
@@ -1053,8 +1095,8 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
     let (kd, n) = trim_kept_days(days, USAGE_KEPT_MAX_DAYS, kept_max_rows())
     let kept_sigs = if kd.length() == days.length() { day_sigs } else {
       let trimmed : Map[Int64, (Int64, Int64)] = Map::new()
-      for day in kd.keys() { trimmed.set(day, day_sigs[day]) }
-      trimmed
+      day_sigs.each(fn(day, s) { if kd.contains(day) { trimmed.set(day, s) } })
+      imm_map::take_imm(trimmed)
     }
     let keep = if kd.length() > 0 || keep_today is Some(_) {
       Some(UsageKept::{ gen: gen0, sess_gen: sess0, sig: sig, days: kd, day_sigs: kept_sigs, rows: n, today: keep_today, seq: USAGE_KEPT_SEQ.fetch_add(1) })
@@ -1084,24 +1126,26 @@ fn usage_groups_kept(db : sql_db::Db, from : Int64, to : Int64, offset : Int64, 
 
 /// `days` within `max_days` days and `max_rows` groups, with how many groups they hold: as they are where within them,
 /// else the newest days, one after another, while the next fits (none where the newest alone does not).
-fn trim_kept_days(days : Map[Int64, Array[KeptGroup]], max_days : Int, max_rows : Int) -> (Map[Int64, Array[KeptGroup]], Int) {
+fn trim_kept_days(
+  days : imm_map::ImmMap[Int64, ImmArray[KeptGroup]], max_days : Int, max_rows : Int,
+) -> (imm_map::ImmMap[Int64, ImmArray[KeptGroup]], Int) {
   let mut total = 0
-  for d in days.keys() { total = total + days[d].length() }
+  days.each(fn(_, gs) { total = total + gs.length() })
   if days.length() <= max_days && total <= max_rows { return (days, total) }
   let order : Array[Int64] = []
   for d in days.keys() { order.push(d) }
   order.sort()
-  let kept : Map[Int64, Array[KeptGroup]] = Map::new()
+  let kept : Map[Int64, ImmArray[KeptGroup]] = Map::new()
   let mut rows = 0
   let mut i = order.length() - 1
   while i >= 0 && kept.length() < max_days {
-    let arr = days[order[i]]
+    let arr = days.get(order[i]).unwrap_or(no_groups())
     if rows + arr.length() > max_rows { break }
     kept.set(order[i], arr)
     rows = rows + arr.length()
     i = i - 1
   }
-  (kept, rows)
+  (imm_map::take_imm(kept), rows)
 }
 
 /// The groups `k` keeps, past days' and today's.

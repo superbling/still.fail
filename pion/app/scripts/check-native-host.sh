@@ -173,9 +173,17 @@ case "$PLATFORM" in
     WARN="$OUT_DIR/warn"
     mkdir -p "$WARN"
     SH="$APP_DIR/packages/stillfail_host/native"
+    RT_DIR="$(dirname "$RT_SRC")"
+    RT_COMPILE_SRC="$RT_SRC"
+    RT_INC_FLAG=""
+    if [ -f "$RT_DIR/pion_budget_stub.c" ]; then
+      printf '#include "pion_rt.c"\n#include "pion_budget_stub.c"\n' > "$OUT_DIR/pion_rt_unit.c"
+      RT_COMPILE_SRC="$OUT_DIR/pion_rt_unit.c"
+      RT_INC_FLAG="-I$RT_DIR"
+    fi
     (
       set -eu
-      "$NDK_CC" -O2 -fPIC -DPION_RT_WITH_MATH -c "$RT_SRC" -o "$OUT_DIR/pion_rt.o"
+      "$NDK_CC" -O2 -fPIC -DPION_RT_WITH_MATH ${RT_INC_FLAG:+"$RT_INC_FLAG"} -c "$RT_COMPILE_SRC" -o "$OUT_DIR/pion_rt.o"
       "$BIN/llvm-ar" rcs "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
       "$NDK_CC" -O2 -fPIC -shared -o "$OUT_DIR/libstillfail_shell.so" "$OUT_DIR/sf_shell_stub.c"
       for src in "$SH/stillfail_host_android.c" "$SH/stillfail_host_glue.c" "$SH/stillfail_speech_android.c"; do
@@ -285,10 +293,20 @@ print(next(p["dir"] for p in json.load(sys.stdin)["packages"] if p["name"] == "h
     if [ -n "${STILLFAIL_EXPORT_PREBUILT_DIR:-}" ]; then
       RT_FLAGS="${PION_RT_CFLAGS:-} -O3"
     fi
+    RT_DIR="$(dirname "$RT_SRC")"
+    RT_COMPILE_SRC="$RT_SRC"
+    RT_INC_FLAG=""
+    if [ -f "$RT_DIR/pion_budget_stub.c" ]; then
+      printf '#include "pion_rt.c"\n#include "pion_budget_stub.c"\n' > "$OUT_DIR/pion_rt_unit.c"
+      RT_COMPILE_SRC="$OUT_DIR/pion_rt_unit.c"
+      RT_INC_DIR="$RT_DIR"
+      ! command -v cygpath > /dev/null 2>&1 || RT_INC_DIR="$(cygpath -m "$RT_INC_DIR")"
+      RT_INC_FLAG="-I$RT_INC_DIR"
+    fi
     write_shell_stub "$OUT_DIR/sf_shell_stub.c"
     (
       # shellcheck disable=SC2086 # RT_FLAGS may hold multiple compiler flags
-      "$CC" $RT_FLAGS -DPION_RT_WITH_MATH -c "$RT_SRC" -o "$OUT_DIR/pion_rt.obj"
+      "$CC" $RT_FLAGS -DPION_RT_WITH_MATH ${RT_INC_FLAG:+"$RT_INC_FLAG"} -c "$RT_COMPILE_SRC" -o "$OUT_DIR/pion_rt.obj"
       "$CC" -O0 -c "$OUT_DIR/sf_shell_stub.c" -o "$OUT_DIR/sf_shell_stub.obj"
     ) > "$OUT_DIR/rt_compile.log" 2>&1 &
     PID_RT=$!

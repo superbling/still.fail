@@ -197,7 +197,7 @@ fi
 
 # The manifest hashes this object before strip. Keep Zig's working directory out of its debug info.
 "${cc[@]}" -std=c11 -O2 -g0 "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" \
-  -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
+  -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
 
 # Use the target runtime for both the manifest and the final link.
 export PION_RT_LIB="$work/pion_rt.o"

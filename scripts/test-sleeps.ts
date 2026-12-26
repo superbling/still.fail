@@ -9,9 +9,10 @@
 // A call counted: setTimeout, setInterval, usleep, nanosleep, waitFor, until (a method of those names too), aliases
 // imported or required from node:timers/promises, timers/promises, node:timers or timers for setTimeout/setInterval
 // (including default/namespace bindings and dynamic import()), and a
-// sleep, sleep_ms or sleep_us that is not a method (Rust's thread::sleep and tokio's time::sleep among them; Effect's
-// sleep is its clock's). The code is read as code: TypeScript and JavaScript by TypeScript's parser, Rust, Pion and C
-// by their tokens (scripts/lex.ts), so a call in a string or a comment is none and `f (x)` is a call. A line that only
+// sleep, sleep_ms, sleep_us, Sleep or SleepEx that is not a method (Rust's thread::sleep, tokio's time::sleep and
+// Win32's Sleep/SleepEx among them; Effect's sleep is its clock's). The code is read as code: TypeScript and JavaScript
+// by TypeScript's parser, Rust, Pion and C by their tokens (scripts/lex.ts), so a call in a string or a comment is none
+// and `f (x)` is a call (a C function definition whose `)` is followed by `{` is none). A line that only
 // advances a test clock (a sleep on a paused tokio runtime) says so with `test-clock:`. The tests `scripts/side.sh`
 // runs (not the same every run, by design) are not counted.
 //   node scripts/test-sleeps.ts [--base <ref>]   (prints each file off its count, and fails then)
@@ -23,11 +24,15 @@ import { extname, join } from "node:path";
 import type { Node } from "typescript";
 import { type Lang, lex } from "./lex.ts";
 
-export const SCOPE = /^(station\/test\/|cloud\/test\/|test\/|e2e\/|pion\/(.+\/)?tests\/|pion\/.+_test\.pion$|client\/shell\/src\/tests\.rs$)/;
-export const PION_UNIT = /^pion\/.+_test\.pion$/;
+export const MAIN_SCOPE_SOURCE =
+  "^(station/test|cloud/test|test|e2e)/|^pion/(.+/)?tests/|^client/shell/(src/tests|tests/.+)\\.rs$|^libs/mesh-transport/tests/.+\\.rs$|^station/native/rescue/tests/.+\\.rs$";
+export const PION_UNIT_SOURCE = "^pion/.+_test\\.(pion|c)$";
+export const META_TRIGGER_SOURCE = "^scripts/(test-sleeps\\.(ts|allow\\.json)|side\\.sh|lex\\.ts)$";
+export const SCOPE = new RegExp(`(?:${MAIN_SCOPE_SOURCE})|(?:${PION_UNIT_SOURCE})`);
+export const PION_UNIT = new RegExp(PION_UNIT_SOURCE);
 const SOURCE = /\.(ts|mts|cts|js|mjs|cjs|rs|pion|c)$/;
 const WAITS = new Set(["setTimeout", "setInterval", "usleep", "nanosleep", "waitFor", "until"]);
-const SLEEPS = new Set(["sleep", "sleep_ms", "sleep_us"]);
+const SLEEPS = new Set(["sleep", "sleep_ms", "sleep_us", "Sleep", "SleepEx"]);
 const TIMER_MODULES = new Set(["node:timers/promises", "timers/promises", "node:timers", "timers"]);
 const TIMER_FNS = new Set(["setTimeout", "setInterval"]);
 
@@ -47,7 +52,7 @@ const langOf = (file: string): Lang | "ts" => (file.endsWith(".rs") ? "rust" : f
 export function waits(text: string, file = "x.ts"): number {
   const lang = langOf(file);
   const maybeTimerModule = lang === "ts" && timerModuleStart.test(text);
-  if (!/setTimeout|setInterval|usleep|nanosleep|waitFor|until|sleep/.test(text) && !maybeTimerModule) return 0;
+  if (!/setTimeout|setInterval|usleep|nanosleep|waitFor|until|sleep|Sleep/.test(text) && !maybeTimerModule) return 0;
   if (lang === "ts" && !callStart.test(text) && !maybeTimerModule) return 0;
   const lines = text.split("\n");
   const clocked = (line: number) => (lines[line - 1] ?? "").includes("test-clock:");
@@ -245,10 +250,20 @@ export function waits(text: string, file = "x.ts"): number {
     return n;
   }
   const toks = lex(text, lang);
+  const isCFnDef = (k: number): boolean => {
+    if (lang !== "c") return false;
+    let depth = 0;
+    for (let j = k + 1; j < toks.length; j++) {
+      const tok = toks[j]!.text;
+      if (tok === "(") depth++;
+      else if (tok === ")" && --depth === 0) return toks[j + 1]?.text === "{";
+    }
+    return false;
+  };
   toks.forEach((t, k) => {
     if (t.kind !== "word" || toks[k + 1]?.text !== "(" || clocked(t.line)) return;
     const prev = toks[k - 1]?.text;
-    const isFnDecl = prev === "fn" || (prev === ":" && toks[k - 2]?.text === ":" && toks[k - 4]?.text === "fn");
+    const isFnDecl = prev === "fn" || (prev === ":" && toks[k - 2]?.text === ":" && toks[k - 4]?.text === "fn") || isCFnDef(k);
     if (isFnDecl) return;
     if (WAITS.has(t.text) || (SLEEPS.has(t.text) && prev !== ".")) n++;
   });
@@ -274,8 +289,8 @@ export function shellCommands(sh: string): string {
 /// `pion/station-host/tests/steady/*.test.ts`), never one a comment names.
 export function sideFiles(sideSh: string, tracked: readonly string[]): Set<string> {
   const out = new Set<string>();
-  for (const m of shellCommands(sideSh).matchAll(/(?:e2e|pion|station|test)\/[\w./*-]+\.(?:ts|mjs|rs)/g)) {
-    const re = new RegExp(`^${m[0].replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`);
+  for (const m of shellCommands(sideSh).matchAll(/(?:^|[\s"'=]|["']#)(?:\.\.\/)*((?:e2e|pion|station|test)\/[\w./*-]+\.(?:ts|mjs|rs|c))(?=$|[\s"';)|&>])/g)) {
+    const re = new RegExp(`^${m[1]!.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`);
     for (const f of tracked) if (re.test(f)) out.add(f);
   }
   return out;

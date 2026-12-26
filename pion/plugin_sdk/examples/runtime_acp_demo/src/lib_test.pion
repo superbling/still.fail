@@ -1,0 +1,200 @@
+import "plugin_proto" as proto
+
+let MANIFEST : String =
+#|{
+#|  "schema": 1,
+#|  "id": "monoid.example.runtime-acp",
+#|  "version": "0.1.0",
+#|  "name": "ACP runtime adapter",
+#|  "summary": "Maps ACP NDJSON sessions to normalized monoid-runtime-v1 events in a resident Wasm instance.",
+#|  "abi": "monoid-plugin-v1",
+#|  "apiVersions": { "provider.runtime": "v1alpha1" },
+#|  "wasm": { "file": "plugin.wasm", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "profile": "core1+bulk+signext" },
+#|  "contributes": {
+#|    "provider": {
+#|      "kind": "runtime",
+#|      "label": "ACP Demo",
+#|      "transports": ["stdio"],
+#|      "framing": "ndjson",
+#|      "capabilities": ["cancel", "usage", "tools", "mcp"]
+#|    }
+#|  },
+#|  "limits": { "maxMemoryPages": 256, "fuelPerCall": 20000000, "maxAsyncSteps": 4, "maxConcurrentOps": 2 }
+#|}
+
+fn ck(ok : Bool, what : String) -> Unit {
+  if !ok {
+    panic("runtime_acp_demo: " + what)
+  }
+}
+
+fn call(op : Int, text : String) -> proto::InvokeResult {
+  match proto::parse_result(plugin().handle(op, text)) {
+    Ok(r) => r
+    Err(e) => panic("bad result: " + e)
+  }
+}
+
+test "runtime_acp_demo: real ACP handshake, updates, permissions, prompt end, and cancel" {
+  let m = match proto::parse_manifest(MANIFEST) {
+    Ok(m) => m
+    Err(xs) => panic(xs[0].path + ": " + xs[0].message)
+  }
+  ck(m.contributes.provider == Some("runtime"), "provider.runtime")
+  ck(proto::classify_tier(m) == proto::Tier::Tier2Networked, "tier 2")
+
+  // 1. Open -> initialize.
+  match call(proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s1\",\"cwd\":\"/w\",\"model\":\"demo\",\"mcpServers\":[{\"name\":\"m1\"}],\"nowMs\":1,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) =>
+      ck(data.contains("\"id\":\"init\"") && data.contains("\"method\":\"initialize\"") && data.contains("\"protocolVersion\":1"), "open sends initialize")
+      _ => ck(false, "expected runtime_io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 2. initialize result without loadSession -> session/new with cwd and mcpServers.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) =>
+      ck(data.contains("\"id\":\"open\"") && data.contains("\"method\":\"session/new\"") && data.contains("\"cwd\":\"/w\"") && data.contains("\"mcpServers\":[{\"name\":\"m1\"}]"), "session/new")
+      _ => ck(false, "expected runtime_io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 3. session/new response -> session.ready with runtimeSessionId.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"acp-42\"}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      ck(proto::jstr_or(ev, "type", "") == "session.ready" && proto::jstr_or(ev, "runtimeSessionId", "") == "acp-42", "session.ready")
+      _ => ck(false, "expected runtime_emit")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 4. turn_start -> session/prompt with id "prompt:t1".
+  match call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"input\":\"hi\",\"nowMs\":2,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) =>
+      ck(data.contains("\"id\":\"prompt:t1\"") && data.contains("\"method\":\"session/prompt\"") && data.contains("\"sessionId\":\"acp-42\""), "session/prompt")
+      _ => ck(false, "expected runtime_io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 5. Batch updates: text, thought, tool_call (_meta name), tool_call_update (rawOutput), usage_update.
+  let batch = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"hello\"}}}}\n" +
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"content\",\"content\":{\"text\":\"hmm\"}}}}}\n" +
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"_meta\":{\"x.ai/tool\":{\"name\":\"bash\"}},\"rawInput\":{\"cmd\":\"ls\"}}}}\n" +
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"status\":\"completed\",\"rawOutput\":\"$monoid_blob:0123456789abcdef:0$\"}}}\n" +
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":500,\"size\":128000,\"_meta\":{\"cognition.ai/inputTokens\":500,\"cognition.ai/outputTokens\":75}}}}"
+  match call(proto::OP_RUNTIME_CHUNK_BATCH, batch) {
+    proto::InvokeResult::Pending(es, "") => {
+      ck(es.length() == 5, "5 batch events")
+      match es[3] {
+        proto::Effect::RuntimeEmit(_, ev) =>
+        ck(proto::jstr_or(ev, "name", "") == "bash" && proto::jstr_or(ev, "output", "") == "$monoid_blob:0123456789abcdef:0$", "rawOutput blob placeholder preserved")
+        _ => ck(false, "expected tool_result")
+      }
+      match es[4] {
+        proto::Effect::RuntimeEmit(_, ev) =>
+        ck(proto::jint_or(ev, "used", 0L) == 500L && proto::jint_or(ev, "inputTokens", 0L) == 500L && proto::jint_or(ev, "outputTokens", 0L) == 75L, "usage mapped")
+        _ => ck(false, "expected usage")
+      }
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 6. Permission request while turn active -> selected allow_always/allow_once + emits permission_request.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"acp-42\",\"options\":[{\"kind\":\"reject_once\",\"optionId\":\"no\"},{\"kind\":\"allow_once\",\"optionId\":\"yes-1\"}]}}") {
+    proto::InvokeResult::Pending(es, "") => {
+      ck(es.length() == 2, "reply + permission_request")
+      match (es[0], es[1]) {
+        (proto::Effect::RuntimeIoWrite(_, data), proto::Effect::RuntimeEmit(_, ev)) => {
+          ck(data.contains("\"optionId\":\"yes-1\"") && data.contains("\"outcome\":\"selected\""), "selected reply")
+          ck(proto::jstr_or(ev, "type", "") == "permission_request" && proto::jstr_or(ev, "outcome", "") == "selected", "permission event")
+        }
+        _ => ck(false, "expected io_write + emit")
+      }
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 7. session/prompt response -> turn.ended with stopReason.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"prompt:t1\",\"result\":{\"stopReason\":\"end_turn\"}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      ck(proto::jstr_or(ev, "type", "") == "turn.ended" && proto::jstr_or(ev, "turnId", "") == "t1" && proto::jstr_or(ev, "stopReason", "") == "end_turn", "turn.ended")
+      _ => ck(false, "expected turn.ended")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 8. Permission request with no active turn -> cancelled.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"perm-2\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes-2\"}]}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) => ck(data.contains("\"outcome\":\"cancelled\""), "cancelled when idle")
+      _ => ck(false, "expected io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 9. Placeholder tool title is not persisted across calls; missing/in_progress status skips tool_result.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c-big\",\"title\":\"$monoid_blob:0123456789abcdef:1$\"}}}") {
+    proto::InvokeResult::Pending(es, "") => ck(es.length() == 1, "tool_call emitted")
+    _ => ck(false, "expected tool_call pending")
+  }
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c-big\",\"status\":\"in_progress\",\"rawOutput\":\"half\"}}}") {
+    proto::InvokeResult::Done(_) => ()
+    _ => ck(false, "in_progress update must not emit tool_result")
+  }
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c-big\",\"status\":\"completed\",\"rawOutput\":\"ok\"}}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      ck(proto::jstr_or(ev, "name", "") == "" && proto::jstr_or(ev, "output", "") == "ok", "placeholder title not leaked to later update")
+      _ => ck(false, "expected tool_result")
+    }
+    _ => ck(false, "expected tool_result pending")
+  }
+  // 10. Unknown method with non-null id replies -32601.
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"u-1\",\"method\":\"vendor/unknown\",\"params\":{}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) =>
+      ck(data.contains("\"id\":\"u-1\"") && data.contains("-32601"), "unknown method replies -32601")
+      _ => ck(false, "expected -32601 io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  // 11. resumeId + loadSession:true -> session/load; turn_start before ready fails; replay updates ignored while loading.
+  let _ = call(proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s2\",\"cwd\":\"/w2\",\"resumeId\":\"old-9\",\"nowMs\":3,\"config\":{}}")
+  ck(call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s2\",\"turnId\":\"early\",\"input\":\"x\",\"nowMs\":3,\"config\":{}}") is proto::InvokeResult::Err("not_ready", _), "turn_start before ready refused")
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) =>
+      ck(data.contains("\"method\":\"session/load\"") && data.contains("\"sessionId\":\"old-9\""), "session/load")
+      _ => ck(false, "expected session/load")
+    }
+    _ => ck(false, "expected pending")
+  }
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"replay\"}}}}") {
+    proto::InvokeResult::Done(_) => ()
+    _ => ck(false, "replay update must be ignored while loading")
+  }
+  let _ = call(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"old-9\"}}")
+  let _ = call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s2\",\"turnId\":\"t2\",\"input\":\"go\",\"nowMs\":4,\"config\":{}}")
+  // 12. Stale cancel ignored; matching cancel sends session/cancel notification without id; steer/compact unsupported.
+  ck(call(proto::OP_RUNTIME_CANCEL, "{\"sessionId\":\"s2\",\"turnId\":\"old\",\"nowMs\":4,\"config\":{}}") is proto::InvokeResult::Done(_), "stale cancel ignored")
+  match call(proto::OP_RUNTIME_CANCEL, "{\"sessionId\":\"s2\",\"turnId\":\"t2\",\"nowMs\":4,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) => ck(data.contains("\"method\":\"session/cancel\"") && !data.contains("\"id\":"), "cancel notification")
+      _ => ck(false, "expected io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  ck(call(proto::OP_RUNTIME_STEER, "{\"sessionId\":\"s2\",\"turnId\":\"t2\",\"input\":\"x\",\"nowMs\":5,\"config\":{}}") is proto::InvokeResult::Err("unsupported_op", _), "steer unsupported")
+  ck(call(proto::OP_RUNTIME_COMPACT, "{\"sessionId\":\"s2\",\"nowMs\":6,\"config\":{}}") is proto::InvokeResult::Err("unsupported_op", _), "compact unsupported")
+  ck(call(proto::OP_RUNTIME_CLOSE, "{\"sessionId\":\"s2\",\"nowMs\":7,\"config\":{}}") is proto::InvokeResult::Done(_), "close")
+}

@@ -296,33 +296,25 @@ fn claude_tools_lost(raw : String, kind : String, calls : Array[Array[Int]]) -> 
 // A turn's output read to its result. `prompt` "" for a turn already under way on a runner taken up (adopt_turn.pion):
 // nothing written, its output read on from where the process before acknowledged it. `consumed` is told how many bytes
 // of stdout were taken in, whole lines alone, through the result only. Later lines stay on the scanner.
-fn stream_turn(w : World, prompt : String, input : RunnerInput, credential : ActiveCredential, launched_id : String, write : (String) -> Result[Unit,String], read : () -> Result[AgentOutput,String], scanner : BoundedLineScanner, consumed : (Int64) -> Unit, fail_kind : Array[TurnFailKind] = [], tasks : Option[ClaudeTasks] = None, backgrounds : () -> Bool = fn() -> Bool { false }, names : RunnerNames = RunnerNames::none()) -> Result[Unit,String] {
-  stream_turn_with(Some(w), prompt, input, credential, launched_id, write, read, scanner, consumed, fail_kind=fail_kind, tasks=tasks, backgrounds=backgrounds, names=names)
+fn stream_turn(w : World, prompt : String, input : RunnerInput, credential : ActiveCredential, launched_id : String, write : (String) -> Result[Unit,String], read : () -> Result[AgentOutput,String], scanner : BoundedLineScanner, consumed : (Int64) -> Unit, fail_kind : Array[TurnFailKind] = [], tasks : Option[ClaudeTasks] = None, backgrounds : () -> Bool = fn() -> Bool { false }, names : RunnerNames = RunnerNames::none(), reads : ClaudeReads = ClaudeReads::new()) -> Result[Unit,String] {
+  stream_turn_with(Some(w), prompt, input, credential, launched_id, write, read, scanner, consumed, fail_kind=fail_kind, tasks=tasks, backgrounds=backgrounds, names=names, reads=reads)
 }
 
 // How long a process that ended its reply may be silent before a message in its queue is taken as not read. It takes one
 // up in tens of milliseconds.
 let CARRIED_STEER_MS : Int64 = 30000L
 
-fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, credential : ActiveCredential, launched_id : String, write : (String) -> Result[Unit,String], read : () -> Result[AgentOutput,String], scanner : BoundedLineScanner, consumed : (Int64) -> Unit, fail_kind : Array[TurnFailKind] = [], oauth : Option[(String, Bool, String) -> Option[String]] = None, tasks : Option[ClaudeTasks] = None, backgrounds : () -> Bool = fn() -> Bool { false }, now_ms : () -> Int64 = fn() -> Int64 { clock_monotonic_us() / 1000L }, names : RunnerNames = RunnerNames::none()) -> Result[Unit,String] {
+fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, credential : ActiveCredential, launched_id : String, write : (String) -> Result[Unit,String], read : () -> Result[AgentOutput,String], scanner : BoundedLineScanner, consumed : (Int64) -> Unit, fail_kind : Array[TurnFailKind] = [], oauth : Option[(String, Bool, String) -> Option[String]] = None, tasks : Option[ClaudeTasks] = None, backgrounds : () -> Bool = fn() -> Bool { false }, now_ms : () -> Int64 = fn() -> Int64 { clock_monotonic_us() / 1000L }, names : RunnerNames = RunnerNames::none(), reads : ClaudeReads = ClaudeReads::new()) -> Result[Unit,String] {
+  reads.begin()
   if prompt != "" {
     (names.write)(input.mark)
-    write(prompt)?
+    reads.write(BEGAN_WITH, prompt, input.mark, write, named=!input.compact)?
     if !input.report(Request::Written(input.key,input.turn)) { return Err("station stopped") }
   }
-  // A requesting status also accompanies the initial prompt and tool results.
-  // Only a successful steer write gives the next such status a Read to report.
-  let mut awaiting_upto = -1
-  let mut prompted = prompt != ""
-  // It is what the turn began with, written by a station before: nothing else was under way, so any reply answers it. An
-  // error is none: the message goes back, to be given again.
-  let mut answered = false
-  // When Claude Code was last heard since a reply that ended with such a steer not read yet: the message is in its own
+  // When Claude Code was last heard since a reply that ended with a steer not read yet: the message is in its own
   // queue by then, and it takes it up by itself at once, so the turn goes on with it. Ended here, the message would be
   // given again (read twice) and a state said on it wiped as the second copy is read.
   let mut carried_ms = -1L
-  // Whether the steer not read yet moves what the turn waits on to the background.
-  let mut moving = false
   let mut moves = 0
   let live = parse_claude::Live::new()
   // The station's tools it called and has no answer of yet.
@@ -354,14 +346,17 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
         Some(raw) => {
           let (seq, line) = unpack_steer(raw)
           // (written by the station before this one: written_steers.pion)
-          if line == "" { awaiting_upto = seq; answered = steer_mark(raw) == STEER_FIRST; continue }
-          moving = seq > 0 && backgrounds()
+          if line == "" {
+            if !reads.took_up(raw, backgrounds()).tell(input, names) { scanner.flush_ack(consumed); return Err("station stopped") }
+            // (told only after its reply was over: all it waited for had been read before)
+            if carried_ms >= 0L && !reads.waits() { scanner.held = false; scanner.flush_ack(consumed); return Ok(()) }
+            continue
+          }
+          let moving = seq > 0 && backgrounds()
           if moving { moves += 1; write(background_request(input.turn, moves))? }
           (names.write)(steer_mark(raw))
-          write(line)?
-          answered = false
+          reads.write(seq, line, steer_mark(raw), write, moves=moving)?
           if !input.receipt(seq, BatchReceipt::Wrote) { return Err("station stopped") }
-          awaiting_upto = seq
           if carried_ms >= 0L { carried_ms = now_ms() }
         }
         None => ()
@@ -378,8 +373,7 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
             if kind == "assistant" || kind == "stream_event" {
               let _ = slide_mid_turn_wait_input(input)
             } else if kind == "result" {
-              scanner.ack_line(consumed)
-              scanner.flush_ack(consumed)
+              scanner.ack_turn(consumed)
               if refused {
                 if fail_kind.length() > 0 { fail_kind[0] = TurnFailKind::Auth }
                 return Err("Failed to authenticate")
@@ -409,7 +403,12 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
         let kind = field(frame,"type")
         match tasks { Some(t) => t.heard(raw,frame); None => () }
         match claude_tools_lost(raw,kind,tool_calls) { Some(why) => { let _ = input.report(Request::ToolsLost(input.key,input.turn,why)) }; None => () }
-        if moving && awaiting_upto >= 0 && claude_holds_turn(frame) {
+        if kind == "command_lifecycle" {
+          scanner.flush_ack(consumed)
+          reads.lifecycle(frame)
+          scanner.held = reads.taking()
+        }
+        if reads.moves() && claude_holds_turn(frame) {
           moves += 1
           match write(background_request(input.turn, moves)) {
             Ok(_) => ()
@@ -483,17 +482,14 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
           session_id = id
         }
         let requesting = kind == "system" && field(frame,"subtype") == "status" && field(frame,"status") == "requesting"
-        // A request takes all it was written. A reply alone shows only what the turn began with as read: a steer written
-        // since may be unread still, and marked read it would be lost with this station.
+        // A reply alone shows only what the turn began with as read (an error in its place none: the message goes back, to
+        // be given again): a steer written since may be unread still, and marked read it would be lost with this station.
         let replied = !refused && auth_failure.is_none() && assistant_auth_error.is_none() && claude_replies(frame, kind)
-        // (what the turn began with was read as well: delivered as it was written, but for the next station)
-        if requesting || ((prompted || (answered && awaiting_upto >= 0)) && replied) { prompted = false; (names.read)(input.turn, if requesting { "" } else { READ_FIRST }) }
-        if awaiting_upto >= 0 && (requesting || (answered && replied)) {
-          let upto = awaiting_upto
-          awaiting_upto = -1
-          carried_ms = -1L
-          if !input.receipt(upto, BatchReceipt::Through) { scanner.flush_ack(consumed); return Err("station stopped") }
-        }
+        // (at work again, whatever it took: the next reply that ends waits anew for what it still holds)
+        if requesting { carried_ms = -1L }
+        let heard = if requesting { Some(reads.requested(frame)) } else if replied { reads.replied() } else { None }
+        if let Some(h) = heard { if !h.tell(input, names) { scanner.flush_ack(consumed); return Err("station stopped") } }
+        if requesting { scanner.held = false }
         match js_json::parse(raw) {
           Ok(parsed) => {
             let now_fn = fn() -> Double { match w { Some(world) => clock_now_ms(world).to_double(); None => (clock_monotonic_us() / 1000L).to_double() } }
@@ -514,8 +510,7 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
         }
         match claude_handle_control_and_result(frame, input.key, input.turn, input.compact, input.sessions, compact_error=compact_error) {
           Ok(true) => {
-            scanner.ack_line(consumed)
-            scanner.flush_ack(consumed)
+            scanner.ack_turn(consumed)
             if refused {
               if fail_kind.length() > 0 { fail_kind[0] = TurnFailKind::Auth }
               return Err("Failed to authenticate")
@@ -535,14 +530,13 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
               None => ()
             }
             // (a whole reply more with no request for it seen: this process does not say it reads, so it is given again)
-            if awaiting_upto < 0 || carried_ms >= 0L || input.compact || host_runtime::cancelled(input.stop) { return Ok(()) }
+            if !reads.waits() || carried_ms >= 0L || input.compact || host_runtime::cancelled(input.stop) { return Ok(()) }
             carried_ms = now_ms()
             continue
           }
           Ok(false) => ()
           Err((kind, err_msg)) => {
-            scanner.ack_line(consumed)
-            scanner.flush_ack(consumed)
+            scanner.ack_turn(consumed)
             if refused {
               if fail_kind.length() > 0 { fail_kind[0] = TurnFailKind::Auth }
               return Err("Failed to authenticate")
@@ -570,7 +564,7 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
         scanner.ack_line(consumed)
       }
       // A deadline: a process silent for so long will not take the message up. It is given again.
-      Pause => if carried_ms >= 0L && now_ms() - carried_ms >= CARRIED_STEER_MS { scanner.flush_ack(consumed); return Ok(()) }
+      Pause => if carried_ms >= 0L && now_ms() - carried_ms >= CARRIED_STEER_MS { scanner.held = false; scanner.flush_ack(consumed); return Ok(()) }
       Exited(detail) => {
         scanner.flush_ack(consumed)
         if host_runtime::cancelled(input.stop) { return Err("agent stopped") }

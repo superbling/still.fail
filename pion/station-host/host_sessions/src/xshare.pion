@@ -29,18 +29,18 @@ pub enum XshareMsg {
   // What the sessions program said changed in the store (a shared chat's name, a session gone).
   XStore(String)
   // A page's request (xshare_pages.pion): what it asks, the answer.
-  XPageAsk(XPage, Channel[(Int, String)])
+  XPageAsk(XPage, host_runtime::WaitChan[(Int, String)])
   // One of the station's own door (`/admin-api`), answered when it is.
   XPageLater(XPage, host_http::Pending)
   // A session's message to another workspace's chat begun (pending: its answers taken from memory), and ended (its
   // grant kept, on disk, once that station took it, then told): session, `<workspace>/<station>`, taken.
-  XSending(String, String, Channel[Bool])
-  XSent(String, String, Bool, Channel[Bool])
+  XSending(String, String, host_runtime::WaitChan[Bool])
+  XSent(String, String, Bool, host_runtime::WaitChan[Bool])
   // An answer under a reply grant kept when it came was taken: session, `<as>/<station>`.
   XAnswered(String, String)
   // How a request to a station goes (index.ts `address`): the station, the request; the request as it goes and the
   // workspace it is asked in ("": as before).
-  XAddress(String, String, Channel[(String, String)])
+  XAddress(String, String, host_runtime::WaitChan[(String, String)])
 }
 
 pub struct XshareHandle {
@@ -213,22 +213,22 @@ struct XShares {
 
 pub fn XshareHandle::start(w : World, s : Scope, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> XshareHandle {
   let h = XshareHandle::{ input: Channel::new(256), peers: host_mesh::PeerQueue::new(), answers: host_mesh::ReplyQueue::new(128), roster_latch: host_mesh::RosterLatch::new(), roster_pending: AtomicInt::new(0), listed: Mutex::new(Map::new()) }
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("xshare_peers", fn() -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else if !h.input.send(XPeer(r)) { break }; None => break } } }) })
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("xshare_answers", fn() -> Unit { while true { match h.answers.recv() { Some(r) => { if !h.input.send(XHeard(r)) { break } }; None => break } } }) })
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("xshare_rosters", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "xshare_peers", fn(s : Scope) -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else if !h.input.send(XPeer(r)) { break }; None => break } } }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "xshare_answers", fn(s : Scope) -> Unit { while true { match h.answers.recv() { Some(r) => { if !h.input.send(XHeard(r)) { break } }; None => break } } }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "xshare_rosters", fn(s : Scope) -> Unit {
     while h.roster_latch.wait() {
       if h.roster_pending.fetch_add(1) == 0 { if !h.input.send(XshareMsg::XChanged) { break } }
     }
   }) })
   let jobs : Channel[XWork] = Channel::new(64)
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("xshare_work", fn() -> Unit { run_xwork(w, data, plane, jobs, h.input, box) }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "xshare_work", fn(s : Scope) -> Unit { run_xwork(w, data, plane, jobs, h.input, box) }) })
   // Register plane subscriptions before spawning the actor thread that reads the initial world via `plane.rosters()`:
   // `PlaneInbox` is FIFO, so `WatchRostersLatch` is guaranteed to be installed before `Rosters(to)` executes and no
   // `peers_current: false -> true` transition can be missed between the initial snapshot and latch registration.
   let _ = plane.serve(["xshare."], base_codec::json_obj([("xshare", base_codec::json_int(1))]), h.peers, 0L)
   let _ = plane.serve_outside(h.peers, 0L)
   let _ = plane.watch_rosters_latch(h.roster_latch)
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("xshare", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "xshare", fn(s : Scope) -> Unit {
     match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
       Ok(db) => {
         let now = clock_now_ms(w)
@@ -746,5 +746,5 @@ fn XShares::list_borrowed(self : XShares) -> Unit {
   self.dirty = false
   let now : Map[String, String] = Map::new()
   for ws in self.world.workspaces() { now.set(ws, self.borrowed_json(ws)) }
-  self.listed_now.update(fn(_) { now })
+  self.listed_now.update(fn(_) { move now })
 }

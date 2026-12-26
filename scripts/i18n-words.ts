@@ -1,5 +1,5 @@
 // Every part speaks every language its people do (client/i18n/catalog): the words a person reads come from the
-// catalog, not from a Chinese string in the code. For each target (TARGETS: the station, the client core, shared, the
+// catalog, not from a Chinese string in the code. For each target (TARGETS: the client core, shared, the
 // web, and the Pion client core, station, station host, app and UI library, the org console, and the TUI) this reads each source file of its directory (but tests) and finds the string
 // literals (each CJK-bearing line of a template literal, regular expressions too, in .tsx/.jsx files the text between
 // JSX tags, and in .pion files `"…"` strings and `#|` raw lines) that contain a Chinese, Japanese or Korean character
@@ -9,9 +9,9 @@
 // instructions, tool schemas, input matchers, or persisted data keys that people never read) or stand in the target's
 // allowlist. That allowlist only falls: a literal gone from the code is taken out of it (`--update`), and none is added.
 // It reads the files' text, not the program: a string put together as it runs passes. It is held against a slip.
-// Prints each line that is not so, and fails then. With no target named, the station's (scripts/station-words.ts).
-//   node scripts/i18n-words.ts [--target <name> | --all] [<base>..<head> | --base <ref>]   check tree and that each list only fell
-//   node scripts/i18n-words.ts [--target <name> | --all] --update                         take out of the list what the code no longer says (never adds)
+// Prints each line that is not so, and fails then.
+//   node scripts/i18n-words.ts (--target <name> | --all) [<base>..<head> | --base <ref>]   check tree and that each list only fell
+//   node scripts/i18n-words.ts (--target <name> | --all) --update                         take out of the list what the code no longer says (never adds)
 //   node scripts/i18n-words.ts --target <name> --init                                     write the list from the code (once)
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -120,19 +120,6 @@ const APP_UNSHIPPED = [
 const nativeSource = (path: string) => /\.(c|h|m|java)$/.test(path) && !/(_test|_e2e)\.\w+$|(^|\/)(tests?|e2e|build|target|\.pion)\//.test(path);
 
 export const TARGETS: Record<string, Target> = {
-  station: {
-    dir: "station/src",
-    list: "scripts/station-words.allow",
-    exts: [".ts"],
-    excludeDirs: [],
-    message: `a person's words go through tr(stationLang(), "station.…") and the catalog (client/i18n/catalog/{zh,zh-TW,en,ja,ko}/station.json, same keys in all five), never as a literal. If these words are never shown to a person (agent instructions, tool schema, input regex), mark the line with "// non-ui: <reason>" instead of adding to scripts/station-words.allow.`,
-    header: `# Chinese (or Japanese, Korean) string literal lines of station/src that are not a person's words (scripts/station-words.ts):
-# what an agent is told or reads, what is matched on input, data kept on disk, marks other parts read. This list only
-# falls: \`node scripts/station-words.ts --update\` takes out what the code no longer says. A person's words go through
-# tr(lang, "station.…") and client/i18n/catalog/<lang>/station.json, never in here. For new non-user-facing literals
-# (agent instructions, tool schemas, input regexes), mark the line with \`// non-ui: <reason>\` instead of adding here.
-`,
-  },
   shared: {
     dir: "shared",
     list: "scripts/shared-words.allow",
@@ -198,7 +185,7 @@ export const TARGETS: Record<string, Target> = {
     excludeDirs: ["tests", "e2e"],
     // (what ships: not a package's tests or integration harness, nor a build cache)
     reads: (path) => !path.split("/").some((s) => s === "tests" || s === "e2e" || s === "integration" || s === ".pion-cache"),
-    message: `a person's words go through host_upkeep::Words (config_lang, words_for, in_lang) or station_ops::tr_with_product with the key the Node station says, and the catalog (client/i18n/catalog/{zh,zh-TW,en,ja,ko}/station.json, same keys in all five; node pion/station-main/scripts/gen-i18n.mjs), never as a literal. If these words are never shown to a person (agent instructions, tool schema, input matcher, wire data), mark the line with "// non-ui: <reason>" instead of adding to scripts/pion-station-host-words.allow (a run of #| raw lines takes it standalone on the line before the run: after #| it is the string's words).`,
+    message: `a person's words go through host_upkeep::Words (config_lang, words_for, in_lang) or station_ops::tr_with_product with a key of its own, and the catalog (client/i18n/catalog/{zh,zh-TW,en,ja,ko}/station.json, same keys in all five; node pion/station-main/scripts/gen-i18n.mjs), never as a literal. If these words are never shown to a person (agent instructions, tool schema, input matcher, wire data), mark the line with "// non-ui: <reason>" instead of adding to scripts/pion-station-host-words.allow (a run of #| raw lines takes it standalone on the line before the run: after #| it is the string's words).`,
     header: `# Chinese (or Japanese, Korean) string literal lines of pion/station-host that are not a person's words, or not yet
 # the catalog's (scripts/i18n-words.ts --target pion-station-host): what an agent is told or reads, what is matched on
 # input, labels older cores show. This list only falls: \`node scripts/i18n-words.ts --target pion-station-host --update\`
@@ -263,7 +250,7 @@ export const TARGETS: Record<string, Target> = {
     list: "scripts/brand-words.allow",
     rule: BRAND_RULE,
     // (web/src is not read: its pages' names are the build's or the deploy's, cloud/deploy.py rebrand_static)
-    parts: ["pion-app", "pion-ui", "pion-core", "pion-station-host", "pion-station", "station"],
+    parts: ["pion-app", "pion-ui", "pion-core", "pion-station-host", "pion-station"],
     // (the native halves of the app and the Pion station, the Windows installer, and the stations' installers the cloud
     // serves; the rest of cloud/src says its words by the catalog, branded as they are said; what a Mac and Windows show
     // of the station's own: the Helper, whose Product.swift holds the one fallback, and the screen service)
@@ -277,9 +264,9 @@ export const TARGETS: Record<string, Target> = {
     ],
     exts: [],
     excludeDirs: [],
-    message: `the same code is monoid's too: a person reads the product's own name, never still.fail's written out. The app says sf::product() (or sf::branded(…)), the client core i18n::product_of(self.cloud_origin).name (or tr_branded), the Pion station Words' product.name (host_upkeep::config_lang) or station_ops::product_of, the Node station productName(). If no one reads it as this product's name (agent instructions, a log, a wire value, the other product meant), mark the line with "// brand: <reason>" instead of adding to scripts/brand-words.allow.`,
+    message: `the same code is monoid's too: a person reads the product's own name, never still.fail's written out. The app says sf::product() (or sf::branded(…)), the client core i18n::product_of(self.cloud_origin).name (or tr_branded), the Pion station Words' product.name (host_upkeep::config_lang) or station_ops::product_of. If no one reads it as this product's name (agent instructions, a log, a wire value, the other product meant), mark the line with "// brand: <reason>" instead of adding to scripts/brand-words.allow.`,
     header: `# String literal lines that write still.fail's name out (scripts/i18n-words.ts --target brand), in the app, its UI library,
-# the client core and both stations: agents' instructions, logs, errors, wire values, words branded where they are
+# the client core and the station: agents' instructions, logs, errors, wire values, words branded where they are
 # said. The same code is monoid's too, so a name a person reads is the product's own, never in here. This list only
 # falls: \`node scripts/i18n-words.ts --target brand --update\` takes out what the code no longer says. For a new one no
 # person reads as this product's name, mark the line with \`// brand: <reason>\` instead of adding here.
@@ -999,7 +986,7 @@ function runTarget(name: string, target: Target, args: string[], base: string | 
     }
     return { code: 0, stdout: out.join("\n"), stderr: "" };
   }
-  const update = name === "station" ? "node scripts/station-words.ts --update" : `node scripts/i18n-words.ts --target ${name} --update`;
+  const update = `node scripts/i18n-words.ts --target ${name} --update`;
   for (const line of gone) bad.push(`${line}\n    is in ${LIST} and not in the code any more: take it out (${update})`);
   // The list against the baseline commit: nothing listed anew.
   if (base !== null) {
@@ -1032,15 +1019,16 @@ function runTarget(name: string, target: Target, args: string[], base: string | 
   return { code: 0, stdout: out.join("\n"), stderr: "" };
 }
 
-/// The targets `args` names (`--target <name>`, `--all`; the station's where none), each checked or its list written.
+/// The targets `args` names (`--target <name>`, `--all`), each checked or its list written.
 export function run(args: string[], repoRoot: string = root): Result {
   const at = args.indexOf("--target");
   const named = at >= 0 ? args[at + 1] : undefined;
   const all = args.includes("--all");
   const known = named !== undefined && Object.hasOwn(TARGETS, named);
-  const fail = (message: string): Result => ({ code: 1, stdout: "", stderr: `${known ? named : at < 0 && !all ? "station" : "i18n"} words: ${message}` });
+  const fail = (message: string): Result => ({ code: 1, stdout: "", stderr: `${known ? named : "i18n"} words: ${message}` });
   if (!known && at >= 0) return fail(`--target requires one of ${Object.keys(TARGETS).join(", ")}${named === undefined || named.startsWith("-") ? "" : `, not "${named}"`}`);
   if (all && named !== undefined) return fail("--all and --target name the targets twice");
+  if (!all && named === undefined) return fail("name a target with --target, or --all");
   if (all && args.includes("--init")) return fail("--init writes one list: name it with --target");
   let base: string | null = null;
   try {
@@ -1048,7 +1036,7 @@ export function run(args: string[], repoRoot: string = root): Result {
   } catch (e) {
     return fail((e as Error).message);
   }
-  const results = (all ? Object.keys(TARGETS) : [named ?? "station"]).map((name) => runTarget(name, TARGETS[name]!, args, base, repoRoot));
+  const results = (all ? Object.keys(TARGETS) : [named!]).map((name) => runTarget(name, TARGETS[name]!, args, base, repoRoot));
   const joined = (texts: string[]) => texts.filter((t) => t !== "").join("\n");
   return {
     code: results.some((r) => r.code !== 0) ? 1 : 0,

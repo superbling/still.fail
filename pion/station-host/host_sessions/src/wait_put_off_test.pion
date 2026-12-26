@@ -1,0 +1,640 @@
+// When a chat whose model was not reached is tried again is told by its turn that waits, and that is when it is
+// (net_retry.pion, wait_put_off.pion), through the actor's own timer and a real store: each at a time of its own, 2 s from
+// the next, whatever the others' tries do; brought forward with the first thing that model gives, never sooner than 30 s
+// after it failed; the same after a restart, a move, a compaction or its computer's sleep; at once as a person asks.
+// Whether its account takes a try is asked then, never foretold: told anew where it does not, and brought forward from
+// there on as that account does.
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_sys"
+
+let WPO_WALL : Int64 = 1_700_000_000_000L
+let WPO_LOST : String = "fetch failed: getaddrinfo EAI_AGAIN api.example.com"
+
+// The chats `keys`, each on `clock` with a codex account of this station's own; the chats told anew are put in `rows`.
+// `after(ms)`: that much later the actor comes round. The chats it starts, in order.
+struct WpoRun {
+  engine : SessionEngine
+  db : sql_db::Db
+  owner : TurnOwner
+  clock : ActorClock
+  rows : Array[String]
+  after : (Scope, Int64) -> String
+  told : Channel[String]
+}
+
+fn wpo_run(w : World, name : String, keys : Array[String], body : (Scope, WpoRun) -> Unit) -> Unit {
+  bpr_run(w, name, keys, fn(s, engine, db, base, told) {
+    let cfg = "{\"language\":\"en\",\"profiles\":[{\"id\":\"" + BPR_PROFILE + "\",\"name\":\"B\",\"runtime\":\"codex\",\"home\":\"" + base.data + "/bp\",\"enabled\":true,\"access\":{\"kind\":\"subscription\"}}]}"
+    debug_assert(station_sys::write_file_atomic(base.data + "/config.json", cfg.to_bytes()), "config.json")
+    let clock = ActorClock::new(WPO_WALL, 0L)
+    let rows : Array[String] = []
+    let owner = TurnOwner::{ ..br_clock_owner(base, clock), told: Some(fn(changed : Array[base_codec::Json]) -> Unit { for c in changed { rows.push(field(c, "key")) } }) }
+    let run = wpo_on(w, WpoRun::{ engine, db, owner, clock, rows, after: fn(_ : Scope, _) { "" }, told }, owner)
+    body(s, run)
+    for k in keys { if owner.active.contains(k) { owner.active[k].input.release(w) } }
+  })
+}
+
+// `r`, its chats `owner`'s: another process' after a restart.
+fn wpo_on(w : World, r : WpoRun, owner : TurnOwner) -> WpoRun {
+  WpoRun::{ ..r, owner, after: fn(s : Scope, ms : Int64) -> String {
+    r.clock.advance(ms)
+    waits_slept(r.db, owner, r.clock.now_wall(), r.clock.now_mono())
+    fire_due_waiting(w, s, r.engine, r.db, owner, r.clock.now_mono())
+    let out : Array[String] = []
+    for l in bpr_launched(r.told) { out.push(l.split(":")[0]) }
+    out.join(",")
+  } }
+}
+
+// The same chats as the station comes back: only what its store and `handed` say is known.
+fn wpo_restarted(w : World, r : WpoRun, handed~ : Map[String, (Int64, Int64)] = Map::new()) -> WpoRun {
+  let owner = TurnOwner::{ ..r.owner, waiting: Map::new(), retries: SessionRetries::new() }
+  restore_waiting_timers(r.db, owner, handed, r.clock.now_wall(), r.clock.now_mono())
+  wpo_on(w, r, owner)
+}
+
+// The computer of `r` sleeps for `ms`: its monotonic clock stands `still` meanwhile (Linux), or goes on.
+fn wpo_sleeps(r : WpoRun, ms : Int64, still~ : Bool = true) -> Unit {
+  r.clock.state.with_lock(fn(st) { st[0] = (st[0].0 + ms, if still { st[0].1 } else { st[0].1 + ms }) })
+}
+
+// A turn of `key` not begun by the actor is under way.
+fn wpo_begins(r : WpoRun, key : String, turn : String) -> Unit {
+  r2_seed_turn(r.db, key, turn, BPR_PROFILE, "message", r.clock.now_wall())
+  r.owner.active.set(key, r2_make_run(BPR_PROFILE, turn, [BPR_PROFILE]))
+}
+
+// The turn `key` has under way is over now: its model not reached, or `well`.
+fn wpo_ends(r : WpoRun, key : String, well~ : Bool = false) -> Unit {
+  let _ = actor_handle_ended_with(None, None, r.engine, r.db, r.owner, key, r.owner.active[key].turn, if well { None } else { Some(WPO_LOST) }, r.owner.data, r.clock.now_wall(), r.clock.now_mono(), fail_kind=if well { TurnFailKind::Other } else { TurnFailKind::Network })
+}
+
+// A start of `key` with its message did not reach its model just now: that message is held.
+fn wpo_start_lost(r : WpoRun, key : String, turn : String) -> Unit {
+  let k = base_codec::json_str(key)
+  // (named, and on its account for good: nothing else begins for it)
+  jno_must_run(r.db, "UPDATE threads SET title='Named' WHERE home=?1", [k])
+  jno_must_run(r.db, "UPDATE sessions SET profile_pinned=1 WHERE key=?1", [k])
+  jno_must_run(r.db, "INSERT INTO deliveries(thread,n,session) SELECT id,1,home FROM threads WHERE home=?1", [k])
+  let batches = match pending_batches(r.db, r.owner.notices, data=r.owner.data) { Ok(rows) => rows; Err(e) => panic(e.message) }
+  wpo_begins(r, key, turn)
+  let run = r.owner.active[key]
+  run.opening = true
+  for b in batches {
+    if text_column(b.session, "key") == key { run.pending = Some(PendingInput::{ ..br_pending(), deliveries: b.deliveries, newest: b.newest() }) }
+  }
+  wpo_ends(r, key)
+  debug_assert(r.owner.failed_input.contains(key), key + ": its message held")
+}
+
+// A person presses 立即重试 on the notice of `key`.
+fn wpo_presses(w : World, s : Scope, r : WpoRun, key : String) -> Unit {
+  let thread = int_column(ma_row(r.db, "SELECT id FROM threads WHERE home='" + key + "'"), "id")
+  jno_must_run(r.db, "UPDATE turns SET about_thread=?2,about_n=1 WHERE session_key=?1", [base_codec::json_str(key), sql_db::int64_to_json(thread)])
+  match retry_failed(w, s, r.engine, r.db, r.owner, key, bpr_body(thread)) { Ok(_) => (); Err((code, why)) => panic(key + " refused: " + code.to_string() + " " + why) }
+}
+
+// The circuit of the account opens now, for turns of others that failed on it. How long it holds the station's own tries.
+fn wpo_breaks(r : WpoRun) -> Int64 {
+  for _ in 0..<BREAKER_RULE.failures { r.owner.failover.breaker.on_failure(BPR_PROFILE, r.clock.now_wall()) }
+  r.owner.failover.breaker.held_ms(BPR_PROFILE, r.clock.now_wall())
+}
+
+// The accounts of `r`: `ids`, each of `runtime`, with something left, and room for `most` chats at once (0: any).
+fn wpo_accounts(r : WpoRun, ids : Array[String], runtime : String, most~ : Int = 0) -> Unit {
+  let profiles : Array[String] = []
+  for id in ids {
+    profiles.push("{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"runtime\":\"" + runtime + "\",\"home\":\"" + r.owner.data + "/" + id + "\",\"enabled\":true," + (if most > 0 { "\"maxConcurrentSessions\":" + most.to_string() + "," } else { "" }) + "\"access\":{\"kind\":\"subscription\"}}")
+    fo_set_status(r.db, id, "{\"state\":\"ok\",\"checkedAt\":100}", "{\"state\":\"ok\",\"checkedAt\":100}")
+  }
+  debug_assert(station_sys::write_file_atomic(r.owner.data + "/config.json", ("{\"language\":\"en\",\"profiles\":[" + profiles.join(",") + "]}").to_bytes()), "config.json")
+}
+
+// The account is a Gemini Team one, all chats' for good, and Google refused it just now.
+fn wpo_refused(r : WpoRun) -> Unit {
+  wpo_accounts(r, [BPR_PROFILE], "agy")
+  jno_must_run(r.db, "UPDATE sessions SET runtime='agy',model=?1,profile_pinned=1", [base_codec::json_str(HR_MODEL)])
+  debug_assert(open_station_said(r.db).is_ok(), "open_station_said")
+  let _ = spend_profile_commit(None, r.db, r.owner, "s1", BPR_PROFILE, HR_TEAM, r.clock.now_wall())
+}
+
+// `ms` as a chat is told it: in whole seconds after its turn ended.
+fn wpo_whole(ms : Int64) -> String { ((ms + 999L) / 1000L * 1000L).to_string() }
+
+// The last turn of each of `keys` failed just now for its model's connection, to be tried again in `secs`, all together.
+fn wpo_waits(r : WpoRun, keys : Array[String], secs : Int64, detail~ : String = "network: fetch failed") -> Unit {
+  let now = r.clock.now_mono()
+  for key in keys {
+    jno_must_run(
+      r.db,
+      "UPDATE turns SET outcome='failed',detail=?4,declared='waiting',started_at=?2,ended_at=?2,wait_seconds=?3,wait_for='its line' WHERE id=?1",
+      [base_codec::json_str("t-" + key), sql_db::int64_to_json(r.clock.now_wall()), sql_db::int64_to_json(secs), base_codec::json_str(detail)],
+    )
+    r.owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now + secs * 1000L, seconds: secs })
+    if !detail.starts_with("network:") { continue }
+    r.owner.retries.set_count(RetryCountKind::NetRetries, key, 1)
+    r.owner.retries.set_net_wait(key, Some(session_runtime_of(r.db, key)))
+  }
+}
+
+// How long each of `keys` waits yet: as its chat is told, and by the actor. One number where they are the same.
+fn wpo_left(r : WpoRun, keys : Array[String]) -> String {
+  let out : Array[String] = []
+  for key in keys {
+    let last = match standing_turn(r.db, key) { Ok(Some(t)) => t; _ => panic("no turn of " + key) }
+    let said = if is_retrying_wait(last) { (int_column(last, "ended_at") + int_column(last, "wait_seconds") * 1000L - r.clock.now_wall()).to_string() } else { "none" }
+    let mine = match r.owner.waiting.get(key) { Some(t) => (t.due_mono_ms - r.clock.now_mono()).to_string(); None => "none" }
+    out.push(if said == mine { said } else { "told " + said + ", tried in " + mine })
+  }
+  out.join(" ")
+}
+
+fn wpo_sorted(all : Array[String]) -> String {
+  all.sort()
+  all.join(" ")
+}
+
+fn wpo_is(got : String, want : String, what : String) -> Unit {
+  debug_assert(got == want, what + ": " + got + ", not " + want)
+}
+
+// The turn `key` has under way gives `payload`.
+fn wpo_gives(r : WpoRun, key : String, payload : String) -> Unit {
+  note_live_said(r.owner, key, payload)
+  net_heard(None, r.db, r.owner, key, payload, r.clock.now_wall(), r.clock.now_mono())
+}
+
+test "chats that lose their model together are each told a time of their own, 2 s apart, and tried then" (w : World) {
+  wpo_run(w, "wpo-apart", ["s1", "s2", "s3"], fn(s, r) {
+    for k in ["s1", "s2", "s3"] { wpo_begins(r, k, "lost-" + k) }
+    for k in ["s1", "s2", "s3"] { wpo_ends(r, k) }
+    wpo_is(wpo_left(r, ["s1", "s2", "s3"]), "30000 32000 34000", "told")
+    let line = text_column(ma_row(r.db, "SELECT wait_for FROM turns WHERE id='lost-s2'"), "wait_for")
+    debug_assert(line == net_words(None, r.owner.data, "station.wait.network"), "in the same words: " + line)
+    wpo_is((r.after)(s, 29_999L), "", "none before its time")
+    wpo_is((r.after)(s, 1L), "s1", "the first")
+    wpo_is((r.after)(s, 1_999L), "", "not the next with it")
+    // (that try hangs, or takes hours: it holds nobody)
+    wpo_is((r.after)(s, 1L), "s2", "at the time it was told, the first still at it")
+    wpo_is((r.after)(s, 2_000L), "s3", "at the time it was told")
+    // One lost again waits for longer, one of the others beside it for no less.
+    wpo_ends(r, "s1")
+    wpo_ends(r, "s2")
+    wpo_is(wpo_left(r, ["s1", "s2"]), "60000 62000", "told again")
+  })
+}
+
+test "tries that come due together are made 2 s apart, each chat told; none but those is put off" (w : World) {
+  wpo_run(w, "wpo-together", ["s1", "s2", "s3", "s4"], fn(s, r) {
+    wpo_waits(r, ["s1", "s2", "s3"], 30L)
+    wpo_waits(r, ["s4"], 30L, detail="overloaded: server_overloaded")
+    r.clock.advance(40_000L)
+    let next = wpo_restarted(w, r)
+    r.rows.clear()
+    // (which of them first is nobody's to say: a map gives its keys in no order)
+    let first = (next.after)(s, 0L).split(",")
+    debug_assert(first.length() == 2 && first.contains("s4"), "one, and what waits for another reason: " + first.join(","))
+    let rest : Array[String] = []
+    for k in ["s1", "s2", "s3"] { if !first.contains(k) { rest.push(k) } }
+    wpo_is(wpo_sorted(wpo_left(next, rest).split(" ")), "2000 4000", "the others")
+    debug_assert(r.rows.contains(rest[0]) && r.rows.contains(rest[1]), "told: " + r.rows.join(","))
+    // (the actor comes round late: the next holds its time)
+    wpo_is(wpo_sorted([(next.after)(s, 2_900L), (next.after)(s, 1_100L)]), rest.join(" "), "one at each of their times")
+  })
+}
+
+test "a restart, however long, has a chat tried when it was told, and no later than the station was asked to" (w : World) {
+  wpo_run(w, "wpo-restart", ["s1", "s2", "s3"], fn(_, r) {
+    wpo_waits(r, ["s1"], 30L)
+    wpo_waits(r, ["s2"], 60L)
+    wpo_waits(r, ["s3"], 90L)
+    // (20 s before the first is due the station said what is left of each, and was gone for 8 s; `s3` was pressed)
+    r.clock.advance(18_000L)
+    let handed : Map[String, (Int64, Int64)] = Map::new()
+    for one in [("s1", 20_000L, 30L), ("s2", 50_000L, 60L), ("s3", 0L, 90L)] { handed.set(one.0, (one.1, one.2)) }
+    let next = wpo_restarted(w, r, handed~)
+    wpo_is(wpo_left(next, ["s1", "s2", "s3"]), "12000 42000 told 72000, tried in 0", "taken up")
+  })
+}
+
+test "the first thing a model gives has every chat that waits for it tried now, 2 s apart, once a turn" (w : World) {
+  wpo_run(w, "wpo-forward", ["s1", "s2", "s3", "s4"], fn(_, r) {
+    jno_must_run(r.db, "UPDATE sessions SET runtime='claude' WHERE key='s4'", [])
+    wpo_waits(r, ["s1", "s3", "s4"], 600L)
+    wpo_begins(r, "s2", "goes")
+    r.clock.advance(60_000L)
+    // What its runtime says of itself is nothing of its model's.
+    for p in [rq_step_start("m1", "text"), rq_step_delta("m1", " "), rq_step_delta("m1", "⚠️ Reconnecting, 1 of 5")] { wpo_gives(r, "s2", p) }
+    wpo_is(wpo_left(r, ["s1", "s3", "s4"]) + " " + r.rows.join(","), "540000 540000 540000 ", "not reached yet")
+    debug_assert(net_model_waited_on(r.owner, "codex"), "nor counted so")
+    wpo_gives(r, "s2", rq_step_start("m2", "text"))
+    wpo_gives(r, "s2", rq_step_delta("m2", "Reading the log"))
+    wpo_is(wpo_left(r, ["s1", "s3", "s4"]) + " " + r.rows.join(","), "0 2000 540000 s1,s3", "now, each told once; another model's waits on")
+    debug_assert(!net_model_waited_on(r.owner, "codex") && net_model_waited_on(r.owner, "claude"), "reached, that one alone")
+    // What that turn gives later is no news: one that fails since is tried at a time of its own.
+    wpo_waits(r, ["s1"], 600L)
+    for p in [rq_step_delta("m2", " again"), rq_step_start("t1", "tool")] { wpo_gives(r, "s2", p) }
+    wpo_is(wpo_left(r, ["s1"]), "600000", "once a turn")
+  })
+}
+
+test "a chat is brought forward to no sooner than 30 s after it failed, 2 s from the next, and never put off by it" (w : World) {
+  // (a tool a model asks for, or its thinking begun, is as much its word as text)
+  for first in [rq_step_start("t1", "tool"), rq_step_start("r1", "thinking")] {
+    wpo_run(w, "wpo-least", ["s1", "s2", "s3", "s4", "s5"], fn(s, r) {
+      wpo_begins(r, "s2", "goes")
+      wpo_waits(r, ["s1", "s3", "s4"], 600L)
+      wpo_waits(r, ["s5"], 8L)
+      r.clock.advance(5_000L)
+      wpo_gives(r, "s2", first)
+      wpo_is(wpo_sorted(wpo_left(r, ["s1", "s3", "s4"]).split(" ")), "25000 27000 29000", "told")
+      wpo_is(wpo_left(r, ["s5"]), "3000", "its own time is sooner")
+      wpo_is(wpo_sorted(r.rows), "s1 s3 s4", "each told once")
+      wpo_is((r.after)(s, 3_000L), "s5", "at that time")
+      wpo_is(wpo_sorted([(r.after)(s, 22_000L), (r.after)(s, 2_000L), (r.after)(s, 2_000L)]), "s1 s3 s4", "one at each of those")
+    })
+  }
+}
+
+test "a start held is brought forward as a turn is, its chat told, and is at the same time after a restart" (w : World) {
+  wpo_run(w, "wpo-start", ["s1", "s2", "s3"], fn(s, r) {
+    wpo_start_lost(r, "s1", "u1")
+    wpo_begins(r, "s3", "u3")
+    wpo_ends(r, "s3")
+    wpo_is(wpo_left(r, ["s1", "s3"]), "30000 32000", "each at a time of its own")
+    wpo_is((r.after)(s, 30_000L), "s1", "given again at its time")
+    debug_assert(!r.owner.failed_input.contains("s1"), "held no more")
+    wpo_ends(r, "s1")
+    wpo_is(wpo_left(r, ["s1"]), "60000", "for longer")
+    r.clock.advance(35_000L)
+    wpo_begins(r, "s2", "goes")
+    r.rows.clear()
+    wpo_ends(r, "s2", well=true)
+    wpo_is(wpo_left(r, ["s1"]), "0", "now")
+    debug_assert(r.rows.contains("s1"), "told: " + r.rows.join(","))
+    wpo_is(wpo_left(wpo_restarted(w, r), ["s1"]), "0", "after a restart")
+  })
+}
+
+test "a chat moved here, or whose compaction is over, is brought forward as any other" (w : World) {
+  wpo_run(w, "wpo-moved", ["s1", "s2"], fn(_, r) {
+    wpo_waits(r, ["s1"], 600L)
+    r.clock.advance(60_000L)
+    let next = wpo_on(w, r, TurnOwner::{ ..r.owner, waiting: Map::new(), retries: SessionRetries::new() })
+    restore_wait_of(r.db, next.owner, "s1", r.clock.now_wall(), r.clock.now_mono())
+    wpo_is(wpo_left(next, ["s1"]), "540000", "taken up")
+    wpo_begins(next, "s2", "goes")
+    wpo_gives(next, "s2", rq_step_start("t1", "tool"))
+    wpo_is(wpo_left(next, ["s1"]), "0", "now")
+  })
+}
+
+test "a start held has one time, whatever its chat went through meanwhile, and makes room for a try made just before" (w : World) {
+  for how in ["compacted", "not moved after all", "started"] {
+    wpo_run(w, "wpo-one", ["s1", "s2"], fn(s, first) {
+      wpo_start_lost(first, "s1", "u1")
+      wpo_waits(first, ["s2"], 600L)
+      first.clock.advance(10_000L)
+      let r = if how == "started" { wpo_restarted(w, first) } else { first }
+      match how {
+        "compacted" => {
+          debug_assert(compact_chat(w, s, r.engine, r.db, r.owner, "s1").is_ok(), how)
+          let _ = bpr_launched(r.told)
+          rb_compacted(w, s, r.engine, r.db, r.owner, false)
+        }
+        "started" => overload_inputs_taken(r.db, r.owner)
+        _ => handle_moved_keys(w, s, r.engine, r.db, r.owner.data, r.owner, rk_remote(w, r.engine, r.db, r.owner), None, None, "s1", fn(_) { false })
+      }
+      wpo_is(wpo_left(r, ["s1"]), "20000", how + ": waits on to the same time")
+      wpo_is((r.after)(s, 19_500L), "", how + ": not before")
+      wpo_presses(w, s, r, "s2")
+      wpo_is((r.after)(s, 0L), "s2", how + ": as it is pressed")
+      wpo_is((r.after)(s, 500L), "", how + ": not with it")
+      wpo_is(wpo_left(r, ["s1"]), "2000", how + ": told when")
+      r.rows.clear()
+      wpo_is((r.after)(s, 1_000L) + r.rows.join(","), "", how + ": nor told again")
+      wpo_is((r.after)(s, 1_000L), "s1", how + ": at that time")
+      wpo_is((r.after)(s, 600_000L), "", how + ": once")
+    })
+  }
+}
+
+test "a chat put off for its account is brought forward to no sooner than that takes a try, and again as it does" (w : World) {
+  // (its try due by itself, or brought forward by another chat's turn: its account is asked then)
+  for heard in [false, true] {
+    wpo_run(w, "wpo-protected", ["s1", "s2"], fn(s, r) {
+      wpo_waits(r, ["s1"], if heard { 600L } else { 30L })
+      wpo_begins(r, "s2", "goes")
+      r.clock.advance(30_000L)
+      let held = wpo_breaks(r)
+      if heard { wpo_gives(r, "s2", rq_step_start("t1", "tool")) }
+      wpo_is(wpo_left(r, ["s1"]) + (r.after)(s, 0L), "0", "due, and put off")
+      wpo_is(wpo_left(r, ["s1"]), wpo_whole(held), "until its circuit lets one through")
+      r.clock.advance(1_000L)
+      r.rows.clear()
+      // (a turn from before that circuit opened says nothing of it)
+      wpo_gives(r, "s2", rq_step_start("t2", "tool"))
+      wpo_ends(r, "s2", well=true)
+      wpo_is(wpo_left(r, ["s1"]), wpo_whole(held - 1_000L), "then still")
+      debug_assert(!r.rows.contains("s1"), "and told no more: " + r.rows.join(","))
+      wpo_is((r.after)(s, held - 1_000L), "", "not before")
+      wpo_is((r.after)(s, 1_000L), "s1", "at the time it was told")
+    })
+  }
+  // (that turn is the one that tries its account: how it ends says whether the others are taken, and from when)
+  for well in [true, false] {
+    wpo_run(w, "wpo-protected-tried", ["s1", "s2", "s3"], fn(s, r) {
+      wpo_waits(r, ["s1"], 600L)
+      wpo_begins(r, "s3", "goes")
+      let _ = wpo_breaks(r)
+      r.clock.advance(60_000L)
+      wpo_begins(r, "s2", "tries")
+      debug_assert(r.owner.failover.breaker.claim_probe(BPR_PROFILE, "s2", r.clock.now_wall()), "it tries its account")
+      r.clock.advance(5_000L)
+      wpo_gives(r, "s2", rq_step_start("t1", "tool"))
+      wpo_is((r.after)(s, 0L) + wpo_left(r, ["s1"]), (BREAKER_PROBE_MS - 5_000L).to_string(), "until that turn holds it no more")
+      r.clock.advance(1_000L)
+      if well {
+        wpo_ends(r, "s2", well=true)
+        wpo_is(wpo_left(r, ["s1"]), "0", "its account answers")
+        wpo_is((r.after)(s, 0L), "s1", "now")
+        return
+      }
+      let held = wpo_breaks(r)
+      debug_assert(held < BREAKER_PROBE_MS - 6_000L, "for less than it was told: " + held.to_string())
+      wpo_gives(r, "s3", rq_step_start("t1", "tool"))
+      wpo_is(wpo_left(r, ["s1"]), wpo_whole(held), "sooner, its circuit open again")
+    })
+  }
+}
+
+test "a chat is told its own time alone, and whether its account takes a try is asked as that is due" (w : World) {
+  // (refused, its circuit open too, as its model is lost: so still as its try is due, or well again by then)
+  for well in [false, true] {
+    wpo_run(w, "wpo-told", ["s1", "s2"], fn(s, r) {
+      wpo_begins(r, "s1", "lost")
+      wpo_refused(r)
+      if !well { let _ = wpo_breaks(r) }
+      wpo_ends(r, "s1")
+      wpo_is(wpo_left(r, ["s1"]), "30000", "its own time")
+      r.clock.advance(1_000L)
+      wpo_begins(r, "s2", "pressed")
+      r.clock.advance(4_000L)
+      if well { wpo_ends(r, "s2", well=true) }
+      wpo_is((r.after)(s, 24_999L), "", "not before")
+      wpo_is((r.after)(s, 1L), if well { "s1" } else { "" }, "as its account is now")
+      if well { return }
+      wpo_is(wpo_left(r, ["s1"]), (host_upkeep::TEAM_TRY_MS - 30_000L).to_string(), "told when both are over")
+      wpo_is((r.after)(s, host_upkeep::TEAM_TRY_MS - 30_000L), "s1", "then")
+    })
+  }
+  // (put off for that limit, which another chat's turn finds over, whether one reached their model before it or not)
+  for reached in [false, true] {
+    wpo_run(w, "wpo-well", ["s1", "s2", "s3"], fn(s, r) {
+      wpo_refused(r)
+      wpo_waits(r, ["s1"], 30L)
+      wpo_waits(r, ["s3"], 40L)
+      debug_assert(r.owner.notices.push(r.db, "s3", "a job ended", r.clock.now_wall()).is_ok(), "a job's end")
+      if reached {
+        wpo_begins(r, "s2", "works")
+        wpo_ends(r, "s2", well=true)
+        debug_assert(!net_model_waited_on(r.owner, "agy"), "reached")
+      }
+      wpo_is((r.after)(s, 30_000L) + (r.after)(s, 10_000L), "", "neither is taken yet")
+      let over = (host_upkeep::TEAM_TRY_MS - 40_000L).to_string()
+      wpo_is(wpo_left(r, ["s1", "s3"]), over + " " + over, "told when")
+      wpo_begins(r, "s2", "pressed")
+      r.clock.advance(20_000L)
+      r.rows.clear()
+      wpo_ends(r, "s2", well=true)
+      wpo_is(wpo_left(r, ["s1", "s3"]), "0 2000", "brought forward")
+      debug_assert(r.rows.contains("s1") && r.rows.contains("s3"), "told: " + r.rows.join(","))
+      // (what one of them was told meanwhile is given as soon as its account takes it)
+      wpo_is(wpo_sorted((r.after)(s, 0L).split(",")), "s1 s3", "each goes on")
+    })
+  }
+}
+
+test "a chat whose account takes no try goes on with another one, as its try is due or its model is reached" (w : World) {
+  for how in ["due", "heard", "well"] {
+    let reached = how != "due"
+    wpo_run(w, "wpo-moves", ["s1", "s2", "s3", "s4"], fn(s, r) {
+      wpo_accounts(r, [BPR_PROFILE, "bp2"], "codex")
+      // (one kept to its account; one that a compaction has under way there)
+      jno_must_run(r.db, "UPDATE sessions SET profile_pinned=1 WHERE key='s3'", [])
+      wpo_waits(r, ["s4"], 600L)
+      wpo_waits(r, ["s1"], if reached { 600L } else { 30L })
+      wpo_waits(r, ["s3"], if reached { 600L } else { 32L })
+      wpo_begins(r, "s2", "goes")
+      r.clock.advance(30_000L)
+      let held = wpo_breaks(r)
+      r.owner.active.set("s4", Running::{ ..r2_make_run(BPR_PROFILE, "", [BPR_PROFILE]), compact: true })
+      match how { "heard" => wpo_gives(r, "s2", rq_step_start("t1", "tool")); "well" => wpo_ends(r, "s2", well=true); _ => () }
+      wpo_is((r.after)(s, 0L), "s1", how + ": at once")
+      wpo_is(fo_session_profile(r.db, "s1") + " " + fo_session_profile(r.db, "s3") + " " + fo_session_profile(r.db, "s4"), "bp2 " + BPR_PROFILE + " " + BPR_PROFILE, "on the other one, itself alone")
+      wpo_is((r.after)(s, 2_000L) + wpo_left(r, ["s3"]), wpo_whole(held - 2_000L), "kept to its account: as that takes one")
+    })
+  }
+  // (a place there is taken as it goes on, not before: what another chat is told meanwhile has it)
+  wpo_run(w, "wpo-spare", ["s1", "s2", "s3"], fn(s, r) {
+    wpo_accounts(r, [BPR_PROFILE, "bp2"], "codex", most=1)
+    jno_must_run(r.db, "UPDATE sessions SET profile='bp2',profile_pinned=1 WHERE key='s3'", [])
+    wpo_waits(r, ["s1"], 30L)
+    wpo_begins(r, "s2", "goes")
+    r.clock.advance(2_000L)
+    let _ = wpo_breaks(r)
+    wpo_gives(r, "s2", rq_step_start("t1", "tool"))
+    wpo_is(fo_session_profile(r.db, "s1") + " " + wpo_left(r, ["s1"]), BPR_PROFILE + " 28000", "where it is, to its time")
+    jno_must_run(r.db, "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(3,2,'message','3.2','person','lin@example.com','go on',?1)", [sql_db::int64_to_json(r.clock.now_wall())])
+    jno_must_run(r.db, "INSERT INTO deliveries(thread,n,session) VALUES(3,2,'s3')", [])
+    debug_assert(deliver_pending(w, s, r.engine, r.db, r.owner).is_ok(), "looked at")
+    wpo_is((r.after)(s, 0L), "s3", "begun at once")
+  })
+}
+
+test "a start whose end, or whose next turn, the store does not take yet is given once it does, and its chat told when" (w : World) {
+  wpo_run(w, "wpo-unwritten", ["s1"], fn(s, r) {
+    r.owner.failover.owed = r.engine.owed
+    rk_unwritten(r.db)
+    wpo_start_lost(r, "s1", "u1")
+    wpo_is((r.after)(s, 30_000L), "", "its turn is not over there")
+    debug_assert(r.owner.failed_input.contains("s1") && r.owner.waiting.contains("s1"), "held still, to come")
+    rk_written(r.db)
+    settle_owed_ends(None, r.engine, r.db, r.owner, r.clock.now_mono())
+    rn_store_full(r.db)
+    wpo_is((r.after)(s, ORPHAN_RETRY_MS), "", "its next turn is not written")
+    wpo_is(wpo_left(r, ["s1"]), "30500", "told when it is made")
+    rn_store_mended(r.db)
+    wpo_is((r.after)(s, 30_500L), "s1", "then")
+  })
+  // (nor does it take what a person says: their chat waits on, as it was told)
+  wpo_run(w, "wpo-unsaid", ["s1"], fn(s, r) {
+    wpo_waits(r, ["s1"], 600L)
+    r.clock.advance(1_000L)
+    rk_said_since(r.db, r.clock)
+    rn_store_full(r.db)
+    debug_assert(deliver_pending(w, s, r.engine, r.db, r.owner).is_err(), "refused")
+    wpo_is(wpo_left(r, ["s1"]), "599000", "waits on")
+    rn_store_mended(r.db)
+    debug_assert(deliver_pending(w, s, r.engine, r.db, r.owner).is_ok() && bpr_launched(r.told).length() == 1 && !r.owner.waiting.contains("s1"), "begun with it, nothing else to come")
+  })
+  // (nor the time a chat is brought forward to: it stays as told, until the next turn that reaches its model)
+  wpo_run(w, "wpo-unmoved", ["s1", "s2"], fn(_, r) {
+    wpo_waits(r, ["s1"], 600L)
+    wpo_begins(r, "s2", "goes")
+    r.clock.advance(60_000L)
+    rk_unwritten(r.db)
+    wpo_gives(r, "s2", rq_step_start("t1", "tool"))
+    wpo_is(wpo_left(r, ["s1"]) + r.rows.join(","), "540000", "as it was told")
+    rk_written(r.db)
+    wpo_ends(r, "s2", well=true)
+    wpo_is(wpo_left(r, ["s1"]), "0", "with the next")
+  })
+  // (nor the time a chat is put off to: it is looked at again soon, and its chat told then)
+  wpo_run(w, "wpo-untold", ["s1"], fn(s, r) {
+    wpo_refused(r)
+    wpo_waits(r, ["s1"], 30L)
+    rk_unwritten(r.db)
+    wpo_is((r.after)(s, 30_000L), "", "put off")
+    rk_written(r.db)
+    wpo_is((r.after)(s, UNTOLD_LOOK_MS) + wpo_left(r, ["s1"]), (host_upkeep::TEAM_TRY_MS - 30_000L - UNTOLD_LOOK_MS).to_string(), "told")
+  })
+}
+
+test "a try its Gemini Team account's limit holds is told when that is over, and gives what its chat was told since" (w : World) {
+  wpo_run(w, "wpo-team", ["s1"], fn(s, r) {
+    wpo_refused(r)
+    wpo_waits(r, ["s1"], 30L)
+    debug_assert(r.owner.notices.push(r.db, "s1", "a job ended", r.clock.now_wall()).is_ok(), "a job's end")
+    wpo_is((r.after)(s, 30_000L), "", "its account takes none yet")
+    wpo_is(wpo_left(r, ["s1"]), (host_upkeep::TEAM_TRY_MS - 30_000L).to_string(), "told when")
+    wpo_is((r.after)(s, host_upkeep::TEAM_TRY_MS - 30_000L), "s1", "then, once")
+    debug_assert(!r.owner.waiting.contains("s1") && team_hold_left(r.owner, "s1", 0L) is None, "nothing left to try")
+  })
+  // (a Comma connect's chat: its program sends what it is told under one name, no person's word)
+  let program = "channel:c:cc:router"
+  wpo_run(w, "wpo-program", ["s1", program, "s3"], fn(s, r) {
+    debug_assert(cmft_ensure_tables(r.db).is_ok(), "the program chats' tables")
+    wpo_refused(r)
+    jno_must_run(r.db, "UPDATE entries SET author='channel:cc' WHERE thread=2", [])
+    wpo_start_lost(r, program, "lost")
+    wpo_is(wpo_left(r, [program]), "30000", "its own time")
+    wpo_is((r.after)(s, 30_000L), "", "its account takes none yet")
+    wpo_is(wpo_left(r, [program]), (host_upkeep::TEAM_TRY_MS - 30_000L).to_string(), "told when")
+    wpo_begins(r, "s3", "goes")
+    wpo_gives(r, "s3", rq_step_start("t1", "tool"))
+    wpo_is(wpo_left(r, [program]), (host_upkeep::TEAM_TRY_MS - 30_000L).to_string(), "no sooner")
+    wpo_is((r.after)(s, host_upkeep::TEAM_TRY_MS - 30_000L), "channel", "then")
+  })
+}
+
+test "a person's 立即重试 is made at once on an account that takes no try, whatever waits for its chat" (w : World) {
+  for what in ["nothing", "a job's end", "a job's end held"] {
+    wpo_run(w, "wpo-pressed", ["s1"], fn(s, r) {
+      wpo_refused(r)
+      let _ = wpo_breaks(r)
+      wpo_waits(r, ["s1"], 30L)
+      if what != "nothing" { debug_assert(r.owner.notices.push(r.db, "s1", "a job ended", r.clock.now_wall()).is_ok(), what) }
+      wpo_is((r.after)(s, 30_000L), "", what + ": not taken by itself")
+      if what == "a job's end held" { hold_now(r.db, r.owner, "s1") }
+      wpo_presses(w, s, r, "s1")
+      wpo_is((r.after)(s, 0L), "s1", what + ": now")
+      debug_assert(!r.owner.waiting.contains("s1") && !r.owner.failed_input.contains("s1") && !r.owner.retries.take_asked_now("s1"), what + ": nothing left to try")
+    })
+  }
+  // (one whose turn the store does not take yet is made once it does, nor is it held then)
+  wpo_run(w, "wpo-pressed-full", ["s1"], fn(s, r) {
+    wpo_refused(r)
+    wpo_waits(r, ["s1"], 30L)
+    debug_assert(r.owner.notices.push(r.db, "s1", "a job ended", r.clock.now_wall()).is_ok(), "a job's end")
+    wpo_is((r.after)(s, 30_000L), "", "not taken by itself")
+    wpo_presses(w, s, r, "s1")
+    rn_store_full(r.db)
+    wpo_is((r.after)(s, 0L) + wpo_left(r, ["s1"]), "30000", "told when it is made")
+    rn_store_mended(r.db)
+    wpo_is((r.after)(s, 30_000L), "s1", "then")
+  })
+}
+
+test "what its computer slept through is time gone by for what waits, not for what waits since it woke" (w : World) {
+  // (a computer whose monotonic clock stands still in sleep, and one whose goes on)
+  for still in [true, false] {
+    wpo_run(w, "wpo-slept", ["s1", "s2", "s3", "s4"], fn(s, r) {
+      let looks = fn() -> Unit { waits_slept(r.db, r.owner, r.clock.now_wall(), r.clock.now_mono()) }
+      wpo_waits(r, ["s1", "s2"], 60L)
+      wpo_start_lost(r, "s3", "u3")
+      wpo_is((r.after)(s, 10_000L), "", "awake")
+      // (clocks that drift apart, however far in the end, are no sleep)
+      for _ in 0..<5 { wpo_sleeps(r, 5_000L, still~); looks() }
+      if still { wpo_is(wpo_left(r, ["s1"]), "told 25000, tried in 50000", "drifted") }
+      wpo_sleeps(r, 3_600_000L, still~)
+      looks()
+      wpo_waits(r, ["s4"], 30L)
+      looks()
+      wpo_is(wpo_left(r, ["s4"]), "30000", "one that waits since")
+      wpo_is(wpo_sorted([(r.after)(s, 0L), (r.after)(s, 2_000L), (r.after)(s, 2_000L)]), "s1 s2 s3", "each tried, 2 s apart")
+    })
+  }
+}
+
+test "a wait that begins as its computer woke is as long as told; one a start took up before its computer slept is not" (w : World) {
+  wpo_run(w, "wpo-woke", ["s1"], fn(s, r) {
+    wpo_begins(r, "s1", "lost")
+    wpo_is((r.after)(s, 1_000L), "", "at work")
+    wpo_sleeps(r, 3_600_000L)
+    // (its turn's end comes before the station looks at its clocks again)
+    wpo_ends(r, "s1")
+    wpo_is((r.after)(s, 10L) + wpo_left(r, ["s1"]), "29990", "all it was told")
+    let next = wpo_restarted(w, r)
+    // (before that station first looks at them)
+    wpo_sleeps(r, 20_000L)
+    wpo_is((next.after)(s, 9_000L) + wpo_left(next, ["s1"]), "990", "what it slept through went by")
+    wpo_is((next.after)(s, 990L), "s1", "at the time it was told")
+  })
+}
+
+test "a person's 立即重试 is made at once, another try just made or not; one stopped as it was brought forward is not made" (w : World) {
+  wpo_run(w, "wpo-asked", ["s1", "s2", "s3", "s4"], fn(s, r) {
+    wpo_waits(r, ["s1"], 30L)
+    wpo_waits(r, ["s2", "s4"], 600L)
+    wpo_is((r.after)(s, 30_000L), "s1", "by itself")
+    wpo_presses(w, s, r, "s2")
+    wpo_is((r.after)(s, 0L), "s2", "a turn, as it is asked")
+    wpo_start_lost(r, "s3", "u3")
+    wpo_presses(w, s, r, "s3")
+    wpo_is((r.after)(s, 0L), "s3", "a start held too")
+    debug_assert(!r.owner.failed_input.contains("s3"), "with its message")
+    wpo_gives(r, "s2", rq_step_start("t1", "tool"))
+    wpo_is(wpo_left(r, ["s4"]), "2000", "brought forward")
+    debug_assert(cancel_retry(w, r.db, r.owner, "s4", bpr_body(4L)).is_ok(), "stopped")
+    wpo_is((r.after)(s, 2_000L) + (r.after)(s, 600_000L), "", "not made")
+  })
+}
+
+test "a try put off for its account's circuit, or that waits for its login, is told or made at its time, and holds nobody" (w : World) {
+  wpo_run(w, "wpo-circuit", ["s1"], fn(s, r) {
+    wpo_waits(r, ["s1"], 30L)
+    r.clock.advance(30_000L)
+    let held = wpo_breaks(r)
+    wpo_is((r.after)(s, 0L), "", "held till its circuit lets one through")
+    debug_assert(held > 0L && held % 1000L != 0L, "in no whole seconds: " + held.to_string())
+    wpo_is(wpo_left(r, ["s1"]), wpo_whole(held), "told, and tried, in whole ones")
+    let line = text_column(ma_row(r.db, "SELECT wait_for FROM turns WHERE id='t-s1'"), "wait_for")
+    debug_assert(line == "its line", "in the same words: " + line)
+  })
+  bpr_run(w, "wpo-login", ["s1", "s2"], fn(s, engine, db, base, told) {
+    let clock = ActorClock::new(WPO_WALL, 0L)
+    let r = wpo_on(w, WpoRun::{ engine, db, owner: base, clock, rows: [], after: fn(_ : Scope, _) { "" }, told }, br_clock_owner(base, clock))
+    wpo_waits(r, ["s1"], 30L)
+    wpo_waits(r, ["s2"], 32L)
+    r.owner.borrow.slot_ready.set("s2", (BPR_PROFILE, Ok("{\"ok\":true}")))
+    wpo_is((r.after)(s, 30_000L) + (r.after)(s, 500L) + (r.after)(s, 500L) + (r.after)(s, 500L), "", "its login still asked for")
+    r.owner.borrow.lent.set(bpr_loan(), Ok(""))
+    wpo_is((r.after)(s, 500L), "s2", "the other at the time it was told")
+    r.owner.active["s2"].input.release(w)
+  })
+}

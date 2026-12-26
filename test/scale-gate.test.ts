@@ -16,14 +16,28 @@ test("the same counts at both sizes pass", () => {
 
 test("a statement whose steps a run grow with the data, its output the same, fails on its steps", () => {
   const r = judge("chats", "chats", run({ count: s(5, 5 * 2107) }), run({ count: s(5, 5 * 6270) }));
-  assert.deepEqual(kinds(r), ["count:steps", "count:stepsMax"]);
-  assert.match(likely(r[0]!), /range read grows/);
+  assert.deepEqual(kinds(r), ["*:totalSteps", "count:steps", "count:stepsMax"]);
+  assert.match(likely(r[0]!), /total steps grow/);
+  assert.match(likely(r[1]!), /range read grows/);
 });
 
 test("an N+1 (as many steps a run, run once a row more) fails on its calls", () => {
   const r = judge("list", "stations", run({ one: s(5, 5 * 13) }), run({ one: s(15, 15 * 13) }));
-  assert.deepEqual(kinds(r), ["one:calls"]);
-  assert.match(likely(r[0]!), /N\+1/);
+  assert.deepEqual(kinds(r), ["*:totalSteps", "one:calls"]);
+  assert.match(likely(r.find((v) => v.kind === "calls")!), /N\+1/);
+});
+
+test("a constant-output journey whose total steps exceed Slack+StepFree fails totalSteps even if each statement stays flat", () => {
+  const small = run({ a: s(1, 100), b: s(1, 100), c: s(1, 100) });
+  // Each individual statement adds 50 steps (<= ceil(100*1.1)+64 = 174), but total grows 300 -> 450 (> ceil(300*1.1)+64 = 394).
+  const big = run({ a: s(1, 150), b: s(1, 150), c: s(1, 150) });
+  const r = judge("j", "chats", small, big);
+  assert.deepEqual(kinds(r), ["*:totalSteps"]);
+  assert.equal(r[0]!.fp, null);
+  assert.equal(r[0]!.small, 300);
+  assert.equal(r[0]!.big, 450);
+  assert.equal(r[0]!.most, 394);
+  assert.match(likely(r[0]!), /total steps grow/);
 });
 
 test("a table read whole or an automatic index fails wherever it is, its output grown or not", () => {
@@ -33,13 +47,13 @@ test("a table read whole or an automatic index fails wherever it is, its output 
 });
 
 test("a statement run only at the larger size, its output the same, fails", () => {
-  assert.deepEqual(kinds(judge("card", "stations", run({ a: s(1, 10) }), run({ a: s(1, 10), b: s(1, 1655) }))), ["b:new"]);
+  assert.deepEqual(kinds(judge("card", "stations", run({ a: s(1, 10) }), run({ a: s(1, 10), b: s(1, 1655) }))), ["*:totalSteps", "b:new"]);
 });
 
 test("a list read whole once again after a change (as many runs, steps with the window) fails what the journey runs, the change's output the same", () => {
   // (a message sent: what is written and told the same, the window of chats read again three times as wide)
   const r = judge("a message, propagated", "chats", run({ window: s(3, 3 * 39_170), write: s(4, 400) }, 2100), run({ window: s(3, 3 * 117_510), write: s(4, 400) }, 2100));
-  assert.deepEqual(kinds(r), ["window:steps", "window:stepsMax"]);
+  assert.deepEqual(kinds(r), ["*:totalSteps", "window:steps", "window:stepsMax"]);
 });
 
 test("a journey whose output grows is held to each unit of it: as much for each passes, more for each fails", () => {
@@ -51,20 +65,21 @@ test("a journey whose output grows is held to each unit of it: as much for each 
 });
 
 test("a failure says the journey's steps at the larger size and the statement's share of them", () => {
-  const [v] = judge("j", "chats", run({ a: s(1, 100), b: s(1, 1000) }), run({ a: s(1, 300), b: s(1, 1000) }));
-  assert.equal(v!.journeySteps, 1300);
-  assert.equal(Math.round(v!.share! * 100), 23);
+  const vs = judge("j", "chats", run({ a: s(1, 100), b: s(1, 1000) }), run({ a: s(1, 300), b: s(1, 1000) }));
+  const v = vs.find((x) => x.fp === "a")!;
+  assert.equal(v.journeySteps, 1300);
+  assert.equal(Math.round(v.share! * 100), 23);
 });
 
 test("held: one in no table fails, one within its entry passes, one over it fails, an entry no longer over and a why of nothing fail", () => {
   const found = judge("chats", "chats", run({ count: s(5, 5 * 2107) }), run({ count: s(5, 5 * 6270) }));
   const measured = new Set(["chats", "gone"]);
   const keys = found.map(keyOf);
-  const within = Object.fromEntries(keys.map((k) => [k, 7000]));
-  const why = { count: "the chat list's counts, read over every chat" };
-  assert.equal(held(found, {}, {}, measured, () => undefined).length, 2, "in no table");
+  const within = Object.fromEntries(found.map((v) => [keyOf(v), v.big]));
+  const why = { count: "the chat list's counts, read over every chat", "*": "the whole journey" };
+  assert.equal(held(found, {}, {}, measured, () => undefined).length, 3, "in no table");
   assert.deepEqual(held(found, { KNOWN: within }, why, measured, () => undefined), []);
-  assert.equal(held(found, { KNOWN: Object.fromEntries(keys.map((k) => [k, 6000])) }, why, measured, () => undefined).length, 2, "over its entry");
+  assert.equal(held(found, { KNOWN: Object.fromEntries(keys.map((k) => [k, 6000])) }, why, measured, () => undefined).length, 3, "over its entry");
   assert.match(held([], { KNOWN: within }, why, measured, () => undefined).join("\n"), /no longer over/);
   assert.match(held(found, { KNOWN: within }, {}, measured, () => undefined).join("\n"), /no why of count/);
   assert.match(held(found, { KNOWN: within }, { ...why, other: "x" }, measured, () => undefined).join("\n"), /no table names/);
@@ -74,8 +89,8 @@ test("held: one in no table fails, one within its entry passes, one over it fail
 test("dropOneFails: a table less its first entry fails on that entry's violation; a table naming nothing found does not prove it", () => {
   const found = judge("chats", "chats", run({ count: s(5, 5 * 2107) }), run({ count: s(5, 5 * 6270) }));
   const measured = new Set(["chats"]);
-  const why = { count: "the chat list's counts" };
-  const known = Object.fromEntries(found.map((v) => [keyOf(v), 7000]));
+  const why = { count: "the chat list's counts", "*": "the whole journey" };
+  const known = Object.fromEntries(found.map((v) => [keyOf(v), v.big]));
   assert.equal(dropOneFails(found, { KNOWN: known, GROWS: {} }, why, measured), true);
   assert.equal(dropOneFails(found, { KNOWN: { "chats | chats | other | steps": 1, ...known } }, { ...why, other: "x" }, measured), false);
 });
@@ -94,11 +109,11 @@ const none = () => undefined;
 test("held at ten times: a journey judged on the other side of G_EDGE is held to KNOWN_TEN alone, never to the entries kept at three", () => {
   const { at3, at10 } = edge();
   assert.ok(at3[0]!.g <= G_EDGE && at10[0]!.g > G_EDGE);
-  assert.deepEqual(kinds(at3), ["q:steps", "q:stepsMax"]);
+  assert.deepEqual(kinds(at3), ["*:totalSteps", "q:steps", "q:stepsMax"]);
   assert.deepEqual(kinds(at10), ["*:perOutSteps", "q:stepsPerG"]);
   const measured = new Set(["chats"]);
   const three = { KNOWN_RUN: known(at3) };
-  assert.equal(held(at10, { KNOWN_TEN: {} }, { q: whyQ.q }, measured, none, three).length, 2, "the entries kept at three name other kinds: both fail");
+  assert.equal(held(at10, { KNOWN_TEN: {} }, whyQ, measured, none, three).length, 2, "the entries kept at three name other kinds: both fail");
   assert.deepEqual(held(at10, { KNOWN_TEN: known(at10) }, whyQ, measured, none, three), [], "named at ten times, at their numbers");
   assert.equal(dropOneFails(at10, { KNOWN_TEN: known(at10) }, whyQ, measured, three), true);
   // The same statements and metrics on another journey need their own entries.
@@ -122,7 +137,7 @@ test("held at ten times, judge to held: a statement only ten times runs, a thous
 test("held at ten times, judge to held: an entry gone from steps to stepsPerG and grown fails, its old entry kept or taken out", () => {
   const one = run({ q: s(5, 5 * 900) }, 1000);
   const was = judge("chats", "stations", one, run({ q: s(5, 5 * 9000) }, 1010));
-  assert.deepEqual(kinds(was), ["q:steps", "q:stepsMax"]);
+  assert.deepEqual(kinds(was), ["*:totalSteps", "q:steps", "q:stepsMax"]);
   const now = judge("chats", "stations", one, run({ q: s(5, 5 * 90_000) }, 1200));
   assert.deepEqual(kinds(now), ["*:perOutSteps", "q:stepsPerG"]);
   const measured = new Set(["chats"]);
@@ -159,25 +174,25 @@ test("held: a why is words, and one of a statement KNOWN_TEN names says who mend
   const ten = { KNOWN_TEN: known(found) };
   for (const bad of [{}, { count: "" }, { count: "   " }, { count: 7 as unknown as string }]) assert.match(held(found, ten, bad, measured, none).join("\n"), /says no why of count/);
   for (const bad of ["read over every chat", "read over every chat. Mender: none", "read over every chat. Mender: none yet"]) {
-    assert.match(held(found, ten, { count: bad }, measured, none).join("\n"), /names no mender/, bad);
-    assert.match(held(found, { KNOWN_RUN: known(found) }, { count: bad }, measured, none, ten).join("\n"), /names no mender/, `at three: ${bad}`);
+    assert.match(held(found, ten, { count: bad, "*": `whole. ${MENDS}` }, measured, none).join("\n"), /names no mender/, bad);
+    assert.match(held(found, { KNOWN_RUN: known(found) }, { count: bad, "*": `whole. ${MENDS}` }, measured, none, ten).join("\n"), /names no mender/, `at three: ${bad}`);
   }
-  assert.deepEqual(held(found, ten, { count: `read over every chat. Mender: none yet. ${MENDS}` }, measured, none), []);
+  assert.deepEqual(held(found, ten, { count: `read over every chat. Mender: none yet. ${MENDS}`, "*": `whole. ${MENDS}` }, measured, none), []);
   // (one only the tables kept at three name needs words alone)
-  assert.deepEqual(held(found, { KNOWN_RUN: known(found) }, { count: "read over every chat" }, measured, none), []);
+  assert.deepEqual(held(found, { KNOWN_RUN: known(found) }, { count: "read over every chat", "*": "whole" }, measured, none), []);
 });
 
 test("held at ten times: KNOWN_TEN holds each entry to its number and takes out what no longer fails", () => {
   const found = judge("tags", "chats", run({ count: s(1, 87) }), run({ count: s(1, 344) }));
-  assert.deepEqual(kinds(found), ["count:steps", "count:stepsMax"]);
+  assert.deepEqual(kinds(found), ["*:totalSteps", "count:steps", "count:stepsMax"]);
   const measured = new Set(["tags"]);
-  const why = { count: `the tags' counts, read over every chat of the station. ${MENDS}` };
+  const why = { count: `the tags' counts, read over every chat of the station. ${MENDS}`, "*": `the whole journey. ${MENDS}` };
   const ten = { KNOWN_TEN: Object.fromEntries(found.map((v) => [keyOf(v), 344])) };
   assert.deepEqual(held(found, ten, why, measured, none), [], "within its entry");
   const over = held(found, { KNOWN_TEN: Object.fromEntries(found.map((v) => [keyOf(v), 300])) }, why, measured, none);
-  assert.equal(over.length, 2);
+  assert.equal(over.length, 3);
   assert.match(over[0]!, /more than KNOWN_TEN says \(300\)/);
-  assert.match(held([], ten, why, measured, none).join("\n"), /KNOWN_TEN: tags \| chats \| count \| steps: no longer over: take it out/, "mended: take it out");
+  assert.match(held([], ten, why, measured, none).join("\n"), /KNOWN_TEN: tags \| chats \| \* \| totalSteps: no longer over: take it out/, "mended: take it out");
   // (the same key kept at three, at its number there, is no matter at ten)
   assert.deepEqual(held(found, ten, why, measured, none, { KNOWN_RUN: { "tags | chats | count | steps": 87 } }), []);
   // (at three: KNOWN_TEN's entries held to nothing found, only to a journey measured and a why)

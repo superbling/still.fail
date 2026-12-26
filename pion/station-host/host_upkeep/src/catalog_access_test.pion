@@ -8,7 +8,7 @@ import "station_replica"
 import "station_store"
 
 fn empty_catalog_replay(_ : station_replica::NormalizedS3Target, _ : String, _ : String) -> CatalogReplay {
-  CatalogReplay::{sync:fn(_,_,_){ Ok(()) },stage:fn(_){ () }, observe:fn(_) { Ok(()) }, submit:fn() { Ok(()) } }
+  CatalogReplay::{sync:fn(_,_,_){ Ok(()) },stage:fn(_){ () },clear_deferred:fn(_,_,_){ Ok(true) }, observe:fn(_) { Ok(()) }, submit:fn() { Ok(()) } }
 }
 
 test "backup removal: a stale replay cannot advance a pin or remove a new session" (w : World) {
@@ -614,8 +614,8 @@ test "wave7b: catalog lock p99 stats window and slow_detail lazy evaluation" {
     "unexpected slow WARN: " + logs[0])
   debug_assert(logs[1].starts_with("INFO: catalog lock stats window_ms="), "unexpected stats prefix: " + logs[1])
   debug_assert(logs[1].contains(" op=w7b_stats_op count=101 "), "expected count=101: " + logs[1])
-  debug_assert(logs[1].contains(" p50_ms=510 p95_ms=960 p99_ms=1000 max_ms=50000"),
-    "unexpected percentiles: " + logs[1])
+  debug_assert(logs[1].contains(" p50_ms=510 p95_ms=960 p99_ms=1000 max_ms=50000 over_5s=1 over_30s=1"),
+    "unexpected percentiles/thresholds: " + logs[1])
   for line in logs {
     debug_assert(!line.contains(t.bucket) && !line.contains(t.endpoint) && !line.contains(CA_ORIGIN), "no PII in: " + line)
   }
@@ -628,21 +628,22 @@ test "wave7b: catalog lock p99 stats window and slow_detail lazy evaluation" {
   }, op="w7b_stats_op", now_ms=now, log=log_fn, stats_window_ms=1000L)
   debug_assert(logs.length() == 0, "fresh window must not flush immediately")
 
-  // 3) Bounded sample ring: > 512 samples stays capped at 512 while count/max_ms remain exact.
+  // 3) Bounded sample ring: > 512 samples stays capped at 512 while count/max_ms/over_5s/over_30s remain exact.
   CATALOG_LOCK_STATS.with_lock(fn(m) { m.clear() })
   clock[0] = 0L
   logs.clear()
   for i in 1..<601 {
-    let dur = if i == 1 { 999L } else { 1L }
+    let dur = if i == 1 { 30000L } else if i == 2 { 5000L } else { 1L }
     let _ = with_catalog_write_lock(t, "ws", CA_ORIGIN, fn() { false }, fn() -> Result[Int, String] {
       clock[0] = clock[0] + dur
       Ok(i)
     }, op="w7b_ring_op", now_ms=now, log=log_fn, stats_window_ms=100000L)
   }
-  let cap_len = CATALOG_LOCK_STATS.with_lock(fn(m) {
-    match m.get("w7b_ring_op") { Some(s) => s.samples.length(); None => -1 }
+  let (cap_len, ring_over_5s, ring_over_30s) = CATALOG_LOCK_STATS.with_lock(fn(m) {
+    match m.get("w7b_ring_op") { Some(s) => (s.samples.length(), s.over_5s, s.over_30s); None => (-1, -1, -1) }
   })
   debug_assert(cap_len == catalog_lock_stats_max_samples, "sample buffer must stay bounded at 512, got " + cap_len.to_string())
+  debug_assert(ring_over_5s == 2 && ring_over_30s == 1, "ring overflow thresholds mismatch: over_5s=" + ring_over_5s.to_string() + " over_30s=" + ring_over_30s.to_string())
   CATALOG_LOCK_STATS.with_lock(fn(m) { m.clear() })
   debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
 }

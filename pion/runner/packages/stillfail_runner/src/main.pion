@@ -10,6 +10,7 @@ extern "C" fn rr_bind(sock : Ptr, out : Ptr, err : Ptr, shortened : Int) -> Int 
 extern "C" fn rr_spawn(argv : Ptr, cwd : Ptr, c : Int, r : Int) -> Int = "rr_spawn"
 extern "C" fn rr_ready(path : Ptr, meta : Ptr, line : Ptr) -> Int = "rr_ready"
 extern "C" fn rr_clean(path : Ptr, out : Ptr, err : Ptr) -> Unit = "rr_clean"
+extern "C" fn rr_mark_stop(path : Ptr, run : Ptr) -> Int = "rr_mark_stop"
 extern "C" fn rr_relay() -> Int = "rr_relay"
 extern "C" fn rr_poll(buf : Ptr, out : UInt64, err : UInt64, ms : Int) -> Int = "rr_poll"
 extern "C" fn rr_len() -> Int = "rr_len"
@@ -31,7 +32,7 @@ fn fail(w : World, s : String) -> Int { io_eprintln(w, "stillfail-runner: " + s)
 
 pub fn main(w : World) -> Int {
   let raw = world_args(w)
-  let a = match cli(raw, rr_win() != 0) {
+  let a = match cli(raw, unsafe { rr_win() } != 0) {
     Ok(v) => v
     Err(e) => {
       if e.starts_with("--relay-pty") { return fail(w, e) }
@@ -41,17 +42,17 @@ pub fn main(w : World) -> Int {
   }
   if a.mode == "--relay-pty" {
     if start(w, a) < 0 { return fail(w, "cannot start " + a.cmd[0]) }
-    return rr_relay()
+    return unsafe { rr_relay() }
   }
   if a.mode != "" { return special(w, a) }
-  if rr_session() != 0 { return fail(w, "cannot leave session") }
+  if (unsafe { rr_session() }) != 0 { return fail(w, "cannot leave session") }
   match apart() { Some(code) => return code; None => () }
   // Before anything waits for the disk: a station takes a process started long before this for another one.
-  let time = rr_now(1)
-  let n = rr_dir(a.dir.as_cstr())
+  let time = unsafe { rr_now(1) }
+  let n = unsafe { rr_dir(a.dir.as_cstr()) }
   if n < 0 { return fail(w, "cannot create " + a.dir) }
-  let dir = bytes_from_ptr(rr_path(), n).to_string()
-  let base = if rr_win() != 0 { join_win(dir, a.id) } else { dir + "/" + a.id }
+  let dir = unsafe { bytes_from_ptr(rr_path(), n) }.to_string()
+  let base = if (unsafe { rr_win() }) != 0 { join_win(dir, a.id) } else { dir + "/" + a.id }
   let path = base + ".json"
   let out = base + ".out"
   let err = base + ".err"
@@ -60,26 +61,30 @@ pub fn main(w : World) -> Int {
     Ok(data) => match parse(data.to_string()) {
       Ok(m) => {
         let pid = m.num("runner").unwrap_or(0UL).to_int()
-        if rr_live(pid, m.num("startedAt").unwrap_or(18446744073709551615UL)) != 0 { return fail(w, a.id + " is already kept by runner " + pid.to_string()) }
+        if (unsafe { rr_live(pid, m.num("startedAt").unwrap_or(18446744073709551615UL)) }) != 0 { return fail(w, a.id + " is already kept by runner " + pid.to_string()) }
       }
       _ => ()
     }
     _ => ()
   }
-  if rr_bind(sock.as_cstr(), out.as_cstr(), err.as_cstr(), if sock == base + ".sock" { 0 } else { 1 }) != 0 || (a.cols > 0 && vt_start(a.cols, a.rows) != 0) {
-    rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr())
+  if (unsafe { rr_bind(sock.as_cstr(), out.as_cstr(), err.as_cstr(), if sock == base + ".sock" { 0 } else { 1 }) }) != 0 || (a.cols > 0 && unsafe { vt_start(a.cols, a.rows) } != 0) {
+    unsafe { rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr()) }
     return fail(w, "cannot listen on " + sock)
   }
   let pid = start(w, a)
   if pid < 0 {
-    rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr())
+    unsafe { rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr()) }
     return fail(w, "cannot start " + a.cmd[0])
   }
   let args : Array[String] = []
   for i in 1..<a.cmd.length() { args.push(quote(a.cmd[i])) }
   let pty = if a.cols > 0 { "true,\"cols\":" + a.cols.to_string() + ",\"rows\":" + a.rows.to_string() } else { "false" }
+  // (an agent's alone; after its start, which would inherit it until it runs its own program)
+  let told = base + ".told"
+  let run = unsafe { rr_pid() }.to_string() + " " + time.to_string()
+  let marks = a.cols == 0 && (unsafe { rr_mark_stop(told.as_cstr(), run.as_cstr()) }) == 0
   let info = "{\"id\":" + quote(a.id) +
-  ",\"runner\":" + rr_pid().to_string() +
+  ",\"runner\":" + unsafe { rr_pid() }.to_string() +
   ",\"pid\":" + pid.to_string() +
   ",\"pgid\":" + pid.to_string() +
   ",\"startedAt\":" + time.to_string() +
@@ -90,12 +95,12 @@ pub fn main(w : World) -> Int {
   ",\"keeps\":true,\"pty\":" + pty
   let meta = info + "}\n"
   let line = info + ",\"ready\":true}\n"
-  if rr_ready(path.as_cstr(), meta.as_cstr(), line.as_cstr()) != 0 {
-    let _ = rr_signal(2, 1)
-    rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr())
+  if (unsafe { rr_ready(path.as_cstr(), meta.as_cstr(), line.as_cstr()) }) != 0 {
+    let _ = unsafe { rr_signal(2, 1) }
+    unsafe { rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr()) }
     return fail(w, "cannot write " + path)
   }
-  serve(a)
-  rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr())
+  serve(a, if marks { run } else { "" })
+  unsafe { rr_clean(path.as_cstr(), out.as_cstr(), err.as_cstr()) }
   0
 }

@@ -198,9 +198,11 @@ try_prebuilt() (
 
   set -- "bin/qbe$EXE" lib/libpionrt.a share/pion/pion_wasm_rt.mjs share/pion/pion_wasm_rt_web.mjs \
     share/pion/runtime/pion_rt.c share/pion/runtime/pion_rt.h share/pion/runtime/pion_prof.c share/pion/runtime/pion_prof.h
-  if [ -f "$PION_SRC/runtime/pion_math.c" ] || [ -f "$pb_root/share/pion/runtime/pion_math.c" ]; then
-    set -- "$@" share/pion/runtime/pion_math.c
-  fi
+  for pb_extra in share/pion/runtime/pion_math.c share/pion/runtime/pion_budget_stub.c; do
+    if [ -f "$PION_SRC/${pb_extra#share/pion/}" ] || [ -f "$pb_root/$pb_extra" ]; then
+      set -- "$@" "$pb_extra"
+    fi
+  done
   set -- "$@" "bin/pionc$EXE"
   for pb_file do
     [ -f "$pb_root/$pb_file" ] && [ ! -L "$pb_root/$pb_file" ] || return 1
@@ -347,6 +349,7 @@ if [ ! -x "$PREFIX/bin/pionc$EXE" ] || [ ! -d "$PREFIX/share/pion/std/proc" ]; t
   cp "$RT_DIR/pion_wasm_rt_web.mjs" "$PREFIX/share/pion/pion_wasm_rt_web.mjs"
   cp "$RT_DIR/pion_rt.c" "$PREFIX/share/pion/runtime/pion_rt.c"
   [ ! -f "$RT_DIR/pion_math.c" ] || cp "$RT_DIR/pion_math.c" "$PREFIX/share/pion/runtime/pion_math.c"
+  [ ! -f "$RT_DIR/pion_budget_stub.c" ] || cp "$RT_DIR/pion_budget_stub.c" "$PREFIX/share/pion/runtime/pion_budget_stub.c"
   cp "$RT_DIR/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
   cp "$RT_DIR/pion_prof.c" "$PREFIX/share/pion/runtime/pion_prof.c"
   cp "$RT_DIR/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"

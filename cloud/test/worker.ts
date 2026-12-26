@@ -200,6 +200,12 @@ export class Pairing extends ProductionPairing {
   #letAlarm: (() => void) | null = null;
   #alarmHeld: Promise<void> | null = null;
   #markAlarmHeld: (() => void) | null = null;
+  #failAlarmOnce = false;
+  #tellGate: Promise<void> | null = null;
+  #letTell: (() => void) | null = null;
+  #tellHeld: Promise<void> | null = null;
+  #markTellHeld: (() => void) | null = null;
+  #failTells = 0;
   /** Holds the next `scheduleAlarm` call before it reaches storage until `letAlarm()`. */
   holdNextAlarm() {
     this.#alarmGate = new Promise<void>((resolve) => (this.#letAlarm = resolve));
@@ -212,14 +218,70 @@ export class Pairing extends ProductionPairing {
     this.#letAlarm?.();
     this.#letAlarm = null;
   }
+  /** Rejects the next `scheduleAlarm` call once. */
+  failNextAlarm() {
+    this.#failAlarmOnce = true;
+  }
+  /** Holds the next `tell` call before delivery until `letTell()`. */
+  holdNextTell() {
+    this.#tellGate = new Promise<void>((resolve) => (this.#letTell = resolve));
+    this.#tellHeld = new Promise<void>((resolve) => (this.#markTellHeld = resolve));
+  }
+  tellHeld() {
+    return this.#tellHeld ?? Promise.resolve();
+  }
+  letTell() {
+    this.#letTell?.();
+    this.#letTell = null;
+  }
+  /** Rejects the next `times` `tell` calls. */
+  failNextTell(times = 1) {
+    this.#failTells = times;
+  }
   getAlarm() {
     return this.ctx.storage.getAlarm();
   }
+  #logged: Record<string, string | number | undefined>[] = [];
+  /** What it put in the log so far. */
+  logged() {
+    return this.#logged;
+  }
+  protected override log(fields: Record<string, string | number | undefined>): void {
+    this.#logged.push(fields);
+  }
   /** Its deadline come: the clock is the test's to move. */
-  rings() {
+  async rings() {
+    await this.ctx.storage.deleteAlarm();
     return this.alarm();
   }
+  /** Runs `rings()` inside the DO and returns the thrown error message, or null when it resolved. */
+  async ringsCatching(): Promise<string | null> {
+    try {
+      await this.rings();
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+  protected override async tell(sub: string, frame: string): Promise<void> {
+    if (this.#failTells > 0) {
+      this.#failTells--;
+      throw new Error("tell_failed");
+    }
+    const gate = this.#tellGate;
+    if (gate) {
+      this.#tellGate = null;
+      this.#markTellHeld?.();
+      this.#markTellHeld = null;
+      await gate;
+    }
+    await super.tell(sub, frame);
+  }
   protected override async scheduleAlarm(atMs: number): Promise<void> {
+    if (this.#failAlarmOnce) {
+      this.#failAlarmOnce = false;
+      throw new Error("alarm_failed");
+    }
     const gate = this.#alarmGate;
     if (gate) {
       this.#alarmGate = null;

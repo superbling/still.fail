@@ -520,14 +520,6 @@ fn handle_turn_read(db : sql_db::Db, owner : TurnOwner, key : String, turn : Str
   }
 }
 
-// What a message its running turn did not take was given to, for the log.
-fn steered_runtime(db : sql_db::Db, key : String) -> String {
-  match db.first("SELECT runtime FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
-    Ok(Some(r)) => match station_drivers::runtime_kind_from_str(text_column(r, "runtime")) { Some(k) => station_drivers::runtime_label(k); None => text_column(r, "runtime") }
-    _ => "The agent"
-  }
-}
-
 // Keep the rejected deliveries queued for the next turn. Retrying this batch in the same turn could reject it again.
 fn handle_turn_steer_rejected(owner : TurnOwner, key : String, turn : String) -> Unit {
   match owner.active.get(key) {
@@ -548,19 +540,28 @@ fn handle_turn_steer_rejected(owner : TurnOwner, key : String, turn : String) ->
 // What was handed to session `key` taken as delivered in one transaction; what it has yet to take after it, counted in
 // that transaction, where messages or letters were taken (store.ts `markDelivered`), else none.
 // The job runs whose notices were handed in are bound to the turn `turn` took them (settled as it ends: job_runs).
-// `after`: the notices through that one were not handed in with it.
-fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, pending : PendingInput, at : Int64, turn~ : String = "", written~ : Bool = false, after~ : Int64 = 0L) -> Result[Option[Int64],sql_db::SqlError] {
+// `after`: the notices through that one were not handed in with it. `read` false: its process has yet to read them, so
+// what is owed of them stays owed (opener_owed.pion).
+fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, pending : PendingInput, at : Int64, turn~ : String = "", written~ : Bool = false, after~ : Int64 = 0L, read~ : Bool = true) -> Result[Option[Int64],sql_db::SqlError] {
   let now = sql_db::int64_to_json(at)
   let k = base_codec::json_str(key)
-  let left = if pending.deliveries.length()>0 || pending.choices.length()>0 || pending.widgets.length()>0 || pending.moved { db.tx(fn(t : sql_db::Db) -> Result[Option[Int64],sql_db::SqlError] {
+  let owes = if read { owes_through(notices.snapshot_through(key,pending.notices_upto,after~)) } else { [] }
+  let left = if pending.deliveries.length()>0 || pending.choices.length()>0 || pending.widgets.length()>0 || pending.moved || owes.length()>0 { db.tx(fn(t : sql_db::Db) -> Result[Option[Int64],sql_db::SqlError] {
     for item in pending.deliveries {
-      let table = if item.letter { "letter_deliveries" } else { "deliveries" }
-      let _ = t.run("UPDATE "+table+" SET delivered_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND delivered_at IS NULL",[now,k,item.thread,item.n])?
+      if item.letter {
+        let _ = t.run("UPDATE letter_deliveries SET delivered_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND delivered_at IS NULL",[now,k,item.thread,item.n])?
+      } else {
+        let _ = t.run_thread_entry_json("UPDATE deliveries SET delivered_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND delivered_at IS NULL",[now,k,item.thread,item.n],item.thread)?
+      }
     }
     for choice in pending.choices {
       let _ = t.run("UPDATE card_choices SET told_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND told_at IS NULL",[now,k,sql_db::row_val(choice,"thread"),sql_db::row_val(choice,"n")])?
     }
     if written { written_steers_read_in_tx(t, key, pending)? }
+    if owes.length() > 0 {
+      let name = written_notices_name(t, key, turn, pending.notices_upto)?
+      for o in owes { o.taken(t, turn, name, at)? }
+    }
     station_store::mark_widget_models_told(t, key, pending.widgets, at)?
     if pending.moved {
       station_store::mark_moved_note_told(t, key, at)?
@@ -877,7 +878,7 @@ fn start_legacy_edits_prep(
     already
   })
   if already { return }
-  spawn(s, fn() -> Unit { host_upkeep::sessions_thread("pending_turn", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "pending_turn", fn(s : Scope) -> Unit {
     run_legacy_edits_prep(
       db_path,
       stop,
@@ -922,18 +923,19 @@ fn slash_invoked(texts : Array[String]) -> Bool {
 }
 
 fn deliver_pending_with(
+  s : Scope,
   db : sql_db::Db,
   owner : TurnOwner,
   only_keys : Option[Array[String]],
-  on_legacy_prep : (String, host_runtime::CancelToken, host_runtime::Mailbox[Request]) -> Unit,
+  on_legacy_prep : (Scope, String, host_runtime::CancelToken, host_runtime::Mailbox[Request]) -> Unit,
   on_cmft_ready : (String) -> Bool,
-  on_files_wait : (Map[String, base_codec::Json]) -> Option[String],
+  on_files_wait : (Scope, Map[String, base_codec::Json]) -> Option[String],
   on_idle_ready : (Map[String, base_codec::Json], String, String, String, Bool) -> Bool,
-  on_widget_prep : (Array[Int64]) -> Unit,
-  on_start_turn : (InputBatch, Map[String, base_codec::Json], String, base_codec::Json, Option[String], String, PendingInput, String) -> Result[Bool, String],
+  on_widget_prep : (Scope, Array[Int64]) -> Unit,
+  on_start_turn : (Scope, InputBatch, Map[String, base_codec::Json], String, base_codec::Json, Option[String], String, PendingInput, String) -> Result[Bool, String],
   now_ms : Int64,
-  on_auto~ : Option[(String, QueuedAutoTurn) -> Unit] = None,
-  on_files_kick~ : Option[(Map[String, base_codec::Json]) -> Bool] = None,
+  on_auto~ : Option[(Scope, String, QueuedAutoTurn) -> Unit] = None,
+  on_files_kick~ : Option[(Scope, Map[String, base_codec::Json]) -> Bool] = None,
   on_login~ : Option[(Map[String, base_codec::Json]) -> Option[ClaudeLogin]] = None,
   on_skills~ : Option[(Map[String, base_codec::Json]) -> Array[station_sessions::ResolvedSkill]] = None,
   // (a command asked of the actor to be done; one its mailbox did not take is asked again the next round)
@@ -950,7 +952,10 @@ fn deliver_pending_with(
 ) -> Result[Unit, String] {
   let catch_up = owner.failover.catch_up
   let queue = owner.failover.cap_queue
-  let batches = cap_order_batches(db, owner, deliver_pending_prepare(db, owner, on_legacy_prep)?, keep_places=catch_up.on)
+  let preps : Array[(String, host_runtime::CancelToken, host_runtime::Mailbox[Request])] = []
+  let read = deliver_pending_prepare(db, owner, fn(db_path : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[Request]) -> Unit { preps.push((db_path, stop, box)) })?
+  for prep in preps { on_legacy_prep(s, prep.0, prep.1, prep.2) }
+  let batches = cap_order_batches(db, owner, read, keep_places=catch_up.on)
   match step { Some(st) => st.was_read(owner.mono_ms()); None => () }
   let blocked : Map[String, Bool] = Map::new()
   for work in batches {
@@ -964,7 +969,7 @@ fn deliver_pending_with(
     let batch = match work {
       InputWork(b) => b
       AutoWork(k, intent) => {
-        if let Some(run) = on_auto && !owner.leaving() { drain_auto(db, owner, k, intent, blocked, run) }
+        if let Some(run) = on_auto && !owner.leaving() { drain_auto(s, db, owner, k, intent, blocked, run) }
         continue
       }
     }
@@ -1007,10 +1012,10 @@ fn deliver_pending_with(
     if key != pressed && hold_left(db, owner, key, newest) is Err(_) { continue }
     hydrate_restored_retry_wait(db, owner, key, newest)
     if owner.failed_input.get(key) == Some(newest) { if wakes_failed(db, owner, key) { clear_failed_input(owner, key) } else { continue } }
-    match on_files_kick { Some(kick) if !owner.active.contains(key) && kick(row) => { held("files"); continue }; _ => () }
+    match on_files_kick { Some(kick) if !owner.active.contains(key) && kick(s, row) => { held("files"); continue }; _ => () }
     match on_stopped { Some(say) if batch.person.is_some() && owner.rooms.held(key) => say(key, batch.human_at); _ => () }
-    if owner.rooms.held(key) || has_suspended_turn(owner, key) { held("paused") } else if owner.failover.handoff_prepared.contains(key) { held("handoff") }
-    if owner.rooms.held(key) || owner.tiers.holds(key) || has_suspended_turn(owner, key) || owner.failover.handoff_prepared.contains(key) || !on_cmft_ready(key) { continue }
+    if owner.rooms.held(key) || has_suspended_turn(owner, key) || crash_resume_waits(owner, key) { held("paused") } else if owner.failover.handoff_prepared.contains(key) { held("handoff") }
+    if owner.rooms.held(key) || owner.tiers.holds(key) || has_suspended_turn(owner, key) || crash_resume_waits(owner, key) || owner.failover.handoff_prepared.contains(key) || !on_cmft_ready(key) { continue }
     let running = owner.active.get(key)
     if running.is_some() { held("busy") }
     // (as the station stops no turn begins: what waits is the next process's to begin on, stop_window.pion)
@@ -1060,7 +1065,7 @@ fn deliver_pending_with(
     let widget_pairs : Array[(String, String)] = []
     match station_store::untold_widget_models(db, key) {
       Ok(station_store::UntoldWidgets::Missing(tids)) => {
-        if owner.data != "" { on_widget_prep(tids) }
+        if owner.data != "" { on_widget_prep(s, tids) }
         continue
       }
       Ok(station_store::UntoldWidgets::Ready(all_models)) => {
@@ -1124,8 +1129,9 @@ fn deliver_pending_with(
     match running {
       Some(r) => {
         cancel_waiting(owner, key)
-        if r.send_batch(prompt, now_ms, mark=if r.queue.enabled { written_mark(r.turn, Some(pending)) } else { "" }) {
-          owner.failover.spans.sends.given(key, r.turn, rt, batch.deliveries, true)
+        let uuid = if r.queue.exact { written_id_for(db, key, r.turn, pending, now_ms) } else { "" }
+        if r.send_batch(prompt, now_ms, mark=if r.queue.enabled { written_mark(r.turn, Some(pending), uuid~) } else { "" }) {
+          owner.failover.spans.sends.given(key, r.turn, running_runtime(owner, key, rt), batch.deliveries, true)
           r.clear_steer_written()
           r.pending = Some(pending)
           if batch.deliveries.length() > 0 { r.queue.said = true }
@@ -1135,13 +1141,13 @@ fn deliver_pending_with(
         }
       }
       None => {
-        let thawing = on_files_wait(row)
+        let thawing = on_files_wait(s, row)
         if thawing == Some("") { held("files"); continue }
-        let start = on_start_turn(batch, row, key, keyarg, thawing, prompt, pending, newest)
+        let start = on_start_turn(s, batch, row, key, keyarg, thawing, prompt, pending, newest)
         if start is Err(_) || owner.active.contains(key) { owner.unclaim(key) }
         if start? {
-          // (this turn holds its messages: a start held for a model not reached is not made again besides)
-          net_redeliver_drop(owner, key)
+          // (what waited for its account's limit is given with this turn)
+          owner.retries.set_team_hold(key, None)
           mark_tags_told(owner, key, tags)
           commit_turn_notes(db, key, next_told)
         }
@@ -1164,6 +1170,7 @@ fn preturn_prepare_turn(
   mirror_external~ : Bool = true,
   trigger_thread~ : Option[Int64] = None,
   preloaded~ : Option[(base_codec::Json, Option[String])] = None,
+  asked~ : Bool = false,
 ) -> Bool {
   // (what its messages wait for where no turn is made: send_spans.pion)
   let wait_for = fn(why : String) -> Bool { owner.failover.spans.sends.held(key, why); false }
@@ -1207,9 +1214,8 @@ fn preturn_prepare_turn(
     (rt_any, prof_any)
   }
   let (rt, prof_next) = leave_team_account(w_opt, db, owner, cfg, home, now_ms, row, key, rt, prof_next, pinned)
-  // (only what a person says runs on a Gemini Team account whose limit stands: `mirror_external` is their word, but in
-  // a Comma connect's chat, whose program sends it all under one name)
-  if (!mirror_external || key.starts_with(station_connects::CLOUD_CHANNEL_CONNECT_PREFIX)) && team_holds_input(w_opt, db, owner, key, prof_next, rt, text_column(row, "model"), now_ms) { return wait_for("account") }
+  // (only what a person says, or asks for now by 重试, runs on a Gemini Team account whose limit stands)
+  if !asked && !is_persons_word(key, mirror_external) && team_holds_input(w_opt, db, owner, key, prof_next, rt, text_column(row, "model"), now_ms) { return wait_for("account") }
   let prof_id = match cap_check_and_enqueue(w_opt, db, owner, cfg, home, row, key, rt, prof_next, pinned, now_ms, mirror_external~, trigger_thread~) { Some(p) => p; None => return wait_for("account") }
   match w_opt {
     Some(w) => {
@@ -1253,16 +1259,17 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
       None => { let v = session_member(w, owner.data, optional(ws)); members.set(ws, v); v }
     }
   }
-  let give = fn(step : Option[CatchUpStep]) -> Result[Unit, String] { owner.failover.pass_status.within(fn() -> Result[Unit, String] { deliver_pending_with(
+  let give = fn(s : Scope, step : Option[CatchUpStep]) -> Result[Unit, String] { owner.failover.pass_status.within_scope(s, fn(s : Scope) -> Result[Unit, String] { deliver_pending_with(
+    s,
     db,
     owner,
     only_keys,
-    fn(db_path : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[Request]) -> Unit { start_legacy_edits_prep(w, s, db_path, stop, box) },
+    fn(s : Scope, db_path : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[Request]) -> Unit { start_legacy_edits_prep(w, s, db_path, stop, box) },
     fn(key : String) -> Bool { cmft_ready(db, owner, key, owner.mono_ms()) },
-    fn(row : Map[String, base_codec::Json]) -> Option[String] { files_wait(w, s, owner, row) },
+    fn(s : Scope, row : Map[String, base_codec::Json]) -> Option[String] { files_wait(w, s, owner, row) },
     fn(row : Map[String, base_codec::Json], key : String, rt_in : String, prof_in : String, pinned : Bool) -> Bool { in_workspace(row) && preturn_prepare_turn(Some(w), db, owner, row, key, rt_in, prof_in, pinned, owner.wall_ms(w), preloaded=Some(load_preturn_cfg())) },
-    fn(tids : Array[Int64]) -> Unit { start_widget_sources_prep(w, s, owner.data + "/stillfail.db", tids, owner.stop, owner.box) },
-    fn(batch : InputBatch, row : Map[String, base_codec::Json], key : String, keyarg : base_codec::Json, thawing : Option[String], prompt : String, pending : PendingInput, newest : String) -> Result[Bool, String] {
+    fn(s : Scope, tids : Array[Int64]) -> Unit { start_widget_sources_prep(w, s, owner.data + "/stillfail.db", tids, owner.stop, owner.box) },
+    fn(s : Scope, batch : InputBatch, row : Map[String, base_codec::Json], key : String, keyarg : base_codec::Json, thawing : Option[String], prompt : String, pending : PendingInput, newest : String) -> Result[Bool, String] {
       let cmft_prep = match deliver_pending_cmft_prepare(db, owner, key, owner.mono_ms()) {
         Err(err) => { io_eprintln(w, "cmft: deferring turn start (" + key + "): " + err); return Ok(false) }
         Ok(p) => p
@@ -1292,8 +1299,9 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
       // (what the station alone tells it, its background work's end: Node's `job`, whose end may keep an ask, kept_ask.pion)
       let kind = if batch.person.is_some() { "message" } else if batch.deliveries.length() == 0 { "job" } else { "input" }
       let _ = owner.nudging.remove(key); owner.failover.tools.reset_restarts(key); let _ = owner.failover.tools.cancel_retry(key)
-      if owner.failed_input.contains(key) || owner.retries.count_of(RetryCountKind::BorrowStarts, key) == 0 { abandon_waiting(owner, key) } else { disarm_waiting(owner, key) }
       e.start_turn_for(now.to_int64(), turn, keyarg, kind, by, quiet=true)?
+      // (what its chat waits for is let go of once this turn is written: one the store refuses leaves it as its chat was told)
+      if owner.failed_input.contains(key) || owner.retries.count_of(RetryCountKind::BorrowStarts, key) == 0 { abandon_waiting(owner, key) } else { disarm_waiting(owner, key) }
       owner.failover.spans.sends.given(key, turn, text_column(row, "runtime"), batch.deliveries, false, opening=owner.failover.spans.opens.contains(key))
       if thawing.is_some() { consume_restore_error(key) }
       let failure = [TurnFailKind::Other]
@@ -1343,8 +1351,8 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
       Ok(true)
     },
     owner.wall_ms(w),
-    on_auto=Some(fn(key : String, intent : QueuedAutoTurn) -> Unit { wake_auto(w, s, e, db, owner, key, intent) }),
-    on_files_kick=Some(fn(row : Map[String, base_codec::Json]) -> Bool { files_kick(w, s, owner, row) }),
+    on_auto=Some(fn(s : Scope, key : String, intent : QueuedAutoTurn) -> Unit { wake_auto(w, s, e, db, owner, key, intent) }),
+    on_files_kick=Some(fn(s : Scope, row : Map[String, base_codec::Json]) -> Bool { files_kick(w, s, owner, row) }),
     on_skills=Some(fn(row : Map[String, base_codec::Json]) -> Array[station_sessions::ResolvedSkill] { session_resolved_skills(w, owner.data, row, "").1 }),
     on_login=Some(fn(row : Map[String, base_codec::Json]) -> Option[ClaudeLogin] {
       let got = local_claude_login_now(w, owner, row)
@@ -1357,7 +1365,7 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
       owner.rooms.schedule_thread_command(key, cmd, at.0, at.1)
     }),
     on_idle_ready_trigger=Some(fn(row : Map[String, base_codec::Json], key : String, rt_in : String, prof_in : String, pinned : Bool, mirror_external : Bool, trigger_thread : Option[Int64]) -> Bool {
-      in_workspace(row) && preturn_prepare_turn(Some(w), db, owner, row, key, rt_in, prof_in, pinned, owner.wall_ms(w), mirror_external~, trigger_thread~, preloaded=Some(load_preturn_cfg()))
+      in_workspace(row) && preturn_prepare_turn(Some(w), db, owner, row, key, rt_in, prof_in, pinned, owner.wall_ms(w), mirror_external~, trigger_thread~, preloaded=Some(load_preturn_cfg()), asked=key == pressed)
     }),
     on_stopped=Some(fn(key : String, human_at : Int64) -> Unit { say_stopped(w, db, owner, key, human_at, owner.wall_ms(w)) }),
     on_steered=Some(fn(key : String, thread : Int64, ts : String) -> Unit {
@@ -1366,6 +1374,6 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
     step~,
     pressed~,
   ) }) }
-  if only_keys.is_some() { return give(None) }
-  owner.failover.catch_up.within(fn() -> Int64 { owner.mono_ms() }, give)
+  if only_keys.is_some() { return give(s, None) }
+  owner.failover.catch_up.within_scope(s, fn() -> Int64 { owner.mono_ms() }, give)
 }

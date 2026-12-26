@@ -215,7 +215,7 @@ fn McpServers::start_writer(self : McpServers, s : Scope, box : host_runtime::Ma
   self.writer.worker_stopped = false
   let completed = self.writer.completed
   let has_completed = self.writer.has_completed
-  spawn(s, fn() -> Unit { host_upkeep::sessions_thread("mcp_asks_writer", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "mcp_asks_writer", fn(s : Scope) -> Unit {
     while true {
       match ch.recv() {
         None => break
@@ -599,7 +599,7 @@ fn McpServers::prune_ended_in_thread(self : McpServers, w : World, db : sql_db::
 
 fn random_hex(n : Int) -> String {
   let b = Bytes::new(n)
-  let _ = hn_random(bytes_data_ptr(b), n.to_int64())
+  let _ = unsafe { hn_random(bytes_data_ptr(b), n.to_int64()) }
   base_codec::hex_encode(b)
 }
 
@@ -614,14 +614,16 @@ fn decl_of_wire(j : base_codec::Json) -> station_tools::ToolDecl {
 }
 
 // `tools/list`'s result for `runtime` (mcp.ts `listed`): Claude Code told which every turn needs, Antigravity CLI given
-// those that fit its budget and the rest behind `station_tool`.
-fn listed_tools(visible : Array[station_tools::ToolDecl], runtime : String) -> base_codec::Json {
+// those that fit its budget and the rest behind `station_tool` when `fold_tools` holds (default `runtime == "agy"`,
+// fail-safe); `agy >= 1.5.26` with lazy MCP passes `fold_tools=Some(false)` to list all visible tools unfolded.
+fn listed_tools(visible : Array[station_tools::ToolDecl], runtime : String, fold_tools~ : Option[Bool] = None) -> base_codec::Json {
   let loaded_meta : Option[base_codec::Json] = if runtime == "claude" { Some(base_codec::json_obj([("anthropic/alwaysLoad", base_codec::json_bool(true))])) } else { None }
   let say = fn(d : station_tools::ToolDecl) -> base_codec::Json {
     if loaded_meta.is_some() && station_tools::is_every_turn(d.name) { station_tools::declared_json(d, loaded_meta) } else { station_tools::declared_json(d, None) }
   }
+  let fold = match fold_tools { Some(f) => f; None => runtime == "agy" }
   let tools : Array[base_codec::Json] = []
-  if runtime == "agy" {
+  if fold {
     let fit = station_tools::fitted(visible, station_tools::AGY_TOOL_BUDGET)
     for d in fit.declared { tools.push(say(d)) }
     if fit.indirect.length() > 0 { tools.push(say(station_tools::indirect_tool(fit.indirect, room=fit.room))) }
@@ -632,9 +634,10 @@ fn listed_tools(visible : Array[station_tools::ToolDecl], runtime : String) -> b
 }
 
 // What `station_tool` with no name lists of `visible` (mcp.ts `fit`'s `indirect`): those `listed_tools` left undeclared
-// for a runtime with a budget, so the two are each other's complement; every one for a runtime with none.
-fn undeclared_lines(visible : Array[station_tools::ToolDecl], runtime : String) -> String {
-  let left = if runtime == "agy" { station_tools::fitted(visible, station_tools::AGY_TOOL_BUDGET).indirect } else { visible }
+// for a folded session, so the two are each other's complement; every one for an unfolded session.
+fn undeclared_lines(visible : Array[station_tools::ToolDecl], runtime : String, fold_tools~ : Option[Bool] = None) -> String {
+  let fold = match fold_tools { Some(f) => f; None => runtime == "agy" }
+  let left = if fold { station_tools::fitted(visible, station_tools::AGY_TOOL_BUDGET).indirect } else { visible }
   let lines : Array[String] = []
   for d in left {
     if d.name == station_tools::INDIRECT_TOOL || station_tools::is_hidden(d.name) { continue }
@@ -649,6 +652,7 @@ struct McpListJob {
   plugins : Option[host_plugins::PluginTools]
   ws : String
   runtime : String
+  fold_tools : Bool
   // "" = merged `/mcp`, "core" = `/mcp/core` (native only), "plugins" = `/mcp/plugins` (workspace plugins only),
   // "x:<server>" = `/mcp/x/<server>`.
   mcp_scope : String
@@ -687,7 +691,8 @@ fn McpListJob::run(self : McpListJob, w : World) -> Unit {
   // (the plugins' own mount, as a server's, within no budget: Antigravity mounts it apart too, and its `station_tool`
   // would reach none of them there)
   let runtime = if self.mcp_scope == "plugins" { "" } else { self.runtime }
-  let rpc = RpcResult::{ jsonrpc: "2.0", id: match base_codec::json_parse(self.rid) { Ok(v) => v; Err(_) => base_codec::json_null() }, result: listed_tools(visible, runtime) }
+  let fold = if self.mcp_scope == "plugins" { false } else { self.fold_tools }
+  let rpc = RpcResult::{ jsonrpc: "2.0", id: match base_codec::json_parse(self.rid) { Ok(v) => v; Err(_) => base_codec::json_null() }, result: listed_tools(visible, runtime, fold_tools=Some(fold)) }
   let _ = self.done.send(reply(200, rpc.to_json()))
 }
 
@@ -759,11 +764,12 @@ fn managed_tool_named(tools : Array[station_tools::ToolDecl], name : String) -> 
   None
 }
 
-fn McpServers::list_later(self : McpServers, waits : WaitPool, ws : String, runtime : String, visible : Array[station_tools::ToolDecl], id : base_codec::Json, done : host_http::Pending, plugins_too : Bool = true, shadowed : Array[String] = [], mcp_scope : String = "", hide_managed : Bool = false, session : String = "") -> Bool {
+fn McpServers::list_later(self : McpServers, waits : WaitPool, ws : String, runtime : String, visible : Array[station_tools::ToolDecl], id : base_codec::Json, done : host_http::Pending, plugins_too : Bool = true, shadowed : Array[String] = [], mcp_scope : String = "", hide_managed : Bool = false, session : String = "", fold_tools~ : Option[Bool] = None) -> Bool {
   let wire : Array[base_codec::Json] = []
   for d in visible { wire.push(decl_wire(d)) }
   let shad = if shadowed.length() > 0 { base_codec::json_stringify(strs_json(shadowed)) } else { "" }
-  waits.submit(Job::McpList(McpListJob::{ managed: self.managed, plugins: if plugins_too { self.plugins } else { None }, ws: ws, runtime: runtime, mcp_scope: mcp_scope, visible: base_codec::json_stringify(base_codec::json_arr(wire)), shadowed: shad, hide_managed, session, rid: base_codec::json_stringify(id), done: done }))
+  let fold = match fold_tools { Some(f) => f; None => runtime == "agy" }
+  waits.submit(Job::McpList(McpListJob::{ managed: self.managed, plugins: if plugins_too { self.plugins } else { None }, ws: ws, runtime: runtime, fold_tools: fold, mcp_scope: mcp_scope, visible: base_codec::json_stringify(base_codec::json_arr(wire)), shadowed: shad, hide_managed, session, rid: base_codec::json_stringify(id), done: done }))
 }
 
 fn McpServers::call_later(self : McpServers, grants : WaitPool, ws : String, name : String, args : base_codec::Json, id : base_codec::Json, done : host_http::Pending, server : String = "", indirect : Bool = false) -> Bool {

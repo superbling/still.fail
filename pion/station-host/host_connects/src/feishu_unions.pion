@@ -120,7 +120,8 @@ fn fu_rebuild_indexes(st : FeishuUnionsState) -> Unit {
 // or corrupt JSON so callers fail closed instead of overwriting existing on-disk mappings.
 fn fu_ensure_loaded(path : String) -> Bool {
   if FU_STATES.with_lock(fn(m) { m.contains(path) }) { return true }
-  let st = FeishuUnionsState::empty()
+  let rows : Array[FeishuUnionRow] = []
+  let by_scope_open : Map[String, Int] = Map::new()
   match station_sys::read_file_strict_capped(path, FEISHU_UNIONS_MAX_BYTES) {
     Ok(bytes) => {
       let text = bytes.to_string()
@@ -130,7 +131,7 @@ fn fu_ensure_loaded(path : String) -> Bool {
             match base_codec::json_get(parsed, "entries") {
               Some(Arr(items)) => {
                 for it in items {
-                  if st.rows.length() >= FEISHU_UNIONS_CAP { break }
+                  if rows.length() >= FEISHU_UNIONS_CAP { break }
                   let dom = feishu_union_domain(j_str(it, "d"))
                   let tk = feishu_union_valid_id(j_str(it, "t"))
                   let oid = feishu_union_valid_id(j_str(it, "o"))
@@ -143,13 +144,13 @@ fn fu_ensure_loaded(path : String) -> Bool {
                     continue
                   }
                   let sk = fu_scope_key(dom, tk, oid)
-                  match st.by_scope_open.get(sk) {
+                  match by_scope_open.get(sk) {
                     Some(idx) => {
-                      st.rows[idx] = FeishuUnionRow::{ domain: dom, tenant_key: tk, open_id: oid, union_id: uid, at_ms }
+                      rows[idx] = FeishuUnionRow::{ domain: dom, tenant_key: tk, open_id: oid, union_id: uid, at_ms }
                     }
                     None => {
-                      st.by_scope_open.set(sk, st.rows.length())
-                      st.rows.push(FeishuUnionRow::{ domain: dom, tenant_key: tk, open_id: oid, union_id: uid, at_ms })
+                      by_scope_open.set(sk, rows.length())
+                      rows.push(FeishuUnionRow::{ domain: dom, tenant_key: tk, open_id: oid, union_id: uid, at_ms })
                     }
                   }
                 }
@@ -164,9 +165,18 @@ fn fu_ensure_loaded(path : String) -> Bool {
     Err(station_sys::StrictReadErr::NotFound) => ()
     Err(_) => return false
   }
-  fu_rebuild_indexes(st)
-  st.loaded = true
-  FU_STATES.with_lock(fn(m) { m.set(path, st) })
+  let loaded_rows = rows.take_imm()
+  FU_STATES.with_lock(fn(m) {
+    m.set(path, FeishuUnionsState::empty())
+    match m.get(path) {
+      Some(st) => {
+        for r in loaded_rows { st.rows.push(r) }
+        fu_rebuild_indexes(st)
+        st.loaded = true
+      }
+      None => ()
+    }
+  })
   true
 }
 

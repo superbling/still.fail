@@ -85,15 +85,16 @@ pub fn SpoolGate::set(self : SpoolGate, peer : String, ws : String, id : String,
         }
       })
     }
-    now
+    move now
   })
   for tok in to_cancel { host_runtime::cancel(tok) }
 }
 
 // Only these are taken, all others not. Any in-flight stream whose key is no longer open is cancelled immediately.
 pub fn SpoolGate::reset(self : SpoolGate, open : Array[(String,String,String)]) -> Unit {
-  let now : Array[String] = []
-  for o in open { let (p, w, i) = o; now.push(gate_key(p, w, i)) }
+  let keys : Array[String] = []
+  for o in open { let (p, w, i) = o; keys.push(gate_key(p, w, i)) }
+  let now = keys.take_imm()
   let to_cancel : Array[host_runtime::CancelToken] = []
   self.open.update(fn(_) {
     self.watches.with_lock(fn(wm) {
@@ -107,7 +108,7 @@ pub fn SpoolGate::reset(self : SpoolGate, open : Array[(String,String,String)]) 
         }
       }
     })
-    now
+    now.to_array()
   })
   for tok in to_cancel { host_runtime::cancel(tok) }
 }
@@ -204,40 +205,36 @@ fn SpoolBudget::reserve(self : SpoolBudget, fs_key : String, path : String, need
   if fs_key == "" {
     return Err("this station cannot identify the spool filesystem: it takes no more files now")
   }
-  self.fs.with_lock(fn(map) { self.reserve_held(map, fs_key, path, need, floor) })
-}
-
-fn SpoolBudget::reserve_held(self : SpoolBudget, map : Map[String, FsBudget], fs_key : String, path : String, need : Int64, floor : Int64) -> Result[Unit, String] {
-  let st = match map.get(fs_key) {
-    Some(v) => v
-    None => FsBudget::{ reserved: 0L, last_free: 0L, spent_since: 0L, has_sample: false }
-  }
-  let projected_used = st.spent_since + st.reserved + need
-  let near_floor = !st.has_sample || st.last_free < projected_used || (st.last_free - projected_used) < floor
-  let must_probe = near_floor || need == 0L || (st.spent_since + need) >= SPOOL_LOOK
-  if must_probe {
-    let queried = match self.probe { Some(f) => f(path); None => disk_free_bytes(path) }
-    match queried {
-      None => {
-        st.has_sample = false
-        map.set(fs_key, st)
-        return Err("this station cannot check free disk space: it takes no more files now")
-      }
-      Some(free) => {
-        st.last_free = free
-        st.spent_since = 0L
-        st.has_sample = true
+  self.fs.with_lock(fn(map) {
+    if !map.contains(fs_key) { map.set(fs_key, FsBudget::{ reserved: 0L, last_free: 0L, spent_since: 0L, has_sample: false }) }
+    let st = map[fs_key]
+    let projected_used = st.spent_since + st.reserved + need
+    let near_floor = !st.has_sample || st.last_free < projected_used || (st.last_free - projected_used) < floor
+    if near_floor || need == 0L || (st.spent_since + need) >= SPOOL_LOOK {
+      match self.free_at(path) {
+        None => {
+          st.has_sample = false
+          return Err("this station cannot check free disk space: it takes no more files now")
+        }
+        Some(free) => {
+          st.last_free = free
+          st.spent_since = 0L
+          st.has_sample = true
+        }
       }
     }
-  }
-  let used = st.spent_since + st.reserved + need
-  if st.last_free < used || (st.last_free - used) < floor {
-    map.set(fs_key, st)
-    return Err("this station's disk has less than " + (floor / 1048576L).to_string() + " MiB free: it takes no more files now")
-  }
-  st.reserved = st.reserved + need
-  map.set(fs_key, st)
-  Ok(())
+    let used = st.spent_since + st.reserved + need
+    if st.last_free < used || (st.last_free - used) < floor {
+      return Err("this station's disk has less than " + (floor / 1048576L).to_string() + " MiB free: it takes no more files now")
+    }
+    st.reserved = st.reserved + need
+    Ok(())
+  })
+}
+
+// Never given the budgets: the probe is the maker's own function.
+fn SpoolBudget::free_at(self : SpoolBudget, path : String) -> Option[Int64] {
+  match self.probe { Some(f) => f(path); None => disk_free_bytes(path) }
 }
 
 fn SpoolBudget::commit(self : SpoolBudget, fs_key : String, bytes : Int64) -> Unit {

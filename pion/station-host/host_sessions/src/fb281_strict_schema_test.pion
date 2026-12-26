@@ -1,0 +1,255 @@
+// Deterministic regression tests for FB-281: strict JSON schema runtimes (e.g. Pi / OpenAI
+// Responses) populate every optional MCP tool argument with type defaults (`about: ""`, empty
+// placeholder `card`, `seconds: 0`, `watch: false`, `files: []`, `before: 0`, `limit: 0`,
+// `max_chars: 0`).
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn fb281_pi_empty_card_json() -> String {
+  "{\"assignee\":\"\",\"login\":\"\",\"multiple\":false,\"options\":[],\"placeholder\":\"\",\"station\":\"\",\"type\":\"text\"}"
+}
+
+fn fb281_pi_post_args(
+  to : String,
+  text : String,
+  kind : String,
+  done~ : String = "",
+  need~ : String = "",
+  wait_for~ : String = "",
+  seconds~ : Int = 0,
+  watch~ : Bool = false,
+  about~ : String = "",
+  card_json~ : String = "",
+) -> base_codec::Json {
+  let card = if card_json == "" { fb281_pi_empty_card_json() } else { card_json }
+  let raw = "{" +
+  "\"about\":" + base_codec::json_stringify(base_codec::json_str(about)) + "," +
+  "\"card\":" + card + "," +
+  "\"done\":" + base_codec::json_stringify(base_codec::json_str(done)) + "," +
+  "\"files\":[]," +
+  "\"for\":" + base_codec::json_stringify(base_codec::json_str(wait_for)) + "," +
+  "\"kind\":" + base_codec::json_stringify(base_codec::json_str(kind)) + "," +
+  "\"need\":" + base_codec::json_stringify(base_codec::json_str(need)) + "," +
+  "\"reply_to\":\"\"," +
+  "\"seconds\":" + seconds.to_string() + "," +
+  "\"send\":\"\"," +
+  "\"text\":" + base_codec::json_stringify(base_codec::json_str(text)) + "," +
+  "\"title\":\"\"," +
+  "\"to\":" + base_codec::json_stringify(base_codec::json_str(to)) + "," +
+  "\"watch\":" + (if watch { "true" } else { "false" }) + "," +
+  "\"withdraw\":\"\"" +
+  "}"
+  app_json(raw)
+}
+
+test "fb281: strict-schema Pi chat_post payload succeeds for all_done, progress, about, waiting+watch, and chat_state" (w : World) {
+  let f = app_fixture(w, "fb281-local")
+  // 1. Full Pi payload with kind=all_done, about="", empty placeholder card, seconds=0, watch=false, files=[].
+  let args_done = fb281_pi_post_args("CHAT/100.1", "Finished the fix.", "all_done", done="Fixed and verified")
+  debug_assert(validate_chat_post_args(args_done).is_ok(), "validate_chat_post_args accepts Pi payload")
+  let res_done = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, args_done, true, 2000L))
+  debug_assert(!res_done.contains("isError\":true"), "Pi all_done chat_post must succeed: " + res_done)
+  match f.db.first("SELECT text, card, ts FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "text") == "Finished the fix.", "posted text: " + text_column(r, "text"))
+      debug_assert(sql_db::row_val(r, "card") is Null, "placeholder card must not be stored")
+    }
+    _ => panic("expected posted message")
+  }
+  match f.db.first("SELECT declared, about_ts FROM turns WHERE id='turn-1'", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "declared") == "all_done", "declared all_done: " + text_column(r, "declared"))
+      debug_assert(sql_db::row_val(r, "about_ts") is Null, "blank about leaves about_ts NULL")
+    }
+    _ => panic("expected turn-1")
+  }
+
+  // 2. Same Pi payload with explicit about="<ts>" and empty placeholder card must not fail with "omit about when posting a new card".
+  let prev_ts = match f.db.first("SELECT ts FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "ts")
+    _ => panic("missing prev ts")
+  }
+  let args_about = fb281_pi_post_args("CHAT/100.1", "Follow-up summary.", "all_done", done="Linked result", about=prev_ts)
+  let res_about = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, args_about, true, 2001L))
+  debug_assert(!res_about.contains("isError\":true"), "Pi about + placeholder card must succeed: " + res_about)
+  match f.db.first("SELECT about_ts FROM turns WHERE id='turn-1'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "about_ts") == prev_ts, "about_ts bound: " + text_column(r, "about_ts"))
+    _ => panic("expected turn-1")
+  }
+
+  // 3. Plain progress update (kind="", about="", empty placeholder card).
+  let args_prog = fb281_pi_post_args("CHAT/100.1", "Working on step 2.", "")
+  let res_prog = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, args_prog, true, 2002L))
+  debug_assert(!res_prog.contains("isError\":true"), "Pi progress post must succeed: " + res_prog)
+  match f.db.first("SELECT card FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => debug_assert(sql_db::row_val(r, "card") is Null, "progress post has no card")
+    _ => panic("expected progress message")
+  }
+
+  // 4. Waiting with watch=true, seconds=0, empty placeholder card succeeds when watch job is active; watch=false + seconds=0 still fails.
+  let args_wait_no_watch = fb281_pi_post_args("CHAT/100.1", "Waiting", "waiting", wait_for="job", seconds=0, watch=false)
+  let res_wait_no_watch = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, args_wait_no_watch, true, 2003L))
+  debug_assert(res_wait_no_watch.contains("give a wait in seconds"), "watch=false seconds=0 still refused: " + res_wait_no_watch)
+
+  debug_assert(f.db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,watch) VALUES('jw1',?1,'build','true','/','tjw1','running',1,'/dev/null',1)", [base_codec::json_str(f.key)]).is_ok(), "watch job")
+  let args_wait_watch = fb281_pi_post_args("CHAT/100.1", "Watching build.", "waiting", wait_for="build", seconds=0, watch=true)
+  let res_wait_watch = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, args_wait_watch, true, 2004L))
+  debug_assert(!res_wait_watch.contains("isError\":true"), "watch=true seconds=0 with placeholder card must succeed: " + res_wait_watch)
+  match f.db.first("SELECT declared, wait_seconds FROM turns WHERE id='turn-1'", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "declared") == "waiting", "declared waiting")
+      debug_assert(int_column(r, "wait_seconds") == WATCH_WAIT_SECONDS, "wait_seconds defaulted to WATCH_WAIT_SECONDS")
+    }
+    _ => panic("expected turn-1")
+  }
+
+  // 5. chat_state with about="" and seconds=0 succeeds for all_done.
+  let state_res = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"kind\":\"all_done\",\"done\":\"Confirmed\",\"about\":\"\",\"for\":\"\",\"need\":\"\",\"seconds\":0,\"watch\":false}"), false, 2005L))
+  debug_assert(!state_res.contains("isError\":true"), "chat_state with about='' must succeed: " + state_res)
+
+  // 6. Releasing a held post (`send`) with strict-schema empty defaults (text="", files=[], empty card) succeeds.
+  let run = hpa_make_run("turn-1", 2L)
+  let held_id = run.hold_post(app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Held body\"}"))
+  f.owner.active.set(f.key, run)
+  let send_args = app_json(
+    "{\"about\":\"\",\"card\":" + fb281_pi_empty_card_json() +
+    ",\"done\":\"Released\",\"files\":[],\"for\":\"\",\"kind\":\"all_done\",\"need\":\"\",\"reply_to\":\"\",\"seconds\":0,\"send\":\"" +
+    held_id + "\",\"text\":\"\",\"title\":\"\",\"to\":\"CHAT/100.1\",\"watch\":false,\"withdraw\":\"\"}",
+  )
+  match hold_or_resolve_post(f.db, f.owner, f.key, send_args) {
+    PostGuard::Dispatch(resolved, Some(sid)) => {
+      debug_assert(sid == held_id && field(resolved, "text") == "Held body" && field(resolved, "kind") == "all_done", "held post resolved cleanly")
+    }
+    PostGuard::Immediate(err) => panic("held post release with empty defaults must not fail: " + base_codec::json_stringify(err))
+    PostGuard::Dispatch(_, None) => panic("expected held id")
+  }
+  f.end()
+}
+
+test "fb281: strict-schema Pi chat_post succeeds on external platform (Slack) path without attaching empty card" (w : World) {
+  let f = app_fixture(w, "fb281-slack")
+  let run = hpa_make_run("turn-1", 2L)
+  f.owner.active.set(f.key, run)
+  let seen : Channel[String] = Channel::new(16)
+  let mut said : Result[String, String] = Err("")
+  let args_str = base_codec::json_stringify(fb281_pi_post_args("C777/1700.1", "Slack reply done.", "all_done", done="Done on Slack"))
+  app_with_slack(w, seen, fn() { said = f.platform_post(w, args_str) })
+  let posted = app_posted(seen)
+  debug_assert(posted.length() == 1 && posted[0].contains("Slack reply done."), "Slack posted: " + match said { Ok(s) => s; Err(e) => e })
+  match f.db.first("SELECT text, card FROM entries WHERE thread=2 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "text") == "Slack reply done.", "stored text")
+      debug_assert(sql_db::row_val(r, "card") is Null, "no card stored on platform post")
+    }
+    _ => panic("expected platform message")
+  }
+  f.end()
+}
+
+test "fb281: real text/options cards and non-empty about validation have zero regression" (w : World) {
+  let f = app_fixture(w, "fb281-cards")
+  // Seed a prior message for about checks.
+  let seed = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Question?\"}"), true, 2000L))
+  debug_assert(!seed.contains("isError\":true"), "seed: " + seed)
+  let msg_ts = match f.db.first("SELECT ts FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "ts")
+    _ => panic("missing seed ts")
+  }
+
+  // Non-empty about with kind="" is still refused.
+  let bad_about = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"hi\",\"about\":\"" + msg_ts + "\"}"), true, 2001L))
+  debug_assert(bad_about.contains("about needs a state and a message timestamp"), "non-empty about without kind refused: " + bad_about)
+
+  // Real text card with assignee is preserved.
+  let text_assignee = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Enter key\",\"kind\":\"need_human\",\"need\":\"key\",\"card\":{\"type\":\"text\",\"assignee\":\"lin@example.com\"}}"), true, 2002L))
+  debug_assert(!text_assignee.contains("isError\":true"), "real text card with assignee: " + text_assignee)
+  match f.db.first("SELECT card FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "card").contains("lin@example.com"), "assignee card kept: " + text_column(r, "card"))
+    _ => panic("expected assignee card")
+  }
+
+  // Real text card with placeholder is preserved.
+  let text_ph = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Paste token\",\"kind\":\"need_human\",\"need\":\"token\",\"card\":{\"type\":\"text\",\"placeholder\":\"sk_test_123\"}}"), true, 2003L))
+  debug_assert(!text_ph.contains("isError\":true"), "real text card with placeholder: " + text_ph)
+  match f.db.first("SELECT card FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "card").contains("sk_test_123"), "placeholder card kept: " + text_column(r, "card"))
+    _ => panic("expected placeholder card")
+  }
+
+  // Minimal {"type":"text"} (without schema placeholder keys) keeps original validation semantics.
+  let min_wait = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Wait\",\"kind\":\"waiting\",\"for\":\"x\",\"seconds\":60,\"card\":{\"type\":\"text\"}}"), true, 2004L))
+  debug_assert(min_wait.contains("a card waits on a person"), "minimal text card + waiting refused: " + min_wait)
+  let min_about = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Ask\",\"kind\":\"need_human\",\"need\":\"x\",\"about\":\"" + msg_ts + "\",\"card\":{\"type\":\"text\"}}"), true, 2005L))
+  debug_assert(min_about.contains("omit about when posting a new card"), "minimal text card + about refused: " + min_about)
+  let min_notext = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"card\":{\"type\":\"text\"}}"), true, 2006L))
+  debug_assert(min_notext.contains("text is required with a card"), "minimal text card without text refused: " + min_notext)
+
+  // Real options card is preserved and refuses about.
+  let opt_about = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Pick\",\"kind\":\"need_human\",\"need\":\"pick\",\"about\":\"" + msg_ts + "\",\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}}"), true, 2007L))
+  debug_assert(opt_about.contains("omit about when posting a new card"), "options card + about refused: " + opt_about)
+  let opt_ok = base_codec::json_stringify(post_state_at(f.db, f.owner, f.key, app_json("{\"to\":\"CHAT/100.1\",\"text\":\"Pick\",\"kind\":\"need_human\",\"need\":\"pick\",\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}}"), true, 2008L))
+  debug_assert(!opt_ok.contains("isError\":true"), "options card ok: " + opt_ok)
+  match f.db.first("SELECT card FROM entries WHERE thread=1 AND author_kind='agent' ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "card").contains("\"options\""), "options card kept: " + text_column(r, "card"))
+    _ => panic("expected options card")
+  }
+  f.end()
+}
+
+test "fb281: chat_history and session_history treat strict-schema zero/empty optional defaults as omitted" (w : World) {
+  station_sys::set_world(w)
+  host_shim::set_world(w)
+  let dir = station_sys::tmpdir() + "/fb281-hist-" + station_sys::random_hex(6).unwrap_or("1")
+  let prof = dir + "/prof"
+  debug_assert(station_sys::mkdir_p(prof + "/projects/-w-s"), "mkdir projects")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[{\"id\":\"cc\",\"home\":\"prof\",\"runtime\":\"claude\"}]}".to_bytes(), 384), "config")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "schema")
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,ws) VALUES('chat:h1','ember','t','claude','cc','/w/s','tok',1,2,'rs-fb281','W1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','100.1',1,'chat:h1');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:h1','ember',1);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','100.1','person','lin@example.com','hello one',1000);" +
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','100.2','agent','chat:h1','reply two',1001);",
+    ).is_ok(),
+    "seed db",
+  )
+
+  // chat_history with before="", limit=0, fetch=[] succeeds and returns messages.
+  let ch_args = app_json("{\"to\":\"CHAT/100.1\",\"before\":\"\",\"limit\":0,\"fetch\":[]}")
+  match chat_query(db, "chat:h1", "chat_history", ch_args, caller_ws="W1", home_ws="W1") {
+    Ok(out) => debug_assert(out.contains("hello one") && out.contains("reply two"), "chat_history zero defaults: " + out)
+    Err(e) => panic("chat_history zero defaults failed: " + e.message)
+  }
+  // Negative limit is still rejected for chat_history.
+  debug_assert(chat_query(db, "chat:h1", "chat_history", app_json("{\"to\":\"CHAT/100.1\",\"limit\":-1}"), caller_ws="W1", home_ws="W1").is_err(), "negative limit rejected")
+
+  // Seed 3 transcript entries, each >150 chars so clamping max_chars=0 -> 100 or limit=0 -> 1 or before=0 -> 0 is caught.
+  let long_body = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_TAIL_MARKER"
+  let lines =
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"entry_zero_" + long_body + "\"}]}}\n" +
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:01Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"entry_one_" + long_body + "\"}]}}\n" +
+  "{\"type\":\"assistant\",\"timestamp\":\"2026-10-18T08:00:02Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"entry_two_" + long_body + "\"}]}}\n"
+  debug_assert(station_sys::write_file_atomic(prof + "/projects/-w-s/rs-fb281.jsonl", lines.to_bytes(), 384), "write transcript")
+
+  let cloud = app_json("{\"workspace\":\"W1\",\"station\":\"st1\",\"origin\":\"https://still.fail\"}")
+  let sh_args = app_json("{\"chat\":\"chat:h1\",\"before\":0,\"limit\":0,\"max_chars\":0}")
+  debug_assert(validate_session_history_args(sh_args).is_ok(), "validate_session_history_args accepts 0")
+  match peer_execution_history(db, dir, cloud, "W1", "chat:h1", sh_args) {
+    Ok(v) => {
+      let txt = field(v, "text")
+      debug_assert(txt.contains("entries #0–#2 of 3"), "must return all 3 entries (not 0 or 1): " + txt)
+      debug_assert(txt.contains("entry_zero_") && txt.contains("entry_one_") && txt.contains("entry_two_"), "all 3 entries present: " + txt)
+      debug_assert(txt.contains("TAIL_MARKER"), "max_chars=0 must use default 1500, not clamp to 100: " + txt)
+    }
+    Err(e) => panic("session_history zero defaults failed: " + e.message)
+  }
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

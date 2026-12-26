@@ -16,10 +16,46 @@ import "host_plugins"
 import "host_runtime"
 import "plugin_proto" as proto
 import "sql_db"
+import "station_drivers"
 import "station_jobs"
 import "station_store"
 
 let IDENTITY_PATH : String = "/plugins/identity-claims"
+
+fn workspace_channel(ev : host_connects::ConnectInboundEvent) -> Bool {
+  ev.kind == "plugin" && ev.thread_ts == station_store::WORKSPACE_THREAD
+}
+
+// A bind belongs to the receiving station, never to the guest or forwarding peer.
+// Keep it out of connects: that list would start a second, Slack driver.
+fn workspace_channel_run(w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, home : Option[String], ev : host_connects::ConnectInboundEvent, now : Int64) -> (Option[InboundRun], String) {
+  let ws = Some(ev.workspace)
+  let bind = match base_codec::json_get(prop(prop(cfg, "pluginBinds"), ev.workspace), ev.connect_id) {
+    Some(b) => b
+    None => match chosen_here(db, cfg, statuses_kept(db), ev.author, ws, home, None, now) {
+      Err(e) => return (None, e.message)
+      Ok(c) => base_codec::json_obj([("runtime", base_codec::json_str(c.runtime)), ("model", base_codec::json_str(c.model.unwrap_or("")))])
+    }
+  }
+  let bad = "pluginBinds: profiles must be a list of profile ids or null"
+  match prop(bind, "profiles") {
+    Arr(xs) => { for x in xs { if !(x is Str(_)) { return (None, bad) } } }
+    Null => ()
+    _ => return (None, bad)
+  }
+  let rt = field(bind, "runtime")
+  if station_drivers::runtime_kind_from_str(rt).is_none() || string_items(prop(cfg, "disabledRuntimes")).contains(rt) { return (None, "choose a runtime for this workspace channel") }
+  let console = effective_console_only(owner.borrow.share, owner.data)
+  // Only establish the eligible pool here. Capacity belongs to connect_run and the turn queue.
+  let run = match local_bind_pick(None, db, owner, cfg, ws, home, bind, rt, console_only=console) {
+    Some(r) => r
+    None => return (None, "no profile to run this workspace channel")
+  }
+  // Keep the binding local_bind_pick validated, including ACP's required single profile.
+  let bound = listed_of(run.profiles)
+  if bound_of(bind).length() > 0 && bound.length() == 0 { return (None, "the bound workspace channel profile is unavailable") }
+  connect_run(w, db, owner, ws, Some(run), fn() -> InboundRun { run }, now, bound~, local_pool=Some((cfg, home)))
+}
 
 /// Plugin message `ev` as the member who claimed its author wrote it, in a thread of their own; as it is for anyone else.
 fn plugin_claimed_event(db : sql_db::Db, ev : host_connects::ConnectInboundEvent, ws : String) -> host_connects::ConnectInboundEvent {

@@ -1,20 +1,13 @@
 import "connects_proto"
 import "host_runtime"
-import "net"
 import "terminals_proto"
 
-// The handle on the connects, browser, terminals, screens and drive, and the actor that keeps what each connect's link says.
-
-enum ConnectsCmd {
-  ListOverviews(Channel[String])
-  RegisterChannel(String, connects_proto::ConnectKind, Bool, String, String, Channel[Unit])
-  UnregisterChannel(String, Channel[Unit])
-  // (whether to connect again, and whether this event is the one that stopped it for good)
-  ApplySocketEvent(String, SocketEvent, Channel[(Bool, Bool)])
-}
+// The handle on the connects, browser, terminals, screens and drive, and what each connect's link says: kept under a lock,
+// so whoever asks (the sessions actor on every message of a connect) reads it on their own thread and waits for no other.
 
 pub struct ConnectsHandle {
-  box : host_runtime::Mailbox[ConnectsCmd]
+  // Each connect's link, as its worker last told it. Held to change one or copy them, never while words are made of them.
+  links : Mutex[Map[String,ChannelRecord]]
   browser : host_runtime::Mailbox[BrowserCmd]
   browser_archives : Mutex[Map[String,Bool]]
   running_browsers : Mutex[ImmArray[(String,Int)]]
@@ -46,9 +39,19 @@ pub fn ConnectsHandle::clone(self : ConnectsHandle) -> ConnectsHandle {
 }
 
 pub fn ConnectsHandle::overviews_json(self : ConnectsHandle) -> String {
-  let ch : Channel[String] = Channel::new(1)
-  if !self.box.send(ConnectsCmd::ListOverviews(ch)) { return "{\"connects\":[]}" }
-  ch.recv().unwrap_or("{\"connects\":[]}")
+  let links = self.links.with_lock(fn(m) {
+    let all : Array[connects_proto::ConnectOverview] = []
+    for id in m.keys() { if let Some(c) = m.get(id) { all.push(c.overview()) } }
+    all
+  })
+  let sb = StringBuilder()
+  sb.write_string("{\"connects\":[")
+  for i in 0..<links.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(links[i].to_json())
+  }
+  sb.write_string("]}")
+  sb.to_string()
 }
 
 pub fn ConnectsHandle::register_channel(
@@ -59,8 +62,7 @@ pub fn ConnectsHandle::register_channel(
   bot_token : String,
   base_url : String,
 ) -> Unit {
-  let ch : Channel[Unit] = Channel::new(1)
-  if self.box.send(ConnectsCmd::RegisterChannel(id, kind, enabled, bot_token, base_url, ch)) { let _ = ch.recv() }
+  self.links.with_lock(fn(m) { m.set(id, ChannelRecord::new(id, kind, enabled, bot_token, base_url)) })
 }
 
 pub fn ConnectsHandle::register_group_status(self : ConnectsHandle, cfg : LiveConnectConfig) -> Unit {
@@ -70,8 +72,7 @@ pub fn ConnectsHandle::register_group_status(self : ConnectsHandle, cfg : LiveCo
 
 // A connect no longer this station's (moved away or deleted): no longer listed.
 pub fn ConnectsHandle::unregister_channel(self : ConnectsHandle, id : String) -> Unit {
-  let ch : Channel[Unit] = Channel::new(1)
-  if self.box.send(ConnectsCmd::UnregisterChannel(id, ch)) { let _ = ch.recv() }
+  self.links.with_lock(fn(m) { let _ = m.remove(id) })
 }
 
 // Where a connect of any kind that stopped for good (its sign-in refused) puts its mark, once a stop: only a person brings
@@ -83,9 +84,12 @@ pub fn ConnectsHandle::tell_stops(self : ConnectsHandle, marks : host_runtime::B
 }
 
 pub fn ConnectsHandle::apply_socket_event(self : ConnectsHandle, id : String, ev : SocketEvent) -> Bool {
-  let ch : Channel[(Bool, Bool)] = Channel::new(1)
-  if !self.box.send(ConnectsCmd::ApplySocketEvent(id, ev, ch)) { return false }
-  let (retry, stopped) = ch.recv().unwrap_or((false, false))
+  // (whether to connect again, and whether this event is the one that stopped it for good)
+  let (retry, stopped) = self.links.with_lock(fn(m) {
+    let mut stopped = false
+    let retry = match m.get(id) { Some(c) => c.on_socket_event(ev, fn() -> Unit { stopped = true }); None => false }
+    (retry, stopped)
+  })
   if stopped {
     let marks = self.stops.lock()
     self.stops.unlock()
@@ -108,77 +112,6 @@ pub fn ConnectsHandle::list_terminals(self : ConnectsHandle, workspace : String)
   match terminals_proto::TerminalsListResponse::from_json(self.list_terminals_json(workspace)) {
     Ok(r) => r
     Err(_) => terminals_proto::TerminalsListResponse::{ terminals: [] }
-  }
-}
-
-fn connects_actor_loop(w : World, box : host_runtime::Mailbox[ConnectsCmd], stop : host_runtime::CancelToken, ready : Channel[Bool]) -> Unit {
-  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
-  let reactor = match opened {
-    Ok(r) => r
-    Err(_) => { box.stop(); let _ = ready.send(false); return }
-  }
-  if !reactor.add(w, box.fd, 0, net::EV_READ) {
-    reactor.close(w)
-    box.stop()
-    let _ = ready.send(false)
-    return
-  }
-  let channels : Map[String, ChannelRecord] = Map::new()
-  let _ = ready.send(true)
-  while !host_runtime::cancelled(stop) {
-    let batch = match reactor.wait(w, -1) { Ok(xs) => xs; Err(_) => break }
-    for ev in batch {
-      if host_runtime::cancelled(stop) { break }
-      if ev is Source(_,_) && box.receive() is Some(cmd) { dispatch_cmd(cmd,channels) }
-    }
-  }
-  box.stop()
-  while box.receive() is Some(cmd) { reject_connects_cmd(cmd) }
-  reactor.close(w)
-}
-
-fn reject_connects_cmd(cmd : ConnectsCmd) -> Unit {
-  match cmd {
-    ListOverviews(reply) => { let _ = reply.send("{\"connects\":[]}") }
-    RegisterChannel(_,_,_,_,_,reply) | UnregisterChannel(_,reply) => { let _ = reply.send(()) }
-    ApplySocketEvent(_,_,reply) => { let _ = reply.send((false, false)) }
-  }
-}
-
-fn dispatch_cmd(cmd : ConnectsCmd, channels : Map[String, ChannelRecord]) -> Unit {
-  match cmd {
-    ListOverviews(reply) => {
-      let sb = StringBuilder()
-      sb.write_string("{\"connects\":[")
-      let keys = channels.keys()
-      for i in 0..<keys.length() {
-        match channels.get(keys[i]) {
-          Some(ch) => {
-            if i > 0 { sb.write_string(",") }
-            sb.write_string(ch.overview().to_json())
-          }
-          None => ()
-        }
-      }
-      sb.write_string("]}")
-      let _ = reply.send(sb.to_string())
-    }
-    RegisterChannel(id, kind, enabled, bot_token, base_url, reply) => {
-      channels.set(id, ChannelRecord::new(id, kind, enabled, bot_token, base_url))
-      let _ = reply.send(())
-    }
-    UnregisterChannel(id, reply) => {
-      let _ = channels.remove(id)
-      let _ = reply.send(())
-    }
-    ApplySocketEvent(id, ev, reply) => {
-      let mut stopped = false
-      let retry = match channels.get(id) {
-        Some(ch) => ch.on_socket_event(ev, fn() -> Unit { stopped = true })
-        None => false
-      }
-      let _ = reply.send((retry, stopped))
-    }
   }
 }
 
@@ -213,14 +146,11 @@ pub fn with_connects_with_sink(
   vault : Option[host_vault::VaultDoor] = None,
   handover : AtomicInt = AtomicInt::new(0),
 ) -> Result[Unit, String] {
-  let opened : Result[host_runtime::Mailbox[ConnectsCmd], String] = host_runtime::Mailbox::new(64)
-  let box = opened?
   let browser_open : Result[host_runtime::Mailbox[BrowserCmd],String] = host_runtime::Mailbox::new(64)
-  let browser = match browser_open { Ok(b) => b; Err(e) => { box.release(w); return Err(e) } }
+  let browser = browser_open?
   let browser_archives : Mutex[Map[String,Bool]] = Mutex::new(Map::new())
   let running_browsers : Mutex[ImmArray[(String,Int)]] = Mutex::new([])
   let browser_ready : Channel[Bool] = Channel::new(1)
-  let ready : Channel[Bool] = Channel::new(1)
   let hub_ready : Channel[Unit] = Channel::new(1)
   let hub_cmds : Channel[HubCmd] = Channel::new(256)
   let started = AtomicInt::new(0)
@@ -231,7 +161,7 @@ pub fn with_connects_with_sink(
   let simulators = SimulatorScreens::new(views,simulator_debug,simulator_types)
   let users = UserBrowserScreens::load(data_dir,chrome_binary(w,chrome_browser_setting(data_dir)).is_some())
   let open_terminals = AtomicInt::new(0)
-  let screen_service = if hc_is_windows() == 1 && app != "" { Some(ScreenService::new()) } else { None }
+  let screen_service = if (unsafe { hc_is_windows() }) == 1 && app != "" { Some(ScreenService::new()) } else { None }
   desktop_seen_begin(data_dir, app)
   scope(w, fn(s : Scope) -> Unit {
     let pump_cmds = hub_cmds
@@ -241,7 +171,6 @@ pub fn with_connects_with_sink(
     })
     start_browser(s, BrowserWorker::{ app, w, data_dir, farview_bin, browser, browser_archives, stop, browser_ready, users, running_browsers, views, vault, handover })
     start_pool_egress_tcp_hub(w, s, stop)
-    spawn(s, fn() -> Unit { connects_actor_loop(w,box,stop,ready) })
     if let Some(screens) = android_screens { spawn(s,fn() -> Unit { screens.run(w,stop) }) }
     spawn(s,fn() -> Unit { simulators.run(w,stop) })
     if let Some(logs) = simulator_debug { spawn(s,fn() -> Unit { logs.run(w,stop) }) }
@@ -253,7 +182,7 @@ pub fn with_connects_with_sink(
       let (portal_stop, portal_wake) = linux_portal_watcher_start(data_dir, views)
       spawn(s, fn() -> Unit { linux_portal_watcher_run(w, portal_data, portal_stop, portal_wake) })
     }
-    if ready.recv() == Some(true) && browser_ready.recv() == Some(true) {
+    if browser_ready.recv() == Some(true) {
       let _ = hub_ready.recv()
       started.store(1)
       let watches = match DriveWatches::start(w, s, stop) { Ok(x) => Some(x); Err(e) => { io_eprintln(w, "drive: folders not watched: " + e); None } }
@@ -266,7 +195,7 @@ pub fn with_connects_with_sink(
         let ref_data = own_str(data_dir)
         spawn(s, fn() -> Unit { run_drive_roots_refresher(w, ref_data, ref_drive, roots_rx, stop) })
       }
-      run(ConnectsHandle::{ box: box, browser, browser_archives, running_browsers, data_dir: data_dir, hub_cmds: hub_cmds, drive: drive, screen_views:views, simulator_debug, simulator_types, simulator_chrome_cache:Mutex::new(Map::new()), simulators, android_screens, user_screens:users, open_terminals, screen_service, desktop_clipboard, permission_watch:Mutex::new(None), stops:Mutex::new(None), watches, people:PeopleNames::new() })
+      run(ConnectsHandle::{ links: Mutex::new(Map::new()), browser, browser_archives, running_browsers, data_dir: data_dir, hub_cmds: hub_cmds, drive: drive, screen_views:views, simulator_debug, simulator_types, simulator_chrome_cache:Mutex::new(Map::new()), simulators, android_screens, user_screens:users, open_terminals, screen_service, desktop_clipboard, permission_watch:Mutex::new(None), stops:Mutex::new(None), watches, people:PeopleNames::new() })
     }
     host_runtime::cancel(stop)
     if let Some(service) = screen_service { service.close() }
@@ -275,11 +204,10 @@ pub fn with_connects_with_sink(
     close_linux_portal_pending(w, data_dir)
     hub_cmds.close()
   })
-  box.release(w)
   browser.release(w)
   if let Some(logs) = simulator_debug { logs.work.release(w) }
   if let Some(screens) = android_screens { screens.release(w) }
-  if started.load() == 1 { Ok(()) } else { Err("cannot start connects actor") }
+  if started.load() == 1 { Ok(()) } else { Err("cannot start browser actor") }
 }
 
 pub fn with_connects(

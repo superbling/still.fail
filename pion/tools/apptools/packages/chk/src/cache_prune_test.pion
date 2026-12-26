@@ -1367,3 +1367,99 @@ test "the cap can reclaim a PR toolchain after two hours idle" {
   }
   cache_prune_must(ids_of(over_cap_caches_at([pr], main, pr.size, now)) == "[]", "within budget")
 }
+
+test "warm passing PR CAS stays when main exceeds 7.5 GB and reclaims oldest-read past 8.5 GB" {
+  let now = 100000.0
+  let cut = now - 4.0 * 3600.0
+  let main = "refs/heads/main"
+  let heads = heads_of([main])
+  let pin = "b50e85852ecb57100de0e6ab2409bd8c8ebbb797"
+  let lock = "e10abe666045cda025aceedd2249b787a0b615f1c666681240ac2a973db1ba3d"
+  let arm_slot = "pion-ui-cas-host-win-arm64-v2-" + pin + "-" + lock
+  let x64_slot = "pion-ui-cas-host-win-x64-v2-" + pin + "-" + lock
+  let core_slot = "pion-ui-cas-client-core-linux-x64-v2-" + pin
+  let main_floor = Cache::{ id: "main", key: "main-floor", ref_: main, size: 7731000000L, created: cut, accessed: cut }
+  // Reproduce #16330 R40 (run 51939469483): passing `<hex src_hash>` supersedes older `<run_id>-<attempt>` and must stay.
+  let arm_cut = Cache::{
+    id: "arm-cut",
+    key: arm_slot + "-51937843534-1",
+    ref_: "refs/pull/16330/merge",
+    size: 67000000L,
+    created: now - 900.0,
+    accessed: now - 900.0,
+  }
+  let arm_warm = Cache::{
+    id: "arm-warm",
+    key: arm_slot + "-2e7e16c272d4d541",
+    ref_: "refs/pull/16330/merge",
+    size: 64000000L,
+    created: now - 379.0,
+    accessed: now - 379.0,
+  }
+  let core_warm = Cache::{
+    id: "core-warm",
+    key: core_slot + "-403aa4e9d57073cfb5fff6d60439453bfcf5e17f1a275c72df824eece8b2d59d",
+    ref_: "refs/pull/16330/merge",
+    size: 151000000L,
+    created: now - 300.0,
+    accessed: now - 300.0,
+  }
+  let non_cas_pr = Cache::{
+    id: "node-pr",
+    key: "node-darwin-arm64-24.22.1",
+    ref_: "refs/pull/16330/merge",
+    size: 41000000L,
+    created: now - 10.0,
+    accessed: now - 10.0,
+  }
+  cache_prune_must(is_warm_pr_cas_key(arm_warm.key), "host-win warm key")
+  cache_prune_must(is_warm_pr_cas_key(core_warm.key), "client-core warm key")
+  cache_prune_must(!is_warm_pr_cas_key(arm_cut.key), "cut key is not warm key")
+  cache_prune_must(!is_warm_pr_cas_key(core_slot), "bare slot without hash is rejected")
+  cache_prune_must(
+    !is_warm_pr_cas_key("pion-ui-cas-desktop-win-x64-win-x64-v2-" + pin + "-3901a0572aa690c7-20261226-2"),
+    "4h date-bucket release key is rejected",
+  )
+  cache_prune_must(!is_warm_pr_cas_key("pion-ui-cas-host-win-arm64-v2-" + pin + "-20261226-2"), "date bucket rejected")
+  let r40 = select_prune_targets([main_floor, arm_cut, arm_warm, core_warm, non_cas_pr], main, heads, now, never_missing)
+  cache_prune_must(ids_opt(r40) == "Some([arm-cut, node-pr])", "r40 keeps warm CAS: " + ids_opt(r40))
+  // Without a clock, expiry (4h), missing timestamps, or non-PR ref, warm CAS is still reclaimed above 7.5 GB.
+  cache_prune_must(ids_of(over_cap_caches([main_floor, arm_warm], main, repo_cache_cap_bytes)) == "[arm-warm]", "no clock")
+  for ineligible in [
+    Cache::{ ..arm_warm, created: cut, accessed: cut },
+    Cache::{ ..arm_warm, created: 0.0 },
+    Cache::{ ..arm_warm, accessed: 0.0 },
+    Cache::{ ..arm_warm, ref_: "refs/heads/feat" },
+  ] {
+    cache_prune_must(
+      ids_of(over_cap_caches_at([main_floor, ineligible], main, repo_cache_cap_bytes, now)) == "[arm-warm]",
+      "ineligible warm CAS",
+    )
+  }
+  // Hard ceiling (8.5 GB): even fresh cut + warm PR CAS are evicted least-recently-read first after non-CAS caches.
+  cache_prune_must(pr_cas_hard_cap_bytes == 8500000000L, "pr_cas_hard_cap_bytes")
+  let big_main = Cache::{ ..main_floor, size: 8400000000L }
+  let pr_old_cut = Cache::{ ..arm_cut, id: "cut-old", size: 60000000L, accessed: now - 600.0 }
+  let pr_mid_warm = Cache::{
+    ..arm_warm,
+    id: "warm-mid",
+    key: x64_slot + "-cf97e9e2dfd02fcc",
+    size: 65000000L,
+    accessed: now - 200.0,
+  }
+  let pr_new_warm = Cache::{ ..core_warm, id: "warm-new", size: 50000000L, accessed: now - 60.0 }
+  let non_cas_fresh = Cache::{ ..non_cas_pr, id: "other", size: 40000000L, accessed: now - 10.0 }
+  // Total = 8400 + 60 + 65 + 50 + 40 = 8615 MB. Pass 1 drops other (-40 -> 8575 MB).
+  // Pass 2 drops cut-old (-60 -> 8515 MB) and warm-mid (-65 -> 8450 MB <= 8500 MB), keeping warm-new.
+  let capped = over_cap_caches_at(
+    [big_main, pr_old_cut, pr_mid_warm, pr_new_warm, non_cas_fresh],
+    main,
+    repo_cache_cap_bytes,
+    now,
+  )
+  cache_prune_must(ids_of(capped) == "[other, cut-old, warm-mid]", "hard cap order: " + ids_of(capped))
+  // When main itself exceeds 8.5 GB, all active PR CAS (including cut partial builds) are reclaimed.
+  let over_hard = Cache::{ ..main_floor, size: 8600000000L }
+  let all_gone = over_cap_caches_at([over_hard, pr_old_cut, pr_new_warm], main, repo_cache_cap_bytes, now)
+  cache_prune_must(ids_of(all_gone) == "[cut-old, warm-new]", "main > 8.5 GB reclaims all PR CAS: " + ids_of(all_gone))
+}

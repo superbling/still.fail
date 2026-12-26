@@ -539,3 +539,205 @@ test "chunk cache: a chunk found drifted while a sweep is cut short has its tran
   host_native::release_shell()
   brd_rm_rf(root)
 }
+
+fn rcc_ask_pin(exp : builders_replica::Exporter, pin_scope : String, hashes : Array[String]) -> Int {
+  let arr : Array[js_json::JValue] = []
+  for h in hashes { arr.push(brd_jstr_val(h)) }
+  let ask = rw3_jobj([("type", brd_jstr_val("pinChunks")), ("scope", brd_jstr_val(pin_scope)), ("hashes", js_json::JValue::Arr(arr))])
+  match builders_replica::dispatch_export_ask(exp, ask) {
+    Ok(v) => rw3_jnum(v, "pinned").to_int()
+    Err(e) => panic("pinChunks failed: " + e)
+  }
+}
+
+fn rcc_ask_unpin(exp : builders_replica::Exporter, pin_scope : String) -> (Bool, Int) {
+  let ask = rw3_jobj([("type", brd_jstr_val("unpinChunks")), ("scope", brd_jstr_val(pin_scope))])
+  match builders_replica::dispatch_export_ask(exp, ask) {
+    Ok(v) => (rw3_jbool(v, "unpinned"), rw3_jnum(v, "pinned").to_int())
+    Err(e) => panic("unpinChunks failed: " + e)
+  }
+}
+
+fn rcc_ask_miss(exp : builders_replica::Exporter, hash : String) -> (String, String) {
+  match exp.sources_misses_json() {
+    Some(raw) => match js_json::parse(raw) {
+      Ok(v) => match rw3_jget(v, hash) {
+        Some(item) => (rw3_jstr(item, "reason"), rw3_jstr(item, "ext"))
+        None => ("", "")
+      }
+      Err(_) => ("", "")
+    }
+    None => ("", "")
+  }
+}
+
+test "chunk cache: pinned chunks survive soft-budget trim and GC, trim immediately on replace/unpin" (w : World) {
+  host_shim::set_world(w)
+  let (_parent, root) = rw3_tmp("chunk-cache-pin")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let told = rcc_told()
+  let budget = 1200.0
+  let (sub, db_path, _dir, files) = rcc_make(root, "pin")
+  let rep = sub + "/rep"
+  let big = rcc_exporter(sub, db_path, 1073741824.0, fn() -> Double { 1700000000000.0 })
+  let _ = rw7_drain_bounded(big, told)
+  big.close()
+  let chunks = rcc_chunks(rep, files)
+  debug_assert(chunks.length() == 9, "nine chunks")
+  for i in 0..<chunks.length() {
+    debug_assert(builders_replica::c_utimes(rep + "/chunks/" + chunks[i], 1600000000.0 + i.to_double()) == 0, "utimes")
+  }
+  let mut now = 1700000001000.0
+  let client = builders_core::ShellClient::new()
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, rep, sub, RW3_ORIGIN, fn() -> Double { now }, chunk_bytes=1024, chunk_cache_bytes=budget, chunk_cache_hard_bytes=100000.0, chunk_gc_grace_ms=0.0) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  rw7_ask_places(exp, rw3_places([(RW3_HOME, "Home")]))
+  // Pin the 4 oldest chunks (exceeds the 1200-byte soft budget): none of them may be evicted.
+  let pinned_count = rcc_ask_pin(exp, "s3-a", [chunks[0], chunks[1], chunks[2], chunks[3]])
+  debug_assert(pinned_count == 4, "four chunks pinned")
+  let _ = rw7_drain_bounded(exp, told)
+  for i in 0..<4 { debug_assert(rw3_exists(rep + "/chunks/" + chunks[i]), "pinned chunk kept: " + i.to_string()) }
+  debug_assert(rcc_dir_bytes(rep + "/chunks") > budget.to_int(), "pinned set intentionally exceeds soft budget")
+  for i in 4..<9 { debug_assert(!rw3_exists(rep + "/chunks/" + chunks[i]), "unpinned chunk evicted: " + i.to_string()) }
+  // Replacing scope with only chunks[1] immediately trims chunks[0], [2], [3].
+  debug_assert(rcc_ask_pin(exp, "s3-a", [chunks[1]]) == 1, "scope replaced to one chunk")
+  debug_assert(rw3_exists(rep + "/chunks/" + chunks[1]), "still-pinned chunk kept")
+  debug_assert(!rw3_exists(rep + "/chunks/" + chunks[0]), "released chunk 0 evicted immediately")
+  debug_assert(rcc_dir_bytes(rep + "/chunks") <= budget.to_int(), "trimmed back to budget on replace")
+  // Unpinning returns pinned count to 0 and trims remaining bytes within budget.
+  let (released, left) = rcc_ask_unpin(exp, "s3-a")
+  debug_assert(released && left == 0, "unpin released scope")
+  // GC defers ChunkFate::Remove for an unreferenced chunk while pinned, then removes it after unpin.
+  let doomed = rw7_chunks_of_row(rep, files[2])
+  let target_gc = chunks[1]
+  debug_assert(rcc_ask_pin(exp, "s3-gc", [target_gc]) == 1, "pin before gc")
+  debug_assert(station_sys::unlink(files[0]), "unlink t0")
+  now = 1700000002000.0
+  let _ = rw7_drain_bounded(exp, told)
+  debug_assert(rw3_exists(rep + "/chunks/" + target_gc), "gc defers removal of pinned unreferenced chunk")
+  let _ = rcc_ask_unpin(exp, "s3-gc")
+  now = 1700000003000.0
+  let _ = rw7_drain_bounded(exp, told)
+  debug_assert(!rw3_exists(rep + "/chunks/" + target_gc), "gc removes unreferenced chunk after unpin")
+  let _ = doomed
+  exp.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "chunk cache: hard safety ceiling bounds disk even when all chunks are pinned" (w : World) {
+  host_shim::set_world(w)
+  let (_parent, root) = rw3_tmp("chunk-cache-hard")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let told = rcc_told()
+  let (sub, db_path, _dir, files) = rcc_make(root, "hard")
+  let rep = sub + "/rep"
+  let big = rcc_exporter(sub, db_path, 1073741824.0, fn() -> Double { 1700000000000.0 })
+  let _ = rw7_drain_bounded(big, told)
+  big.close()
+  let chunks = rcc_chunks(rep, files)
+  for i in 0..<chunks.length() {
+    debug_assert(builders_replica::c_utimes(rep + "/chunks/" + chunks[i], 1600000000.0 + i.to_double()) == 0, "utimes")
+  }
+  let hard = 2400.0
+  let client = builders_core::ShellClient::new()
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, rep, sub, RW3_ORIGIN, fn() -> Double { 1700000001000.0 }, chunk_bytes=1024, chunk_cache_bytes=1200.0, chunk_cache_hard_bytes=hard) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  rw7_ask_places(exp, rw3_places([(RW3_HOME, "Home")]))
+  debug_assert(rcc_ask_pin(exp, "s3-all", chunks) == 9, "all nine chunks pinned")
+  let _ = rw7_drain_bounded(exp, told)
+  debug_assert(rcc_dir_bytes(rep + "/chunks") <= hard.to_int(), "chunks/ bounded by hard limit: " + rcc_dir_bytes(rep + "/chunks").to_string())
+  debug_assert(exp.chunk_cache_hard_evicts() > 0, "hard eviction counter incremented")
+  debug_assert(!rw3_exists(rep + "/chunks/" + chunks[0]), "oldest pinned chunk evicted first at hard ceiling")
+  debug_assert(rw3_exists(rep + "/chunks/" + chunks[chunks.length() - 1]), "newest pinned chunk kept at hard ceiling")
+  let _ = rcc_ask_unpin(exp, "s3-all")
+  debug_assert(rcc_dir_bytes(rep + "/chunks") <= 1200, "unpin trims back to soft limit")
+  exp.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "chunk cache: chunk_remade reports non-PII reason codes and extension classes" (w : World) {
+  host_shim::set_world(w)
+  let (_parent, root) = rw3_tmp("chunk-cache-reason")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let told = rcc_told()
+  let (sub, db_path, dir, files) = rcc_make(root, "reason")
+  let rep = sub + "/rep"
+  let exp = rcc_exporter(sub, db_path, 1073741824.0, fn() -> Double { 1700000000000.0 })
+  let _ = rw7_drain_bounded(exp, told)
+  let c0 = rw7_chunks_of_row(rep, files[0])[0]
+  let c1 = rw7_chunks_of_row(rep, files[1])[0]
+  let c2 = rw7_chunks_of_row(rep, files[2])[0]
+  // origin_missing
+  let _ = station_sys::unlink(rep + "/chunks/" + c0)
+  debug_assert(station_sys::unlink(files[0]), "rm t0")
+  debug_assert(rcc_source(rw7_ask_sources(exp, [c0]), c0).is_none(), "missing origin gives none")
+  let (r0, e0) = rcc_ask_miss(exp, c0)
+  debug_assert(r0 == "origin_missing" && e0 == ".md", "got " + r0 + "/" + e0)
+  // size_changed
+  let _ = station_sys::unlink(rep + "/chunks/" + c1)
+  debug_assert(station_sys::write_file_mode(files[1], "short".to_bytes()), "truncate t1")
+  debug_assert(rcc_source(rw7_ask_sources(exp, [c1]), c1).is_none(), "truncated origin gives none")
+  let (r1, e1) = rcc_ask_miss(exp, c1)
+  debug_assert(r1 == "size_changed" && e1 == ".md", "got " + r1 + "/" + e1)
+  // hash_changed (same length, different content)
+  let _ = station_sys::unlink(rep + "/chunks/" + c2)
+  debug_assert(station_sys::write_file_mode(files[2], rcc_noise(99, 3000).to_bytes()), "rewrite t2")
+  debug_assert(rcc_source(rw7_ask_sources(exp, [c2]), c2).is_none(), "changed origin gives none")
+  let (r2, e2) = rcc_ask_miss(exp, c2)
+  debug_assert(r2 == "hash_changed" && e2 == ".md", "got " + r2 + "/" + e2)
+  // zstd_drifted (restore files[2] to its original seed 3 plaintext so it matches the indexed plain_hash)
+  debug_assert(station_sys::write_file_mode(files[2], rcc_noise(3, 3000).to_bytes()), "restore t2")
+  let c2_real = rw7_chunks_of_row(rep, files[2])[1]
+  let plain = crypto::sha256_hex(rcc_noise(3, 3000).slice(1024, 2048).to_bytes())
+  let fake = rw3_str_repeat("f", 64)
+  let st = rcc_attach(rep + "/export.db")
+  debug_assert(st.run("UPDATE transcript_chunks SET chunk_hash = ?1 WHERE plain_hash = ?2", [base_codec::json_str(fake), base_codec::json_str(plain)]).is_ok(), "fake chunk")
+  debug_assert(st.run("UPDATE transcript_files SET chunks_json = replace(chunks_json, ?1, ?2) WHERE path = ?3", [base_codec::json_str(c2_real), base_codec::json_str(fake), base_codec::json_str(files[2])]).is_ok(), "fake row")
+  st.close()
+  let _ = station_sys::unlink(rep + "/chunks/" + c2_real)
+  let exp2 = rcc_exporter(sub, db_path, 1073741824.0, fn() -> Double { 1700000001000.0 })
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [fake]), fake).is_none(), "drifted gives none")
+  let (r3, e3) = rcc_ask_miss(exp2, fake)
+  debug_assert(r3 == "zstd_drifted" && e3 == ".md", "got " + r3 + "/" + e3)
+  // zstd_drifted is terminal and must not be overwritten by a prior hash_changed origin.
+  let bad_first = dir + "/bad_first.md"
+  let ok_second = dir + "/ok_second.md"
+  debug_assert(station_sys::write_file_mode(bad_first, rcc_noise(99, 3000).to_bytes()), "write bad_first")
+  debug_assert(station_sys::write_file_mode(ok_second, rcc_noise(3, 3000).to_bytes()), "write ok_second")
+  let fake2 = rw3_str_repeat("e", 64)
+  let c2_pair = rw7_chunks_of_row(rep, files[2])
+  let cj2 = "[\"" + c2_pair[0] + "\",\"" + fake2 + "\",\"" + c2_pair[2] + "\"]"
+  let st2 = rcc_attach(rep + "/export.db")
+  debug_assert(st2.run("INSERT OR REPLACE INTO transcript_chunks (plain_hash, chunk_hash, comp_size) VALUES (?1, ?2, 100)", [base_codec::json_str(plain), base_codec::json_str(fake2)]).is_ok(), "fake2 chunk")
+  debug_assert(st2.run("INSERT INTO transcript_files (ws, path, room, size, mtime, mode, chunks_json) VALUES ('00-bad', ?1, NULL, 3000, 1, 420, ?2)", [base_codec::json_str(bad_first), base_codec::json_str(cj2)]).is_ok(), "bad row")
+  debug_assert(st2.run("INSERT INTO transcript_files (ws, path, room, size, mtime, mode, chunks_json) VALUES ('zz-ok', ?1, NULL, 3000, 1, 420, ?2)", [base_codec::json_str(ok_second), base_codec::json_str(cj2)]).is_ok(), "ok row")
+  st2.close()
+  let exp3 = rcc_exporter(sub, db_path, 1073741824.0, fn() -> Double { 1700000002000.0 })
+  debug_assert(rcc_source(rw7_ask_sources(exp3, [fake2]), fake2).is_none(), "drifted after hash_changed gives none")
+  let (r4, e4) = rcc_ask_miss(exp3, fake2)
+  debug_assert(r4 == "zstd_drifted" && e4 == ".md", "zstd_drifted after hash_changed got " + r4 + "/" + e4)
+  exp3.close()
+  // Extension classifier never echoes paths.
+  debug_assert(builders_replica::chunk_ext_class("/tmp/secret/a.db") == ".db", ".db")
+  debug_assert(builders_replica::chunk_ext_class("/tmp/secret/a.db-wal") == ".db-wal", ".db-wal")
+  debug_assert(builders_replica::chunk_ext_class("/tmp/secret/a.jsonl") == ".jsonl", ".jsonl")
+  debug_assert(builders_replica::chunk_ext_class("/tmp/secret/a.zst") == ".zst", ".zst")
+  debug_assert(builders_replica::chunk_ext_class("/tmp/secret/a.bin") == "other", "other")
+  debug_assert(builders_replica::chunk_ext_class("") == "none", "none")
+  exp.close()
+  exp2.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}

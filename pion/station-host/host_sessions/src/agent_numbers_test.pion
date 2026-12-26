@@ -1,0 +1,227 @@
+// The numbers a chat's agents go by (station_store's agent_numbers.pion) are kept as one of them is deleted for good and
+// as the chat goes to another station, whatever that one kept of it, and are said to apps with it (`agentNumbers`).
+
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "readops_core"
+import "readops_views"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn an_store() -> station_store::Store {
+  let st = dm_open_store()
+  debug_assert(station_store::install_cc_index(st.db).is_ok(), "the index a chat's page is read by")
+  st
+}
+
+// Chat 7, `keys` in it since one after another.
+fn an_chat(keys : Array[String]) -> station_store::Store {
+  let st = an_store()
+  debug_assert(st.db.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(7,'chat','CHAT','7.1',?1,1)", [base_codec::json_str(keys[0])]).is_ok(), "the chat")
+  for i in 0..<keys.length() { an_adds(st, keys[i], (10 + i).to_int64()) }
+  st
+}
+
+fn an_adds(st : station_store::Store, key : String, at : Int64) -> Unit {
+  dm_insert_session(st.db, key)
+  let chat = int_column(ma_row(st.db, "SELECT id FROM threads"), "id")
+  debug_assert(st.join_thread(chat, key, "chat", at).is_ok(), key + " joins")
+}
+
+fn an_deletes(st : station_store::Store, key : String, rollback~ : Bool = false) -> Unit {
+  match st.delete_session(key, rollback~, now=100L) { Ok(_) => (); Err(e) => panic(key + ": " + e.message) }
+}
+
+// The numbers its own page, a list of chats and its row alone say of a chat (`none`: it says none), one word where they
+// say the same; `more`: then of whoever else is in it, as a reader gives them (after the last, as they joined).
+fn an_said(st : station_store::Store, more : Bool) -> String {
+  let mut last = 0
+  let numbers = fn(chat : base_codec::Json) -> Array[(String, Int)] {
+    let out : Array[(String, Int)] = []
+    match base_codec::json_get(chat, "agentNumbers") {
+      Some(Obj(of)) => { for a in of { match a.1 { Num(n, _) => { out.push((a.0, n.to_int())); if n.to_int() > last { last = n.to_int() } }; _ => panic(a.0) } } }
+      _ => ()
+    }
+    out
+  }
+  let words = fn(of : Array[(String, Int)]) -> String { let out : Array[String] = []; for a in of { out.push(a.0 + "#" + a.1.to_string()) }; if out.length() == 0 { "none" } else { out.join(" ") } }
+  // (a chat's own page is read by the index of its agents' other chats)
+  let cc = builders_requested::Cc::new()
+  for r in st.db.all("SELECT key FROM sessions", []).unwrap_or([]) { p3_cc_finish(cc, st.db, text_column(r, "key")) }
+  let read = fn(r : Result[base_codec::Json, readops_core::ReadError]) -> base_codec::Json { match r { Ok(v) => v; Err(e) => panic(readops_core::read_error_message(e)) } }
+  let row = ma_row(st.db, "SELECT * FROM threads")
+  let viewer = base_codec::json_obj([("workspace", base_codec::json_str("w"))])
+  let ask = base_codec::json_obj([("lang", base_codec::json_str("en")), ("args", base_codec::json_obj([("viewer", viewer), ("id", base_codec::json_str(int_column(row, "id").to_string()))]))])
+  let client = builders_core::ShellClient::new()
+  let page = read(readops_views::thread_of(st.db, client, "/no-dir", "/", ask))
+  let all = match read(readops_views::thread_list_of(st.db, client, "/no-dir", "/", ask)) { Arr(xs) => xs; v => match base_codec::json_get(v, "threads") { Some(Arr(xs)) => xs; _ => panic("a list of chats") } }
+  let said = numbers(page)
+  let others = [words(numbers(all[0])), words(numbers(readops_core::thread_json(row)))]
+  if words(said) != others[0] || words(said) != others[1] { return words(said) + " | " + others.join(" | ") }
+  if !more { return words(said) }
+  for x in values(prop(page, "sessions")) {
+    let key = field(x, "session")
+    let mut named = false
+    for a in said { if a.0 == key { named = true } }
+    if !named { last = last + 1; said.push((key, last)) }
+  }
+  words(said)
+}
+
+// Those it says (`kept`), or the numbers of all of them.
+fn an_is(st : station_store::Store, want : String, why : String, kept~ : Bool = false) -> Unit {
+  let got = an_said(st, !kept)
+  debug_assert(got == want, why + ": " + got + ", not " + want)
+}
+
+test "agent numbers: kept as one is deleted for good while others stay, whoever joins later after the last" {
+  let st = an_chat(["a", "b", "c", "d"])
+  an_is(st, "none", "none deleted", kept=true)
+  an_is(st, "a#1 b#2 c#3 d#4", "as they joined")
+  an_deletes(st, "b")
+  an_is(st, "a#1 b#2 c#3 d#4", "one in the middle", kept=true)
+  an_adds(st, "e", 50L)
+  an_is(st, "a#1 b#2 c#3 d#4 e#5", "one more")
+  an_deletes(st, "a")
+  an_deletes(st, "e")
+  an_is(st, "a#1 b#2 c#3 d#4 e#5", "the first and the last", kept=true)
+  // (handed back here: it has its number already)
+  an_adds(st, "b", 60L)
+  an_deletes(st, "c")
+  an_is(st, "a#1 b#2 c#3 d#4 e#5", "one that came back beside", kept=true)
+}
+
+test "agent numbers: none are kept for a chat with nobody left, one given up on as it began, or in a store without them" {
+  let alone = an_chat(["a"])
+  an_deletes(alone, "a")
+  debug_assert(dm_count(alone.db, "SELECT COUNT(*) AS n FROM threads WHERE agent_numbers IS NOT NULL", []) == 0L, "nobody left to number")
+  let undone = an_chat(["a", "b"])
+  an_deletes(undone, "b", rollback=true)
+  an_is(undone, "none", "it never was in it for anyone", kept=true)
+  let old = an_chat(["a", "b"])
+  debug_assert(old.db.exec("ALTER TABLE threads DROP COLUMN agent_numbers").is_ok(), "a store from before")
+  an_deletes(old, "b")
+  debug_assert(dm_count(old.db, "SELECT COUNT(*) AS n FROM thread_sessions", []) == 1L, "deleted all the same")
+}
+
+test "agent numbers: of more than a hundred deleted, the first go by none" {
+  let st = an_chat(["a"])
+  for i in 1..<104 {
+    an_adds(st, "k" + i.to_string(), (20 + i).to_int64())
+    an_deletes(st, "k" + i.to_string())
+  }
+  let from = fn(first : Int) -> String { let out : Array[String] = []; for i in first..<104 { out.push("k" + i.to_string() + "#" + (i + 1).to_string()) }; out.join(" ") }
+  an_is(st, "a#1 " + from(4), "a chat of one, with others for a while", kept=true)
+  an_adds(st, "b", 200L)
+  an_adds(st, "c", 201L)
+  an_deletes(st, "b")
+  an_is(st, "a#1 " + from(5) + " b#105 c#106", "nobody in it is let go of", kept=true)
+}
+
+// The chat goes from `from` to `to` with `live` in it, as a move gives its rows; what gives it up again there.
+fn an_moves(from : station_store::Store, to : station_store::Store, live : Array[String]) -> station_store::HandoverImportState {
+  let mut state = station_store::HandoverImportState::new("st-b", "/b", "/a", "coming:w", here_station=Some("st-a"))
+  let chat = sql_db::row_val(ma_row(from.db, "SELECT id FROM threads"), "id")
+  for of in [("sessions", live), ("threads", [""]), ("thread_sessions", [""])] {
+    for k in of.1 {
+      let id = if of.0 == "sessions" { base_codec::json_str(k) } else { chat }
+      let rows = match station_store::chat_page(from.db, of.0, id, keys=live) { Ok(r) => r; Err(e) => panic(e.message) }
+      state = match station_store::import_rows_tx(to.db, state, of.0, rows) { Ok(r) => r.1; Err(e) => panic(e.message) }
+    }
+  }
+  debug_assert(from.db.exec("UPDATE sessions SET ws='handed:w'").is_ok() && to.db.exec("UPDATE sessions SET ws='w' WHERE ws='coming:w'").is_ok(), "gone there")
+  state
+}
+
+test "agent numbers: a chat that moves goes by those it had, whoever is in the copy a station kept of it" {
+  // (one deleted where it was and another joined since; here one joined that it does not know, before that other)
+  let there = an_chat(["home", "old"])
+  an_deletes(there, "old")
+  an_adds(there, "d", 20L)
+  let here = an_chat(["home", "x"])
+  let undo = an_moves(there, here, ["home", "d"])
+  an_is(here, "home#1 old#2 d#3 x#4", "come here", kept=true)
+  an_deletes(here, "x")
+  an_is(here, "home#1 old#2 d#3 x#4", "the one only here deleted", kept=true)
+  // (what is given again as it moves is taken the same way, and given up on it is its numbers here too)
+  an_adds(there, "e", 50L)
+  an_deletes(there, "d")
+  let row = match station_store::chat_page(there.db, "threads", base_codec::json_int(7)) { Ok(r) => r; Err(e) => panic(e.message) }
+  let undo = match station_store::import_rows_tx(here.db, undo, "threads", row) { Ok(r) => r.1; Err(e) => panic(e.message) }
+  an_is(here, "home#1 old#2 d#3 e#4", "one more there as it moved", kept=true)
+  debug_assert(here.db.tx_err(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { station_store::drop_import_in_tx(t, undo) }, fn(e : sql_db::SqlError) -> sql_db::SqlError { e }).is_ok(), "given up on")
+  an_is(here, "home#1 old#2 d#3 e#4", "the move given up on", kept=true)
+  // (one deleted here whose number none of them has: it goes by it still, and whoever joins later by the next)
+  let here = an_chat(["home", "d", "old"])
+  an_deletes(here, "old")
+  let _ = an_moves(an_chat(["home", "d"]), here, ["home", "d"])
+  an_adds(here, "new", 90L)
+  an_is(here, "home#1 d#2 old#3 new#4", "its number is nobody's")
+  // (none deleted there, one deleted here whose number one of them has: it goes by none, and of two only here one keeps its own)
+  let there = an_chat(["home", "d", "e"])
+  let here = an_chat(["home", "x", "old", "y"])
+  an_deletes(here, "old")
+  let _ = an_moves(there, here, ["home", "d", "e"])
+  an_is(here, "home#1 d#2 e#3 x#5 y#4", "some deleted here", kept=true)
+  // (alone in it, it goes by none)
+  let here = an_store()
+  let _ = an_moves(an_chat(["home"]), here, ["home"])
+  debug_assert(dm_count(here.db, "SELECT COUNT(*) AS n FROM threads WHERE agent_numbers IS NULL", []) == 1L, "one that ever was alone")
+}
+
+test "agent numbers: a chat that moves and comes back goes by those it had" {
+  // (joined at one moment, told apart by the order they were put in alone; there one of them was in it already)
+  for kept in [["home", "a"], []] {
+    let here = an_chat(["home", "z", "a", "zz"])
+    debug_assert(here.db.exec("UPDATE thread_sessions SET joined_at=11 WHERE session!='home'").is_ok(), "all at once")
+    let all = "home#1 z#2 a#3 zz#4"
+    an_is(here, all, "before")
+    let there = if kept.length() > 0 { an_chat(kept) } else { an_store() }
+    let _ = an_moves(here, there, ["a", "home", "z", "zz"])
+    an_is(there, all, "there", kept=true)
+    an_deletes(there, "zz")
+    let _ = an_moves(there, here, ["a", "home", "z"])
+    an_is(here, all, "and back", kept=true)
+  }
+  // (one deleted there so long ago that it goes by none there: in the copy here it still goes by its own)
+  let here = an_chat(["home", "b", "c"])
+  let there = an_store()
+  let _ = an_moves(here, there, ["home", "b", "c"])
+  an_deletes(there, "b")
+  for i in 1..<101 {
+    an_adds(there, "k" + i.to_string(), (20 + i).to_int64())
+    an_deletes(there, "k" + i.to_string())
+  }
+  debug_assert(!an_said(there, false).contains("b#"), "none there")
+  an_adds(there, "d", 300L)
+  an_adds(there, "e", 301L)
+  let all = an_said(there, true)
+  let _ = an_moves(there, here, ["home", "c", "d", "e"])
+  an_is(here, all + " b#2", "here", kept=true)
+  debug_assert(all.starts_with("home#1 c#3 k1#4 ") && all.ends_with(" k100#103 d#104 e#105"), all)
+  // (and there again, it would be one more than a hundred deleted)
+  let _ = an_moves(here, there, ["home", "c", "d", "e"])
+  an_is(there, all, "there again", kept=true)
+}
+
+test "agent numbers: a chat handed to another station takes them along, and back" (w : World) {
+  station_sys::set_world(w)
+  let a = lr_first("agent-numbers")
+  let b = lr_station("agent-numbers", "station-b")
+  dm_insert_session(a.db, "chat:second")
+  lr_run(a, "INSERT INTO thread_sessions(thread,session,connect,joined_at) SELECT id,'chat:second','chat',1200 FROM threads WHERE home=?1")
+  an_deletes(station_store::Store::{ db: a.db, path: a.dir + "/stillfail.db", schema_version: 13, tracker: station_store::TimedTracker::new(), efforts_index: false }, "chat:second")
+  let kept = fn(db : sql_db::Db) -> String { text_column(ma_row(db, "SELECT COALESCE(agent_numbers,'none') AS v FROM threads"), "v") }
+  let both = "{\"" + LR_KEY + "\":1,\"chat:second\":2}"
+  debug_assert(kept(a.db) == both, "one deleted: " + kept(a.db))
+  lr_move(w, a, b, 10000L)
+  debug_assert(kept(b.db) == both, "handed over: " + kept(b.db))
+  // (over the copy it left here, whatever that says)
+  debug_assert(a.db.exec("UPDATE threads SET agent_numbers=NULL").is_ok(), "as if it kept none")
+  lr_move(w, b, a, 20000L)
+  debug_assert(kept(a.db) == both, "and back: " + kept(a.db))
+  a.db.close()
+  b.db.close()
+}

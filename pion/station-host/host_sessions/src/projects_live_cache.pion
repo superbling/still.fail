@@ -1,4 +1,5 @@
 import "base_codec"
+import "imm_map"
 import "sql_db"
 
 // The workspace's live projects and tags (`owned_live_project_and_tag_counts`), kept for the process: every turn given
@@ -31,7 +32,7 @@ let PROJECTS_LIVE_MAX_DIRTY : Int = 32
 struct KeptProjectThread {
   project : Option[String]
   tags : Option[String]
-  sessions : Array[String]
+  sessions : ImmArray[String]
 }
 
 struct ProjectsLiveKept {
@@ -45,22 +46,22 @@ struct ProjectsLiveKept {
   checked_at_ms : Int64
   /// When it was kept, against the others (the oldest let go first once `PROJECTS_LIVE_MOST` are).
   seq : Int
-  projects : Array[(String,Int)]
-  tags : Array[(String,Int)]
+  projects : ImmArray[(String,Int)]
+  tags : ImmArray[(String,Int)]
   /// Whether `threads` and `session_to_threads` hold every thread the answer counts (none past
   /// `PROJECTS_LIVE_MAX_TRACKED_THREADS`).
   tracked : Bool
-  threads : Map[Int64,KeptProjectThread]
-  session_to_threads : Map[String,Array[Int64]]
+  threads : imm_map::ImmMap[Int64,KeptProjectThread]
+  session_to_threads : imm_map::ImmMap[String,ImmArray[Int64]]
 }
 
 /// What one read of the live threads gave: the answer, and the threads and their members where `tracked`.
 struct ProjectsLiveRead {
-  projects : Array[(String,Int)]
-  tags : Array[(String,Int)]
+  projects : ImmArray[(String,Int)]
+  tags : ImmArray[(String,Int)]
   tracked : Bool
-  threads : Map[Int64,KeptProjectThread]
-  session_to_threads : Map[String,Array[Int64]]
+  threads : imm_map::ImmMap[Int64,KeptProjectThread]
+  session_to_threads : imm_map::ImmMap[String,ImmArray[Int64]]
 }
 
 let PROJECTS_LIVE_KEPT : Mutex[Map[String,ProjectsLiveKept]] = Mutex::new(Map::new())
@@ -87,7 +88,7 @@ fn live_opt_eq(a : Option[String], b : Option[String]) -> Bool {
 }
 
 fn projects_live_given(k : ProjectsLiveKept) -> (Array[(String,Int)],Array[(String,Int)]) {
-  (k.projects.copy(),k.tags.copy())
+  (k.projects.to_array(),k.tags.to_array())
 }
 
 /// The workspace's live threads with a project or tags read whole (`OWNED_LIVE_PROJECT_THREADS_SQL`, with `track`
@@ -97,8 +98,8 @@ fn owned_live_projects_read(db : sql_db::Db, home : String, ws : String, track :
   let tag_map : Map[String,Int] = Map::new()
   let seen_threads : Map[Int64,Bool] = Map::new()
   let mut tracked = track
-  let threads : Map[Int64,KeptProjectThread] = Map::new()
-  let s2t : Map[String,Array[Int64]] = Map::new()
+  let found : Map[Int64,(Option[String],Option[String],Array[String])] = Map::new()
+  let of_session : Map[String,Array[Int64]] = Map::new()
   let sql = if track { OWNED_LIVE_PROJECT_MEMBER_THREADS_SQL } else { OWNED_LIVE_PROJECT_THREADS_SQL }
   db.each_row(sql,[base_codec::json_str(home),base_codec::json_str(ws)],fn(cur : sql_db::RowCursor) -> Unit {
     let id = cur.raw_i64(0)
@@ -110,40 +111,45 @@ fn owned_live_projects_read(db : sql_db::Db, home : String, ws : String, track :
       let tags = cur.opt_str(2)
       count_live_thread(proj_map,tag_map,project,tags)
       if !tracked { return }
-      if threads.length() >= PROJECTS_LIVE_MAX_TRACKED_THREADS {
+      if found.length() >= PROJECTS_LIVE_MAX_TRACKED_THREADS {
         tracked = false
-        threads.clear()
-        s2t.clear()
+        found.clear()
+        of_session.clear()
         return
       }
-      threads.set(id,KeptProjectThread::{ project: project, tags: tags, sessions: [] })
+      found.set(id,(project,tags,[]))
     }
     if !tracked { return }
     let key = cur.opt_str(3).unwrap_or("")
-    threads[id].sessions.push(key)
-    match s2t.get(key) {
+    found[id].2.push(key)
+    match of_session.get(key) {
       Some(arr) => arr.push(id)
-      None => s2t.set(key,[id])
+      None => of_session.set(key,[id])
     }
   })?
+  let threads : Map[Int64,KeptProjectThread] = Map::new()
+  for id in found.keys() {
+    let (project,tags,sessions) = found[id]
+    threads.set(id,KeptProjectThread::{ project: project, tags: tags, sessions: sessions.to_imm() })
+  }
+  let s2t : Map[String,ImmArray[Int64]] = Map::new()
+  for key in of_session.keys() { s2t.set(key,of_session[key].to_imm()) }
   Ok(ProjectsLiveRead::{
-    projects: counts_by_name(proj_map), tags: counts_by_name(tag_map), tracked: tracked, threads: threads, session_to_threads: s2t,
+    projects: counts_by_name(proj_map).to_imm(), tags: counts_by_name(tag_map).to_imm(), tracked: tracked, threads: imm_map::take_imm(threads),
+    session_to_threads: imm_map::take_imm(s2t),
   })
 }
 
 /// `owned_live_project_and_tag_counts` over the threads kept.
-fn projects_live_counts_of(threads : Map[Int64,KeptProjectThread]) -> (Array[(String,Int)],Array[(String,Int)]) {
+fn projects_live_counts_of(threads : imm_map::ImmMap[Int64,KeptProjectThread]) -> (ImmArray[(String,Int)],ImmArray[(String,Int)]) {
   let proj_map : Map[String,Int] = Map::new()
   let tag_map : Map[String,Int] = Map::new()
-  for id in threads.keys() {
-    let t = threads[id]
-    count_live_thread(proj_map,tag_map,t.project,t.tags)
-  }
-  (counts_by_name(proj_map),counts_by_name(tag_map))
+  threads.each(fn(_,t) { count_live_thread(proj_map,tag_map,t.project,t.tags) })
+  (counts_by_name(proj_map).to_imm(),counts_by_name(tag_map).to_imm())
 }
 
 /// `s2t[key]` with `id` (a new array: what is kept is never changed).
-fn live_link(s2t : Map[String,Array[Int64]], key : String, id : Int64) -> Unit {
+fn live_link(s2t : Map[String,ImmArray[Int64]], key : String, id : Int64) -> Unit {
   let out : Array[Int64] = []
   match s2t.get(key) {
     Some(arr) => {
@@ -155,20 +161,20 @@ fn live_link(s2t : Map[String,Array[Int64]], key : String, id : Int64) -> Unit {
     None => ()
   }
   out.push(id)
-  s2t.set(key,out)
+  s2t.set(key,out.to_imm())
 }
 
 /// `s2t[key]` without `id` (a new array; none left: no entry).
-fn live_unlink(s2t : Map[String,Array[Int64]], key : String, id : Int64) -> Unit {
+fn live_unlink(s2t : Map[String,ImmArray[Int64]], key : String, id : Int64) -> Unit {
   let arr = match s2t.get(key) { Some(a) => a; None => return }
   let out : Array[Int64] = []
   for x in arr { if x != id { out.push(x) } }
-  if out.length() == 0 { let _ = s2t.remove(key) } else { s2t.set(key,out) }
+  if out.length() == 0 { s2t.remove(key) } else { s2t.set(key,out.to_imm()) }
 }
 
 /// Thread `id` read again by its key into `threads` and `s2t`: whether what it counts changed (it came, went, or its
 /// project or tags moved).
-fn live_refresh_thread(db : sql_db::Db, home : String, ws : String, threads : Map[Int64,KeptProjectThread], s2t : Map[String,Array[Int64]], id : Int64) -> Result[Bool,sql_db::SqlError] {
+fn live_refresh_thread(db : sql_db::Db, home : String, ws : String, threads : Map[Int64,KeptProjectThread], s2t : Map[String,ImmArray[Int64]], id : Int64) -> Result[Bool,sql_db::SqlError] {
   let sessions : Array[String] = []
   let mut project : Option[String] = None
   let mut tags : Option[String] = None
@@ -188,11 +194,11 @@ fn live_refresh_thread(db : sql_db::Db, home : String, ws : String, threads : Ma
     None => ()
   }
   if sessions.length() == 0 {
-    if old is Some(_) { let _ = threads.remove(id) }
+    if old is Some(_) { threads.remove(id) }
     return Ok(old is Some(_))
   }
   for k in sessions { live_link(s2t,k,id) }
-  threads.set(id,KeptProjectThread::{ project: project, tags: tags, sessions: sessions })
+  threads.set(id,KeptProjectThread::{ project: project, tags: tags, sessions: sessions.to_imm() })
   match old {
     Some(o) => Ok(!live_opt_eq(o.project,project) || !live_opt_eq(o.tags,tags))
     None => Ok(true)
@@ -200,7 +206,7 @@ fn live_refresh_thread(db : sql_db::Db, home : String, ws : String, threads : Ma
 }
 
 /// Session `key` read again by its key into `threads` and `s2t`: whether what they count changed.
-fn live_refresh_session(db : sql_db::Db, home : String, ws : String, threads : Map[Int64,KeptProjectThread], s2t : Map[String,Array[Int64]], key : String) -> Result[Bool,sql_db::SqlError] {
+fn live_refresh_session(db : sql_db::Db, home : String, ws : String, threads : Map[Int64,KeptProjectThread], s2t : Map[String,ImmArray[Int64]], key : String) -> Result[Bool,sql_db::SqlError] {
   let rows : Array[(Int64,Option[String],Option[String])] = []
   db.each_row(OWNED_LIVE_PROJECT_ONE_SESSION_SQL,[base_codec::json_str(home),base_codec::json_str(ws),base_codec::json_str(key)],fn(cur : sql_db::RowCursor) -> Unit {
     rows.push((cur.raw_i64(0),cur.opt_str(1),cur.opt_str(2)))
@@ -218,10 +224,10 @@ fn live_refresh_session(db : sql_db::Db, home : String, ws : String, threads : M
             let left : Array[String] = []
             for k in t.sessions { if k != key { left.push(k) } }
             if left.length() == 0 {
-              let _ = threads.remove(id)
+              threads.remove(id)
               changed = true
             } else {
-              threads.set(id,KeptProjectThread::{ ..t, sessions: left })
+              threads.set(id,KeptProjectThread::{ ..t, sessions: left.to_imm() })
             }
           }
           None => ()
@@ -230,7 +236,7 @@ fn live_refresh_session(db : sql_db::Db, home : String, ws : String, threads : M
     }
     None => ()
   }
-  let _ = s2t.remove(key)
+  s2t.remove(key)
   for r in rows {
     let (id,project,tags) = r
     match threads.get(id) {
@@ -239,7 +245,7 @@ fn live_refresh_session(db : sql_db::Db, home : String, ws : String, threads : M
           let more : Array[String] = []
           for k in t.sessions { more.push(k) }
           more.push(key)
-          threads.set(id,KeptProjectThread::{ project: project, tags: tags, sessions: more })
+          threads.set(id,KeptProjectThread::{ project: project, tags: tags, sessions: more.to_imm() })
         } else {
           threads.set(id,KeptProjectThread::{ ..t, project: project, tags: tags })
         }
@@ -268,10 +274,8 @@ fn projects_live_patched(db : sql_db::Db, home : String, ws : String, k : Projec
     }
     if dirty_threads.length() + dirty_sessions.length() > PROJECTS_LIVE_MAX_DIRTY { return Ok(None) }
   }
-  let threads : Map[Int64,KeptProjectThread] = Map::new()
-  for id in k.threads.keys() { threads.set(id,k.threads[id]) }
-  let s2t : Map[String,Array[Int64]] = Map::new()
-  for key in k.session_to_threads.keys() { s2t.set(key,k.session_to_threads[key]) }
+  let threads = k.threads.to_map()
+  let s2t = k.session_to_threads.to_map()
   let mut changed = false
   for id in dirty_threads {
     if live_refresh_thread(db,home,ws,threads,s2t,id)? { changed = true }
@@ -280,8 +284,9 @@ fn projects_live_patched(db : sql_db::Db, home : String, ws : String, k : Projec
     if live_refresh_session(db,home,ws,threads,s2t,key)? { changed = true }
   }
   if threads.length() > PROJECTS_LIVE_MAX_TRACKED_THREADS { return Ok(None) }
-  let (projects,tags) = if changed { projects_live_counts_of(threads) } else { (k.projects,k.tags) }
-  Ok(Some(ProjectsLiveRead::{ projects: projects, tags: tags, tracked: true, threads: threads, session_to_threads: s2t }))
+  let now = imm_map::take_imm(threads)
+  let (projects,tags) = if changed { projects_live_counts_of(now) } else { (k.projects,k.tags) }
+  Ok(Some(ProjectsLiveRead::{ projects: projects, tags: tags, tracked: true, threads: now, session_to_threads: imm_map::take_imm(s2t) }))
 }
 
 /// Keeps `kept` for `key`, in place of what was kept of it (or, if none, the oldest once `PROJECTS_LIVE_MOST` are).
@@ -378,7 +383,7 @@ fn owned_live_project_and_tag_counts_at(db : sql_db::Db, home : String, ws : Str
                 tracked: true, threads: read.threads, session_to_threads: read.session_to_threads,
               }
               projects_live_keep(key,kept,Some(k.seq))
-              return Ok((read.projects.copy(),read.tags.copy()))
+              return Ok((read.projects.to_array(),read.tags.to_array()))
             }
             _ => ()
           }
@@ -405,12 +410,12 @@ fn owned_live_project_and_tag_counts_at(db : sql_db::Db, home : String, ws : Str
   if can_keep && !db.is_closed() && db.autocommit() && projects_live_still(gen0) {
     let kept = ProjectsLiveKept::{
       gen: gen0, ring_seq: ring0, conn: conn, dv: dv0.unwrap_or(0L), ext_token: own_ext_token_proj(ext_tok),
-      checked_at_ms: now_ms, seq: PROJECTS_LIVE_SEQ.fetch_add(1), projects: read.projects.copy(), tags: read.tags.copy(),
+      checked_at_ms: now_ms, seq: PROJECTS_LIVE_SEQ.fetch_add(1), projects: read.projects, tags: read.tags,
       tracked: read.tracked, threads: read.threads, session_to_threads: read.session_to_threads,
     }
     projects_live_keep(key,kept,None)
   }
-  Ok((read.projects,read.tags))
+  Ok((read.projects.to_array(),read.tags.to_array()))
 }
 
 /// How many workspaces' live projects are kept (tests).

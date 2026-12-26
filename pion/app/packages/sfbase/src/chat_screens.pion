@@ -1,5 +1,6 @@
 import "codec"
 import "collections"
+import "core_bus"
 import "settings"
 import "sf"
 import "signals"
@@ -17,13 +18,13 @@ import "view"
 
 ///|
 /// Whether `s` is a persistent user-opened tab of the station's browser.
-fn chat_screen_user_tab(s : ChatScreen) -> Bool {
+fn chat_screen_user_tab(s : core_bus::TypedChatScreen) -> Bool {
   s.id.starts_with("browser:u_")
 }
 
 ///|
 /// A screen's mark by its kind: a tab of the station's browser, a simulator, else its display.
-pub fn chat_screen_icon(s : ChatScreen) -> String {
+pub fn chat_screen_icon(s : core_bus::TypedChatScreen) -> String {
   match s.kind {
     "browser" => "web"
     "simulator" => "phone"
@@ -33,7 +34,7 @@ pub fn chat_screen_icon(s : ChatScreen) -> String {
 
 ///|
 /// A screen's words in a menu of them: its title, and that an agent drives it while one does.
-pub fn chat_screen_label(s : ChatScreen) -> String {
+pub fn chat_screen_label(s : core_bus::TypedChatScreen) -> String {
   if s.agent {
     s.title + " · " + sf::t("web-pages.chat.screenAgent")
   } else {
@@ -43,7 +44,7 @@ pub fn chat_screen_label(s : ChatScreen) -> String {
 
 ///|
 /// Whether an agent drives any of the chat's screens now: its way to them marked so.
-pub fn chat_screens_driven(screens : Array[ChatScreen]) -> Bool {
+pub fn chat_screens_driven(screens : Array[core_bus::TypedChatScreen]) -> Bool {
   collections::arr_iter(screens).any(fn(s) { s.agent })
 }
 
@@ -55,28 +56,58 @@ pub fn chat_has_remote(v : ChatView) -> Bool {
 }
 
 ///|
-/// Open or create a persistent remote browser tab on `station` from `src`.
-pub fn open_remote_browser(src : Source, station : String, listed_ids : Array[String], url? : String) -> Unit {
-  let url = match url { Some(v) => v, None => "" }
-
-  let target = if url != "" {
-    settings::new_browser_tab(src.call, station, listed_ids, fn(res) {
-      if res is Err(e) {
-        toast_later(sf::t("android-misc.act.failed", args=[("what", sf::t("web-pages.screen.openBrowserWhat")), ("error", settings::text(Some(e), "message"))]))
-      }
-    }, url=url)
-  } else {
-    match settings::browser_tab_to_open(station, listed_ids) {
-      Some(id) => id
-      Option::None =>
-      settings::new_browser_tab(src.call, station, listed_ids, fn(res) {
-        if res is Err(e) {
-          toast_later(sf::t("android-misc.act.failed", args=[("what", sf::t("web-pages.screen.openBrowserWhat")), ("error", settings::text(Some(e), "message"))]))
-        }
-      })
-    }
+/// What is told of a new browser tab asked for: why it was not made, where it was not.
+fn new_tab_failed_said(res : Result[codec::Json, codec::Json]) -> Unit {
+  if res is Err(e) {
+    toast_later(sf::t("android-misc.act.failed", args=[("what", sf::t("web-pages.screen.openBrowserWhat")), ("error", error_words(e))]))
   }
-  open_screen(station, target, Option::None)
+}
+
+///|
+/// Station `station`'s browser opened from a chat on it (its panel's ＋, ⌘K): on a tab the station lists, as soon as one
+/// is told, by what it said last too (nothing may have read its screens before this press: what is kept of them is told
+/// after it); with none, on a new one, asked of the station only once it answered in this run that the person may have
+/// it. Waited for 5 s at most, while the press still holds (press_wait); without it, or refused, said why
+/// (station_browser_screen).
+pub fn open_remote_browser(src : Source, station : String) -> Unit {
+  let scope_ = "chat-browser/" + station
+  let screens = hold(src, scope_, "screens", collections::ordered_map_from_array([("station", codec::Json::String(station))]))
+  press_wait(fn() {
+    let sr = screens.get()
+    cap_settled(sr) || !settings::user_browser_ids(sr.value).is_empty()
+  }, fn() {
+    let sr = screens.untracked()
+    let_go(src, scope_)
+    if station_browser_screen(src, station, sr) is Some(screen) { open_screen(station, screen, Option::None) }
+  }, let_go=fn() { let_go(src, scope_) }, most=5000.0)
+  |> ignore
+}
+
+///|
+/// Said as something on station `address` is pressed that its word is needed for and does not let be, `now` what is said
+/// of it (its `screens` or its `terminals`): settings' station_wait_words.
+pub fn station_wait_said(src : Source, address : String, now : TopicState) -> Unit {
+  let stations = signals::untracked(fn() { station_rows(src, settings::workspace_of(address)) })
+  toast_later(settings::station_wait_words(stations.value, address, settings::Read::{ value: now.value, error: now.error, version: now.version }))
+}
+
+///|
+/// The screen station `station`'s browser opens on as it is pressed, `sr` its screens as they are said now (settings'
+/// browser_screen_to_open); none, said why.
+pub fn station_browser_screen(src : Source, station : String, sr : TopicState) -> Option[String] {
+  settings::browser_screen_to_open(src.call, station, sr.value, answered=sr.is_confirmed_known(), wait=fn() { station_wait_said(src, station, sr) }, new_tab_failed_said)
+}
+
+///|
+/// A new tab of station `station`'s browser (on `url`, else blank) as it is pressed, `sr` its screens as they are said
+/// now: its screen, to be shown at once while the station makes it; none, said why, where the station has not answered yet
+/// or the person may not have one.
+pub fn station_new_tab(src : Source, station : String, sr : TopicState, url? : String) -> Option[String] {
+  guard sr.is_confirmed_known() && new_tab_offered(sr) else {
+    station_wait_said(src, station, sr)
+    return Option::None
+  }
+  Some(settings::new_browser_tab(src.call, station, settings::user_browser_ids(sr.value), new_tab_failed_said, url?=url))
 }
 
 ///|
@@ -95,20 +126,6 @@ pub fn live_screen_confirmed(sr : TopicState, id : String) -> Bool {
 }
 
 ///|
-/// Confirmed non-optimistic user browser tab ids listed in `sr` (empty when `sr` is not confirmed+known).
-pub fn confirmed_user_browser_ids(sr : TopicState) -> Array[String] {
-  if !sr.is_confirmed_known() {
-    return []
-  }
-
-  collections::arr_map(collections::arr_filter(settings::items(sr.value, "screens"), fn(sc) {
-    let sv = Some(sc)
-    !settings::flag(sv, "opening") && (settings::flag(sv, "userTab") || settings::text(sv, "id").starts_with("browser:u_"))
-  }), fn(sc) { settings::text(Some(sc), "id") })
-
-}
-
-///|
 /// Whether a station capability topic (`screens` / `terminals`) has settled for the current auth generation:
 /// confirmed by the station, explicitly confirmed `outdated` (404), explicitly `denied` (401/403), or answered with an error
 /// (never a cold-start `confirmed: false` cache).
@@ -120,65 +137,44 @@ pub fn cap_settled(st : TopicState) -> Bool {
 }
 
 ///|
-/// The first of the chat's screens, its station's own display where it has one, else a chat-workspace terminal when
-/// terminals are offered (`can_terminal`: its keys, ⌘K, the menu bar: chat.screen).
-pub fn chat_remote_first(r : ChatRef, screens : Array[ChatScreen], can_terminal : Bool, src? : Option[Source]) -> Unit {
-  let src = match src { Some(x) => x, None => Option::None }
+/// What station capability `st` (`screens` / `terminals`) may be offered from, whether its station answered in this run or
+/// this is what it said last: none where it refused, is too old to say or has said nothing, whose value still tells what
+/// the person's role lets them do (a terminal's `open`, a screen's `control`).
+pub fn cap_said(st : TopicState) -> Option[codec::Json] {
+  if st.error is None && settings::flag(st.value, "known") && !settings::flag(st.value, "outdated") { st.value } else { Option::None }
+}
 
-  match screens {
-    xs if xs.length() >= 1 && (match xs[0] { s => true, _ => false }) => match xs[0] { s => {
-      match src {
-        Some(source) => {
-          let sr = signals::untracked(fn() { source.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(r.station))]; collections::ordered_map_from_array(pairs) })).get() })
-          if live_screen_confirmed(sr, s.id) {
-            open_screen(r.station, s.id, Some(s.title))
-          } else if !cap_settled(sr) {
-            let scope_ = "chat-remote-first/" + r.station
-            let ssub = hold(source, scope_, "screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(r.station))]; collections::ordered_map_from_array(pairs) }))
-            press_wait(fn() { cap_settled(ssub.get()) }, fn() {
-              let cur = ssub.untracked()
-              let_go(source, scope_)
-              if live_screen_confirmed(cur, s.id) {
-                open_screen(r.station, s.id, Some(s.title))
-              }
-            }, let_go=fn() { let_go(source, scope_) }, most=5000.0)
-            |> ignore
-          }
-          return
-        }
-        Option::None => open_screen(r.station, s.id, Some(s.title))
-      }
-    }, _ => panic("unreachable") }
-    arr if arr.length() == 0 => if can_terminal && (terminals_capable_fn.v)() {
-      match src {
-        Some(source) => {
-          let tr = signals::untracked(fn() { source.topic("terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(r.station))]; collections::ordered_map_from_array(pairs) })).get() })
-          if tr.is_confirmed_known() && settings::flag(tr.value, "open") {
-            open_terminal(r.station, "new", "", r.session)
-          } else if !cap_settled(tr) {
-            let scope_ = "chat-remote-first/" + r.station
-            let tsub = hold(source, scope_, "terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(r.station))]; collections::ordered_map_from_array(pairs) }))
-            press_wait(fn() { cap_settled(tsub.get()) }, fn() {
-              let cur = tsub.untracked()
-              let_go(source, scope_)
-              if cur.is_confirmed_known() && settings::flag(cur.value, "open") {
-                open_terminal(r.station, "new", "", r.session)
-              }
-            }, let_go=fn() { let_go(source, scope_) }, most=5000.0)
-            |> ignore
-          }
-          return
-        }
-        Option::None => open_terminal(r.station, "new", "", r.session)
-      }
-    }
-    _ => panic("unreachable")
+///|
+/// Whether a new tab of a station's browser is offered, by `sr`, its screens as they are said now (cap_said): it has a
+/// browser and lets the person drive it. Asked for, it waits for the station's answer in this run (station_new_tab).
+pub fn new_tab_offered(sr : TopicState) -> Bool {
+  let said = cap_said(sr)
+  settings::flag(said, "browser") && settings::flag(said, "control")
+}
+
+///|
+/// Whether 新建终端 stands in its place, quiet, in what opens now, by `terms`, a station's terminals as they are said now:
+/// it has not answered in this run (nor could not be asked) and the person's role, where the core tells it, would let
+/// them. A press on it goes once the station lets it, in this run or by what it said last (cap_said), never by the role
+/// alone, which the core tells of one that refused them too.
+pub fn new_terminal_waits(terms : TopicState) -> Bool {
+  !cap_settled(terms) && (terms.value is None || settings::flag(terms.value, "open"))
+}
+
+///|
+/// The first of the chat's screens, its station's own display where it has one, else a chat-workspace terminal when
+/// terminals are offered (`can_terminal`: its keys, ⌘K, the menu bar: chat.screen): opened at once, whether the
+/// station answered in this run or not (the core asks it what is there before it shows any of it).
+pub fn chat_remote_first(r : ChatRef, screens : Array[core_bus::TypedChatScreen], can_terminal : Bool) -> Unit {
+  match collections::arr_get(screens, 0) {
+    Some(s) => open_screen(r.station, s.id, Some(s.title))
+    Option::None => if can_terminal && (terminals_capable_fn.v)() { open_terminal(r.station, "new", "", r.session) }
   }
 }
 
 ///|
 /// Build and show the unified remote menu for chat `r`.
-fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[ChatScreen], can_browser : Bool, can_terminal : Bool, terminals_val : Option[codec::Json], from : sf::Beside, along : view::Along, terms_sig? : Option[signals::Computed[TopicState]], screens_sig? : Option[signals::Computed[TopicState]], on_gone? : () -> Unit) -> Unit {
+fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[core_bus::TypedChatScreen], can_browser : Bool, can_terminal : Bool, terminals_val : Option[codec::Json], from : sf::Beside, along : view::Along, terms_sig? : Option[signals::Computed[TopicState]], screens_sig? : Option[signals::Computed[TopicState]], on_gone? : () -> Unit) -> Unit {
   let terms_sig = match terms_sig { Some(v2) => v2, None => Option::None }
   let screens_sig = match screens_sig { Some(v2) => v2, None => Option::None }
   let on_gone = match on_gone { Some(v2) => v2, None => fn() { } }
@@ -197,17 +193,11 @@ fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[Chat
         release_once()
         return
       }
-      arr if arr.length() == 1 && (match arr[0] { s => true, _ => false }) => match arr[0] { s => {
-        let ok = match screens_sig {
-          Some(ssig) => live_screen_confirmed(ssig.untracked(), s.id)
-          Option::None => true
-        }
+      arr if arr.length() == 1 => {
         release_once()
-        if ok {
-          open_screen(r.station, s.id, Some(s.title))
-        }
+        open_screen(r.station, arr[0].id, Some(arr[0].title))
         return
-      }, _ => panic("unreachable") }
+      }
       _ => ()
     }
   }
@@ -238,14 +228,8 @@ fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[Chat
     }
     for s in other_screens {
       items_out.push(Some(sf::menu_item_of(chat_screen_label(s), icon=chat_screen_icon(s), fn() {
-        let ok = match screens_sig {
-          Some(ssig) => live_screen_confirmed(ssig.untracked(), s.id)
-          Option::None => true
-        }
         release_once()
-        if ok {
-          open_screen(r.station, s.id, Some(s.title))
-        }
+        open_screen(r.station, s.id, Some(s.title))
       })))
     }
   }
@@ -257,58 +241,18 @@ fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[Chat
     if has_browser {
       let listed_ids = collections::arr_map(user_tabs, fn(s) { s.id })
       items_out.push(Some(sf::menu_item_of(sf::t("web-pages.screen.openBrowserRow"), icon="web", fn() {
-        match (src, screens_sig) {
-          (Some(s), Some(ssig)) => {
-            let sr = ssig.untracked()
-            release_once()
-            if !sr.is_confirmed_known() {
-              return
-            }
-
-            let cur_listed = collections::arr_map(collections::arr_filter(settings::items(sr.value, "screens"), fn(sc) {
-              let sv = Some(sc)
-              !settings::flag(sv, "opening") && (settings::flag(sv, "userTab") || settings::text(sv, "id").starts_with("browser:u_"))
-            }), fn(sc) { settings::text(Some(sc), "id") })
-
-            match settings::browser_tab_to_open(r.station, cur_listed) {
-              Some(to) => open_screen(r.station, to, Option::None)
-              Option::None =>
-              if settings::flag(sr.value, "browser") && settings::flag(sr.value, "control") {
-                open_remote_browser(s, r.station, cur_listed)
-              }
-            }
-          }
-          (Some(s), None) => {
-            release_once()
-            if can_browser {
-              open_remote_browser(s, r.station, listed_ids)
-            } else {
-              match settings::browser_tab_to_open(r.station, listed_ids) {
-                Some(to) => open_screen(r.station, to, Option::None)
-                Option::None => if !user_tabs.is_empty() { open_screen(r.station, user_tabs[0].id, Option::None) }
-              }
-            }
-          }
-          (None, _) => {
-            release_once()
-            match settings::browser_tab_to_open(r.station, listed_ids) {
-              Some(to) => open_screen(r.station, to, Option::None)
-              Option::None => if !user_tabs.is_empty() { open_screen(r.station, user_tabs[0].id, Option::None) }
-            }
-          }
+        let to = match (src, screens_sig) {
+          (Some(s), Some(ssig)) => station_browser_screen(s, r.station, ssig.untracked())
+          _ => settings::browser_tab_to_open(r.station, listed_ids)
         }
+        release_once()
+        if to is Some(screen) { open_screen(r.station, screen, Option::None) }
       })))
     }
     for s in agent_tabs {
       items_out.push(Some(sf::menu_item_of(chat_screen_label(s), icon=chat_screen_icon(s), fn() {
-        let ok = match screens_sig {
-          Some(ssig) => live_screen_confirmed(ssig.untracked(), s.id)
-          Option::None => true
-        }
         release_once()
-        if ok {
-          open_screen(r.station, s.id, Some(s.title))
-        }
+        open_screen(r.station, s.id, Some(s.title))
       })))
     }
   }
@@ -318,18 +262,8 @@ fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[Chat
       items_out.push(Some(sf::menu_item_of(sf::t("web-pages.remote.openTerminal"), heading=true, fn() { })))
     }
     if term_ok {
-      // Never statically disable on timeout: re-check live confirmed+known `terminals` + `open` at click time so late fresh arrival recovers.
       items_out.push(Some(sf::menu_item_of(sf::t("web-pages.remote.openChatTerminal"), icon="terminal", fn() {
-        match terms_sig {
-          Some(sig) => {
-            let st = sig.untracked()
-            release_once()
-            if !st.is_confirmed_known() || !settings::flag(st.value, "open") {
-              return
-            }
-          }
-          Option::None => release_once()
-        }
+        release_once()
         open_terminal(r.station, "new", "", r.session)
       })))
     }
@@ -340,29 +274,13 @@ fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[Chat
       let chat_id = settings::text(tv, "chat")
       let label = settings::terminal_name(cwd) + (if chat_id == r.session && r.session != "" { " · " + r.title } else { "" })
       items_out.push(Some(sf::menu_item_of(label, icon="terminal", fn() {
-        let mut live_watch = false
-        match terms_sig {
-          Some(sig) => {
-            let st = sig.untracked()
-            release_once()
-            if !st.is_confirmed_known() {
-              return
-            }
-            let mut alive = false
-            for x in settings::items(st.value, "terminals") {
-              if settings::text(Some(x), "id") == tid && !settings::flag(Some(x), "ended") {
-                alive = true
-                break
-              }
-            }
-            if !alive {
-              return
-            }
-            live_watch = !settings::flag(st.value, "open")
-          }
-          Option::None => release_once()
+        // (only looked at where the station says so now)
+        let watch = match terms_sig {
+          Some(sig) => !settings::flag(sig.untracked().value, "open")
+          Option::None => false
         }
-        open_terminal(r.station, tid, cwd, chat_id, watch=live_watch)
+        release_once()
+        open_terminal(r.station, tid, cwd, chat_id, watch=watch)
       })))
     }
   }
@@ -380,7 +298,7 @@ fn chat_remote_menu_show(src : Option[Source], r : ChatRef, screens : Array[Chat
 
 ///|
 /// Legacy entry kept for callers with screens alone; prefers `chat_remote_open` when `Source` and `ChatView` are at hand.
-pub fn chat_screens_open(r : ChatRef, screens : Array[ChatScreen], from~ : sf::Beside, along? : view::Along) -> Unit {
+pub fn chat_screens_open(r : ChatRef, screens : Array[core_bus::TypedChatScreen], from~ : sf::Beside, along? : view::Along) -> Unit {
   let along = match along { Some(v) => v, None => .Start }
 
   chat_remote_menu_show(Option::None, r, screens, false, false, Option::None, from, along)
@@ -399,19 +317,23 @@ pub fn chat_remote_ref(r : ChatRef, v : ChatView) -> ChatRef {
 
 ///|
 /// Open the chat's unified remote menu (screens, agent pages, browser, chat-workspace terminal and running terminals),
-/// reading `terminals` via `press_wait` when terminals are enabled so the menu opens whole in one frame.
+/// reading `terminals` via `press_wait` when terminals are enabled so the menu opens whole in one frame; with one screen
+/// and nothing else to choose, that screen, at once.
 pub fn chat_remote_open(src : Source, r : ChatRef, v : ChatView, from~ : sf::Beside, along? : view::Along) -> Unit {
   let along = match along { Some(x) => x, None => .Start }
   let r = chat_remote_ref(r, v)
 
   let term_ok = v.can_terminal() && (terminals_capable_fn.v)() && signals::untracked(fn() { (src.asks_terminals)() })
+  if !term_ok && !v.can_browser() && v.screens.length() == 1 {
+    return open_screen(r.station, v.screens[0].id, Some(v.screens[0].title))
+  }
   let scope_ = "chat-remote/" + r.station
   let ask_params : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("station", codec::Json::String(r.station))])
   let ssub = hold(src, scope_, "screens", ask_params)
   if !term_ok {
     press_wait(fn() { cap_settled(ssub.get()) }, fn() {
       chat_remote_menu_show(Some(src), r, v.screens, v.can_browser(), false, Option::None, from, along, screens_sig=Some(ssub), on_gone=fn() { let_go(src, scope_) })
-    }, let_go=fn() { let_go(src, scope_) }, most=if !v.can_browser() && v.screens.length() == 1 { 5000.0 } else { sf::open_hold_ms })
+    }, let_go=fn() { let_go(src, scope_) }, most=sf::open_hold_ms)
     |> ignore
     return
   }

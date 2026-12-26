@@ -12,6 +12,7 @@
 import "base_codec"
 import "host_shim"
 import "readops_core"
+import "imm_map"
 import "sql_db"
 
 let ANSWERS_MAX_FILES : Int = 16
@@ -39,8 +40,8 @@ struct CachedAnswer {
 /// orders them among every thread's (`at`, `ordering`).
 struct CachedThreadAnswers {
   since_floor : Double
-  said : Array[CachedAnswer]
-  closed : Array[(CachedAnswer, Double, Double)]
+  said : ImmArray[CachedAnswer]
+  closed : ImmArray[(CachedAnswer, Double, Double)]
 }
 
 struct AnswersFile {
@@ -54,7 +55,7 @@ struct AnswersFile {
   checked_at_ms : Int64
   /// When it was begun, against the others (the oldest let go first once `ANSWERS_MAX_FILES` are).
   seq : Int
-  by_thread : Map[Int64, CachedThreadAnswers]
+  by_thread : imm_map::ImmMap[Int64, CachedThreadAnswers]
   rows : Int
 }
 
@@ -136,9 +137,14 @@ fn empty_answers(
     ext_token: ext_token,
     checked_at_ms: now_ms,
     seq: ANSWERS_SEQ.fetch_add(1),
-    by_thread: Map::new(),
+    by_thread: no_threads_answers(),
     rows: 0,
   }
+}
+
+fn no_threads_answers() -> imm_map::ImmMap[Int64, CachedThreadAnswers] {
+  let none : Map[Int64, CachedThreadAnswers] = Map::new()
+  imm_map::take_imm(none)
 }
 
 fn thread_rows(c : CachedThreadAnswers) -> Int {
@@ -157,16 +163,18 @@ fn answers_standing(db : sql_db::Db, gen0 : Int, ring0 : Int, now_ms : Int64) ->
     Some(f) =>
     match sql_db::answers_touched_since(f.ring_seq) {
       Some((now_seq, ids)) => {
-        let by : Map[Int64, CachedThreadAnswers] = Map::new()
-        let mut rows = 0
-        for t in f.by_thread.keys() {
-          if !ids.contains(t) {
-            let c = f.by_thread[t]
-            by.set(t, c)
-            rows = rows + thread_rows(c)
+        let by = f.by_thread.to_map()
+        let mut rows = f.rows
+        for t in ids {
+          match by.get(t) {
+            Some(c) => {
+              rows = rows - thread_rows(c)
+              by.remove(t)
+            }
+            None => ()
           }
         }
-        Some(AnswersFile::{ ..f, gen: gen0, ring_seq: now_seq, by_thread: by, rows: rows })
+        Some(AnswersFile::{ ..f, gen: gen0, ring_seq: now_seq, by_thread: imm_map::take_imm(by), rows: rows })
       }
       None => None
     }
@@ -333,9 +341,9 @@ pub fn answers_since_at(
         return answers_since_read(db, since, threads)
       }
     }
-    let got : Map[Int64, CachedThreadAnswers] = Map::new()
+    let got : Map[Int64, (Array[CachedAnswer], Array[(CachedAnswer, Double, Double)])] = Map::new()
     for id in missing_ids {
-      got.set(id, CachedThreadAnswers::{ since_floor: fetch_since, said: [], closed: [] })
+      got.set(id, ([], []))
       fresh.set(id, ([], []))
     }
     let mut kept_ok = parts.native
@@ -344,7 +352,7 @@ pub fn answers_since_at(
         Some(id) =>
         match got.get(id) {
           Some(c) => {
-            c.said.push(cached_answer(s.1))
+            c.0.push(cached_answer(s.1))
             match fresh.get(id) {
               Some(f) => f.0.push(s.1)
               None => ()
@@ -361,7 +369,7 @@ pub fn answers_since_at(
         (Some(id), base_codec::Json::Num(at_ms, _), base_codec::Json::Num(o, _)) if at_ms - at_ms == 0.0 && o - o == 0.0 =>
         match got.get(id) {
           Some(k) => {
-            k.closed.push((cached_answer(a), at_ms, o))
+            k.1.push((cached_answer(a), at_ms, o))
             match fresh.get(id) {
               Some(f) => f.1.push((a, at_ms, o))
               None => ()
@@ -386,30 +394,28 @@ pub fn answers_since_at(
       }
       return answers_since_read(db, since, threads)
     }
-    let by : Map[Int64, CachedThreadAnswers] = Map::new()
-    let mut rows = 0
-    for t in base.by_thread.keys() {
-      if !got.contains(t) {
-        let c = base.by_thread[t]
-        by.set(t, c)
-        rows = rows + thread_rows(c)
-      }
-    }
+    let by = base.by_thread.to_map()
+    let mut rows = base.rows
     for t in got.keys() {
-      let c = got[t]
+      match by.get(t) {
+        Some(old) => rows = rows - thread_rows(old)
+        None => ()
+      }
+      let (said, closed) = got[t]
+      let c = CachedThreadAnswers::{ since_floor: fetch_since, said: said.take_imm(), closed: closed.take_imm() }
       by.set(t, c)
       rows = rows + thread_rows(c)
     }
-    let next = AnswersFile::{ ..base, by_thread: by, rows: rows }
+    let next = AnswersFile::{ ..base, by_thread: imm_map::take_imm(by), rows: rows }
     if db.answers_cache_gen() == Some(gen0) {
-      if by.length() <= ANSWERS_MAX_THREADS && rows <= ANSWERS_MAX_ROWS {
+      if next.by_thread.length() <= ANSWERS_MAX_THREADS && rows <= ANSWERS_MAX_ROWS {
         answers_keep(db.path(), next, from)
       } else {
         // (too much kept: only the threads asked now)
         let only : Map[Int64, CachedThreadAnswers] = Map::new()
         let mut n = 0
         for id in ids {
-          match by.get(id) {
+          match next.by_thread.get(id) {
             Some(c) => {
               only.set(id, c)
               n = n + thread_rows(c)
@@ -418,7 +424,7 @@ pub fn answers_since_at(
           }
         }
         if only.length() <= ANSWERS_MAX_THREADS && n <= ANSWERS_MAX_ROWS {
-          answers_keep(db.path(), AnswersFile::{ ..next, by_thread: only, rows: n }, from)
+          answers_keep(db.path(), AnswersFile::{ ..next, by_thread: imm_map::take_imm(only), rows: n }, from)
         }
       }
     }

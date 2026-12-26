@@ -50,21 +50,21 @@ fn[T] MailLine::add(self : MailLine[T], item : LineItem[T]) -> Unit {
   self.items.push(Some(item))
 }
 
-// Behind the last one, or put into it (`join`).
-fn[T] MailLine::put(self : MailLine[T], item : LineItem[T], join : (T) -> Option[(T, Int)]) -> Unit {
-  let at = self.items.length() - 1
-  match (if self.left() > 0 { self.items[at] } else { None }) {
-    Some(last) if last.tag != "" && last.tag == item.tag => match join(last.msg) {
-      Some((both, more)) => {
-        self.items[at] = Some(LineItem::{ msg: both, tag: last.tag, bytes: last.bytes + more })
-        self.bytes = self.bytes + more
-        return
-      }
-      None => ()
-    }
-    _ => ()
+// Last item's message when its non-empty tag matches `tag`, for `join`.
+fn[T] MailLine::last_if_tag(self : MailLine[T], tag : String) -> Option[T] {
+  if tag == "" || self.left() == 0 { return None }
+  match self.items[self.items.length() - 1] {
+    Some(last) if last.tag == tag => Some(last.msg)
+    _ => None
   }
-  self.add(item)
+}
+
+fn[T] MailLine::replace_last(self : MailLine[T], msg : T, more : Int) -> Unit {
+  let at = self.items.length() - 1
+  if let Some(last) = self.items[at] {
+    self.items[at] = Some(LineItem::{ msg: msg, tag: last.tag, bytes: last.bytes + more })
+    self.bytes = self.bytes + more
+  }
 }
 
 fn[T] MailLine::make_room(self : MailLine[T]) -> Unit {
@@ -108,7 +108,7 @@ enum LineStep {
 //
 // A line opens only with its place in the queue, both in one step under the lock `stop` takes before it closes the
 // queue: whoever is told its message joined a line has it received, a mailbox that stops meanwhile too.
-pub fn[T] Mailbox::send_on(self : Mailbox[T], key : String, msg : T, tag : String, bytes : Int, opens : Bool, join : (T) -> Option[(T, Int)]) -> LineSend {
+pub fn[T : Send] Mailbox::send_on(self : Mailbox[T], key : String, msg : T, tag : String, bytes : Int, opens : Bool, join : (T) -> Option[(T, Int)]) -> LineSend {
   // Whether a place is had for a line this opens.
   let mut placed = false
   while true {
@@ -122,7 +122,13 @@ pub fn[T] Mailbox::send_on(self : Mailbox[T], key : String, msg : T, tag : Strin
             line.room = Some(room)
             return LineStep::Room(room)
           }
-          line.put(LineItem::{ msg: msg, tag: tag, bytes: bytes }, join)
+          match line.last_if_tag(tag) {
+            Some(last_msg) => match join(last_msg) {
+              Some((both, more)) => line.replace_last(both, more)
+              None => line.add(LineItem::{ msg: msg, tag: tag, bytes: bytes })
+            }
+            None => line.add(LineItem::{ msg: msg, tag: tag, bytes: bytes })
+          }
           LineStep::Put
         }
         None => {
@@ -130,9 +136,7 @@ pub fn[T] Mailbox::send_on(self : Mailbox[T], key : String, msg : T, tag : Strin
           if !had { return LineStep::Needs }
           // (never waits: the queue has room for every place given out)
           if !self.places.send(key) { return LineStep::Refused }
-          let line : MailLine[T] = MailLine::{ items: [], head: 0, bytes: 0, room: None }
-          line.add(LineItem::{ msg: msg, tag: tag, bytes: bytes })
-          lines.open.set(key, line)
+          lines.open.set(key, MailLine::{ items: [Some(LineItem::{ msg: msg, tag: tag, bytes: bytes })], head: 0, bytes: bytes, room: None })
           LineStep::Opened
         }
       }
@@ -166,54 +170,48 @@ pub fn[T] Mailbox::send_on(self : Mailbox[T], key : String, msg : T, tag : Strin
   LineSend::Stopped
 }
 
-fn[T] Mailbox::line_place(self : Mailbox[T]) -> Channel[Int] {
+fn[T : Send] Mailbox::line_place(self : Mailbox[T]) -> Channel[Int] {
   match self.line_slots { Some(ch) => ch; None => self.slots }
 }
 
-// Under the lines' lock: the next message of the line `key`, which is in hand while it has more and else over (`over`
-// told).
-fn[T] MailLines::take(self : MailLines[T], key : String, line : MailLine[T], over : () -> Unit) -> Option[T] {
+// Under the lines' lock: the next message of the line `key`, which is in hand while it has more and else over, and
+// whether it is over.
+fn[T] MailLines::take(self : MailLines[T], key : String, line : MailLine[T]) -> (Option[T], Bool) {
   let msg = line.pop()
-  if line.left() == 0 {
+  let over = line.left() == 0
+  if over {
     let _ = self.open.remove(key)
     self.hand = None
-    over()
   } else {
     self.hand = Some(key)
   }
-  msg
+  (msg, over)
 }
 
 // A line that is over gives its place back.
-fn[T] Mailbox::line_over(self : Mailbox[T]) -> Unit {
+fn[T : Send] Mailbox::line_over(self : Mailbox[T]) -> Unit {
   let _ = self.line_place().send(0)
   let old = self.ready.lock()
   self.set_ready(old, old.balance - 1, old.closing)
 }
 
-fn[T] Mailbox::line_first(self : Mailbox[T], key : String) -> Option[T] {
-  let mut over = false
-  let mut msg : Option[T] = None
-  self.lines.with_lock(fn(lines) -> Unit {
-    match lines.open.get(key) { Some(line) => { msg = lines.take(key, line, fn() -> Unit { over = true }) }; None => () }
-  })
+fn[T : Send] Mailbox::line_first(self : Mailbox[T], key : String) -> Option[T] {
+  let (msg, over) = self.lines.with_lock(fn(lines) -> (Option[T], Bool) { match lines.open.get(key) { Some(line) => lines.take(key, line); None => (None, false) } })
   if over { self.line_over() }
   msg
 }
 
 // The next message of the line the last one received came from, where `pick` says so. What it leaves is received in its
 // turn, behind what stands in the queue by then.
-pub fn[T] Mailbox::next_on(self : Mailbox[T], key : String, pick : (T) -> Bool) -> Option[T] {
-  let mut over = false
-  let mut msg : Option[T] = None
-  self.lines.with_lock(fn(lines) -> Unit {
-    if lines.hand != Some(key) { return }
+pub fn[T : Send] Mailbox::next_on(self : Mailbox[T], key : String, pick : (T) -> Bool) -> Option[T] {
+  let (msg, over) = self.lines.with_lock(fn(lines) -> (Option[T], Bool) {
+    if lines.hand != Some(key) { return (None, false) }
     match lines.open.get(key) {
       Some(line) => match line.items[line.head] {
-        Some(it) if pick(it.msg) => { msg = lines.take(key, line, fn() -> Unit { over = true }) }
-        _ => ()
+        Some(it) if pick(it.msg) => lines.take(key, line)
+        _ => (None, false)
       }
-      None => ()
+      None => (None, false)
     }
   })
   if over { self.line_over() }
@@ -221,7 +219,7 @@ pub fn[T] Mailbox::next_on(self : Mailbox[T], key : String, pick : (T) -> Bool) 
 }
 
 // The line in hand stands last again. The queue has room: the line kept its place.
-fn[T] Mailbox::line_back(self : Mailbox[T]) -> Unit {
+fn[T : Send] Mailbox::line_back(self : Mailbox[T]) -> Unit {
   let hand = self.lines.with_lock(fn(lines) -> Option[String] {
     let key = lines.hand
     lines.hand = None
@@ -233,7 +231,7 @@ fn[T] Mailbox::line_back(self : Mailbox[T]) -> Unit {
   }
 }
 
-fn[T] Mailbox::line_stranded(self : Mailbox[T]) -> Option[T] {
+fn[T : Send] Mailbox::line_stranded(self : Mailbox[T]) -> Option[T] {
   while true {
     let next = self.lines.with_lock(fn(lines) -> Option[String] { if lines.stranded.is_empty() { None } else { Some(lines.stranded.remove(0)) } })
     let key = match next { Some(k) => k; None => return None }
@@ -243,7 +241,7 @@ fn[T] Mailbox::line_stranded(self : Mailbox[T]) -> Option[T] {
 }
 
 // Senders waiting for room are let go: nothing more is taken in.
-fn[T] Mailbox::lines_stop(self : Mailbox[T]) -> Unit {
+fn[T : Send] Mailbox::lines_stop(self : Mailbox[T]) -> Unit {
   self.lines.with_lock(fn(lines) -> Unit {
     lines.stopped = true
     for key in lines.open.keys() { lines.open[key].make_room() }
@@ -251,7 +249,7 @@ fn[T] Mailbox::lines_stop(self : Mailbox[T]) -> Unit {
 }
 
 // The most messages that can be waiting now: as many as `receive` may be asked for to take all sent before.
-pub fn[T] Mailbox::most_waiting(self : Mailbox[T]) -> Int {
+pub fn[T : Send] Mailbox::most_waiting(self : Mailbox[T]) -> Int {
   self.capacity + self.lines.with_lock(fn(lines) -> Int {
     let mut n = 0
     for key in lines.open.keys() { n = n + lines.open[key].left() }

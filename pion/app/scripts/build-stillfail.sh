@@ -308,9 +308,15 @@ case "$PLATFORM" in
     fi
     # Match pionc's dependency cache even when each build has a fresh object cache.
     PION_GIT_CACHE="${PION_GIT_CACHE_DIR:-${PION_DEP_CACHE_DIR:-${PION_CACHE_DIR:-$HOME/.cache/pion}}/git}"
+    # Where pionc keeps the pinned package $1, as it says itself: which part of its cache a checkout goes in is its own
+    # to choose.
+    PIN_DIRS="$("$PIONC_BIN" fetch --locked --json "$APP_DIR")"
+    pin_dir() {
+      printf '%s' "$PIN_DIRS" | node -e 'const name = process.argv[1]; const p = JSON.parse(require("node:fs").readFileSync(0, "utf8")).packages.find((p) => p.name === name); if (!p) { console.error(`build-stillfail.sh: pion.lock pins no ${name}`); process.exit(1); } console.log(p.dir);' "$1"
+    }
     if [ -z "${INVAR_WEB_DIR:-}" ]; then
-      INVAR_REV="$(awk '/^name = "host_web"$/ {f=1} f && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$APP_DIR/pion.lock")"
-      INVAR_WEB_DIR="$PION_GIT_CACHE/checkouts/$INVAR_REV/web"
+      HOST_WEB_DIR="$(pin_dir host_web)"
+      INVAR_WEB_DIR="${HOST_WEB_DIR%/packages/host_web}/web"
     fi
     # The JS goes out as invar's own web build sends it (`invar web build`, invar#340): esbuild --minify for es2022,
     # each file on its own (no bundling: the files import one another by name, and app.js stays a classic script).
@@ -369,21 +375,7 @@ case "$PLATFORM" in
     # ThreeP's device on the page (the Christmas recap's scene): pion-native's WebGL2 bridge of the `gpu` the lock pins,
     # whose `pion_gpu_*` imports stillfail_web.mjs attaches (GPU_WEB_DIR another checkout's packages/gpu/web).
     if [ -z "${GPU_WEB_DIR:-}" ]; then
-      GPU_REV="$(awk '/^name = "gpu"$/ {f=1} f && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$APP_DIR/pion.lock")"
-      if [ -z "$GPU_REV" ]; then
-        echo "build-stillfail.sh: gpu revision not found in $APP_DIR/pion.lock" >&2
-        exit 1
-      fi
-      GPU_WEB_DIR="$PION_GIT_CACHE/checkouts/$GPU_REV/packages/gpu/web"
-      if [ ! -f "$GPU_WEB_DIR/pion_gpu_webgl2.mjs" ] && [ -f "$PION_GIT_CACHE/sparse/$GPU_REV/packages/gpu/web/pion_gpu_webgl2.mjs" ]; then
-        GPU_WEB_DIR="$PION_GIT_CACHE/sparse/$GPU_REV/packages/gpu/web"
-      fi
-      if [ ! -f "$GPU_WEB_DIR/pion_gpu_webgl2.mjs" ]; then
-        "$PIONC_BIN" fetch "$APP_DIR" > /dev/null
-        if [ ! -f "$GPU_WEB_DIR/pion_gpu_webgl2.mjs" ] && [ -f "$PION_GIT_CACHE/sparse/$GPU_REV/packages/gpu/web/pion_gpu_webgl2.mjs" ]; then
-          GPU_WEB_DIR="$PION_GIT_CACHE/sparse/$GPU_REV/packages/gpu/web"
-        fi
-      fi
+      GPU_WEB_DIR="$(pin_dir gpu)/web"
     fi
     if [ ! -f "$GPU_WEB_DIR/pion_gpu_webgl2.mjs" ]; then
       echo "build-stillfail.sh: $GPU_WEB_DIR/pion_gpu_webgl2.mjs not found (set GPU_WEB_DIR to the pinned pion-native checkout's packages/gpu/web)" >&2
@@ -426,20 +418,13 @@ case "$PLATFORM" in
           PDF_WASM_OPT="$HOME/.moon/bin/moon-wasm-opt"
         fi
       fi
-      # Workaround for pionc 7702e90c45: drv_collect_unapproved_native_deps marks the root package
-      # external when it lives under the git cache, which raises E_EXTERNAL_NATIVE_DENIED for
-      # folio_worker. folio_worker and all transitive deps are local path deps inside the checkout
-      # fetched above, so give only this job an empty git cache dir and keep PION_CACHE_DIR for CAS
-      # reuse. Remove this workaround once TOOLCHAIN pins a pionc with the compiler fix.
-      PDF_GIT_EMPTY="$WASM_LOGS/pdf-git-empty"
-      mkdir "$PDF_GIT_EMPTY"
       PDF_BUILT=1
       if [ "${PION_NO_WASM_OPT:-0}" = "1" ] || [ -z "$PDF_WASM_OPT" ]; then
-        wasm_job pdf-worker.wasm env PION_NO_WASM_OPT=1 PION_GIT_CACHE_DIR="$PDF_GIT_EMPTY" \
+        wasm_job pdf-worker.wasm env PION_NO_WASM_OPT=1 \
           "$PIONC_BIN" build --release --target wasm32 --wasm-plugin \
           -o "$OUT/pdf-worker.wasm" "$FOLIO_WORKER_DIR"
       else
-        wasm_job pdf-worker.wasm env PIONC="$PIONC_BIN" PION_WASM_OPT="$PDF_WASM_OPT" PION_GIT_CACHE_DIR="$PDF_GIT_EMPTY" \
+        wasm_job pdf-worker.wasm env PIONC="$PIONC_BIN" PION_WASM_OPT="$PDF_WASM_OPT" \
           sh "$FOLIO_WORKER_DIR/build.sh" "$OUT"
       fi
     fi

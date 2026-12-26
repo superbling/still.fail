@@ -1,0 +1,120 @@
+import "codec"
+import "collections"
+import "settings"
+import "sf"
+import "sfbase"
+import "signals"
+import "ui"
+import "view"
+
+// What a workspace connected to Monoid Garden asks before it begins, over the chats' lists: its managers, whether the
+// chats' files are kept in Garden too; each person, whether they want reply suggestions. Nothing of either begins till
+// its answer: the card says what is sent and to whom, only its button turns it on, and its × puts the card away on this
+// device alone, nothing turned on (both stay in 设置 › Workspace › Monoid Garden: workspace_garden.pion).
+
+///|
+/// Cards put away here (before the core's word of it comes): gone at once, there again if it was refused.
+// in 00_init_order.pion: garden_asks_gone
+
+///|
+/// As at the start (tests).
+fn garden_asks_reset() -> Unit {
+  garden_asks_gone.clear(loc="src/sfpages/garden_ask_node.pion@stillfail")
+}
+
+///|
+/// Whether Garden workspace `slug` of the Garden at `origin` offers reply suggestions, as `person` (the `settings` topic's) says: none where no
+/// station could tell, or it is another Garden workspace's word.
+fn garden_suggests(person : Option[codec::Json], origin : String, slug : String) -> Option[Bool] {
+  let said = settings::field(person, "gardenSuggests")
+  if slug == "" || settings::text(said, "origin") != origin || settings::text(said, "tenant") != slug { Option::None } else { Some(settings::flag(said, "on")) }
+}
+
+///|
+/// The one thing workspace `ws` asks at the top of its lists, where it asks one: its files first, then suggestions.
+pub fn garden_ask_part(src : sfbase::Source, ws : String, tips : sf::TipLayer, on_page~ : Bool) -> Option[NodePart] {
+  guard ws != "" else { return Option::None }
+  // (of the workspaces' list, which every page of lists holds: a workspace with no Garden is told apart without reading
+  // anything more)
+  guard sfbase::workspace_row_of(src, ws) is Some(row) else { return Option::None }
+  guard row.garden is Some(garden) else { return Option::None }
+  // (whose the workspace is: the core takes a write of it for its account alone; not known yet, nothing asked till it is)
+  sfbase::workspace_owners_version.get() |> ignore
+  let owner = sfbase::workspace_owner_of(ws)
+  guard owner != "" && !owner.starts_with("\u{3}") else { return Option::None }
+  let closed = settings::field(src.topic("prefs", collections::ordered_map_new()).get().value, "gardenAsksClosed")
+  let left = fn(key : String) { !garden_asks_gone.contains(key) && !settings::flag(closed, key) }
+  // (put away for this connection alone: another Garden workspace, or the same one connected again, is asked anew)
+  let files = "files:" + ws + ":" + garden.updated_at.to_string()
+  if (row.role == "owner" || row.role == "admin") && garden.files is Option::None && left(files) {
+    return Some(NodePart::{ key: "garden-ask-" + files, make: fn(p) { garden_files_card_node(p, src, ws, owner, files, tips, on_page=on_page) } })
+  }
+  // (a person's one choice for all their workspaces: put away for the account, not the workspace)
+  let suggest = "suggest:" + owner
+  let person = src.topic("settings", collections::ordered_map_from_array([("scope", settings::str(ws))])).get().value
+  // (only where this Garden is known to offer them: turned on otherwise, nothing would come of it)
+  if settings::flag(person, "replySuggestAsk") && garden_suggests(person, garden.origin, garden.tenant_slug) == Some(true) && left(suggest) {
+    return Some(NodePart::{ key: "garden-ask-" + suggest, make: fn(p) { garden_suggest_card_node(p, src, ws, suggest, tips, on_page=on_page) } })
+  }
+  Option::None
+}
+
+///|
+/// 要把聊天附件也存到 Garden 吗？ (non-ui): 开始上传 / 不上传 for all of the workspace.
+fn garden_files_card_node(parent : view::View, src : sfbase::Source, ws : String, owner : String, key : String, tips : sf::TipLayer, on_page~ : Bool) -> Unit {
+  garden_ask_card_node(parent, src, key, tips, on_page, fn() { sf::t("web-main.gardenAsk.files.title") }, fn() { sf::t("web-main.gardenAsk.files.body") }, fn() { sf::t("web-main.gardenAsk.files.yes") }, fn() { sf::t("web-main.gardenAsk.files.no") }, fn(yes, done) {
+    garden_ask_answer(src, sf::t("web-pages.settings.garden.files.title"), "workspace.setGardenFiles", [("account", settings::str(owner)), ("workspace", settings::str(ws)), ("files", garden_said(yes))], done)
+  })
+}
+
+///|
+/// 要打开回复建议吗？ (non-ui): 打开建议 / 先不用, for the person alone.
+fn garden_suggest_card_node(parent : view::View, src : sfbase::Source, ws : String, key : String, tips : sf::TipLayer, on_page~ : Bool) -> Unit {
+  garden_ask_card_node(parent, src, key, tips, on_page, fn() { sf::t("web-main.gardenAsk.suggest.title") }, fn() { sf::t("web-main.gardenAsk.suggest.body") + "\n" + sf::t("web-main.gardenAsk.suggest.scope") }, fn() { sf::t("web-main.gardenAsk.suggest.yes") }, fn() { sf::t("web-main.gardenAsk.suggest.no") }, fn(yes, done) {
+    garden_ask_answer(src, sf::t("web-pages.settings.garden.replySuggest.title"), "replySuggest.set", [("workspace", settings::str(ws)), ("enabled", garden_said(yes))], done)
+  })
+}
+
+///|
+fn garden_said(yes : Bool) -> codec::Json {
+  if yes { codec::Json::True } else { codec::Json::False }
+}
+
+///|
+/// `call` with `fields`; what went wrong is said (`what` it was of), `done` told whether it was taken.
+fn garden_ask_answer(src : sfbase::Source, what : String, call : String, fields : Array[(String, codec::Json)], done : (Bool) -> Unit) -> Unit {
+  sfbase::act(src, what, "", call, settings::obj(fields), ok=fn(_) { done(true) }, failed=fn() { done(false) })
+}
+
+///|
+/// A card asking one thing: what it is, what is sent, its two answers. Never pressed whole: a press beside the buttons
+/// is no answer. The button pressed shows its answer on its way till the core's word of it takes the card away.
+fn garden_ask_card_node(parent : view::View, src : sfbase::Source, key : String, tips : sf::TipLayer, on_page : Bool, title : () -> String, body : () -> String, yes : () -> String, no : () -> String, answer : (Bool, (Bool) -> Unit) -> Unit) -> Unit {
+  // (the answer on its way: none, or whether it is yes)
+  let asked : signals::Signal[Option[Bool]] = signals::signal(Option::None)
+  let press = fn(on : Bool) {
+    guard asked.untracked() is Option::None else { return }
+    asked.set(Some(on))
+    answer(on, fn(taken) {
+      if !taken { asked.set(Option::None) }
+    })
+  }
+  let put_away = fn() {
+    garden_asks_gone.put(key, true)
+    sfbase::act(src, title(), "", "prefs.set", settings::obj([("gardenAsksClosed", settings::obj([(key, codec::Json::True)]))]), failed=fn() {
+      garden_asks_gone.remove(key, loc="src/sfpages/garden_ask_node.pion@stillfail")
+    })
+  }
+  sf::news_card_node(parent, "", title, title, fn() { }, fn(words) {
+    sf::words_node(words, body, fn() { sf::news_card_note }, loc="src/sfpages/garden_ask_node.pion@stillfail") |> ignore
+    words.box(fn(foot) {
+      sf::style_node(foot, fn() { monoid_card_foot() }, loc="src/sfpages/garden_ask_node.pion@stillfail")
+      // The two take two lines where a narrow list has not the room (the longer languages', larger words).
+      foot.wraps(.Is(Some(4.0)), loc="src/sfpages/garden_ask_node.pion@stillfail") |> ignore
+      sf::button_node(foot, yes, fn() { press(true) }, tone=.Ink, compact=true, busy=fn() { asked.get() == Some(true) }, disabled=fn() { asked.get() == Some(false) }, loc="src/sfpages/garden_ask_node.pion@stillfail") |> ignore
+      sf::button_node(foot, no, fn() { press(false) }, tone=.Ghost, compact=true, busy=fn() { asked.get() == Some(false) }, disabled=fn() { asked.get() == Some(true) }, loc="src/sfpages/garden_ask_node.pion@stillfail") |> ignore
+    }, loc="src/sfpages/garden_ask_node.pion@stillfail")
+    |> ignore
+  }, whole=false, close=(tips, fn() { sf::t("web-main.gardenAsk.close") }, put_away), look=monoid_card_look(on_page), loc="src/sfpages/garden_ask_node.pion@stillfail")
+  |> ignore
+}

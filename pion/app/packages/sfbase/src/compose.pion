@@ -146,6 +146,66 @@ fn writing_picture_drop(id : String) -> Unit {
 }
 
 ///|
+fn writing_drop_local(id : String, gen : Int) -> Unit {
+  guard gen == writings_gen.untracked() else { return }
+  let picture = collections::ordered_map_get_mapkey(writing_pictures, id)
+  writing_went.remove(id)
+  writing_stations.remove(id)
+  writing_seeds.remove(id)
+  writing_sizes.remove(id)
+  writing_unseen.remove(id)
+  writing_picture_drop(id)
+  sent_picture_drop("upload\u{1}" + id)
+  match picture {
+    Some(p) => sent_picture_let_go(p)
+    Option::None => ()
+  }
+}
+
+///|
+fn writing_drop_optimistic_id(w : Writing, id : String, quote : String) -> Unit {
+  if quote == "" {
+    let files = w.state.files.untracked()
+    let mut found = false
+    for f in files {
+      if settings::text(Some(f), "id") == id {
+        found = true
+        break
+      }
+    }
+    if found {
+      w.state.files.set(collections::arr_filter(files, fn(f) { settings::text(Some(f), "id") != id }))
+    }
+  } else {
+    let quotes = w.state.quotes.untracked()
+    let mut changed = false
+    let next = collections::arr_map(quotes, fn(q) {
+      match q {
+        .Object(m) if settings::text(Some(q), "id") == quote && settings::text(settings::field(Some(q), "own"), "id") == id => {
+          changed = true
+          let n = m.copy()
+          n.remove("own")
+          codec::Json::Object(n)
+        }
+        _ => q
+      }
+    })
+    if changed {
+      w.state.quotes.set(next)
+    }
+  }
+}
+
+///|
+fn add_error_text(e : codec::Json) -> String {
+  match settings::text(Some(e), "code") {
+    "auth_stale" => sf::t("core-misc.auth.stale")
+    "sql_error" | "bad_params" | "unsupported" => sf::t("android-misc.failed")
+    _ => dv_error(e)
+  }
+}
+
+///|
 // moved to 00_init_order.pion: writing_went
 
 ///|
@@ -248,6 +308,7 @@ pub fn writings_reset() -> Unit {
   writing_n.v = 0
   writing_recalled.clear()
   writing_taken_kept.clear()
+  writings_gen.set(writings_gen.untracked() + 1)
 }
 
 ///|
@@ -637,6 +698,8 @@ fn writing_act(src : Source, w : Writing, what : String, params : collections::O
           w.state.on_non_text_settled = Option::None
           let said = settings::text(Some(e), "message")
           settle_err = Some(if said != "" { said } else { sf::t("web-main.outside.changed") })
+        } else if what == "add" {
+          settle_err = Some(add_error_text(e))
         }
       }
     }
@@ -787,6 +850,7 @@ pub fn writing_add(src : Source, w : Writing, station : String, name : String, b
     return
   }
   writing_n.v += 1
+  let gen = writings_gen.untracked()
   let id = "f" + upload_id(w.key + "\u{1}" + seed, writing_n.v)
   if picked {
     writing_seeds.set(id, seed)
@@ -862,6 +926,11 @@ pub fn writing_add(src : Source, w : Writing, station : String, name : String, b
         }
       }))
     }
+  }, done=fn(r) {
+    if r is Err(_) {
+      writing_drop_optimistic_id(w, id, quote)
+      writing_drop_local(id, gen)
+    }
   }, bytes=bytes, moves=true)
 }
 
@@ -877,6 +946,7 @@ pub fn writing_add_held(src : Source, w : Writing, station : String, f : hostapi
     return
   }
   writing_n.v += 1
+  let gen = writings_gen.untracked()
   let id = "f" + upload_id(w.key + "\u{1}held\u{1}" + station + "\u{1}" + f.name + "\u{1}\{dmath::format_double_shortest(f.size)}", writing_n.v)
   if f.src != "" {
     writing_seeds.set(id, seed)
@@ -908,7 +978,16 @@ pub fn writing_add_held(src : Source, w : Writing, station : String, f : hostapi
     Option::None => ()
   }
   shown_waiting(src, w, station, shown)
-  writing_act(src, w, "add", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("files", codec::Json::Array([codec::Json::Object(one)]))]; collections::ordered_map_from_array(pairs) }), show=fn(w) { w.state.files.set(collections::arr_concat(w.state.files.get(), [codec::Json::Object(shown)])) }, moves=true)
+  writing_act(src, w, "add", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("files", codec::Json::Array([codec::Json::Object(one)]))]; collections::ordered_map_from_array(pairs) }), show=fn(w) { w.state.files.set(collections::arr_concat(w.state.files.get(), [codec::Json::Object(shown)])) }, done=fn(r) {
+    if r is Err(e) {
+      writing_drop_optimistic_id(w, id, "")
+      writing_drop_local(id, gen)
+      let code = settings::text(Some(e), "code")
+      if code == "core_restarted" || code == "auth_stale" {
+        release_held_file(src, f.held, f.name, f.size)
+      }
+    }
+  }, moves=true)
 }
 
 ///|
@@ -1026,8 +1105,15 @@ pub fn writing_drop(src : Source, d : Writing, station : String, dropped : Array
     }
     codec::Json::Object(one)
   })
+  let dropped_ids = collections::arr_map(files, fn(f) { settings::text(Some(f), "id") })
   writing_act(src, d, "add", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("files", codec::Json::Array(files))]; collections::ordered_map_from_array(pairs) }), moves=true, show=fn(d) {
     d.state.files.set(collections::arr_concat(d.state.files.get(), files))
+  }, done=fn(r) {
+    if r is Err(_) {
+      for fid in dropped_ids {
+        writing_drop_optimistic_id(d, fid, "")
+      }
+    }
   })
 }
 

@@ -150,6 +150,11 @@ test "overview_shown_with_typed matches overview_shown, station_page_view fallba
     updates=made.updates,
     copies=made.copies,
     connects=made.connects,
+    processes=made.processes,
+    processes_text=made.processes_text,
+    permissions=made.permissions,
+    elevation=made.elevation,
+    screen_service=made.screen_service,
   )
   let fallback_page = station_page_view(sop_page_in(Some(raw)), c)
   guard ov_from_made is Some(ov_t) else { panic("ov_from_made some") }
@@ -186,6 +191,11 @@ test "overview_shown_with_typed handles missing optional parts and incompatible 
     updates=min_made.updates,
     copies=min_made.copies,
     connects=min_made.connects,
+    processes=min_made.processes,
+    processes_text=min_made.processes_text,
+    permissions=min_made.permissions,
+    elevation=min_made.elevation,
+    screen_service=min_made.screen_service,
   )
   sop_must(station_page_view(sop_page_in(Some(minimal)), c).overview == min_ov, "minimal fallback parity")
 
@@ -227,4 +237,114 @@ test "overview_shown_with_typed handles missing optional parts and incompatible 
     sop_must(readable_station_part_view(bad_arch, "archiving", c) is None, "non-finite archiving rejected by readable_station_part_view")
     sop_must(overview_fits(bad_arch, c, "ws1/st1") == cj_is_obj(overview_shown(bad_arch, c, "ws1/st1")), "overview_fits agrees with overview_shown on non-finite archiving")
   }
+}
+
+test "overview_shown_with_typed matches overview_shown and station_page_view for permissions, elevation, screenService, and processes" {
+  let base_raw = sop_full_raw()
+  let neg_zero = base_codec::Json::Num(-0.0, "-0")
+  let nan = base_codec::Json::Num(0.0 / 0.0, "")
+  let inf = base_codec::Json::Num(1.0 / 0.0, "")
+  for lang in ["zh", "en"] {
+    let c = PresentClock::{ now: 1795442400000L, offset_min: 0, lang, origin: "https://app.still.fail" }
+    // Normal rich case: mixed grants (incl. asking & localNetwork off), unknown grant dropped,
+    // elevation & screenService failures with/without message, and processes with unknown runtime + >=1GB.
+    let rich = cj_with(
+      cj_with(
+        cj_with(
+          cj_with(
+            base_raw,
+            "permissions",
+            sop_parse("{\"grants\":[{\"grant\":\"capture\",\"state\":\"granted\"},{\"grant\":\"control\",\"state\":\"denied\"},{\"grant\":\"unknownGrant\",\"state\":\"denied\"},{\"grant\":\"localNetwork\",\"state\":\"denied\"}],\"asking\":[\"control\"],\"request\":true,\"screen\":true,\"localNetworkName\":\"HelperApp\"}"),
+          ),
+          "elevation",
+          sop_parse("{\"on\":false,\"elevated\":true,\"canElevate\":true,\"manage\":true,\"failed\":\"error\",\"message\":\"boom\"}"),
+        ),
+        "screenService",
+        sop_parse("{\"on\":true,\"running\":false,\"available\":true,\"canChange\":true,\"manage\":true,\"failed\":\"declined\"}"),
+      ),
+      "processes",
+      base_codec::json_arr([
+        sop_parse("{\"pgid\":10,\"startedAt\":1795442300000,\"runtime\":\"claude\",\"label\":\"Work\",\"rssMb\":1024.5}"),
+        sop_parse("{\"pgid\":20,\"startedAt\":1795442301000,\"runtime\":\"nova\",\"label\":\"Future\"}"),
+        base_codec::json_obj([
+          ("pgid", base_codec::json_int(30)),
+          ("startedAt", base_codec::json_int64(1795442302000L)),
+          ("runtime", base_codec::json_str("codex")),
+          ("label", base_codec::json_str("Dup")),
+          ("rssMb", base_codec::json_int(10)),
+          ("runtime", base_codec::json_str("nova")),
+        ]),
+      ]),
+    )
+    let made = overview_shown_with_typed(rich, c, "ws 1/st 2")
+    let old = overview_shown(rich, c, "ws 1/st 2")
+    sop_must(base_codec::json_stringify(made.shown) == base_codec::json_stringify(old), lang + ": rich shown byte-for-byte parity")
+    guard made.permissions is Some(perm) && perm.grants.length() == 3 && perm.note is Some(_) && perm.can_request else { panic(lang + ": rich permissions") }
+    sop_must(perm.grants.items[0].id == "capture" && perm.grants.items[0].granted && !perm.grants.items[0].asking, lang + ": capture grant")
+    sop_must(perm.grants.items[1].id == "control" && !perm.grants.items[1].granted && perm.grants.items[1].asking, lang + ": control asking")
+    sop_must(perm.grants.items[2].id == "localNetwork" && perm.grants.items[2].line.contains("HelperApp"), lang + ": localNetwork off uses custom name")
+    sop_must(perm.screen == Some("/w/ws%201/s/st%202/screen/desktop"), lang + ": encoded screen path")
+    guard made.elevation is Some(elev) && !elev.on && !elev.busy && elev.can_change && elev.failed is Some(ef) && ef.contains("boom") else { panic(lang + ": rich elevation") }
+    guard made.screen_service is Some(ss) && ss.on && !ss.busy && ss.can_change && ss.failed is Some(_) else { panic(lang + ": rich screenService") }
+    // Unknown runtime "nova" is omitted from typed & shown processes, while duplicate key keeps first ("codex"), and processesText counts all 3.
+    sop_must(made.processes.length() == 2 && cj_arr(made.shown, "processes").length() == 2, lang + ": unknown process filtered")
+    sop_must(made.processes.items[0].runtime == "claude" && made.processes.items[1].runtime == "codex", lang + ": process runtimes kept in order")
+    let p0 = made.processes.items[0]
+    sop_must(p0.pgid == 10L && p0.started_at == 1795442300000L && p0.label == "Work" && p0.rss_mb == Some(1024.5), lang + ": a process's own values")
+    sop_must(made.processes_text == cj_string(made.shown, "processesText").unwrap_or("") && made.processes_text.contains("3") && made.processes_text.contains("GB"), lang + ": processesText matches shown and sums GB")
+    let ov = core_bus::station_overview_of(
+      made.shown, profiles=station_profiles_of_profiles(made.profiles), machine_logins=made.machine_logins,
+      archiving=made.archiving, updates=made.updates, copies=made.copies, connects=made.connects,
+      processes=made.processes, processes_text=made.processes_text, permissions=made.permissions, elevation=made.elevation, screen_service=made.screen_service,
+    )
+    let rich_st = StationInfo::{ ..pst_info(true), address: "ws 1/st 2" }
+    let rich_in = StationPageIn::{ ..sop_page_in(Some(rich)), station: rich_st, stations: [rich_st] }
+    let rich_page = station_page_view(rich_in, c)
+    sop_must(rich_page.overview == ov, lang + ": rich station_page_view fallback parity")
+    // Verify wire round-trip via strict view_read matches typed structs.
+    let (_, wire) = core_bus::view_text(core_bus::TypedView::Station(rich_page))
+    guard core_bus::view_read("station", wire) is Some(core_bus::TypedView::Station(sv_rt)) && sv_rt.overview == ov else { panic(lang + ": station wire round-trip mismatch") }
+  }
+
+  // Edge cases: step/want overrides, ignored failed while busy, screenService ignores notStarted,
+  // missing/malformed optional blocks stripped, invalid station path yields screen="", -0/NaN/Inf rssMb.
+  let c = PresentClock::{ now: 1795442400000L, offset_min: 0, lang: "en", origin: "https://app.still.fail" }
+  let edge = cj_with(
+    cj_with(
+      cj_with(
+        cj_with(
+          base_raw,
+          "permissions",
+          sop_parse("{\"grants\":[{\"grant\":\"capture\",\"state\":\"granted\"}],\"request\":false,\"screen\":true}"),
+        ),
+        "elevation",
+        sop_parse("{\"on\":true,\"step\":\"applying\",\"want\":false,\"failed\":\"declined\",\"manage\":true,\"canElevate\":true}"),
+      ),
+      "screenService",
+      sop_parse("{\"on\":false,\"available\":false,\"failed\":\"notStarted\",\"manage\":true,\"canChange\":true}"),
+    ),
+    "processes",
+    base_codec::json_arr([
+      base_codec::json_obj([("pgid", base_codec::json_int(1)), ("startedAt", base_codec::json_int(2)), ("runtime", base_codec::json_str("claude")), ("label", base_codec::json_str("z")), ("rssMb", neg_zero)]),
+      base_codec::json_obj([("pgid", base_codec::json_int(3)), ("startedAt", base_codec::json_int(4)), ("runtime", base_codec::json_str("codex")), ("label", base_codec::json_str("n")), ("rssMb", nan)]),
+      base_codec::json_obj([("pgid", base_codec::json_int(5)), ("startedAt", base_codec::json_int(6)), ("runtime", base_codec::json_str("agy")), ("label", base_codec::json_str("i")), ("rssMb", inf)]),
+    ]),
+  )
+  let em = overview_shown_with_typed(edge, c, "no-slash")
+  sop_must(base_codec::json_stringify(em.shown) == base_codec::json_stringify(overview_shown(edge, c, "no-slash")), "edge shown parity")
+  guard em.permissions is Some(ep) && ep.note is None && ep.screen == Some("") && !ep.can_request else { panic("edge permissions") }
+  guard em.elevation is Some(ee) && !ee.on && ee.busy && ee.failed is None && !ee.can_change else { panic("edge elevation busy overrides want/failed") }
+  guard em.screen_service is Some(es) && !es.on && !es.busy && es.failed is None && es.can_change else { panic("edge screenService ignores notStarted") }
+  sop_must(em.processes.length() == 3 && em.processes.items[0].rss_mb is Some(z) && 1.0 / z > 0.0 && em.processes.items[1].rss_mb is None && em.processes.items[2].rss_mb is None, "edge process rssMb normalized")
+  // Malformed optional blocks drop cleanly while malformed processes reject whole overview.
+  let stripped = cj_with(cj_with(cj_with(base_raw, "permissions", sop_parse("{\"grants\":\"bad\"}")), "elevation", sop_parse("{\"on\":\"yes\"}")), "screenService", base_codec::Json::Null)
+  let sm = overview_shown_with_typed(stripped, c, "ws1/st1")
+  sop_must(cj_is_obj(sm.shown) && sm.permissions is None && sm.elevation is None && sm.screen_service is None, "malformed optional blocks dropped")
+  let bad_proc = cj_with(base_raw, "processes", sop_parse("[{\"pgid\":\"bad\",\"startedAt\":1,\"runtime\":\"claude\",\"label\":\"x\"}]"))
+  let bp = overview_shown_with_typed(bad_proc, c, "ws1/st1")
+  sop_must(bp.shown is base_codec::Json::Null && bp.processes.length() == 0 && bp.permissions is None && bp.elevation is None && bp.screen_service is None, "bad process rejects overview")
+  // Empty processes list text matches.
+  let no_proc = cj_with(base_raw, "processes", base_codec::json_arr([]))
+  let np = overview_shown_with_typed(no_proc, c, "ws1/st1")
+  sop_must(np.processes.length() == 0 && np.processes_text == cj_string(np.shown, "processesText").unwrap_or("") && np.processes_text.length() > 0, "empty processesText matches")
 }

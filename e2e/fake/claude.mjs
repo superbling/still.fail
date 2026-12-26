@@ -36,7 +36,8 @@
 //   drill-seed:<n>                              `drill-seeded <n>`
 //   drill-gate:<name>                           waits until $FAKE_DUMP.gate-<name> is there, then `drill-gated <name> pid=<pid>`
 // Every message a station hands it is noted, as it comes, in $FAKE_DUMP.turns (its time, pid, session, working
-// directory and first words): what the drill reads of which agent was woken, where, and by what.
+// directory and first words): what the drill reads of which agent was woken, where, and by what. Every tool it calls is
+// noted with what the station answered in $FAKE_DUMP.tools: a failed run keeps both (scripts/e2e-local.sh `kept`).
 // What it writes of a turn goes to its transcript as the real claude's does (<config>/projects/<dir>/<session>.jsonl),
 // which is what the station reads an agent's execution history from.
 import fs from "node:fs";
@@ -53,21 +54,28 @@ const sessionId = flag("--session-id") || flag("--resume") || "none";
 const say = (frame) => fs.writeSync(1, JSON.stringify(frame) + "\n");
 
 // still.fail's fake: the first claude.mjs on PATH that is not this one
-const theirs = (process.env.PATH || "")
+const nextOnPath = (process.env.PATH || "")
   .split(path.delimiter)
   .map((d) => path.join(d, "claude.mjs"))
   .find((f) => path.dirname(f) !== here && fs.existsSync(f));
-const child = theirs ? spawn(process.execPath, [theirs, ...args], { stdio: ["pipe", "pipe", "inherit"], env: process.env }) : null;
+const child = nextOnPath ? spawn(process.execPath, [nextOnPath, ...args], { stdio: ["pipe", "pipe", "inherit"], env: process.env }) : null;
 if (child) {
-  // its frames passed on whole, a line at a time (ours are written between its lines, never inside one)
-  readline.createInterface({ input: child.stdout }).on("line", (line) => fs.writeSync(1, line + "\n"));
+  // its frames passed on whole, a line at a time (ours are written between its lines, never inside one); its turn over,
+  // what came for this one meanwhile begins
+  readline.createInterface({ input: child.stdout }).on("line", (line) => {
+    fs.writeSync(1, line + "\n");
+    if (!line.startsWith('{"type":"result"')) return;
+    theirs = false;
+    const next = steered.shift();
+    if (next !== undefined) begin(next);
+  });
   child.on("exit", (code) => process.exit(code ?? 0));
 }
 
 // the transcript, as the real claude keeps it
 const config = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || ".", ".claude");
 // (in the directory the real one names by the working directory, every character but an ASCII letter or digit a dash:
-// the station looks for a session's transcript there alone, station/src/read/transcript.ts claudeProject)
+// the station looks for a session's transcript there alone, pion/station's locate `claude_project`)
 const transcript = path.join(config, "projects", process.cwd().replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
 let entry = 0;
 function record(type, content) {
@@ -97,30 +105,74 @@ async function tool(name, args) {
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     }).then((r) => r.json());
   await call(1, "initialize", { protocolVersion: "2025-06-18" });
-  const answer = await call(2, "tools/call", { name, arguments: args });
-  return answer.result?.content?.[0]?.text ?? JSON.stringify(answer.error ?? answer);
+  moved = new Map();
+  try {
+    const answer = await call(2, "tools/call", { name, arguments: args });
+    let said = answer.result?.content?.[0]?.text ?? JSON.stringify(answer.error ?? answer);
+    note("tools", { tool: name, args: JSON.stringify(args).slice(0, 2000), answer: said.slice(0, 2000) });
+    const n = /^Moved to the background as #(\d+),/.exec(said)?.[1];
+    if (n !== undefined) {
+      // (what came is read now, as the real one does once a call is answered; what is done next needs the answer itself)
+      requesting();
+      said = await movedAs(n).promise;
+      note("tools", { tool: name, moved: n, answer: said.slice(0, 2000) });
+    }
+    return said;
+  } finally {
+    moved = undefined;
+  }
+}
+
+// A call the station moves to the background, as a message comes while it goes on (host_sessions message_first.pion),
+// is told a number alone, and a later message of the station's says the answer under it. The two come on two ways, so
+// either may be read first: what was read while the one call under way goes on is kept here, by number. With none under
+// way an answer is nobody's: it was said twice.
+let moved;
+const movedAs = (n) => moved.get(n) ?? moved.set(n, Promise.withResolvers()).get(n);
+const MOVED = /^#(\d+) \([\w-]+\), moved to the background before, (?:ended|failed):\n([^]*?)\n<\/message>/gm;
+
+/// A line of $FAKE_DUMP.<what>: when, by which process and in which session.
+function note(what, fields) {
+  if (process.env.FAKE_DUMP) fs.appendFileSync(`${process.env.FAKE_DUMP}.${what}`, JSON.stringify({ at: Date.now(), pid: process.pid, session: sessionId, ...fields }) + "\n");
 }
 
 // The model asking again, having read what it was written (a steer included): the one frame that clears what the station
-// counts as unread and takes back the state the step before declared (station/mb/src/reader/actor_run.mbt `requesting`),
-// as still.fail's fake says it as each turn begins. A message of its own clears nothing.
+// counts as unread and takes back the state the step before declared (host_sessions runner.pion `requesting`), as
+// still.fail's fake says it as each turn begins. A message of its own clears nothing.
 const requesting = () => say({ type: "system", subtype: "status", status: "requesting", session_id: sessionId });
 
-// A post the station holds back because a message steered into the turn came first ("Held as held-N", station/src/sessions/
-// conversations.ts): as the real one does, it reads them (`requesting`, which clears what it had not read) and sends the
-// held post as written by its id, with the state it ended with.
-async function post(to, args) {
-  let answer = await tool("chat_post", { to, ...args });
-  for (let tries = 0; tries < 5; tries++) {
-    const held = /Held as (held-\d+)/.exec(answer);
-    if (!held) return answer;
+// A post the station holds back because a message came first that this has not read ("Held as held-N", host_sessions
+// cards.pion `held_post_notice`): as the real one does, it reads what came (`requesting`, which clears what it had not
+// read) and sends the held post as written by its id, with the state it ended with. Asked again until it is up: the
+// station may not have given it the message yet, nor heard that it was read, by any number of asks. Its answer once
+// up; an error where it never is, so that the turn fails in the chat, and no post is lost in silence.
+async function post(to, args, held) {
+  const state = Object.fromEntries(["kind", "done", "need", "about"].filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
+  let answer = "";
+  for (const until = Date.now() + HELD_MS; Date.now() < until; ) {
+    answer = await tool("chat_post", held === undefined ? { to, ...args } : { to, send: held, ...state });
+    if (held !== undefined && answer === "unknown held post") {
+      // (let go of with the station it was held on: written again)
+      held = undefined;
+      continue;
+    }
+    const id = /Held as (held-\d+)/.exec(answer)?.[1];
+    if (id === undefined) return answer;
+    held = id;
+    // (a turn given nothing more is to end, and the next one, given what came, to send it: so it does, first of all)
+    if (answer.includes("This turn cannot receive the pending messages")) {
+      owed.push(() => post(to, args, id));
+      return answer;
+    }
     requesting();
     await new Promise((r) => setTimeout(r, 50));
-    const state = Object.fromEntries(["kind", "done", "need", "about"].filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
-    answer = await tool("chat_post", { to, send: held[1], ...state });
   }
-  return answer;
+  throw new Error(`a post still held after ${HELD_MS} ms: ${answer}`);
 }
+/// How long a post is held at most: less than what any drill waits for a word of its agent's.
+const HELD_MS = 20_000;
+/// The posts a turn that was given nothing more left to the next.
+const owed = [];
 
 // the service's two pages, written where it runs (every word made up)
 const PAGE_A = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -131,11 +183,17 @@ const PAGE_B = `<!doctype html><html><head><meta charset="utf-8"><title>第二�
 <body><h1>这是第二页</h1></body></html>`;
 const STYLE = "body{margin:0;padding:24px;font-family:system-ui,sans-serif;background:#fbe6dc;color:#24272b}h1{color:#b9471f}";
 
-// One turn at a time: a message the station steers into a turn under way (a remote task's notice, the next word) waits
-// in `steered` and is answered in that turn, before its one result. Two turns at once ended the station's turn with the
-// first's result, and the second's chat_state and result then fell outside it.
+// One turn at a time, over both fakes: a message the station steers into a turn under way (a remote task's notice, the
+// next word) waits in `steered` and is answered in that turn, before its one result; one for this fake that comes in a
+// turn of still.fail's (`theirs`) waits for that turn's result and begins the next. Two turns at once ended the station's
+// turn with the first's result, and what the second posted and its result then fell outside it.
 let busy = false;
+let theirs = false;
 const steered = [];
+const begin = (text) => turn(text).catch((e) => {
+  fs.writeSync(2, `e2e fake claude: ${e?.stack ?? e}\n`);
+  say({ type: "result", subtype: "error_during_execution", is_error: true, session_id: sessionId, result: String(e) });
+});
 async function turn(first) {
   busy = true;
   try {
@@ -146,6 +204,7 @@ async function turn(first) {
       // (each message read, the first and each steered in after it, as the real one asks again having read it: a steer
       // that came during the step before is no longer unread, and that step's state is taken back)
       requesting();
+      for (const send of owed.splice(0)) await send();
       last = await handle(cur);
       message(last);
     }
@@ -155,14 +214,21 @@ async function turn(first) {
   }
 }
 
+// What the station tells a chat of a request its agent made, by the request's id: the vault's `r_…` (host_vault
+// told.pion), a rig's or a device's `rq_…` (station_rig rigs_requests.pion), how a remote task went (pion/station's
+// sessions_remote remote_source.pion), and what a call moved to the background answered (`MOVED`).
+const GRANTED = /Granted: 「[^」]*」, grant (rq?_[\w-]+)/;
+const DENIED = /\(rq?_[\w-]+\) was (refused|let go)/;
+const NOTICE = /Your (?:request|grant) rq?_[\w-]+ (?:for|of) |Remote task \S+ on |^#\d+ \([\w-]+\), moved to the background before, /m;
+
 // One message of a turn: what it posted.
 async function handle(text) {
   record("user", text);
   const to = /thread="([^"]+)"/.exec(text)?.[1] ?? "";
   const line = (key) => text.slice(text.indexOf(key) + key.length).split("\n")[0];
   let said;
-  // The station's ask for a title once a turn ended and its chat has none (station/src/agents/instructions.ts
-  // nameUntitled): as the real one does, its title alone, then the state it ended with again. Left to still.fail's fake,
+  // The station's ask for a title once a turn ended and its chat has none (host_sessions name_untitled.pion): as the
+  // real one does, its title alone, then the state it ended with again. Left to still.fail's fake,
   // it ended with no state, was nudged seven times, and its "stopped with no result" notice went into a Slack thread the
   // move drill reads (part 4s, c4s-dda7).
   const untitled = /The chat (\S+) still has no title, and nobody is at work in it now/.exec(text);
@@ -209,8 +275,8 @@ async function handle(text) {
     said = asked.startsWith("Asked for")
       ? await post(to, { text: `等你批准使用「${item}」`, kind: "need_human", need: `批准使用「${item}」` })
       : await post(to, { text: `没能申请「${item}」：${asked}`, kind: "all_done", done: "the request could not be made" });
-  } else if (/Granted: 「[^」]*」, grant (r_[\w-]+)/.test(text) || /\(r_[\w-]+\) was (refused|let go)/.test(text)) {
-    const grant = /Granted: 「[^」]*」, grant (r_[\w-]+)/.exec(text)?.[1];
+  } else if (GRANTED.test(text) || DENIED.test(text)) {
+    const grant = GRANTED.exec(text)?.[1];
     const kept = JSON.parse(fs.readFileSync(path.join(process.cwd(), `.e2e-secret-${sessionId}`), "utf8"));
     if (grant) {
       const command = kept.command;
@@ -252,10 +318,10 @@ async function handle(text) {
     const [rig, command] = line("rigtask:").split("|");
     const key = `e2e-${Date.now().toString(36)}`;
     // (a rig whose mode was just switched hands its process over: a prepare or start its old process dropped is asked
-    // again with the same key, station/src/mesh/peer.ts PeerStopped; a refusal is not)
+    // again with the same key, host_mesh peer_pool.pion `PEER_STOPPING_ERR` and `PEER_GONE_ERR`; a refusal is not)
     const askRig = async (args) => {
       let out = await tool("station_task", args);
-      for (let tries = 0; tries < 5 && /stopped or handed over as it was asked/.test(out); tries++) {
+      for (let tries = 0; tries < 5 && /the request got no answer from it/.test(out); tries++) {
         await new Promise((r) => setTimeout(r, 300));
         out = await tool("station_task", args);
       }
@@ -286,11 +352,10 @@ async function handle(text) {
     const started = await tool("job_start", { name, port: Number(port), command: `cd '${dir}' && exec python3 -m http.server ${port} --bind 127.0.0.1` });
     record("assistant", [{ type: "text", text: started }]);
     said = await post(to, { text: words ?? name, kind: "all_done", done: "started the service that was asked for" });
-  } else if (/Your (?:request|grant) r_[\w-]+ (?:for|of) |Remote task \S+ on /.test(text)) {
-    // A rig or device grant, refusal or end (station/src/rigs/requests.ts), or how a remote task went
-    // (station/mb/src/reader/remote_source.mbt), as the station tells the chat: ended here with chat_state, since
-    // still.fail's fake answers it with no MCP call, which the station takes for its tools lost and restarts it
-    // mid-session.
+  } else if (NOTICE.test(text)) {
+    // A rig or device grant, refusal or end, how a remote task went, or a moved call's answer (taken as it came): ended
+    // here with chat_state, since still.fail's fake answers it with no MCP call, which the station takes for its tools
+    // lost and restarts it mid-session.
     said = await tool("chat_state", { kind: "all_done", done: "noted the station notice" });
   } else {
     // steps: a command and what it printed, an edit, then the answer
@@ -351,27 +416,26 @@ async function drill(text, to, line) {
   return done(`drill: no such word in ${text.slice(0, 200)}`);
 }
 
-const ours = (text) => /still has no title, and nobody is at work in it now/.test(text) || /(^|\s)(card:|text-card:|steps:|serve:|md:|secret:|rig:|rigtask:|devtalk:|drill-[a-z]+:)/.test(text) ||/Granted: 「[^」]*」, grant r_|\(r_[\w-]+\) was (refused|let go)/.test(text) || /Your (?:request|grant) r_[\w-]+ (?:for|of) |Remote task \S+ on /.test(text);
+const ours = (text) => /still has no title, and nobody is at work in it now/.test(text) || /(^|\s)(card:|text-card:|steps:|serve:|md:|secret:|rig:|rigtask:|devtalk:|drill-[a-z]+:)/.test(text) || [GRANTED, DENIED, NOTICE].some((said) => said.test(text));
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   let msg = null;
   try {
     msg = JSON.parse(line);
   } catch {}
   const text = msg?.type === "user" ? (msg.message?.content ?? []).map((c) => c.text ?? "").join("") : "";
-  if (msg?.type === "user" && process.env.FAKE_DUMP) {
-    fs.appendFileSync(`${process.env.FAKE_DUMP}.turns`, JSON.stringify({ at: Date.now(), pid: process.pid, session: sessionId, resumed: args.includes("--resume"), cwd: process.cwd(), text: text.slice(0, 8000) }) + "\n");
-  }
-  if (msg?.type === "user" && busy) {
-    steered.push(text);
-    return;
-  }
-  if (msg?.type === "user" && ours(text)) {
-    turn(text).catch((e) => {
-      fs.writeSync(2, `e2e fake claude: ${e?.stack ?? e}\n`);
-      say({ type: "result", subtype: "error_during_execution", is_error: true, session_id: sessionId, result: String(e) });
-    });
-    return;
+  if (msg?.type === "user") {
+    note("turns", { resumed: args.includes("--resume"), cwd: process.cwd(), text: text.slice(0, 8000) });
+    if (moved) for (const [, n, answer] of text.matchAll(MOVED)) movedAs(n).resolve(answer);
+    if (busy || (theirs && ours(text))) return void steered.push(text);
+    if (ours(text)) return void begin(text);
+    theirs = child !== null;
   }
   if (child) child.stdin.write(line + "\n");
 });
-process.stdin.on("end", () => (child ? child.stdin.end() : process.exit(0)));
+process.stdin.on("end", () => {
+  // (no message comes any more: a turn that waits for the answer of a moved call fails, and says so first)
+  const cut = [...(moved ?? [])];
+  for (const [n, { reject }] of cut) reject(new Error(`the call moved to the background as #${n} was never answered`));
+  if (child) child.stdin.end();
+  else setImmediate(() => process.exit(cut.length === 0 ? 0 : 1));
+});

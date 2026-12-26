@@ -45,57 +45,75 @@ pub fn FeishuSeenTracker::conversations(self : FeishuSeenTracker) -> Array[(Stri
   out
 }
 
-// Runs `step` on the holds with `chat`'s position as the file has it, then writes the position it left if that moved.
+// Before a step on the holds, under their lock: `chat`'s position as the file has it, taken into them.
+fn feishu_seen_open(st : station_connects::FeishuThreadsState, data : String, connect : String, chat : String) -> Result[Option[Int64], String] {
+  match feishu_threads_part(data, connect) {
+    Ok(part) => {
+      let kept = feishu_seen_kept(part, chat)
+      if let Some(at) = kept { st.set_seen(connect, chat, at) }
+      Ok(kept)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+// After it, still under the lock: the position it left written, if it moved from `kept`.
 // A file that cannot be read is never written over: the holds change, the position stays as it was.
-fn FeishuSeenTracker::with_chat(self : FeishuSeenTracker, chat : String, step : (station_connects::FeishuThreadsState) -> Unit) -> Unit {
-  self.holds.with_lock(fn(st) {
-    let kept = match feishu_threads_part(self.data, self.connect) { Ok(part) => Ok(feishu_seen_kept(part, chat)); Err(e) => Err(e) }
-    match kept {
-      Ok(Some(at)) => st.set_seen(self.connect, chat, at)
-      _ => ()
-    }
-    step(st)
-    let safe = st.seen_of(self.connect, chat)
-    let moved = match kept {
-      Ok(Some(at)) => at != safe
-      Ok(None) => safe > 0L
-      Err(_) => false
-    }
-    if moved {
-      // (at worst the next process reads again what came since the position kept before)
-      match feishu_threads_put(self.data, self.connect, "seen", chat, base_codec::json_int64(safe)) {
-        Ok(_) => self.unkept.store(0)
-        Err(e) => {
-          if self.unkept.load() == 0 { host_runtime::log_out("feishu: cannot keep where " + self.connect + " read to: " + e + "\n") }
-          self.unkept.store(1)
-        }
+fn feishu_seen_settle(st : station_connects::FeishuThreadsState, data : String, connect : String, unkept : AtomicInt, chat : String, kept : Result[Option[Int64], String]) -> Unit {
+  let safe = st.seen_of(connect, chat)
+  let moved = match kept {
+    Ok(Some(at)) => at != safe
+    Ok(None) => safe > 0L
+    Err(_) => false
+  }
+  if moved {
+    // (at worst the next process reads again what came since the position kept before)
+    match feishu_threads_put(data, connect, "seen", chat, base_codec::json_int64(safe)) {
+      Ok(_) => unkept.store(0)
+      Err(e) => {
+        if unkept.load() == 0 { host_runtime::log_out("feishu: cannot keep where " + connect + " read to: " + e + "\n") }
+        unkept.store(1)
       }
     }
-  })
+  }
 }
 
 // Message `message` said at `when_ms` is being handed on: the position held before it (none for one with no time).
 pub fn FeishuSeenTracker::taking(self : FeishuSeenTracker, chat : String, message : String, when_ms : Int64) -> station_connects::FeishuHoldToken {
-  let out : Array[station_connects::FeishuHoldToken] = []
-  self.with_chat(chat, fn(st : station_connects::FeishuThreadsState) -> Unit { out.push(st.taking(self.connect, chat, message, when_ms)) })
-  out[0]
+  self.holds.with_lock(fn(st) {
+    let kept = feishu_seen_open(st, self.data, self.connect, chat)
+    let hold = st.taking(self.connect, chat, message, when_ms)
+    feishu_seen_settle(st, self.data, self.connect, self.unkept, chat, kept)
+    hold
+  })
 }
 
 // The sessions actor kept it: its hold let go, the position on to it unless an earlier one is still held.
 pub fn FeishuSeenTracker::kept(self : FeishuSeenTracker, hold : station_connects::FeishuHoldToken) -> Unit {
   if !hold.valid { return }
-  self.with_chat(hold.chat, fn(st : station_connects::FeishuThreadsState) -> Unit { st.commit_taking(hold) })
+  self.holds.with_lock(fn(st) {
+    let kept = feishu_seen_open(st, self.data, self.connect, hold.chat)
+    st.commit_taking(hold)
+    feishu_seen_settle(st, self.data, self.connect, self.unkept, hold.chat, kept)
+  })
 }
 
 // A catch-up run of `chat` from `since_ms` begins: the position held there while it reads.
 pub fn FeishuSeenTracker::catching_up(self : FeishuSeenTracker, chat : String, since_ms : Int64) -> station_connects::FeishuCatchUpToken {
-  let out : Array[station_connects::FeishuCatchUpToken] = []
-  self.with_chat(chat, fn(st : station_connects::FeishuThreadsState) -> Unit { out.push(st.catching_up(self.connect, chat, since_ms)) })
-  out[0]
+  self.holds.with_lock(fn(st) {
+    let kept = feishu_seen_open(st, self.data, self.connect, chat)
+    let run = st.catching_up(self.connect, chat, since_ms)
+    feishu_seen_settle(st, self.data, self.connect, self.unkept, chat, kept)
+    run
+  })
 }
 
 // The run read through `through_ms`; one cut short (`complete` false) keeps holding below where it stopped until a
 // later run takes over.
 pub fn FeishuSeenTracker::caught_up(self : FeishuSeenTracker, run : station_connects::FeishuCatchUpToken, through_ms : Int64, complete : Bool) -> Unit {
-  self.with_chat(run.chat, fn(st : station_connects::FeishuThreadsState) -> Unit { st.finish_catching_up(run, through_ms, complete) })
+  self.holds.with_lock(fn(st) {
+    let kept = feishu_seen_open(st, self.data, self.connect, run.chat)
+    st.finish_catching_up(run, through_ms, complete)
+    feishu_seen_settle(st, self.data, self.connect, self.unkept, run.chat, kept)
+  })
 }

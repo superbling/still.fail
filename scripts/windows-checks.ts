@@ -1,5 +1,5 @@
-// The live desktop test runs alone. Schedule the longer headless checks first, including the two
-// downloads for the tree test. The four compilers share the same slots as the other checks.
+// Schedule the longer checks first, including the two downloads for the tree test. The four compilers share the same
+// slots as the other checks.
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +9,6 @@ export const checks: Check[] = [
   ["Admin wrappers", String.raw`node scripts/native.ts run cli -- node --test test/stillfail-admin-wrapper.test.ts`],
   ["Installer diagnostics", String.raw`node --test --test-name-pattern='the Windows installer reports the new process|Extract-ZipMember and Expand-ZipFast|searches no modules|a home with other than ASCII' cloud/test/install-windows.test.ts`],
   ["Two installers at once", String.raw`node --test cloud/test/install-windows-waiting.test.ts`],
-  ["Configuration and state", String.raw`cd station && node --test test/config-file.test.ts test/cloud-state.test.ts test/json-startup.test.ts test/windows-handoff.test.ts`],
   ["Agent tree", String.raw`cc=gcc; command -v gcc > /dev/null || cc=clang
 # (with std/proc's own spawn, of the revision the workspace links)
 rev=$(sed -n 's/^proc = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' pion/station-host/pion.toml)
@@ -28,7 +27,6 @@ test "$failed" = 0
   ["Turns as the station goes", String.raw`node pion/station-host/tests/windows_turns.mjs "$(cygpath -w "$(node scripts/native.ts file station-pion win32-x64)")" "$(cygpath -w "$(node scripts/native.ts file runner win32-x64)")"`],
   ["Terminals", String.raw`node pion/station-host/tests/windows_terminal.mjs "$(cygpath -w "$(node scripts/native.ts file station-pion win32-x64)")" "$(cygpath -w "$(node scripts/native.ts file runner win32-x64)")" "$(cygpath -w "$(node scripts/native.ts file mesh win32-x64)")"`],
   ["Model server", String.raw`node pion/station-host/tests/windows_model_server.mjs "$(cygpath -w "$(node scripts/native.ts file station-pion win32-x64)")" "$(cygpath -w "$(node scripts/native.ts file runner win32-x64)")"`],
-  ["Remote paths", String.raw`cd station && node ../scripts/native.ts run runner pion-reader -- node --import ./test/setup-env.mjs --test --test-name-pattern='Windows|stays in its task' test/remote.test.ts test/remote-windows-paths.test.ts`],
   ["Runner", String.raw`cd station && node ../scripts/native.ts run runner pion-reader -- node --import ./test/setup-env.mjs --test test/runner-windows.test.ts`],
   ["Identity", String.raw`cc=gcc; command -v gcc > /dev/null || cc=clang
 "$cc" -std=c11 -O1 -o "$RUNNER_TEMP/identity_win_test.exe" pion/station-host/host_main/native/identity_win_test.c -lws2_32 -ladvapi32 -lbcrypt

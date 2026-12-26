@@ -226,6 +226,69 @@ fn emit_topic_refresh_sliced(
   why : Option[String] = None,
   gives_way : Option[() -> Bool] = None,
 ) -> RefreshLeft {
+  if topic_name == "chat" && !sess.stopped && sess.telemetry.steps.chat_refresh_depth == 0 {
+    let chat_from = unsafe { pion_core_mono_us() }
+    sess.telemetry.steps.chat_refresh_depth += 1
+    let left = emit_topic_refresh_sliced_body(
+      sess,
+      topic_name,
+      changed_keys=changed_keys,
+      header_only=header_only,
+      touched_threads=touched_threads,
+      touched_sessions=touched_sessions,
+      focus_targets=focus_targets,
+      unresolved_chat_ids=unresolved_chat_ids,
+      only=only,
+      deferred_only=deferred_only,
+      dirty_pages=dirty_pages,
+      only_sub_ids=only_sub_ids,
+      skip_core_deltas=skip_core_deltas,
+      should_yield=should_yield,
+      why=why,
+      gives_way=gives_way,
+    )
+    sess.telemetry.steps.chat_refresh_depth -= 1
+    sess.telemetry.steps.note_part("refresh", "chat", chat_from, unsafe { pion_core_mono_us() })
+    return left
+  }
+  emit_topic_refresh_sliced_body(
+    sess,
+    topic_name,
+    changed_keys=changed_keys,
+    header_only=header_only,
+    touched_threads=touched_threads,
+    touched_sessions=touched_sessions,
+    focus_targets=focus_targets,
+    unresolved_chat_ids=unresolved_chat_ids,
+    only=only,
+    deferred_only=deferred_only,
+    dirty_pages=dirty_pages,
+    only_sub_ids=only_sub_ids,
+    skip_core_deltas=skip_core_deltas,
+    should_yield=should_yield,
+    why=why,
+    gives_way=gives_way,
+  )
+}
+
+fn emit_topic_refresh_sliced_body(
+  sess : RuntimeSession,
+  topic_name : String,
+  changed_keys : Option[Array[(String, String)]] = None,
+  header_only : Bool = false,
+  touched_threads : Option[Map[String, Bool]] = None,
+  touched_sessions : Option[Map[String, Bool]] = None,
+  focus_targets : Option[Array[(String, Option[Int], Option[String])]] = None,
+  unresolved_chat_ids : Option[Map[Int64, Bool]] = None,
+  only : (protocol::Topic) -> Bool = fn(_topic) { true },
+  deferred_only : Bool = false,
+  dirty_pages : Bool = false,
+  only_sub_ids : Option[Map[Int64, Bool]] = None,
+  skip_core_deltas : Bool = false,
+  should_yield : Option[() -> Bool] = None,
+  why : Option[String] = None,
+  gives_way : Option[() -> Bool] = None,
+) -> RefreshLeft {
   // (a slot let go of says nothing more, whatever answer of before reaches it: what it held is another's, or
   // waiting, now)
   if sess.stopped {
@@ -356,7 +419,7 @@ fn emit_topic_refresh_sliced(
       sub.unseen_change = false
       sub.unseen_focus_val = None
       drop_chat_stamp(sess, sub.id)
-      let _ = emit_runtime_chat_view(sess, sub, pending, changed=true)
+      let _ = emit_runtime_chat_view_timed(sess, sub, pending, changed=true)
       continue
     }
     let unseen = sub.unseen_change
@@ -366,14 +429,17 @@ fn emit_topic_refresh_sliced(
     let mark = turn_mark(sess)
     mark.sample_opening(sub.opening)
     // (a chat's page made again for what changed in it: how long, by part, `report_chat_update`)
-    let parts_from = if topic_name == "chat" && sub.opening.is_none() { Some(sess.core.chat_update_parts_now()) } else { None }
+    let is_chat = topic_name == "chat"
+    let parts_from = if is_chat && sub.opening.is_none() { Some(sess.core.chat_update_parts_now()) } else { None }
+    let make_from = if is_chat { unsafe { pion_core_mono_us() } } else { 0L }
     let make = fn() -> Option[protocol::CoreEvent] {
       evaluate_runtime_topic(sess, sub.id, sub.topic, changed_keys=changed_keys, header_only=header_only, chat_work=chat_work, opening=sub.opening)
     }
     let got = match gives_way {
       Some(waits) => {
         let turn = sess.core.chats_may_give_way(waits)
-        let got = shell_native::with_waiting(mb_core_open_waiting_word(), make)
+        let got = unsafe { shell_native::with_waiting(mb_core_open_waiting_word(), make) }
+        if is_chat { sess.telemetry.steps.note_part("chat", "make", make_from, unsafe { pion_core_mono_us() }) }
         if sess.core.chats_gave_way(turn) is Some(owed) {
           sub.unseen_change = unseen
           sess.core.finish_chat_list_work(chat_work)
@@ -381,7 +447,11 @@ fn emit_topic_refresh_sliced(
         }
         got
       }
-      None => make()
+      None => {
+        let got = make()
+        if is_chat { sess.telemetry.steps.note_part("chat", "make", make_from, unsafe { pion_core_mono_us() }) }
+        got
+      }
     }
     match parts_from {
       Some(from) => sess.core.report_chat_update(sess.sh.rt.now() - began, from)
@@ -473,7 +543,7 @@ fn emit_topic_refresh_sliced(
         let asked = if had_prev { None } else { let a = sub.asked; sub.asked = None; a }
         drop_chat_stamp(sess, sub.id)
         let emit_from = sess.core.spent_from()
-        let tracked_ok = emit_runtime_chat_view(sess, sub, now, changed=had_prev, asked=asked)
+        let tracked_ok = emit_runtime_chat_view_timed(sess, sub, now, changed=had_prev, asked=asked)
         sess.core.spent_to("chat.emit", emit_from)
         if tracked_ok && fresh_stamp is Some(e) && sub.last_view is Some(core_bus::TypedView::Chat(lv)) {
           put_chat_stamp(sess, sub.id, ChatStampEntry::{ ..e, bound_sub: Some(sub), rendered: lv })
@@ -536,10 +606,10 @@ fn chat_list_why(why : Option[String], keyed : Bool, header_only : Bool, deferre
 /// What only the runtime knows as `sess.core` answers `chats`, `chat` and `stations` for it: the wall clock and
 /// zone, the viewer's language and email, and which stations the runtime's links reach now.
 fn runtime_topic_host(sess : RuntimeSession) -> sync::TopicHost {
-  let now_ms = pion_core_wall_now_ms()
+  let now_ms = unsafe { pion_core_wall_now_ms() }
   sync::TopicHost::{
     now_ms,
-    utc_offset_min: pion_core_utc_offset_min(now_ms),
+    utc_offset_min: unsafe { pion_core_utc_offset_min(now_ms) },
     lang: sess_lang(sess),
     viewer_email: sess_viewer_email(sess),
     is_online: Some(fn(addr : String) -> Bool { is_station_online(sess, addr) }),
@@ -558,6 +628,7 @@ fn evaluate_runtime_topic(
   shown : Bool = false,
   chat_work : Option[sync::ChatListWork] = None,
   opening : Option[ChatOpeningTrace] = None,
+  wait_opening : Option[ChatOpeningTrace] = None,
 ) -> Option[protocol::CoreEvent] {
   // (a value put together now: the minute the views are made for moves to its own, `cc_minute_clock.pion`)
   sess.core.minute_clock_made(topic.name)
@@ -567,6 +638,13 @@ fn evaluate_runtime_topic(
     "chat" => {
       let host = runtime_topic_host(sess)
       let res = sess.core.answer_chat_topic(id, topic, host, read_parent=match opening { Some(t) => t.read_parent; None => None })
+      let wait_reason = sess.core.take_chat_wait_reason()
+      if res is Some(protocol::CoreEvent::Waiting(_)) && wait_reason != "" {
+        match (match wait_opening { Some(_) => wait_opening; None => opening }) {
+          Some(t) => t.note_wait(wait_reason)
+          None => ()
+        }
+      }
       if sess.refreshes.w196_fast_send_enabled {
         match res {
           Some(protocol::CoreEvent::View(_, core_bus::TypedView::Chat(rendered))) => {

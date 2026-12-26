@@ -1,22 +1,193 @@
+fn gate_count(t : CancelToken) -> Int { t.gates.with_lock(fn(gates) { gates.length() }) }
+
+fn waiter_count(ch : WaitChan[Int]) -> Int { ch.waiters.with_lock(fn(gates) { gates.length() }) }
+
 test "wait_until takes what came before a stop and waits for nothing after it" (w : World) {
   let stop = CancelToken::new()
-  let ch : Channel[Int] = Channel::new(2)
-  debug_assert(wait_until(ch, stop, 0L) is Late, "nothing in time")
+  let ch : WaitChan[Int] = WaitChan::new(2)
+  debug_assert(ch.recv_until(stop, 0L) is Late)
   let ready : Channel[Bool] = Channel::new(1)
-  let ended : Channel[Bool] = Channel::new(1)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      let _ = ready.send(true)
-      // (an hour: only the stop ends it)
-      let _ = ended.send(wait_until(ch, stop, 3600000L) is Stopped)
+      let result = ch.receive(stop, Some(3600000L), park=fn(gate, left) {
+        let _ = ready.send(true)
+        wait_on_gate(gate, left)
+      })
+      debug_assert(result is Stopped)
     })
     let _ = ready.recv()
+    debug_assert(gate_count(stop) == 1 && waiter_count(ch) == 1)
     cancel(stop)
-    debug_assert(ended.recv() == Some(true), "the wait ended with the stop")
   })
-  let _ = ch.send(7)
-  debug_assert(wait_until(ch, stop, 3600000L) is Got(7), "what came is taken, stopped or not")
-  debug_assert(wait_until(ch, stop, 3600000L) is Stopped, "nothing waited for once stopped")
+  debug_assert(gate_count(stop) == 0 && waiter_count(ch) == 0)
+  debug_assert(ch.send(7) && ch.send(8))
+  debug_assert(ch.recv_until(stop, 0L) is Got(7))
+  debug_assert(ch.recv_unless(stop) is Got(8))
+  debug_assert(ch.recv_until(stop, 0L) is Stopped)
   ch.close()
-  debug_assert(wait_until(ch, stop, 3600000L) is Closed, "closed")
+  debug_assert(ch.recv_until(stop, 0L) is Closed)
+}
+
+test "wait_until a stopped first waiter cannot hide a message or a close from the second" {
+  for action in ["send", "try_send", "close"] {
+    let first = CancelToken::new()
+    let second = CancelToken::new()
+    let ch : WaitChan[Int] = WaitChan::new(1)
+    // Keep the first waiter registered until the second has taken the message.
+    let head = ch.receive(first, None, park=fn(a, _left) {
+      let tail = ch.receive(second, None, park=fn(b, _left2) {
+        debug_assert(waiter_count(ch) == 2)
+        cancel(first)
+        debug_assert(a.try_recv() is Ok(None) && b.try_recv() is Err(_))
+        match action {
+          "send" => debug_assert(ch.send(7))
+          "try_send" => debug_assert(ch.try_send(7))
+          _ => ch.close()
+        }
+        debug_assert(b.try_recv() is Ok(None), "the second gate must open without the first waiter running")
+      })
+      if action == "close" { debug_assert(tail is Closed) } else { debug_assert(tail is Got(7)) }
+    })
+    if action == "close" { debug_assert(head is Closed) } else { debug_assert(head is Stopped) }
+    debug_assert(gate_count(first) == 0 && gate_count(second) == 0 && waiter_count(ch) == 0)
+  }
+}
+
+test "wait_until a message already sent wins over a simultaneous stop and deadline" {
+  let ch : WaitChan[Int] = WaitChan::new(1)
+  let stop = CancelToken::new()
+  let clock = [0L]
+  let got = ch.receive(stop, Some(1L), now=fn() { clock[0] }, park=fn(_gate, _left) {
+    debug_assert(ch.send(9))
+    ch.close()
+    cancel(stop)
+    clock[0] = 1000L
+  })
+  debug_assert(got is Got(9) && ch.recv_unless(stop) is Closed)
+  debug_assert(gate_count(stop) == 0 && waiter_count(ch) == 0)
+}
+
+test "wait_until child and either parent wake a shared wait and release every registration" {
+  let station = CancelToken::new()
+  let ch : WaitChan[Int] = WaitChan::new(1)
+  for round in 0..<32 {
+    let root = CancelToken::child(station)
+    let left = CancelToken::child(root)
+    let right = CancelToken::child(root)
+    let either = CancelToken::any(left, right)
+    let who = [root, left, right, either]
+    let result = ch.receive(either, None, park=fn(gate, left_ms) {
+      debug_assert(left_ms == None)
+      for t in who { debug_assert(gate_count(t) == 1) }
+      debug_assert(gate_count(station) == 1, "common ancestor registered once")
+      cancel(who[round % 4])
+      debug_assert(gate.try_recv() is Ok(None), "cancel closed the gate synchronously")
+    })
+    debug_assert(result is Stopped && !cancelled(station))
+    for t in who { debug_assert(gate_count(t) == 0) }
+    debug_assert(gate_count(station) == 0 && waiter_count(ch) == 0)
+  }
+  // The parent stopped after the first check but before registration.
+  let child = CancelToken::child(station)
+  let gate : Channel[Unit] = Channel::new(1)
+  cancel(station)
+  attach_gate(child, gate)
+  debug_assert(gate.try_recv() is Ok(None))
+  detach_gate(child, gate)
+  debug_assert(gate_count(child) == 0 && gate_count(station) == 0)
+}
+
+test "wait_until a message taken by a competing reader does not restart the deadline" {
+  let stop = CancelToken::new()
+  let ch : WaitChan[Int] = WaitChan::new(1)
+  let clock = [0L]
+  let result = ch.receive(stop, Some(120L), now=fn() { clock[0] }, park=fn(gate, left) {
+    if clock[0] == 0L {
+      debug_assert(left == Some(120L), "one wait for the full budget")
+      debug_assert(ch.send(42) && gate.try_recv() is Ok(None))
+      debug_assert(ch.try_recv() is Ok(Some(42)))
+      clock[0] = 85000L
+    } else {
+      debug_assert(left == Some(35L))
+      debug_assert(gate_count(stop) == 1 && waiter_count(ch) == 1)
+      clock[0] = 120000L
+    }
+  })
+  debug_assert(result is Late && gate_count(stop) == 0 && waiter_count(ch) == 0)
+}
+
+test "wait_until wait_ms times out or ends when the parent stops" (w : World) {
+  let stop = CancelToken::new()
+  let child = CancelToken::child(stop)
+  debug_assert(!child.wait_ms(0L) && !child.wait_ms(1L))
+  debug_assert(gate_count(stop) == 0 && gate_count(child) == 0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { debug_assert(child.wait_ms(3600000L)) })
+    cancel(stop)
+  })
+  debug_assert(child.wait_ms(0L) && gate_count(stop) == 0 && gate_count(child) == 0)
+}
+
+test "wait_until concurrent sends and partial cancellation deliver every message once" (w : World) {
+  for capacity in [0, 3] {
+    let ch : WaitChan[Int] = WaitChan::new(capacity)
+    let station = CancelToken::new()
+    let local = CancelToken::child(station)
+    let seen : Mutex[Array[Int]] = Mutex::new([])
+    let registered : Channel[Bool] = Channel::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      for i in 0..<12 {
+        let stop = if i % 2 == 0 { local } else { station }
+        spawn(s, fn() -> Unit {
+          let mut next = ch.receive(stop, None, park=fn(gate, left) {
+            let _ = registered.send(true)
+            wait_on_gate(gate, left)
+          })
+          while true {
+            match next {
+              Got(v) => seen.with_lock(fn(xs) { xs.push(v) })
+              Stopped => { debug_assert(cancelled(stop)); return }
+              Closed => return
+              Late => panic("no deadline")
+            }
+            next = ch.recv_unless(stop)
+          }
+        })
+      }
+      for _ in 0..<12 { let _ = registered.recv() }
+      debug_assert(gate_count(station) == 12 && gate_count(local) == 6)
+      scope(w, fn(producers : Scope) -> Unit {
+        for i in 0..<4 {
+          spawn(producers, fn() -> Unit {
+            for j in 0..<64 {
+              if j == 16 && i == 0 { cancel(local) }
+              debug_assert(ch.send(i * 64 + j))
+            }
+          })
+        }
+      })
+      ch.close()
+    })
+    let got = seen.with_lock(fn(xs) { xs.to_imm() })
+    debug_assert(got.length() == 256)
+    for i in 0..<256 { debug_assert(got.contains(i)) }
+    debug_assert(gate_count(local) == 0 && gate_count(station) == 0 && waiter_count(ch) == 0)
+  }
+}
+
+test "wait_until a full channel releases the sender on a read or close and drains in order" (w : World) {
+  for closing in [false, true] {
+    let ch : WaitChan[Int] = WaitChan::new(2)
+    debug_assert(ch.try_send(1) && ch.try_send(2) && !ch.try_send(3))
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { debug_assert(ch.send(3) == !closing) })
+      if closing { ch.close() } else { debug_assert(ch.recv() == Some(1)) }
+    })
+    ch.close()
+    debug_assert(!ch.send(4) && !ch.try_send(4))
+    if closing { debug_assert(ch.try_recv() is Ok(Some(1))) }
+    debug_assert(ch.recv_timeout(0L) is Ok(Some(2)))
+    if !closing { debug_assert(ch.recv() == Some(3)) }
+    debug_assert(ch.try_recv() is Ok(None))
+  }
 }

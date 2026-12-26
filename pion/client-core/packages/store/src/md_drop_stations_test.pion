@@ -1,0 +1,110 @@
+// Unit tests for `MdStores::drop_stations` station isolation:
+// dropping unrelated stations or workspaces must preserve `default_store`'s buffered writes and caches.
+
+import "base_codec"
+import "sql"
+
+fn mds_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("md_drop_stations_test failed: " + msg)
+  }
+}
+
+test "MdStores::drop_stations preserves default_store pending writes and caches when dropping another station" {
+  let fdb = FakeDb::new()
+  let touch_at = 100L + md_shown_every() + 1L
+  fdb.md.set("ws1/st-a k-touch", MdRow::{ size: 10, used: 100L, json: "{\"t\":\"old\"}" })
+  fdb.md_keys.push("ws1/st-a k-touch")
+  let db = unwrap_s(sql::Sql::open(fdb.shell, "acct"))
+  let stores = MdStores::new(db, "ws1/st-a")
+
+  let st_a = stores.for_station("ws1/st-a")
+  st_a.put_prepared("k-a", "{\"t\":\"a\"}", "chat:1", 1000L)
+  st_a.note_opened("entry", "1", 2000L)
+  st_a.remember_key("hello a", "k-a")
+  mds_must(st_a.get("k-touch", touch_at) == Some("{\"t\":\"old\"}"), "loaded touch target on default_store")
+
+  let st_b = stores.for_station("ws2/st-b")
+  st_b.put_prepared("k-b", "{\"t\":\"b\"}", "chat:2", 1100L)
+  st_b.note_opened("entry", "2", 2100L)
+  st_b.remember_key("hello b", "k-b")
+  mds_must(stores.extra_count() == 1, "one extra station store registered")
+
+  stores.drop_stations(["ws2/st-b"])
+
+  mds_must(stores.extra_count() == 0, "dropped extra station removed from registry")
+  mds_must(st_b.get("k-b", 1100L).is_none() && st_b.keys_noted() == 0, "dropped station store cleared")
+  mds_must(st_a.get("k-a", 1000L) == Some("{\"t\":\"a\"}"), "default_store read cache preserved")
+  mds_must(unwrap_s(st_a.last_opened("entry", "1")) == Some(2000L), "default_store opened_at preserved")
+  mds_must(st_a.keys_noted() == 1, "default_store key_memo preserved")
+
+  stores.flush_all(allow_evict=false)
+
+  mds_must(fdb.md.get("ws1/st-a k-a").is_some(), "default_store pending md_kept write survived drop_stations")
+  match fdb.md.get("ws1/st-a k-touch") {
+    Some(r) => mds_must(r.used == touch_at, "default_store pending touch survived drop_stations")
+    None => panic("missing touched md_kept row")
+  }
+  mds_must(fdb.log_use.get("entry ws1/st-a 1") == Some(2000L), "default_store pending log_use write survived drop_stations")
+  mds_must(fdb.md.get("ws2/st-b k-b").is_none(), "dropped station did not flush md_kept")
+  mds_must(fdb.log_use.get("entry ws2/st-b 2").is_none(), "dropped station did not flush log_use")
+  let persisted = MdStore::new(db, "ws1/st-a")
+  mds_must(persisted.get("k-a", 1000L) == Some("{\"t\":\"a\"}"), "persisted read path returns default_store row after flush")
+}
+
+test "MdStores::drop_stations clears default_store only when default station or empty string is dropped" {
+  let fdb = FakeDb::new()
+  let db = unwrap_s(sql::Sql::open(fdb.shell, "acct"))
+  let stores = MdStores::new(db, "ws1/st-a")
+
+  let st_a = stores.for_station("ws1/st-a")
+  st_a.put_prepared("k-a", "{\"t\":\"a\"}", "chat:1", 1000L)
+  st_a.note_opened("entry", "1", 2000L)
+  st_a.remember_key("hello a", "k-a")
+
+  let st_b = stores.for_station("ws2/st-b")
+  st_b.put_prepared("k-b", "{\"t\":\"b\"}", "chat:2", 1100L)
+  st_b.note_opened("entry", "2", 2100L)
+
+  stores.drop_stations(["ws1/st-a"])
+
+  mds_must(st_a.get("k-a", 1000L).is_none() && st_a.keys_noted() == 0, "default_store cleared when listed")
+  mds_must(unwrap_s(st_a.last_opened("entry", "1")).is_none(), "default_store opened_at cleared when listed")
+  mds_must(stores.extra_count() == 1, "sibling station remains registered")
+  mds_must(st_b.get("k-b", 1100L) == Some("{\"t\":\"b\"}"), "sibling station cache preserved")
+
+  stores.flush_all(allow_evict=false)
+
+  mds_must(fdb.md.get("ws1/st-a k-a").is_none(), "dropped default_store did not flush md_kept")
+  mds_must(fdb.log_use.get("entry ws1/st-a 1").is_none(), "dropped default_store did not flush log_use")
+  mds_must(fdb.md.get("ws2/st-b k-b").is_some(), "sibling station flushed md_kept")
+  mds_must(fdb.log_use.get("entry ws2/st-b 2") == Some(2100L), "sibling station flushed log_use")
+
+  // Empty station string aliases default_store (matching clear_station / for_station).
+  st_a.put_prepared("k-a2", "{\"t\":\"a2\"}", "chat:3", 1200L)
+  stores.drop_stations([""])
+  mds_must(st_a.get("k-a2", 1200L).is_none(), "empty station clears default_store")
+  stores.flush_all(allow_evict=false)
+  mds_must(fdb.md.get("ws1/st-a k-a2").is_none(), "empty-station drop discarded pending write on default_store")
+}
+
+test "MdStores::drop_stations with an empty list preserves default_store while resetting shared budget state" {
+  let fdb = FakeDb::new()
+  let db = unwrap_s(sql::Sql::open(fdb.shell, "acct"))
+  let stores = MdStores::new(db, "ws1/st-a")
+  let st_a = stores.for_station("ws1/st-a")
+  st_a.put_prepared("k-a", "{\"t\":\"a\"}", "chat:1", 1000L)
+  st_a.trees().put("hi", base_codec::json_arr([]), 4)
+  stores.budget.size = Some(md_kept_most() + 1024)
+  stores.budget.evicting = true
+
+  stores.drop_stations([])
+
+  mds_must(st_a.get("k-a", 1000L) == Some("{\"t\":\"a\"}"), "empty drop keeps default_store buffered write")
+  mds_must(stores.budget.size.is_none() && !stores.budget.evicting, "empty drop resets shared budget size and evicting flag")
+  mds_must(st_a.trees().peek("hi").is_none(), "empty drop clears account-wide parsed trees")
+
+  stores.flush_all(allow_evict=false)
+  let persisted = MdStore::new(db, "ws1/st-a")
+  mds_must(persisted.get("k-a", 1000L) == Some("{\"t\":\"a\"}"), "persisted read path returns default_store row after flush")
+}

@@ -1,0 +1,29 @@
+import "sql_db"
+import "station_sys"
+
+// What Windows answers of a store that a process which ended is still letting go of, made anywhere: a directory in the
+// place of the journal cannot be read (an I/O error), a link in that of the shared memory not be opened.
+test "a store another process is still letting go of is waited for on Windows, and nowhere else" (w : World) {
+  station_sys::set_world(w)
+  let path = station_sys::tmpdir() + "/schema-let-go-" + host_shim::pid().to_string() + ".db"
+  let mut waits = 0
+  let open = fn(at : String, windows : Bool, budget_ms : Int, on_wait : (Int) -> Unit) -> Result[Unit, String] {
+    waits = 0
+    match open_schema_db_detail(at, 2000L, startup_busy_slice_ms=10, startup_busy_budget_ms=budget_ms, windows=windows,
+      on_busy_wait=fn() -> Unit { waits = waits + 1; on_wait(waits) }) { Ok(_) => Ok(()); Err(e) => Err(e) }
+  }
+  for part in ["-journal", "-shm"] {
+    let link = part == "-shm"
+    let let_go = fn() -> Bool { if link { station_sys::unlink(path + part) } else { station_sys::rmdir(path + part) } }
+    let _ = let_go()
+    v13_cleanup_db(path)
+    debug_assert(open_schema_db(path, 1000L).is_ok(), "a store")
+    debug_assert(if link { station_sys::symlink(path + "-none", path + part) } else { station_sys::mkdir_p(path + part) }, "put in the way: " + part)
+    debug_assert(open(path, false, 2000, fn(_) { () }).is_err() && waits == 0, "the disk's own answer anywhere else: " + part)
+    debug_assert(open(path, true, 35, fn(_) { () }).is_err() && waits >= 1, "said once it was waited for in vain: " + part)
+    let opened = open(path, true, 2000, fn(n) { if n == 2 { debug_assert(let_go(), "let go") } })
+    debug_assert(opened.is_ok() && waits == 2, part + ", waits=" + waits.to_string() + ": " + (match opened { Err(e) => e; Ok(_) => "" }))
+  }
+  v13_cleanup_db(path)
+  debug_assert(open(path + "-none/a.db", true, 2000, fn(_) { () }).is_err() && waits == 0, "a store that is not there is said at once")
+}

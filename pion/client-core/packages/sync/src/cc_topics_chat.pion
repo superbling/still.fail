@@ -196,6 +196,15 @@ pub fn ClientCore::answer_chats_topic(
   }
   let began = match work { Some(w) => (w.now)(); None => 0L }
   let filter = chats_filter_of(topic, unread_only)
+  // A list can open before chats.window warms its workspace. Read the inbox with the station and folder settings.
+  if !self.inbox_memo.shown.contains(ws_scope) && self.progress_who(ws_scope).is_some() {
+    let keys = ["stationOs", store::INBOX_FORMER_PREF]
+    if filter.group_by_project && !filter.unclassified {
+      keys.push(FOLDER_ORDER_PREF)
+      keys.push("choice:projectsInfo")
+    }
+    let _ = store::preload_workspace_prefs(self.db, ws_scope, keys)
+  }
   let reachable = self.confirmed_station_briefs(ws_scope, is_online=host.is_online, lang=Some(host.lang))
   if ws_scope.length() > 0 && self.membership.has_pending_auth_confirm(ws_scope) {
     self.ensure_confirmed_workspace_stations_refresh(ws_scope, key_prefix="chats:")
@@ -220,7 +229,8 @@ pub fn ClientCore::answer_chats_topic(
   let move_parts = base_codec::json_obj(moves)
   match work { Some(w) => w.rows_from_here(); None => () }
   let paging = self.chats_paging_of(ws_scope, filter, topic, mine_only)
-  let lists = ChatsAsk::{ ws: ws_scope, briefs, host, marks, mine_only, watching_only, hidden_mode, unread_only, moves, move_parts, work }
+  let fails_gone = self.current_fails_gone_by_station(ws_scope)
+  let lists = ChatsAsk::{ ws: ws_scope, briefs, host, marks, fails_gone, mine_only, watching_only, hidden_mode, unread_only, moves, move_parts, work }
   self.chat_list_laps(work)
   let made = self.chats_project_arc(lists, topic, filter, changed_keys, header_only, working, paging, window~)
   self.chat_list_lapped(work)
@@ -312,6 +322,7 @@ fn ClientCore::answer_chat_topic_made(
 ) -> Option[protocol::CoreEvent] {
   // (its side panel's tabs, as kept on this device for it by its page's key: `views.ts` `compute`; then as it goes
   // out, `output.ts` `shape`: its agents' jobs left out of a compact one, `compactChat`, what `present.ts` puts in it)
+  self.chat_open_sync.last_wait_reason = ""
   self.attention_asked = Map::new()
   // (timed by its parts as `views.ts` times it, `chat.make` whole: a chat's opening says them, `stillfail.ms.*`)
   let make_from = self.spent_begin()
@@ -392,7 +403,7 @@ fn ClientCore::answer_chat_view(
       _ => None
     }
   }
-  if th_opt.is_none() && sess_opt.is_none() { return Some(protocol::CoreEvent::Waiting(id)) }
+  if th_opt.is_none() && sess_opt.is_none() { return self.chat_wait_event(id, "no_selector") }
   // (a chat asked for here, `new:…`: what is known of it here till its station makes it, `#pendingChat`)
   match (th_opt, sess_opt) {
     (None, Some(key)) if key.starts_with("new:") => return self.answer_pending_chat_topic(id, topic, st, key, host, projection)
@@ -407,8 +418,11 @@ fn ClientCore::answer_chat_view(
     Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "chat_selector_mismatch", message: msg }))
   }
   self.page_read_target(final_st, final_th, final_sess)
-  if !self.can_read_station(st) || !self.page_station_open(final_st, final_th) {
-    return Some(protocol::CoreEvent::Waiting(id))
+  if !self.can_read_station(st) {
+    return self.chat_wait_event(id, "station_unreadable")
+  }
+  if !self.page_station_open(final_st, final_th) {
+    return self.chat_wait_event(id, "dest_station_unreadable")
   }
   let eff_th = match final_th {
     Some(t) => Some(t)
@@ -419,7 +433,7 @@ fn ClientCore::answer_chat_view(
   }
   self.page_read_target(final_st, eff_th, final_sess)
   self.note_chat_sub_target(id, final_st, eff_th)
-  if !self.page_chat_confirmed(final_st, eff_th) { return Some(protocol::CoreEvent::Waiting(id)) }
+  if !self.page_chat_confirmed(final_st, eff_th) { return self.chat_wait_event(id, "chat_unconfirmed") }
   match (eff_th, final_sess) {
     (None, Some(key)) => {
       match self.transcripts.detail_refused.get(tk(final_st, key)) {
@@ -429,7 +443,7 @@ fn ClientCore::answer_chat_view(
       // (an archived chat's thread comes with its detail, read as it is opened: no empty chat shown before it)
       if views::archived_session_needs_threads(self.db, final_st, key) ||
       (views::is_archived_session_without_chat(self.db, final_st, key) && self.transcripts.detail_reading.contains(tk(final_st, key))) {
-        return Some(protocol::CoreEvent::Waiting(id))
+        return self.chat_wait_event(id, "archived_detail")
       }
     }
     _ => ()
@@ -439,7 +453,7 @@ fn ClientCore::answer_chat_view(
   let online = self.chat_online(host, final_st)
   let usable = self.station_link_usable(final_st, host_link_up(host, final_st))
   if self.uncached_session_chat_waits(final_st, eff_th, final_sess, online, usable, projection.for_sub) {
-    return Some(protocol::CoreEvent::Waiting(id))
+    return self.chat_wait_event(id, "session_uncached")
   }
   let window = self.chat_sub_window(id, final_st, eff_th, final_sess)
   self.spent_end("chat.gate", gate_from)
@@ -491,8 +505,16 @@ fn ClientCore::answer_chat_view(
   let reads_from = self.spent_begin()
   let notices = self.notice_context(final_st, part, profile)
   let base_reads = with_elsewhere(self.chat_reads(final_st, host, part, profile), self.elsewhere_reads(final_st, chat_ident(topic), host.lang, part))
+  // Read the inbox once, only if a stopped notice needs it.
+  let mut inbox : Option[InboxState] = None
   let reads = views::ChatReads::{
     ..base_reads,
+    viewer_id: self.viewer_sub,
+    failure_dismissed: Some(fn(key : String) -> Bool {
+      let state = match inbox { Some(s) => s; None => self.inbox_state_shown(self.membership.station_workspace(final_st, fallback_ws=self.workspace)) }
+      inbox = Some(state)
+      inbox_is_dismissed(state, "fail:" + key, key)
+    }),
     on_agent_jobs: fn(key : String, jobs : Array[base_codec::Json]) -> Unit {
       projection.raw_jobs.set(key, jobs)
     },
@@ -849,6 +871,8 @@ fn ClientCore::chat_reads(self : ClientCore, station : String, host : TopicHost,
       }
     },
     elsewhere: views::no_elsewhere,
+    viewer_id: "",
+    failure_dismissed: None,
     is_viewer: fn(author : String) -> Bool {
       if viewer_sub.length() > 0 && author == viewer_sub { return true }
       for u in slack_users { if u == author { return true } }
@@ -884,12 +908,12 @@ fn ClientCore::answer_pending_chat_topic(
   host : TopicHost,
   projection : ChatProjection,
 ) -> Option[protocol::CoreEvent] {
-  if !self.page_station_open(st, None) { return Some(protocol::CoreEvent::Waiting(id)) }
+  if !self.page_station_open(st, None) { return self.chat_wait_event(id, "pending_station") }
   let eff_st = match self.resolve_pending_station(st, key) {
     Some(s) => s
     None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "http_404", message: i18n::tr(host.lang, "core-views.error.no_chat") }))
   }
-  if eff_st != st && !self.page_station_open(eff_st, None) { return Some(protocol::CoreEvent::Waiting(id)) }
+  if eff_st != st && !self.page_station_open(eff_st, None) { return self.chat_wait_event(id, "pending_dest_station") }
   let made_topic = fn(th : Int) -> protocol::Topic {
     let params = [("station", base_codec::json_str(eff_st)), ("thread", base_codec::json_int(th))]
     if topic.param("openedSummary") is Some(base_codec::Json::Bool(true)) { params.push(("openedSummary", base_codec::json_bool(true))) }
@@ -925,7 +949,7 @@ fn ClientCore::answer_pending_chat_topic(
       }
     }
     None => {
-      if !self.page_chat_confirmed(eff_st, None) { return Some(protocol::CoreEvent::Waiting(id)) }
+      if !self.page_chat_confirmed(eff_st, None) { return self.chat_wait_event(id, "pending_unconfirmed") }
       self.note_pending_chat_shown(eff_st, key)
       pending_chat_with_moved(self.emit_pending_chat_view(id, eff_st, key, op.queue, op, false, host), eff_st != st, eff_st)
     }

@@ -126,15 +126,17 @@ fn left_asked(db : sql_db::Db, key : String) -> Result[Unit, sql_db::SqlError] {
 }
 
 // What of `keys` is held for a try that is due now, given. One none of it began for is armed again: the store not
-// written, its login asked for still.
-fn give_due(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, keys : Array[String]) -> Unit {
-  match deliver_pending(w, s, e, db, owner, only_keys=Some(keys)) { Err(err) => io_eprintln(w, err); Ok(_) => () }
+// written, its login asked for still. `pressed`: the one a person's 重试 brought (`retry_wait_now`), theirs still as it is
+// due again.
+fn give_due(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, keys : Array[String], pressed~ : String = "") -> Unit {
+  match deliver_pending(w, s, e, db, owner, only_keys=Some(keys), pressed~) { Err(err) => io_eprintln(w, err); Ok(_) => () }
   for key in keys { keep_own_try(db, owner, key) }
+  if owner.waiting.contains(pressed) { owner.retries.entry_or_new(pressed).asked_now = true }
 }
 
 // Whether a turn of `key` is under way, or one is to begin by itself.
 fn goes_on_here(owner : TurnOwner, key : String) -> Bool {
-  owner.active.contains(key) || owner.waiting.contains(key) || net_redeliver_held(owner, key) || owner.retries.borrow_queue_contains(BorrowQueueKind::Redeliver, key) || owner.failover.cap_queue.get(key).is_some()
+  owner.active.contains(key) || owner.waiting.contains(key) || owner.retries.borrow_queue_contains(BorrowQueueKind::Redeliver, key) || owner.failover.cap_queue.get(key).is_some()
 }
 
 // What `key` waits for, taken up from the store as a start does (`restore_waiting_timers`), to the same deadline: it came
@@ -142,14 +144,15 @@ fn goes_on_here(owner : TurnOwner, key : String) -> Bool {
 // on its way here still, nor for one at work.
 fn restore_wait_of(db : sql_db::Db, owner : TurnOwner, key : String, now_wall_ms : Int64, now_mono_ms : Int64) -> Unit {
   match db.first("SELECT s.key, t.outcome, t.detail, t.declared, t.wait_seconds, t.ended_at, t.wait_watch FROM sessions s JOIN turns t ON t.id=(SELECT id FROM turns WHERE session_key=s.key AND " + STANDS_SQL + " ORDER BY started_at DESC, rowid DESC LIMIT 1) WHERE s.key=?1 AND s.running=0 AND " + INBOX_SESSION_LIVE + " AND t.ended_at IS NOT NULL AND (t.declared='waiting' OR (t.outcome='failed' AND t.detail LIKE 'rate_limit:%'))", [base_codec::json_str(key)]) {
-    Ok(Some(row)) => restore_wait_row(owner, row, now_wall_ms, now_mono_ms)
+    Ok(Some(row)) => { restore_wait_row(owner, row, now_wall_ms, now_mono_ms); net_waits_taken(db, owner, only=Some(key)) }
     // (for room on its account, maybe)
     _ => restore_cap_waits(db, owner, Map::new(), now_mono_ms, only=Some(key))
   }
 }
 
 // The station's own try of a turn that waits, armed again where nothing will make it: it was let go of and no turn began,
-// or it came due while a press was kept for its login (`fire_due_waiting` lets such a one go).
+// or it came due while a press was kept for its login (`fire_due_waiting` lets such a one go). What it gave may be held for a
+// Gemini Team account's limit (`team_holds_input`): it is due again as that is over.
 fn keep_own_try(db : sql_db::Db, owner : TurnOwner, key : String) -> Unit {
   if goes_on_here(owner, key) { return }
   // timer: backoff.
@@ -161,5 +164,15 @@ fn keep_own_try(db : sql_db::Db, owner : TurnOwner, key : String) -> Unit {
     if is_any_cap_paused_in_db(db, key) { restore_cap_waits(db, owner, Map::new(), due, only=Some(key)) }
     return
   }
-  owner.waiting.set(key, WaitingTimer::{ due_mono_ms: due, seconds: secs })
+  match standing_turn(db, key) {
+    Ok(Some(last)) => {
+      // (one let go of is its model's to bring forward again)
+      if is_net_wait(last) && owner.retries.entry_or_new(key).net_wait is None { owner.retries.set_net_wait(key, Some(net_runtime(db, owner, key))) }
+      match team_hold_left(owner, key, owner.mono_ms()) {
+        Some(left) => { let _ = wait_till(db, owner, key, last, owner.mono_ms() + left, secs, owner.wall_ms_opt(None), owner.mono_ms()); net_waits_account(owner, key, last) }
+        None => put_wait_off(db, owner, key, last, secs * 1000L, secs, owner.wall_ms_opt(None), owner.mono_ms())
+      }
+    }
+    _ => owner.waiting.set(key, WaitingTimer::{ due_mono_ms: due, seconds: secs })
+  }
 }

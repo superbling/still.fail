@@ -54,6 +54,43 @@ pub fn DbGuard::is_current(self : DbGuard, db : sql::Sql) -> Bool {
   self.same_db(db) && self.losses == db.soon_rollback_count() && self.matches_gens(db, self.gens)
 }
 
+/// Keeps a single-table guard valid across writes explicitly accounted for under watch `key`.
+pub fn DbGuard::keep_watched(self : DbGuard, db : sql::Sql, key : String) -> Bool {
+  if self.is_current(db) { return true }
+  if !self.same_db(db) || !self.usable(db) || self.losses != db.soon_rollback_count() || self.tables.length() != 1 {
+    return false
+  }
+  match db.watched_since(self.tables[0], key, self.gens[0]) {
+    Some(_) => {
+      self.gens[0] = db.table_generation(self.tables[0])
+      true
+    }
+    None => false
+  }
+}
+
+/// Extends watch `key` on `table` across one write callback when it succeeds and advances `table`'s generation
+/// (and, with `only_if_zero`, only when it changed 0 rows). Never calls `watch_written` when the generation did not
+/// move, because `watch_written` treats `after != before + 1` as a gap and drops the watch.
+pub fn table_watch_step(
+  db : sql::Sql,
+  table : String,
+  key : String,
+  only_if_zero~ : Bool = false,
+  write : () -> sql::SqlResult[Int],
+) -> sql::SqlResult[Int] {
+  if !db.has_table_watch(table) { return write() }
+  let before = db.table_generation(table)
+  let res = write()
+  if res is sql::SqlResult::Ok(changed) && (!only_if_zero || changed == 0) {
+    let after = db.table_generation(table)
+    if after != before {
+      let _ = db.watch_written(table, key, before, true)
+    }
+  }
+  res
+}
+
 pub fn DbGuard::settle(self : DbGuard, db : sql::Sql) -> DbSettle {
   if self.is_current(db) { return DbSettle::Kept }
   if !self.usable(db) {

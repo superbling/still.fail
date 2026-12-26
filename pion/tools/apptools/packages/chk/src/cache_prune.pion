@@ -286,8 +286,13 @@ pub fn stale_cut_mac_cargo_cache(c : Cache, now : Double) -> Bool {
 }
 
 /// The most the caches kept may hold: GitHub's 10 GB less two and a half for what runs save while this one has not
-/// run again (a prune each quarter hour, and after each of main's runs).
+/// run again (cache-prune.yml runs every 5 minutes).
 pub let repo_cache_cap_bytes : Int64 = 7500000000L
+
+/// Hard ceiling for retaining active PR CAS caches (cut partial builds and warm passing builds) when `main` exceeds
+/// `repo_cache_cap_bytes`: matches `main_floor_warn_bytes` (8.5 GB), keeping 1.5 GB below GitHub's 10 GB LRU cliff
+/// for the ~1.26-1.45 GB burst churn observed between 5-minute prunes (runs 51938662742 and 51940975865).
+pub let pr_cas_hard_cap_bytes : Int64 = 8500000000L
 
 /// Small pinned Pion compiler toolchains (~2-3 MB) and immutable Linux linker binaries (`pion-linux-linker-*`, ~6 MB
 /// compressed) saved by CI and restored across jobs. Keeping them out of `over_cap_caches` stops `cache-prune` from
@@ -388,10 +393,42 @@ fn recently_created_or_read(c : Cache, now : Double, window : Double) -> Bool {
   c.created > 0.0 && c.accessed > 0.0 && (now - c.created < window || now - c.accessed < window)
 }
 
+/// A `pion-ui-cas-` key carrying `v<N>-<40/64-hex pin>` followed by one or two `>=16`-hex content hashes (a warm
+/// passing PR build, such as `client-core`'s `<input_sha256>` or `host-win`'s `<lock_sha256>-<src_hash>`). Bare slot
+/// keys without a trailing hash and 4h date-bucket release keys return false.
+pub fn is_warm_pr_cas_key(key : String) -> Bool {
+  if !key.starts_with("pion-ui-cas-") {
+    return false
+  }
+  let parts = key.split("-")
+  let n = parts.length()
+  let mut i = n - 3
+  while i >= 3 {
+    if is_version_tag(parts[i]) && is_long_hex(parts[i + 1]) {
+      let rest_len = n - (i + 2)
+      let r0 = parts[i + 2]
+      if rest_len == 1 && r0.length() >= 16 && is_hex(r0) {
+        return true
+      }
+      if rest_len == 2 && r0.length() >= 16 && is_hex(r0) && parts[i + 3].length() >= 16 && is_hex(parts[i + 3]) {
+        return true
+      }
+    }
+    i = i - 1
+  }
+  false
+}
+
 /// A PR can resume a partial Pion build from the cache saved when the job ran out of time.
 pub fn is_cut_pr_cas_cache(c : Cache, now : Double) -> Bool {
   c.ref_.starts_with("refs/pull/") && c.key.starts_with("pion-ui-cas-") && is_run_attempt_key(c.key) &&
   recently_created_or_read(c, now, idle_cut_mac_cargo_s)
+}
+
+/// A PR can reuse a warm passing Pion CAS cache across rebases while total retained caches stay within
+/// `pr_cas_hard_cap_bytes`.
+pub fn is_warm_pr_cas_cache(c : Cache, now : Double) -> Bool {
+  c.ref_.starts_with("refs/pull/") && is_warm_pr_cas_key(c.key) && recently_created_or_read(c, now, idle_cut_mac_cargo_s)
 }
 
 /// Without a clock, keep the original toolchain exemption and give no extra time to partial builds.
@@ -415,11 +452,13 @@ pub fn over_cap_caches_at(kept : Array[Cache], default_head : String, cap : Int6
     return out
   }
   let others : Array[Cache] = []
+  let pr_cas : Array[Cache] = []
   for c in kept {
     if c.ref_ == default_head || c.ref_.starts_with("refs/heads/release/") || c.size < 1000000L {
       continue
     }
-    if now > 0.0 && is_cut_pr_cas_cache(c, now) {
+    if now > 0.0 && (is_cut_pr_cas_cache(c, now) || is_warm_pr_cas_cache(c, now)) {
+      pr_cas.push(c)
       continue
     }
     // idle_branch_cache only covers branch refs. Let the cap reclaim idle PR toolchains too.
@@ -429,7 +468,7 @@ pub fn over_cap_caches_at(kept : Array[Cache], default_head : String, cap : Int6
     }
     others.push(c)
   }
-  let order = sorted_by(others, fn(a : Cache, b : Cache) -> Int {
+  let cmp_lru = fn(a : Cache, b : Cache) -> Int {
     let by_read = cmp_double(a.accessed, b.accessed)
     if by_read != 0 {
       return by_read
@@ -439,13 +478,25 @@ pub fn over_cap_caches_at(kept : Array[Cache], default_head : String, cap : Int6
       return by_made
     }
     cmp_id(a.id, b.id)
-  })
-  for c in order {
+  }
+  for c in sorted_by(others, cmp_lru) {
     if bytes <= cap {
       break
     }
     out.push(c)
     bytes = bytes - c.size
+  }
+  // Never leave active PR CAS (cut or warm) unbounded past `pr_cas_hard_cap_bytes`: reclaim least recently read first
+  // so main's seldom-read toolchains never hit GitHub's 10 GB LRU eviction cliff.
+  let pr_cap = max_i64(cap, pr_cas_hard_cap_bytes)
+  if bytes > pr_cap {
+    for c in sorted_by(pr_cas, cmp_lru) {
+      if bytes <= pr_cap {
+        break
+      }
+      out.push(c)
+      bytes = bytes - c.size
+    }
   }
   out
 }

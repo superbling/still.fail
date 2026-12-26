@@ -219,6 +219,8 @@ fn handoff_chat_finalize_source_db(db : sql_db::Db, key : String, ws : String, n
       HANDOFF_CHAT_MARK_LETTERS,
       [sql_db::int64_to_json(now_ms), base_codec::json_str(key)],
     )
+    // (its messages are the other station's now)
+    let _ = written_ids_forget(t, key)
     Ok(())
   }, fn(e : sql_db::SqlError) -> String { e.message })?
   enqueue_usage_maintenance()
@@ -234,6 +236,7 @@ fn handoff_chat_emit_moved_event(
   ws : String,
   home_ws : String,
 ) -> Unit {
+  remoting.notices.look = true
   let ws_json = if ws != "" && ws != home_ws { base_codec::json_str(ws) } else { base_codec::json_null() }
   remoting.events.changed([
     base_codec::json_obj([
@@ -302,7 +305,7 @@ fn handle_native_chat_handoff_prepared(
   }
   let parked = take_parked_rate_limit_run(owner, outcome.key, outcome.token)
   let stopped = take_stopped_handoff(owner, outcome.key, outcome.token)
-  let fail_cleanup = fn(err : String, retain : Bool) -> Unit {
+  let fail_cleanup = fn(s : Scope, err : String, retain : Bool) -> Unit {
     let _ = owner.failover.handoff_active_jobs.remove(outcome.key)
     clear_handoff_stage(owner, outcome.key, token=Some(outcome.token))
     if !retain { let _ = owner.failover.handoff_in_flight.remove(outcome.key) } else { handoff_schedule_recover_backoff(owner, owner.mono_ms()) }
@@ -356,30 +359,30 @@ fn handle_native_chat_handoff_prepared(
     }
   }
   if !outcome.ok {
-    fail_cleanup(outcome.error, outcome.retain_in_flight)
+    fail_cleanup(s, outcome.error, outcome.retain_in_flight)
     return
   }
   if cancelled_precommit {
-    fail_cleanup("the move was stopped before it committed", true)
+    fail_cleanup(s, "the move was stopped before it committed", true)
     return
   }
   // (a turn a person stopped while its chat was staged: nothing is committed, the target's staging aborted by the
   // recovery, the turn ended as stopped)
   if stopped {
-    fail_cleanup("the turn was stopped before the handoff was committed", true)
+    fail_cleanup(s, "the turn was stopped before the handoff was committed", true)
     return
   }
   // Fence 2: verify no new active turn started (except the just-ended rate_limit turn).
   if outcome.turn == "" && owner.active.contains(outcome.key) {
     handoff_schedule_recover_backoff(owner, owner.mono_ms())
-    fail_cleanup("session became busy before handoff commit", true)
+    fail_cleanup(s, "session became busy before handoff commit", true)
     return
   }
   let (delta_entries, delta_deliveries, delta_letters, delta_letter_deliveries) = match handoff_chat_commit_source_db_deltas(db, data, outcome.handoff_id, outcome.key, outcome.to, outcome.thread_a, outcome.thread_b, outcome.exported_max_n, outcome.exported_max_letter_n, now_ms, in_link_room=owner.link.inside(outcome.key)) {
     Ok(quad) => quad
     Err(e) => {
       handoff_schedule_recover_backoff(owner, owner.mono_ms())
-      fail_cleanup(e, true)
+      fail_cleanup(s, e, true)
       return
     }
   }

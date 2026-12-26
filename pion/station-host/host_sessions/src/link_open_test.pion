@@ -29,6 +29,7 @@ fn lk_station(w : World, tag : String, profiles : String = "") -> LkStation {
   lk_station_key(dir, 7)
   let lines : Array[host_link::RoomLine] = []
   owner.link.start = Some(fn(line : host_link::RoomLine) -> Unit { lines.push(line) })
+  owner.link.takes_new = true
   LkStation::{ db, dir, owner, plane: host_mesh::PlaneInbox::new(), lines, checks: [], token: 0L }
 }
 
@@ -588,6 +589,33 @@ test "link room: one whose keys do not open is lost, its person told once to put
   }
   lk_station_key(s.dir, 7)
   debug_assert(s.starts_anew(LK_NOW).1 == [room.session], "its key came back")
+  s.over(w)
+}
+
+test "link room: no new one is taken any more, and the person of each that goes on is told once of the day it ends" (w : World) {
+  let s = lk_station(w, "closes")
+  for request in ["req-000001", "req-000002"] { let _ = s.prepare(w, lk_body(request, "guest")) }
+  let inside = s.room("req-000001").session
+  match host_link::saved_of(s.dir, inside) { Some(f) => { f.entered = true; debug_assert(f.keep(s.dir), "kept") }; None => panic("no file") }
+  let (thread, _) = link_thread(s.db, inside)
+  for turn in 0..<3 {
+    let (next, started) = s.starts_anew(LK_NOW + turn.to_int64())
+    debug_assert(started.length() == 2 && next.link.inside(inside), "it goes on until then")
+    debug_assert(s.told_of("station.link.told.leaving") == 1L && s.count("SELECT count(*) FROM entries WHERE thread=" + thread.to_string() + " AND author_kind='station'") == 1L, "told once, in the chat of the one inside alone")
+    // (however much is said after it)
+    s.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) SELECT thread, n+100*" + (turn + 1).to_string() + ", 'message', ts||'" + turn.to_string() + "', 'person', 'lin@example.com', '在吗', at FROM entries WHERE thread=" + thread.to_string() + " AND author_kind='station'")
+  }
+  let next = s.starts_anew(LK_NOW).0
+  let open = fn(_ : host_mesh::MemberAsk, _ : String, _ : LinkOpening) -> host_http::Reply { panic("a chat was opened") }
+  let prepare = fn(request : String) -> (Int, String) {
+    match link_prepare(s.db, next, s.ask("/link/rooms", lk_body(request, "guest")), false, LK_NOW, open, fn(_) -> Bool { false }) { Some(r) => (r.status, r.body); None => panic("waits") }
+  }
+  lk_has(prepare("req-000003"), 410, "station.refused.link.closed", "a new one")
+  lk_has(prepare("req-000001"), 200, "\"state\":\"entering\"", "one it has is answered as ever")
+  match link_enter(next, s.ask("/link/rooms/enter", "{\"request\":\"req-000002\",\"token\":\"mlk1_a\"}")) {
+    Some(r) => lk_has((r.status, r.body), 410, "station.refused.link.closed", "one prepared before enters no more")
+    None => panic("it enters")
+  }
   s.over(w)
 }
 

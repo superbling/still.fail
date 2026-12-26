@@ -1,0 +1,155 @@
+import "base_codec"
+import "host_runtime"
+import "host_sessions"
+import "station_store"
+import "station_sys"
+
+// A machine that goes down ends the agents and the station in any order (host_sessions stop_lookback.pion): a turn that
+// failed just before the stop goes on in the next process with those under way at it, a few at a time and each said, but
+// none that crashed.
+enum StopLookbackCase {
+  Stop
+  // After an update nothing is looked back at, and what was under way goes on at once, unsaid.
+  Update
+  // A person asked for a stop of that turn before the station went, which the hub's inbox still holds.
+  AskedToStop
+  // Whether one did cannot be read: nothing goes on, and what the chats were told stands.
+  StopsUnreadable
+  // The store took the end of that turn only as the next process started.
+  OwedEnd
+  // The turns began after the stop did, by a clock set meanwhile or for real: a stop all the same.
+  ClockSet
+  // The same, where the station is set to leave them to a person.
+  LeftToPerson
+  // The process in between is told to stop as it starts, while another program holds the store.
+  StoppedAgain
+}
+
+fn suite_stop_lookback(w : World) -> Unit {
+  for case in [StopLookbackCase::Stop, StopLookbackCase::Update, StopLookbackCase::AskedToStop, StopLookbackCase::StopsUnreadable, StopLookbackCase::OwedEnd, StopLookbackCase::ClockSet, StopLookbackCase::LeftToPerson, StopLookbackCase::StoppedAgain] {
+    scope(w, fn(s : Scope) -> Unit { stop_lookback_case(w, s, case) })
+  }
+}
+
+fn stop_lookback_case(w : World, s : Scope, case : StopLookbackCase) -> Unit {
+  let updated = case is Update
+  let flag = fn(on : Bool) -> Option[AtomicInt] { Some(AtomicInt::new(if on { 1 } else { 0 })) }
+  let rig = HubTestRig::start(w, s, handover_flag=flag(updated))
+  let data = rig.data
+  let opens = fn(name : String, unread : Bool) -> (String, FakeTurn) {
+    let (_, tid) = rig.open_chat(runtime="claude", title=name)
+    rig_assert(rig.send_message(tid, "begin " + name).status == 200, "send " + name)
+    let t = rig.wait_turn()
+    t.set_runtime_id("claude-" + name)
+    if unread { t.mark_unanswered() } else { t.mark_written() }
+    (tid, t)
+  }
+  let (gone_tid, gone) = opens("gone", true)
+  let (killed_tid, killed) = opens("killed", false)
+  let left : Array[(String, FakeTurn)] = []
+  for i in 0..<5 { let (tid, t) = opens("left " + i.to_string(), false); left.push((tid, t)) }
+  gone.fail_typed(host_sessions::TurnFailKind::Exited, "claude exited (code 143) during the turn")
+  killed.fail_typed(host_sessions::TurnFailKind::Exited, "claude exited (signal KILL) during the turn")
+  rig.wait_idle(gone.key)
+  rig.wait_idle(killed.key)
+  host_runtime::cancel(rig.shutdown)
+  host_sessions::wake()
+  for l in left { l.1.fail_typed(host_sessions::TurnFailKind::Exited, "claude exited (code 143) during the turn") }
+  rig.list_barrier()
+  rig.stop_keep_dir()
+
+  let gone_turn = base_codec::json_str(gone.turn)
+  let ran = fn(sql : String) -> Unit {
+    let db = rig.db()
+    match db.exec(sql) { Ok(_) => (); Err(e) => panic("between: " + e.message) }
+    db.close()
+  }
+  let later = "UPDATE turns SET started_at=started_at+60000"
+  match case {
+    Stop | Update => ()
+    AskedToStop => {
+      ran(station_store::HUB_INBOX_ACTIONS_DDL)
+      let db = rig.db()
+      match db.run("INSERT INTO hub_inbox_actions(hub_id,station_id,workspace_id,is_named,dedup_id,action,session_key,about_thread,about_n,target_id,created_at,updated_at) VALUES('hub','station','ws',1,'d1','stop_turn',?1,1,0,?2,1,1)", [base_codec::json_str(gone.key), gone_turn]) { Ok(_) => (); Err(e) => panic("asked: " + e.message) }
+      db.close()
+    }
+    StopsUnreadable => { ran(station_store::HUB_INBOX_ACTIONS_DDL); ran("ALTER TABLE hub_inbox_actions RENAME COLUMN fail_reason TO unreadable") }
+    OwedEnd => {
+      let db = rig.db()
+      let detail = match db.first("SELECT detail FROM turns WHERE id=?1", [gone_turn]) { Ok(Some(r)) => sql_db::row_val(r, "detail"); _ => panic("detail") }
+      match db.run("DELETE FROM entries WHERE thread=?1 AND author_kind='station'", [base_codec::json_str(gone_tid)]) { Ok(_) => (); Err(e) => panic(e.message) }
+      match db.run("UPDATE turns SET ended_at=NULL,outcome=NULL,detail=NULL,about_thread=NULL,about_n=NULL,about_ts=NULL WHERE id=?1", [gone_turn]) { Ok(_) => (); Err(e) => panic(e.message) }
+      match db.run("UPDATE sessions SET running=1 WHERE key=?1", [base_codec::json_str(gone.key)]) { Ok(_) => (); Err(e) => panic(e.message) }
+      db.close()
+      let path = data + "/run/handover.json"
+      let raw = match station_sys::read_file_strict(path) { Ok(b) => b.to_string().trim(); Err(_) => panic("no handover.json") }
+      let owed = base_codec::json_obj([("key", base_codec::json_str(gone.key)), ("turn", gone_turn), ("status", base_codec::json_str("failed")), ("detail", detail), ("declared", base_codec::json_null()), ("waitSeconds", base_codec::json_null()), ("at", base_codec::json_int(1700000)), ("error", base_codec::json_str("claude exited (code 143) during the turn")), ("quiet", base_codec::json_bool(false)), ("stopped", base_codec::json_null()), ("cutOff", base_codec::json_bool(false))])
+      rig_assert(raw.starts_with("{"), "handover.json")
+      rig_assert(station_sys::write_file_atomic(path, ("{\"owedEnds\":[" + base_codec::json_stringify(owed) + "]," + raw.slice(1, raw.length())).to_bytes()), "owed")
+    }
+    ClockSet => ran(later)
+    LeftToPerson => {
+      ran(later)
+      let cfg = match station_sys::read_file_strict(data + "/config.json") { Ok(b) => b.to_string().trim(); Err(_) => panic("no config") }
+      rig_assert(station_sys::write_file_atomic(data + "/config.json", ("{\"resumeAfterCrash\":false," + cfg.slice(1, cfg.length())).to_bytes()), "left to a person")
+    }
+    StoppedAgain => {
+      let other = rig.db()
+      let held = other.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        scope(w, fn(s2 : Scope) -> Unit {
+          let between = HubTestRig::start_in_dir(w, s2, data, auto_serving=false, initial_wall_ms=1700000005000L, initial_mono_ms=150000L, handover_flag=flag(false))
+          let told = clock_monotonic_us()
+          between.stop_keep_dir()
+          let took = (clock_monotonic_us() - told) / 1000L
+          // (one write that waits for that lock waits 5 s)
+          rig_assert(took < 4000L, "waits for no other program: " + took.to_string() + " ms")
+        })
+        Ok(())
+      })
+      match held { Ok(_) => (); Err(e) => panic("held: " + e.message) }
+      other.close()
+    }
+  }
+
+  let next = HubTestRig::start_in_dir(w, s, data, initial_wall_ms=1700000010000L, initial_mono_ms=200000L, launcher_handed_over=updated, handover_flag=flag(false))
+  let entries = fn(tid : String, which : String) -> Int64 {
+    let db = next.db()
+    let n = wave3_i64(db, "SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND author_kind='station' AND " + which, [base_codec::json_str(tid)])
+    db.close()
+    n
+  }
+  let notices = fn(tid : String, code : String) -> Int64 { entries(tid, "notice LIKE '%\"station.notice." + code + "%'") }
+  let gone_on = match case { Stop | OwedEnd | ClockSet | StoppedAgain => true; _ => false }
+  let want = match case { StopsUnreadable | LeftToPerson => 0; Update | AskedToStop => 5; Stop | OwedEnd | ClockSet | StoppedAgain => 6 }
+  let went : Array[FakeTurn] = []
+  let at_once = if updated || want < 4 { want } else { 4 }
+  for _ in 0..<at_once { went.push(next.wait_turn()) }
+  rig_assert(next.try_wait_turn(timeout_ms=80L).is_none(), "no more at once than " + at_once.to_string())
+  let mut i = 0
+  while i < want {
+    let t = went[i]
+    rig_assert(t.key != killed.key, "one that crashed stands")
+    rig_assert(t.prompt.contains("restarted while you were in the middle of a turn"), "goes on: " + t.prompt)
+    rig_assert(t.prompt.contains("read the chat first") == (t.key == gone.key), "told to read the chat where its words may have reached nobody: " + t.prompt)
+    t.set_runtime_id("claude-again-" + i.to_string())
+    t.mark_written()
+    let _ = next.mcp_ok(t.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("checked"))]))
+    t.complete()
+    next.wait_idle(t.key)
+    if went.length() < want { went.push(next.wait_turn()) }
+    i += 1
+  }
+  rig_assert(next.try_wait_turn(timeout_ms=80L).is_none(), "each once")
+  let keys : Array[String] = []
+  for t in went { keys.push(t.key) }
+  rig_assert(keys.contains(gone.key) == gone_on, "the one the stop ended goes on after a stop alone, where nobody stopped it")
+  let said = want > 0 && !updated
+  for l in left {
+    rig_assert(keys.contains(l.1.key) == (want > 0), "one under way")
+    rig_assert(notices(l.0, "resumedRestart") == (if said { 1L } else { 0L }), "said after a stop alone")
+  }
+  rig_assert(notices(gone_tid, "resumedRestart") == (if gone_on { 1L } else { 0L }), "its chat reads that it goes on")
+  if !gone_on { rig_assert(notices(gone_tid, "exited") == 1L && entries(gone_tid, "kind='edit'") == 0L, "what it was told of its failure stands") }
+  rig_assert(notices(killed_tid, "resumedRestart") == 0L && notices(killed_tid, "exited") == 1L, "the crash is told as one")
+  next.close()
+}

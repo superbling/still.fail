@@ -715,6 +715,48 @@ export class WasmSql implements Sql {
     return this.#stepOut;
   }
 
+  /// Record a transaction-boundary statement (`BEGIN IMMEDIATE`, `COMMIT`, `ROLLBACK`) outside `#begin`/`#end`.
+  /// On Web, `SqlMeter.add` folds `endStep` `COMMIT`/`ROLLBACK` into `sql.total` (`stillfail.sql.sqlite_ms`), while
+  /// `stillfail.sql.ms` and `stillfail.sql.calls` count only shell-asked statements (`Shell::tally_asks`).
+  #recordTx(print: Print, t0: number, t1: number, preempted: boolean, steps: number): void {
+    onSqlCounted(t1 - t0, true);
+    const capi = this.#capi;
+    const cost = this.#cost;
+    cost.steps = steps;
+    cost.fullscan = 0;
+    cost.sorts = 0;
+    cost.autoindex = 0;
+    cost.misses = 0;
+    cost.us = Math.round((t1 - t0) * 1000);
+    if (capi) {
+      const now = capi.cacheMisses(this.#db.pointer!);
+      cost.misses = now - this.#misses;
+      this.#misses = now;
+    }
+    this.#meter.add(print, cost, preempted, t1);
+  }
+
+  /// Run a transaction-boundary statement in `endStep` without going through `#exec` (no `strictSteps` preemption).
+  #execTx(sql: string): void {
+    const { print } = this.#keep(sql, false);
+    const capi = this.#capi;
+    if (capi && this.#misses < 0) this.#misses = capi.cacheMisses(this.#db.pointer!);
+    const t0 = performance.now();
+    let failed = false;
+    let error: unknown = null;
+    try {
+      this.#db.exec(sql);
+    } catch (e) {
+      failed = true;
+      error = e;
+    }
+    this.#recordTx(print, t0, performance.now(), false, 0);
+    if (failed) {
+      this.#rollbackIfOpen();
+      throw webSqlError(error);
+    }
+  }
+
   beginStep(budget: SqlBudget): SqlWithin<null> {
     if (this.#capi === undefined) return { refused: "no_budgets" };
     if (this.#step !== null || this.#stepOut !== null) return { refused: "step_open" };
@@ -722,18 +764,30 @@ export class WasmSql implements Sql {
     // A step whose budget is spent as it begins runs no BEGIN and is out at once, as on every host: spent is no steps
     // left or its time already out (`ms: 0`); giving way never is here, the worker seeing no message wait (`Armed`).
     if (budget.steps === 0 || (budget.ms !== undefined && budget.ms <= 0)) return { preempted: { by: budget.steps === 0 ? "steps" : "ms", steps: 0, ms: 0, fp: "" } };
+    const { print } = this.#keep("BEGIN IMMEDIATE", false);
+    const capi = this.#capi;
+    if (this.#misses < 0) this.#misses = capi.cacheMisses(this.#db.pointer!);
     const armed = new Armed(budget);
     const t0 = performance.now();
     armed.start(t0);
     this.#arm(armed);
+    let failed = false;
+    let error: unknown = null;
     try {
       this.#db.exec("BEGIN IMMEDIATE");
     } catch (e) {
+      failed = true;
+      error = e;
+    }
+    const t1 = performance.now();
+    const preempted = failed && armed.by !== null;
+    this.#recordTx(print, t0, t1, preempted, armed.steps);
+    if (failed) {
       this.#disarm();
       this.#rollbackIfOpen();
       // (its own budget stopping the BEGIN is the step out of it)
-      if (armed.by !== null) return { preempted: { by: armed.by, steps: armed.steps, ms: Math.floor(performance.now() - t0), fp: "" } };
-      throw webSqlError(e);
+      if (preempted) return { preempted: { by: armed.by!, steps: armed.steps, ms: Math.floor(t1 - t0), fp: "" } };
+      throw webSqlError(error);
     }
     this.#step = armed;
     return { done: null };
@@ -747,12 +801,7 @@ export class WasmSql implements Sql {
     if (!armed) throw new SqlError("no step open", "other");
     this.#step = null;
     this.#disarm();
-    try {
-      if (this.inTransaction()) this.#db.exec(commit ? "COMMIT" : "ROLLBACK");
-    } catch (e) {
-      this.#rollbackIfOpen();
-      throw webSqlError(e);
-    }
+    if (this.inTransaction()) this.#execTx(commit ? "COMMIT" : "ROLLBACK");
     return { steps: armed.steps };
   }
 

@@ -470,214 +470,204 @@ fn finish_runtime_barrier(w : World, actor_stop : host_runtime::CancelToken, pre
 
 /// `updateRuntime` / `uninstallRuntime` on a worker: `how` run to its end, each line's step said; then read again.
 fn Updates::run_runtime(self : Updates, w : World, s : Scope, kind : String, gen : Int, task_stop : host_runtime::CancelToken, prev_done : Option[host_runtime::CancelToken], done : host_runtime::CancelToken, plan : How, removal : Bool, heal : Bool = false) -> Unit {
-  let data = self.data
-  let app = self.app
-  let door = self.door
-  let actor_stop = self.stop
-  let works = self.works
-  let logins = self.logins
-  let node_lock = self.node_install_lock
-  let loose = self.loose.unwrap_or(s)
-  spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_runtime_run", fn() -> Unit {
-    let prev_ready = match prev_done {
-      Some(prev) => host_runtime::wait_for_done(w, prev, task_stop)
-      None => true
+  self.spawn_read(w, s, UpdatesReadJob::RuntimeRun(RuntimeRunJob::{ kind, gen, task_stop, prev_done, done, plan, removal, heal }))
+}
+
+fn run_runtime_body(w : World, loose : Scope, data : String, app : String, door : host_upkeep::UpdatesDoor, actor_stop : host_runtime::CancelToken, logins : host_upkeep::MachineLogins, works : Works, node_lock : Mutex[Int], job : RuntimeRunJob) -> Unit {
+  let (kind, gen, task_stop, prev_done, done, plan, removal, heal) = (job.kind, job.gen, job.task_stop, job.prev_done, job.done, job.plan, job.removal, job.heal)
+  let prev_ready = match prev_done {
+    Some(prev) => host_runtime::wait_for_done(w, prev, task_stop)
+    None => true
+  }
+  if !prev_ready || host_runtime::cancelled(task_stop) {
+    works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
+    finish_runtime_barrier(w, actor_stop, prev_done, done)
+    return
+  }
+  let base_path = logins.command_path(w, kind_command(kind))
+  match plan.node {
+    Some(own) => match install_own_node(w, task_stop, node_lock, data, own, own_node_dist_base(w), base_path, fn(step : host_upkeep::Said) -> Unit { works.put(door, Work::Progress(kind, gen, step, None)) }) {
+      Ok(_) => ()
+      Err(why) => {
+        host_runtime::cancel(done)
+        let cancelled = host_runtime::cancelled(task_stop)
+        let read = read_runtime(w, actor_stop, logins, data, app, kind)
+        works.put(door, Work::RuntimeEnded(kind, gen, if cancelled { None } else { Some(why) }, Some(read), removal, cancelled))
+        return
+      }
     }
-    if !prev_ready || host_runtime::cancelled(task_stop) {
-      works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
-      finish_runtime_barrier(w, actor_stop, prev_done, done)
-      return
-    }
-    let base_path = logins.command_path(w, kind_command(kind))
-    match plan.node {
-      Some(own) => match install_own_node(w, task_stop, node_lock, data, own, own_node_dist_base(w), base_path, fn(step : host_upkeep::Said) -> Unit { works.put(door, Work::Progress(kind, gen, step, None)) }) {
-        Ok(_) => ()
-        Err(why) => {
-          host_runtime::cancel(done)
-          let cancelled = host_runtime::cancelled(task_stop)
-          let read = read_runtime(w, actor_stop, logins, data, app, kind)
-          works.put(door, Work::RuntimeEnded(kind, gen, if cancelled { None } else { Some(why) }, Some(read), removal, cancelled))
-          return
-        }
+    None => ()
+  }
+  if host_runtime::cancelled(task_stop) {
+    host_runtime::cancel(done)
+    works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
+    return
+  }
+  let path = path_with_own_nodes(base_path, data)
+  note_removing(data, kind, removal)
+  // (an npm package installed beside the one in place, and put there once it runs)
+  let side = if removal { None } else { side_plan(w, task_stop, plan, kind, path) }
+  // (an npm package's builds fetched here first, measured; `plan` pinned to them)
+  let asked = match side { Some(x) => x.how; None => plan }
+  let fetched = if removal { None } else { fetch_npm_builds(w, loose, task_stop, door, works, kind, gen, asked, path) }
+  if host_runtime::cancelled(task_stop) {
+    match side { Some(x) => x.drop(); None => () }
+    host_runtime::cancel(done)
+    works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
+    return
+  }
+  let plan = match fetched { Some(v) => pin_npm_version(asked, kind_package(kind), v, false); None => asked }
+  let watch_stop = host_runtime::CancelToken::child(task_stop)
+  let home = station_sys::env_homedir()
+  if kind == "agy" && !removal {
+    spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_agy_download", fn() -> Unit { watch_agy_download(w, task_stop, watch_stop, door, works, gen, home) }) })
+  }
+  // (Claude Code's own installer, not `claude update` nor Homebrew)
+  if kind == "claude" && !removal && (plan.program == "/bin/sh" || plan.program == "powershell") {
+    spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_claude_download", fn() -> Unit { watch_claude_download(w, task_stop, watch_stop, door, works, gen, home) }) })
+  }
+  if kind == "kiro" && !removal && plan.program == "/bin/sh" {
+    let places = kiro_places(main_env_get(w, "TMPDIR"), home).to_imm()
+    let before = kiro_staging_now(places).to_imm()
+    spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_kiro_download", fn() -> Unit { watch_kiro_download(w, task_stop, watch_stop, door, works, gen, places, before) }) })
+  }
+  let on_line = fn(line : String) -> Unit {
+    if host_runtime::cancelled(task_stop) { return }
+    match step_of(line) {
+      Some(step) => {
+        // (Claude Code's installer setting its build up: its download looked at no more)
+        if kind == "claude" && step.same(said("station.updates.installing", [])) { host_runtime::cancel(watch_stop) }
+        works.put(door, Work::Progress(kind, gen, step, None))
       }
       None => ()
     }
-    if host_runtime::cancelled(task_stop) {
-      host_runtime::cancel(done)
-      works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
-      return
-    }
-    let path = path_with_own_nodes(base_path, data)
-    note_removing(data, kind, removal)
-    // (an npm package installed beside the one in place, and put there once it runs)
-    let side = if removal { None } else { side_plan(w, task_stop, plan, kind, path) }
-    // (an npm package's builds fetched here first, measured; `plan` pinned to them)
-    let asked = match side { Some(x) => x.how; None => plan }
-    let fetched = if removal { None } else { fetch_npm_builds(w, loose, task_stop, door, works, kind, gen, asked, path) }
-    if host_runtime::cancelled(task_stop) {
-      match side { Some(x) => x.drop(); None => () }
-      host_runtime::cancel(done)
-      works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
-      return
-    }
-    let plan = match fetched { Some(v) => pin_npm_version(asked, kind_package(kind), v, false); None => asked }
-    let watch_stop = host_runtime::CancelToken::child(task_stop)
-    let home = station_sys::env_homedir()
-    if kind == "agy" && !removal {
-      spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_agy_download", fn() -> Unit { watch_agy_download(w, task_stop, watch_stop, door, works, gen, home) }) })
-    }
-    // (Claude Code's own installer, not `claude update` nor Homebrew)
-    if kind == "claude" && !removal && (plan.program == "/bin/sh" || plan.program == "powershell") {
-      spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_claude_download", fn() -> Unit { watch_claude_download(w, task_stop, watch_stop, door, works, gen, home) }) })
-    }
-    if kind == "kiro" && !removal && plan.program == "/bin/sh" {
-      let places = kiro_places(main_env_get(w, "TMPDIR"), home).to_imm()
-      let before = kiro_staging_now(places).to_imm()
-      spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_kiro_download", fn() -> Unit { watch_kiro_download(w, task_stop, watch_stop, door, works, gen, places, before) }) })
-    }
-    let on_line = fn(line : String) -> Unit {
-      if host_runtime::cancelled(task_stop) { return }
-      match step_of(line) {
-        Some(step) => {
-          // (Claude Code's installer setting its build up: its download looked at no more)
-          if kind == "claude" && step.same(said("station.updates.installing", [])) { host_runtime::cancel(watch_stop) }
-          works.put(door, Work::Progress(kind, gen, step, None))
-        }
-        None => ()
-      }
-    }
-    let (ok, said_text, code) = run_lines(w, task_stop, plan, path, [], RUNTIME_LIMIT_MS, on_line)
-    // (an index npm cached before the version fetched: read again)
-    let (ok, said_text, code) = match fetched {
-      Some(v) if !ok && !host_runtime::cancelled(task_stop) && no_such_version(said_text) => run_lines(w, task_stop, pin_npm_version(asked, kind_package(kind), v, true), path, [], RUNTIME_LIMIT_MS, on_line)
-      _ => (ok, said_text, code)
-    }
-    host_runtime::cancel(watch_stop)
-    let unplaced = match side {
-      Some(x) if ok => x.place(w, task_stop, data, kind, path, heal)
-      Some(x) => { x.drop(); None }
-      None => None
-    }
-    // (ended by itself: nothing of it is half done)
-    if removal && (ok || code > 0) { note_removing(data, kind, false) }
-    host_runtime::cancel(done)
-    if host_runtime::cancelled(task_stop) {
-      works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
-      return
-    }
-    let words = host_upkeep::config_lang(w, data)
-    let failed : Option[host_upkeep::Said] = if code == -2 { Some(said("station.updates.timedOut", [])) } else if !ok {
-      match plan.no_update { Some(n) if n == code => Some(said("station.updates.noApplicableUpdate", [("program", no_update_program_label(plan.program)), ("said", tail_said(said_text, words))])); _ => Some(host_upkeep::Said::Text(tail_said(said_text, words))) }
-    } else { unplaced }
-    works.put(door, Work::RuntimeEnded(kind, gen, failed, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, false))
-  }) })
+  }
+  let (ok, said_text, code) = run_lines(w, task_stop, plan, path, [], RUNTIME_LIMIT_MS, on_line)
+  // (an index npm cached before the version fetched: read again)
+  let (ok, said_text, code) = match fetched {
+    Some(v) if !ok && !host_runtime::cancelled(task_stop) && no_such_version(said_text) => run_lines(w, task_stop, pin_npm_version(asked, kind_package(kind), v, true), path, [], RUNTIME_LIMIT_MS, on_line)
+    _ => (ok, said_text, code)
+  }
+  host_runtime::cancel(watch_stop)
+  let unplaced = match side {
+    Some(x) if ok => x.place(w, task_stop, data, kind, path, heal)
+    Some(x) => { x.drop(); None }
+    None => None
+  }
+  // (ended by itself: nothing of it is half done)
+  if removal && (ok || code > 0) { note_removing(data, kind, false) }
+  host_runtime::cancel(done)
+  if host_runtime::cancelled(task_stop) {
+    works.put(door, Work::RuntimeEnded(kind, gen, None, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, true))
+    return
+  }
+  let words = host_upkeep::config_lang(w, data)
+  let failed : Option[host_upkeep::Said] = if code == -2 { Some(said("station.updates.timedOut", [])) } else if !ok {
+    match plan.no_update { Some(n) if n == code => Some(said("station.updates.noApplicableUpdate", [("program", no_update_program_label(plan.program)), ("said", tail_said(said_text, words))])); _ => Some(host_upkeep::Said::Text(tail_said(said_text, words))) }
+  } else { unplaced }
+  works.put(door, Work::RuntimeEnded(kind, gen, failed, Some(read_runtime(w, actor_stop, logins, data, app, kind)), removal, false))
 }
 
 /// `repairCodexInBackground`: installs `@openai/codex@latest` into `prefix`, verifies `--version`, atomically swaps
 /// the `found.on_path` entry (keeping `.bak`), and reports the refreshed runtime state back to the updates actor.
 fn Updates::run_codex_repair(self : Updates, w : World, s : Scope, gen : Int, task_stop : host_runtime::CancelToken, prev_done : Option[host_runtime::CancelToken], done : host_runtime::CancelToken, found : Found, plan : How, prefix : String) -> Unit {
-  let data = self.data
-  let app = self.app
-  let door = self.door
-  let actor_stop = self.stop
-  let works = self.works
-  let logins = self.logins
-  let node_lock = self.node_install_lock
+  self.spawn_read(w, s, UpdatesReadJob::CodexRepair(CodexRepairJob::{ gen, task_stop, prev_done, done, found, plan, prefix }))
+}
+
+fn run_codex_repair_body(w : World, loose : Scope, data : String, app : String, door : host_upkeep::UpdatesDoor, actor_stop : host_runtime::CancelToken, logins : host_upkeep::MachineLogins, works : Works, node_lock : Mutex[Int], job : CodexRepairJob) -> Unit {
+  let (gen, task_stop, prev_done, done, found, plan, prefix) = (job.gen, job.task_stop, job.prev_done, job.done, job.found, job.plan, job.prefix)
   let home = station_sys::env_homedir()
   let os = station_sys::os_name()
   let captured_lstat = station_sys::lstat_raw(found.on_path).unwrap_or("")
   let captured_stat = station_sys::stat_raw(found.on_path).unwrap_or("")
-  let loose = self.loose.unwrap_or(s)
-  spawn(loose, fn() -> Unit { host_mesh::loose_thread("updates_codex_repair", fn() -> Unit {
-    let cleanup_prefix = fn() -> Unit { drop_codex_repair(data, prefix) }
-    let prev_ready = match prev_done {
-      Some(prev) => host_runtime::wait_for_done(w, prev, task_stop)
-      None => true
-    }
-    if !prev_ready || host_runtime::cancelled(task_stop) {
-      cleanup_prefix()
-      works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
-      finish_runtime_barrier(w, actor_stop, prev_done, done)
-      return
-    }
-    let base_path = logins.command_path(w, "codex")
-    match plan.node {
-      Some(own) => match install_own_node(w, task_stop, node_lock, data, own, own_node_dist_base(w), base_path, fn(step : host_upkeep::Said) -> Unit { works.put(door, Work::Progress("codex", gen, step, None)) }) {
-        Ok(_) => ()
-        Err(why) => {
-          let cancelled = host_runtime::cancelled(task_stop)
-          cleanup_prefix()
-          host_runtime::cancel(done)
-          works.put(door, Work::RuntimeEnded("codex", gen, if cancelled { None } else { Some(why) }, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, cancelled))
-          return
-        }
-      }
-      None => ()
-    }
-    if host_runtime::cancelled(task_stop) {
-      cleanup_prefix()
-      host_runtime::cancel(done)
-      works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
-      return
-    }
-    let path = path_with_own_nodes(base_path, data)
-    let fetched = fetch_npm_builds(w, loose, task_stop, door, works, "codex", gen, plan, path)
-    if host_runtime::cancelled(task_stop) {
-      cleanup_prefix()
-      host_runtime::cancel(done)
-      works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
-      return
-    }
-    let on_line = fn(line : String) -> Unit {
-      if host_runtime::cancelled(task_stop) { return }
-      match step_of(line) { Some(step) => works.put(door, Work::Progress("codex", gen, step, None)); None => () }
-    }
-    let pinned = match fetched { Some(v) => pin_npm_version(plan, "@openai/codex", v, false); None => plan }
-    note_codex_repair(data, prefix, found.on_path)
-    let (ok, said_text, code) = run_lines(w, task_stop, pinned, path, [], RUNTIME_LIMIT_MS, on_line)
-    // (an index npm cached before the version fetched: read again)
-    let (ok, said_text, code) = match fetched {
-      Some(v) if !ok && !host_runtime::cancelled(task_stop) && no_such_version(said_text) => run_lines(w, task_stop, pin_npm_version(plan, "@openai/codex", v, true), path, [], RUNTIME_LIMIT_MS, on_line)
-      _ => (ok, said_text, code)
-    }
-    if host_runtime::cancelled(task_stop) {
-      cleanup_prefix()
-      host_runtime::cancel(done)
-      works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
-      return
-    }
-    let words = host_upkeep::config_lang(w, data)
-    let launcher = prefix + "/bin/codex"
-    let mut switched = false
-    let failed : Option[host_upkeep::Said] = if code == -2 {
-      Some(said("station.updates.timedOut", []))
-    } else if !ok {
-      Some(host_upkeep::Said::Text(tail_said(said_text, words)))
-    } else if captured_lstat == "" || captured_stat == "" {
-      Some(said("station.updates.codexRepairIncomplete", []))
-    } else {
-      let runs = side_runs(w, task_stop, launcher, plan.node, path)
-      if host_runtime::cancelled(task_stop) {
+  let cleanup_prefix = fn() -> Unit { drop_codex_repair(data, prefix) }
+  let prev_ready = match prev_done {
+    Some(prev) => host_runtime::wait_for_done(w, prev, task_stop)
+    None => true
+  }
+  if !prev_ready || host_runtime::cancelled(task_stop) {
+    cleanup_prefix()
+    works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
+    finish_runtime_barrier(w, actor_stop, prev_done, done)
+    return
+  }
+  let base_path = logins.command_path(w, "codex")
+  match plan.node {
+    Some(own) => match install_own_node(w, task_stop, node_lock, data, own, own_node_dist_base(w), base_path, fn(step : host_upkeep::Said) -> Unit { works.put(door, Work::Progress("codex", gen, step, None)) }) {
+      Ok(_) => ()
+      Err(why) => {
+        let cancelled = host_runtime::cancelled(task_stop)
         cleanup_prefix()
         host_runtime::cancel(done)
-        works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
+        works.put(door, Work::RuntimeEnded("codex", gen, if cancelled { None } else { Some(why) }, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, cancelled))
         return
       }
-      if runs && codex_host_runs(w, task_stop, launcher, plan.node, path) {
-        let suffix = station_sys::random_hex(8).unwrap_or(clock_now_ms(w).to_string())
-        let backup = found.on_path + ".stillfail-backup-" + suffix
-        match switch_codex_checked(w, found, captured_lstat, captured_stat, launcher, home, os, backup) {
-          Ok(_) => { let (kept, why) = codex_switched(w, path, found.on_path, launcher, backup); switched = kept; if why is None { works.put(door, Work::Repaired(gen, backup)) }; why }
-          Err(_) => Some(said("station.updates.codexRepairIncomplete", []))
-        }
-      } else {
-        Some(said("station.updates.codexRepairIncomplete", []))
-      }
     }
-    if switched { codex_repair_done(prefix) } else { cleanup_prefix() }
+    None => ()
+  }
+  if host_runtime::cancelled(task_stop) {
+    cleanup_prefix()
     host_runtime::cancel(done)
-    works.put(door, Work::RuntimeEnded("codex", gen, failed, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, false))
-  }) })
+    works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
+    return
+  }
+  let path = path_with_own_nodes(base_path, data)
+  let fetched = fetch_npm_builds(w, loose, task_stop, door, works, "codex", gen, plan, path)
+  if host_runtime::cancelled(task_stop) {
+    cleanup_prefix()
+    host_runtime::cancel(done)
+    works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
+    return
+  }
+  let on_line = fn(line : String) -> Unit {
+    if host_runtime::cancelled(task_stop) { return }
+    match step_of(line) { Some(step) => works.put(door, Work::Progress("codex", gen, step, None)); None => () }
+  }
+  let pinned = match fetched { Some(v) => pin_npm_version(plan, "@openai/codex", v, false); None => plan }
+  note_codex_repair(data, prefix, found.on_path)
+  let (ok, said_text, code) = run_lines(w, task_stop, pinned, path, [], RUNTIME_LIMIT_MS, on_line)
+  // (an index npm cached before the version fetched: read again)
+  let (ok, said_text, code) = match fetched {
+    Some(v) if !ok && !host_runtime::cancelled(task_stop) && no_such_version(said_text) => run_lines(w, task_stop, pin_npm_version(plan, "@openai/codex", v, true), path, [], RUNTIME_LIMIT_MS, on_line)
+    _ => (ok, said_text, code)
+  }
+  if host_runtime::cancelled(task_stop) {
+    cleanup_prefix()
+    host_runtime::cancel(done)
+    works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
+    return
+  }
+  let words = host_upkeep::config_lang(w, data)
+  let launcher = prefix + "/bin/codex"
+  let mut switched = false
+  let failed : Option[host_upkeep::Said] = if code == -2 {
+    Some(said("station.updates.timedOut", []))
+  } else if !ok {
+    Some(host_upkeep::Said::Text(tail_said(said_text, words)))
+  } else if captured_lstat == "" || captured_stat == "" {
+    Some(said("station.updates.codexRepairIncomplete", []))
+  } else {
+    let runs = side_runs(w, task_stop, launcher, plan.node, path)
+    if host_runtime::cancelled(task_stop) {
+      cleanup_prefix()
+      host_runtime::cancel(done)
+      works.put(door, Work::RuntimeEnded("codex", gen, None, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, true))
+      return
+    }
+    if runs && codex_host_runs(w, task_stop, launcher, plan.node, path) {
+      let suffix = station_sys::random_hex(8).unwrap_or(clock_now_ms(w).to_string())
+      let backup = found.on_path + ".stillfail-backup-" + suffix
+      match switch_codex_checked(w, found, captured_lstat, captured_stat, launcher, home, os, backup) {
+        Ok(_) => { let (kept, why) = codex_switched(w, path, found.on_path, launcher, backup); switched = kept; if why is None { works.put(door, Work::Repaired(gen, backup)) }; why }
+        Err(_) => Some(said("station.updates.codexRepairIncomplete", []))
+      }
+    } else {
+      Some(said("station.updates.codexRepairIncomplete", []))
+    }
+  }
+  if switched { codex_repair_done(prefix) } else { cleanup_prefix() }
+  host_runtime::cancel(done)
+  works.put(door, Work::RuntimeEnded("codex", gen, failed, Some(read_runtime(w, actor_stop, logins, data, app, "codex")), false, false))
 }
 
 /// `runLines`: a command to its end (`limit_ms` at most, cancelled by `stop`, its whole group ended on timeout/stop),

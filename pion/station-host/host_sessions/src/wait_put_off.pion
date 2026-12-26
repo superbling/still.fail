@@ -1,0 +1,98 @@
+import "base_codec"
+import "sql_db"
+
+// When the station tries a turn again by itself (`is_retrying_wait`) is said to people by that turn alone, here and on
+// every device: `wait_seconds` after it ended, by the wall clock. So a try put off as it came due, or brought forward, is
+// written there too: a row whose time is long past tells nobody when its chat goes on. That time is the one there is: the
+// timer here (`owner.waiting`) is armed to it, and a station that starts, a chat that comes here and a computer that slept
+// arm it to the same time again (`wait_left_ms`).
+
+// The wait of `key`, by its turn `last`, is over in `ms` from now, or as soon after as such a try may be made (`net_place`).
+// `seconds`: the wait it was armed with, handed on.
+fn put_wait_off(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  last : Map[String, base_codec::Json],
+  ms : Int64,
+  seconds : Int64,
+  now_ms : Int64,
+  now_mono_ms : Int64,
+) -> Unit {
+  let from = now_mono_ms + ms
+  let due = if is_net_wait(last) { net_place(owner, key, now_mono_ms - (now_ms - int_column(last, "ended_at")), from) } else { from }
+  let _ = wait_till(db, owner, key, last, due, seconds, now_ms, now_mono_ms)
+}
+
+// timer: backoff. A try put off whose chat could not be told so is looked at again after this, and its chat told then.
+let UNTOLD_LOOK_MS : Int64 = 30000L
+
+// The wait of `key`, by its turn `last`, is over at `due_mono_ms`, and its chat told so. Where the store does not take that
+// time (false), its chat says another: one due later yet is not brought forward, one put off is looked at again soon.
+fn wait_till(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  last : Map[String, base_codec::Json],
+  due_mono_ms : Int64,
+  seconds : Int64,
+  now_ms : Int64,
+  now_mono_ms : Int64,
+) -> Bool {
+  let sooner = match owner.waiting.get(key) { Some(t) => due_mono_ms < t.due_mono_ms; None => false }
+  let told = tell_wait(db, owner, key, last, now_ms + due_mono_ms - now_mono_ms)
+  if told || !sooner {
+    let soon = now_mono_ms + UNTOLD_LOOK_MS
+    owner.waiting.set(key, WaitingTimer::{ due_mono_ms: if told || due_mono_ms < soon { due_mono_ms } else { soon }, seconds: if seconds > 0L { seconds } else { 1L } })
+  }
+  told
+}
+
+// The chat of `key` told that its turn `last` is tried again at `at_ms`. False: the store, not written now, says what it
+// said.
+fn tell_wait(db : sql_db::Db, owner : TurnOwner, key : String, last : Map[String, base_codec::Json], at_ms : Int64) -> Bool {
+  let ended = int_column(last, "ended_at")
+  if !is_retrying_wait(last) || ended <= 0L { return true }
+  let secs = (at_ms - ended + 999L) / 1000L
+  match db.run_outflow_session("UPDATE turns SET wait_seconds=?3 WHERE id=?1 AND session_key=?2 AND declared='waiting' AND ended_at IS NOT NULL", [base_codec::json_str(text_column(last, "id")), base_codec::json_str(key), base_codec::json_int64(if secs < 1L { 1L } else { secs })], key) {
+    Ok(n) if n > 0 => { told_session(owner, key); true }
+    _ => false
+  }
+}
+
+// How long at `now_ms` the wait the turn `row` ended with has yet to go, as its chat was told it. A limit says no time of
+// its own there: it is looked at now, and waited for again where it stands. None: it waits for nothing.
+fn wait_left_ms(row : Map[String, base_codec::Json], now_ms : Int64) -> Option[Int64] {
+  let refill = is_rate_limit_refill(row)
+  if !wait_outcome_eligible(row) || !(refill || text_column(row, "declared") == "waiting") { return None }
+  let secs = wait_seconds_of(row)
+  match sql_db::row_val(row, "ended_at") {
+    Num(e, _) if secs > 0L => { let left = e.to_int64() + secs * 1000L - now_ms; Some(if left > 0L { left } else { 0L }) }
+    _ => if refill { Some(0L) } else { None }
+  }
+}
+
+// The computer slept since the last look: where the monotonic clock stood still meanwhile (Linux) so did every timer here,
+// while the time each chat was told went by. Each is armed again to that time, never later than it stood, so one armed
+// since the computer woke stays as it is. A store not read now is asked again with the next look.
+fn waits_slept(db : sql_db::Db, owner : TurnOwner, now_ms : Int64, now_mono_ms : Int64) -> Unit {
+  let slept = match owner.retries.clocks { Some((ms, mono)) if now_mono_ms >= mono => (now_ms - ms) - (now_mono_ms - mono); _ => 0L }
+  if slept >= WAKE_JUMP_MS {
+    let told = fn(key : String, due_mono_ms : Int64) -> Result[Int64, sql_db::SqlError] {
+      match standing_turn(db, key)? {
+        Some(last) if wait_left_ms(last, now_ms) is Some(left) && now_mono_ms + left < due_mono_ms => Ok(now_mono_ms + left)
+        _ => Ok(due_mono_ms)
+      }
+    }
+    for key in owner.waiting.keys() {
+      let t = owner.waiting[key]
+      match told(key, t.due_mono_ms) { Ok(due_mono_ms) => owner.waiting.set(key, WaitingTimer::{ ..t, due_mono_ms }); Err(_) => return }
+    }
+    for b in borrow_items(owner, BorrowQueueKind::Redeliver) {
+      match told(b.key, b.due_mono_ms) { Ok(due_mono_ms) => owner.retries.borrow_queue_set(BorrowQueueKind::Redeliver, b.key, BorrowRetry::{ ..b, due_mono_ms }); Err(_) => return }
+    }
+    // (held for a mark that ends by the wall clock: asked again whether it stands)
+    let _ = team_waits_over(owner, now_mono_ms)
+  }
+  owner.retries.clocks = Some((now_ms, now_mono_ms))
+}

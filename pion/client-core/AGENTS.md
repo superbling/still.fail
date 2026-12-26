@@ -87,7 +87,7 @@ See the root `AGENTS.md` for references to client/core-ts. Follow the local rule
 
 ## Verify
 
-- `pionc fmt --check pion/client-core`, `pionc check --json pion/client-core`, `pionc test --json pion/client-core`
+- `pionc fmt --check pion/client-core`, `pionc check --json pion/client-core`, `pionc test --json pion/client-core` (on a Mac behind `pion/client-core/test/mac-sqlite.sh`: Apple's SQLite fails some)
 - `node scripts/gen-pion-i18n.mjs --check` and each `pion/client-core/scripts/gen-*.mjs --check` for what you touched, and `node pion/client-core/scripts/open-o1-guard.mjs --check` after a change to the store's schema
 - `core_gate perf`, `core_gate budgets`, `core_gate view-work`, `core_gate pc-scale` (`pionc build --release pion/client-core/packages/core_gate`), `cd pion/client-core/test && node --test core-alloc-gate.test.mjs` (no `pnpm`), and from the root `node pion/client-core/scripts/core-perf-bench.mjs --self-test`
 - `node --test pion/client-core/test/live-contract-cloud-station.test.mjs` (`pion-ui.yml`'s `pion-client-core-contract`): a new request the core sends the cloud or a station is added there

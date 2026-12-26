@@ -5,9 +5,19 @@
 import "host_runtime"
 import "station_replica"
 
+struct PrewrittenHead {
+  key : String
+  gen : String
+  bytes_sha256 : String
+  uploaded_at_ms : Int64
+}
+
 struct LivePrewrite {
   snap : Option[Catalog]
   mut leaves : Map[String, PrewrittenLeaf]
+  mut head : Option[PrewrittenHead]
+  mut root : Option[PrewrittenRoot]
+  mut flush_now_ms : Int64
   all_paths : Array[String]
   adopted_paths : Array[String]
   unpublished_paths : Array[String]
@@ -16,7 +26,50 @@ struct LivePrewrite {
 }
 
 fn live_empty_prewrite() -> LivePrewrite {
-  LivePrewrite::{ snap: None, leaves: Map::new(), all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false }
+  LivePrewrite::{
+    snap: None, leaves: Map::new(), head: None, root: None, flush_now_ms: -1L,
+    all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false,
+  }
+}
+
+/// Fail-closed validation before passing an unlocked prewritten head to `LiveView::publish`.
+fn catalog_filter_prewritten_head(
+  cat : Catalog,
+  pw_head : Option[PrewrittenHead],
+  now_ms : Int64,
+  swept : Bool = false,
+) -> Option[PrewrittenHead] {
+  if swept { return None }
+  match pw_head {
+    Some(pw) => {
+      if now_ms < pw.uploaded_at_ms || now_ms - pw.uploaded_at_ms >= LIVE_SWEEP_VERIFY_MS {
+        return None
+      }
+      if cat.previous.contains(pw.key) || cat.retired.contains(pw.key) { return None }
+      Some(pw)
+    }
+    None => None
+  }
+}
+
+/// Adopts a prewritten head only when path format, safety sets, gen, and serialized bytes digest match.
+fn live_adopt_prewritten_head(
+  cat : Catalog,
+  prior_objects : Map[String, Bool],
+  gen : String,
+  bytes : Bytes,
+  pw_head : Option[PrewrittenHead],
+) -> Option[String] {
+  match pw_head {
+    Some(pw) if pw.gen == gen &&
+    pw.key.starts_with(cat.base + "/objects/head/") &&
+    cat.valid_object(pw.key) &&
+    !prior_objects.contains(pw.key) &&
+    !cat.previous.contains(pw.key) &&
+    !cat.retired.contains(pw.key) &&
+    pw.bytes_sha256 == crypto::sha256_hex(bytes) => Some(pw.key)
+    _ => None
+  }
 }
 
 fn live_note_publish_err(cat : Catalog, prewrite : Option[LivePrewrite]) -> Unit {
@@ -27,6 +80,68 @@ fn live_note_publish_err(cat : Catalog, prewrite : Option[LivePrewrite]) -> Unit
       for p in pages { pw.unpublished_paths.push(p) }
     }
   }
+}
+
+fn live_adopt_prior_pack_missing_or_corrupt(e : String) -> Bool {
+  e == s3_error_text(station_replica::S3ErrorKind::NotFound) ||
+  e == catalog_bad ||
+  e == "Invalid backup bundle" ||
+  e == "SFB1 frame truncated"
+}
+
+/// Groups `b:s:` priors across `bundles` by bundle locator before `live_adopt_bundle` so
+/// each distinct pack is opened at most once even when a full 2048 cache uses one replay slot.
+fn live_precheck_adopt_small_priors(
+  cat : Catalog,
+  inv : LiveInventory,
+  bundles : Array[LiveStagedBundle],
+  contended : Bool,
+  prev_set : Map[String, Bool],
+) -> Result[Map[String, Bool], String] {
+  let seen : Map[String, Bool] = Map::new()
+  let by_loc : Map[String, Array[String]] = Map::new()
+  for b in bundles {
+    if prev_set.contains(b.path) { continue }
+    for stored in b.entries {
+      if inv.present.contains(stored) || (!contended && inv.broken.contains(stored)) || seen.contains(stored) {
+        continue
+      }
+      match cat.get("c:" + stored)? {
+        Some(prior) if prior == "b:s:" + stored => match cat.get(prior)? {
+          Some(loc) => match live_bundle_path(cat, loc) {
+            Ok(bp) if !prev_set.contains(bp) => {
+              seen.set(stored, true)
+              let group = by_loc.get(loc).unwrap_or([])
+              group.push(stored)
+              by_loc.set(loc, group)
+            }
+            _ => ()
+          }
+          None => ()
+        }
+        _ => ()
+      }
+    }
+  }
+  let checked_broken : Map[String, Bool] = Map::new()
+  for loc in by_loc.keys() {
+    let group = by_loc[loc]
+    match cat.open_pack(loc) {
+      Ok(pack) => {
+        let have : Map[String, Bool] = Map::new()
+        for e in pack.dir.entries { have.set(catalog_logical(e.hash, e.stored), true) }
+        for stored in group {
+          if have.contains("b:s:" + stored) { inv.present.set(stored, true) }
+          else { checked_broken.set(stored, true) }
+        }
+      }
+      Err(e) if live_adopt_prior_pack_missing_or_corrupt(e) => {
+        for stored in group { checked_broken.set(stored, true) }
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(checked_broken)
 }
 
 fn live_prewrite_pass(
@@ -49,8 +164,12 @@ fn live_prewrite_pass(
   let stop = fn() -> Bool { host_runtime::cancelled(level.stop) }
   if stop() { return Err(S3_STOPPED) }
   let snap = plan.cat.clone_readonly_snapshot()
-  let pw = LivePrewrite::{ snap: Some(snap), leaves: Map::new(), all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false }
-  let step_res = fn() -> Result[Map[String, PrewrittenLeaf], String] {
+  let pw = LivePrewrite::{
+    snap: Some(snap), leaves: Map::new(), head: None, root: None, flush_now_ms: -1L,
+    all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false,
+  }
+  let mut adopt_precheck_err : Option[String] = None
+  let step_res = fn() -> Result[Unit, String] {
     let snap_view = LiveView::new(level.client, head.workspace, head.origin, snap)?
     let inv_copy = LiveInventory::{ present: plan.inv.present.copy(), broken: plan.inv.broken.copy() }
     let meta_copy = plan.meta.copy()
@@ -60,40 +179,117 @@ fn live_prewrite_pass(
     let now_ms = snap.client.catalog_time()
     for c in stager.cas_order {
       if stop() { return Err(S3_STOPPED) }
-      if !live_adopt_cas(snap, inv_copy, c, false, false, now_ms, dummy_carry, prev_set)? { pw.aborted = true; return Ok(Map::new()) }
+      if !live_adopt_cas(snap, inv_copy, c, false, false, now_ms, dummy_carry, prev_set)? { pw.aborted = true; return Ok(()) }
+    }
+    let pre_broken = match live_precheck_adopt_small_priors(snap, inv_copy, stager.bundles, false, prev_set) {
+      Ok(b) => b
+      Err(e) => { adopt_precheck_err = Some(e); return Err(e) }
     }
     for b in stager.bundles {
       if stop() { return Err(S3_STOPPED) }
-      if !live_adopt_bundle(snap, inv_copy, b, false, false, now_ms, dummy_carry, prev_set)? { pw.aborted = true; return Ok(Map::new()) }
+      if !live_adopt_bundle(snap, inv_copy, b, false, false, now_ms, dummy_carry, prev_set, checked_broken=Some(pre_broken))? { pw.aborted = true; return Ok(()) }
     }
     for hash in stager.meta.keys() {
       let m = stager.meta[hash]
       if inv_copy.present.contains(m.stored_sha256) { meta_copy.set(hash, m) }
     }
-    let (pub_head, pub_meta, retire_arg, chk_arg) = match plan.current {
+    let (pub_head, pub_meta, retire_arg, chk_arg, pub_logs, keep_ledger) = match plan.current {
       Some(old) if stager.stepped && !old.head.partial => {
         let (claimed, claims) = live_claimed(old, head, tf, meta_copy, inv_copy.present)
-        (claimed, claims, false, None)
+        (claimed, claims, false, None, Some(old.logs), true)
       }
       _ => {
         let transcripts : Map[String, Int64] = Map::new()
         for hash in tf.keys() { if inv_copy.present.contains(hash) || meta_copy.contains(hash) { transcripts.set(hash, tf[hash]) } }
         let wire = station_replica::Head::{ ..head, transcript_files: Some(transcripts), transcript_manifest: None, partial: head.partial || plan.partial || stager.stepped }
-        (wire, meta_copy, retire && !wire.partial && stager.missing == 0, archive_releases)
+        let retire_older = retire && !wire.partial && stager.missing == 0
+        let logs : Map[String, String] = Map::new()
+        let mut logs_ok = true
+        for batch in wire.batches {
+          if !station_replica::is_batch(batch) || logs.contains(batch) { logs_ok = false; break }
+          match stager.resolved_logs.get(batch) {
+            Some(k) => logs.set(batch, k)
+            None => match stager.logs_by_batch.get(batch) {
+              Some(l) if !prev_set.contains(l.path) => logs.set(batch, l.path)
+              _ => { logs_ok = false; break }
+            }
+          }
+        }
+        (wire, meta_copy, retire_older, archive_releases, if logs_ok { Some(logs) } else { None }, false)
       }
     }
+    let gen = pub_head.gen
     let before = snap_view.refs(plan.heads)
-    let kept : Map[String, LiveHead] = Map::new()
+    let prior_objects = live_head_objects(plan.heads)?
+    let mut head_ok = false
+    let mut head_key = ""
+    let mut kept : Map[String, LiveHead] = Map::new()
     for g in plan.heads.keys() {
-      if !live_replaces(g, pub_head.gen, retire_arg) { kept.set(g, plan.heads[g]) }
+      if !live_replaces(g, gen, retire_arg) { kept.set(g, plan.heads[g]) }
     }
     let chunks : Map[String, Bool] = Map::new()
     match pub_head.transcript_files { Some(tmap) => { for hash in tmap.keys() { chunks.set(hash, true) } }; None => () }
-    kept.set(pub_head.gen, LiveHead::{
-      has_file_meta: true, head: pub_head, meta: pub_meta, key: "",
-      legacy: false, digest: "", logs: Map::new(), chunks: chunks, manifests: Map::new(),
-    })
+    if let Some(logs) = pub_logs {
+      // Independent random nonce key so a rejected prewritten head never collides with
+      // lock-time `plan.cat.allocate("head")` (which shares `plan.cat`'s `(seed, seq)`).
+      let cand_key = snap.base + "/objects/head/" + crypto::sha256_hex(ca_nonce()?) + ".enc"
+      kept.set(gen, LiveHead::{
+        has_file_meta: true, head: pub_head, meta: pub_meta, key: cand_key,
+        legacy: false, digest: "", logs: logs, chunks: chunks, manifests: Map::new(),
+      })
+      let kept_objects = live_head_objects(kept)?
+      let mut bad_obj = prior_objects.contains(cand_key) || prev_set.contains(cand_key) || snap.retired.contains(cand_key)
+      if !bad_obj {
+        for path in snap.previous { if prior_objects.contains(path) || kept_objects.contains(path) { bad_obj = true; break } }
+      }
+      if !bad_obj {
+        for path in snap.retired.keys() { if kept_objects.contains(path) { bad_obj = true; break } }
+      }
+      if !bad_obj {
+        let head_bytes = live_head_bytes(snap, pub_head, pub_meta, logs)?
+        if stop() { return Err(S3_STOPPED) }
+        // Track before PUT so a lost response still gets cleaned up if unadopted.
+        pw.all_paths.push(cand_key)
+        let head_put_ms = snap.client.catalog_time()
+        match snap_view.put(cand_key, "head/" + gen, head_bytes, tagged=true, control=true) {
+          Ok(()) => {
+            head_ok = true
+            head_key = cand_key
+            pw.head = Some(PrewrittenHead::{
+              key: head_key,
+              gen: gen,
+              bytes_sha256: crypto::sha256_hex(head_bytes),
+              uploaded_at_ms: head_put_ms,
+            })
+            for path in prior_objects.keys() {
+              if !kept_objects.contains(path) { snap.retire(path)? }
+            }
+            for g in plan.heads.keys() {
+              if g != gen && !kept.contains(g) { snap.set("h:" + g, Some("-"))?; snap.set("g:" + g, None)? }
+            }
+            snap.set("h:" + gen, Some(head_key))?
+            if !keep_ledger {
+              let ledger = live_ledger(snap)
+              snap.set("g:" + gen, if ledger == "" { None } else { Some(ledger) })?
+            }
+          }
+          Err(e) if stop() || e == S3_STOPPED || e == "S3 request cancelled" || e == s3_error_text(station_replica::S3ErrorKind::Cancelled) => return Err(S3_STOPPED)
+          Err(_) => { pw.aborted = true }
+        }
+      }
+    }
+    if !head_ok {
+      kept.set(gen, LiveHead::{
+        has_file_meta: true, head: pub_head, meta: pub_meta, key: "",
+        legacy: false, digest: "", logs: Map::new(), chunks: chunks, manifests: Map::new(),
+      })
+    }
     let after = snap_view.refs(kept)
+    if head_ok {
+      for old in before.legacy.keys() {
+        if old.starts_with(snap_view.base) && !after.legacy.contains(old) { snap.retire_legacy(old)? }
+      }
+    }
     let released_hashes : Array[String] = []
     for hash in before.stored.keys() { if !after.stored.contains(hash) { released_hashes.push(hash) } }
     for hash in live_by_page(snap, "f:", released_hashes) {
@@ -103,17 +299,26 @@ fn live_prewrite_pass(
     let added_hashes : Array[String] = []
     for hash in after.stored.keys() { if !before.stored.contains(hash) { added_hashes.push(hash) } }
     for hash in live_by_page(snap, "f:", added_hashes) { snap.set("f:" + hash, Some("1"))? }
+    pw.flush_now_ms = now_ms
     snap.flush_bundles(now_ms, archive_releases=chk_arg)?
-    snap.prewrite_dirty_leaves(fn(path : String) { pw.all_paths.push(path) }, stop, stopped_err=S3_STOPPED, on_abort=fn() { pw.aborted = true })
+    let leaves = snap.prewrite_dirty_leaves(fn(path : String) { pw.all_paths.push(path) }, stop, stopped_err=S3_STOPPED, on_abort=fn() { pw.aborted = true })?
+    pw.leaves = leaves
+    if !pw.aborted && head_ok {
+      pw.root = snap.prewrite_root(leaves, fn(path : String) { pw.all_paths.push(path) }, stop, stopped_err=S3_STOPPED, on_abort=fn() { pw.aborted = true })?
+    }
+    Ok(())
   }()
   match step_res {
-    Ok(leaves) => {
-      pw.leaves = leaves
-      Ok(pw)
-    }
+    Ok(()) => Ok(pw)
     Err(e) if stop() || e == S3_STOPPED || e == s3_error_text(station_replica::S3ErrorKind::Cancelled) => {
       live_delete_prewritten_best_effort(level, open_cat_opt=Some(snap), paths=pw.all_paths)
+      snap.release_caches()
       Err(S3_STOPPED)
+    }
+    Err(e) if adopt_precheck_err.is_some() => {
+      live_delete_prewritten_best_effort(level, open_cat_opt=Some(snap), paths=pw.all_paths)
+      snap.release_caches()
+      Err(e)
     }
     Err(_) => {
       pw.aborted = true

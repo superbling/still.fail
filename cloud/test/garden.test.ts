@@ -633,3 +633,64 @@ test("Concurrent finish expiry race keeps in-flight grant consumable without rev
   const afterDisc = (await (await owner("GET", root)).json()) as { garden?: unknown };
   assert.equal(afterDisc.garden, undefined);
 });
+
+test("Attachments go to Garden only once a manager said so: unanswered none, asked again for another Garden workspace", async (t) => {
+  const garden = fakeGarden();
+  const h = await harness({ garden: { respond: garden.respond } });
+  t.after(() => h.close());
+  const owner = h.as(await h.login("alice"));
+  const member = h.as(await h.login("bob"));
+  const ws = ((await (await owner("POST", "/v1/workspaces", { name: "Example" })).json()) as { id: string }).id;
+  assert.equal((await owner("POST", `/v1/workspaces/${ws}/members`, { emails: ["bob@example.test"], role: "member" })).status, 200);
+  const root = `/v1/workspaces/${ws}`;
+  const said = async (as: typeof owner) => ((await (await as("GET", root)).json()) as { garden?: { files?: boolean } }).garden;
+  // (the list of an account's workspaces says the same as the workspace itself)
+  const listed = async (as: typeof owner) => ((await (await as("GET", "/v1/me")).json()) as { workspaces: { id: string; garden?: { files?: boolean } }[] }).workspaces.find((w) => w.id === ws)!.garden;
+  const put = (as: typeof owner, files: unknown) => as("PUT", `${root}/garden/files`, { files });
+  const join = async () => {
+    assert.equal((await owner("POST", `${root}/garden/connect`)).status, 200);
+    assert.equal((await owner("POST", `${root}/garden/finish`)).status, 200);
+  };
+
+  // Nothing connected: nothing to answer.
+  const none = await put(owner, true);
+  assert.equal(none.status, 409);
+  assert.equal(((await none.json()) as { error: string }).error, "garden_not_connected");
+
+  const full = await enrollAndConnectStation(h, owner, ws);
+  await full.readState();
+  await join();
+  const files = async () => ((await full.readState()).garden as { files?: boolean } | undefined)?.files;
+
+  // Connected and unanswered: said as unanswered, and the station is not told to upload.
+  assert.ok(!("files" in (await said(owner))!));
+  assert.ok(!("files" in (await listed(owner))!));
+  assert.equal(await files(), undefined);
+
+  // Only a manager answers, with yes or no.
+  assert.equal((await put(member, true)).status, 403);
+  assert.equal((await put(owner, "yes")).status, 400);
+  assert.ok(!("files" in (await said(owner))!));
+
+  assert.equal((await put(owner, true)).status, 200);
+  assert.equal(await files(), true);
+  assert.equal((await said(member))!.files, true);
+  assert.equal((await listed(member))!.files, true);
+
+  // The same Garden workspace connected again keeps the answer.
+  await join();
+  assert.equal(await files(), true);
+
+  assert.equal((await put(owner, false)).status, 200);
+  assert.equal(await files(), undefined);
+  assert.equal((await said(owner))!.files, false);
+  assert.equal((await listed(owner))!.files, false);
+
+  // Another one, read by other people, is asked about again.
+  assert.equal((await put(owner, true)).status, 200);
+  assert.equal(await files(), true);
+  garden.state.tokenBody = { ...garden.state.tokenBody, tenant_id: "ten_2", tenant_slug: "other", token_id: "tok_id_2", access_token: TOKEN_2 };
+  await join();
+  assert.equal(await files(), undefined);
+  assert.ok(!("files" in (await said(owner))!));
+});

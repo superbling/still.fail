@@ -1564,15 +1564,14 @@ export function createPionRuntime(options = {}) {
 
   // --- String ---
   function pion_str_from_cstr(cstrPtr, len) {
-    const n = Number(len);
     const src = pNum(cstrPtr);
+    const n = src === 0 ? 0 : Math.max(0, Number(len)); // as the pure-Wasm version
+    if (n > 0x7FFFFFEF) pionDie("container length exceeds maximum");
     const obj = pion_alloc_uninit(8 + n + 1, TAG_STRING, 0n);
     const dst = pNum(obj);
     syncViews();
     dv.setBigInt64(dst, BigInt(n), true);
-    if (n > 0 && src !== 0) {
-      u8.copyWithin(dst + 8, src, src + n);
-    }
+    if (n > 0) u8.copyWithin(dst + 8, src, src + n);
     u8[dst + 8 + n] = 0;
     return obj;
   }
@@ -2064,12 +2063,16 @@ export function createPionRuntime(options = {}) {
 
   function pion_bytes_copy_to_ptr(b, srcOff, dstPtr, len) {
     const pb = pNum(b);
-    const dst = pNum(dstPtr);
-    const n = Math.max(0, Number(len));
-    const off = Math.max(0, Number(srcOff));
+    const n = BigInt(len), off = BigInt(srcOff), dst = BigInt(dstPtr);
     syncViews();
-    const src = Number(dv.getBigInt64(pb + 16, true));
-    if (n > 0 && dst && src) u8.copyWithin(dst, src + off, src + off + n);
+    const blen = pb ? dv.getBigInt64(pb, true) : 0n;
+    if (off < 0n || n < 0n || off > blen || n > blen - off) pion_panic_oob(off + n, blen);
+    if (n === 0n) return;
+    if (dst === 0n) pionDie("null dst in bytes_copy_to_ptr");
+    // copyWithin would count a negative dst from the end and cut a long copy short.
+    if (dst < 0n || dst > BigInt(u8.length) - n) pion_panic_oob(dst + n, BigInt(u8.length));
+    const src = Number(dv.getBigInt64(pb + 16, true) + off);
+    u8.copyWithin(Number(dst), src, src + Number(n));
   }
 
   function pion_bytes_blit(srcData, srcLen, srcOff, dstObj, dstOff, len) {
@@ -2179,26 +2182,24 @@ export function createPionRuntime(options = {}) {
     dv.setBigInt64(p, BigInt(len + encoded.length), true);
   }
 
-  function pion_strbuf_push_int(sb, v) {
+  // ASCII only: for a number's few characters TextEncoder costs more than this loop.
+  function strbufPushAscii(sb, text) {
     const p = pNum(sb);
-    const bytes = textEncoder.encode(BigInt(v).toString(10));
-    strbufEnsure(p, bytes.length);
+    const n = text.length;
+    strbufEnsure(p, n);
     syncViews();
     const len = Number(dv.getBigInt64(p, true));
-    const dp = Number(dv.getBigInt64(p + 16, true));
-    u8.set(bytes, dp + len);
-    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+    const dst = Number(dv.getBigInt64(p + 16, true)) + len;
+    for (let i = 0; i < n; i++) u8[dst + i] = text.charCodeAt(i);
+    dv.setBigInt64(p, BigInt(len + n), true);
+  }
+
+  function pion_strbuf_push_int(sb, v) {
+    strbufPushAscii(sb, BigInt(v).toString(10));
   }
 
   function pion_strbuf_push_double(sb, v) {
-    const p = pNum(sb);
-    const bytes = textEncoder.encode(fmtDoubleShort(v));
-    strbufEnsure(p, bytes.length);
-    syncViews();
-    const len = Number(dv.getBigInt64(p, true));
-    const dp = Number(dv.getBigInt64(p + 16, true));
-    u8.set(bytes, dp + len);
-    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+    strbufPushAscii(sb, fmtDoubleShort(v));
   }
 
   function pion_strbuf_reset(sb) {
@@ -2738,7 +2739,7 @@ export function createPionRuntime(options = {}) {
   function pion_map_get(m, key) {
     const p = pNum(m);
     const slot = mapFindSlot(p, key);
-    if (slot < 0) return 0n;
+    if (slot < 0) pionDie("map key not found");
     syncViews();
     const entries = Number(dv.getBigInt64(p + 24, true));
     return dv.getBigInt64(entries + slot * 32 + 16, true);
@@ -3031,6 +3032,7 @@ export function createPionRuntime(options = {}) {
     if (p) { syncViews(); dv.setInt32(p + 20, 1, true); }
   }
 
+  const MUTEX_NOT_HELD = "pion panic: mutex unlock called without holding lock";
   function pion_mutex_new(initVal, valIsObj) {
     const obj = pion_alloc(16, TAG_MUTEX, 0n);
     const p = pNum(obj);
@@ -3044,27 +3046,29 @@ export function createPionRuntime(options = {}) {
   function pion_mutex_lock(m) {
     const p = pNum(m);
     syncViews();
+    if (dv.getInt32(p + 12, true) !== 0) pionDie("mutex reentry");
     dv.setInt32(p + 12, 1, true);
     return dv.getBigInt64(p, true);
   }
-  function pion_mutex_set(m, newVal) {
+  function mutexSet(m, newVal, unlock) {
     const p = pNum(m);
     syncViews();
+    if (unlock && dv.getInt32(p + 12, true) === 0) throw new Error(MUTEX_NOT_HELD);
     const valIsObj = dv.getInt32(p + 8, true);
     const oldVal = dv.getBigInt64(p + 0, true);
     if (valIsObj && newVal !== 0n) pion_rc_inc(newVal);
     syncViews();
     dv.setBigInt64(p + 0, BigInt(newVal), true);
+    if (unlock) dv.setInt32(p + 12, 0, true);
+    // The old value's destructor runs last, outside the lock, as in pion_rt.c.
     if (valIsObj && oldVal !== 0n) pion_rc_dec(oldVal);
   }
-  function pion_mutex_set_and_unlock(m, newVal) {
-    pion_mutex_unlock(m);
-    pion_mutex_set(m, newVal);
-  }
+  const pion_mutex_set = (m, newVal) => mutexSet(m, newVal, false);
+  const pion_mutex_set_and_unlock = (m, newVal) => mutexSet(m, newVal, true);
   function pion_mutex_unlock(m) {
     const p = pNum(m);
     syncViews();
-    if (dv.getInt32(p + 12, true) === 0) throw new Error("pion panic: mutex unlock called without holding lock");
+    if (dv.getInt32(p + 12, true) === 0) throw new Error(MUTEX_NOT_HELD);
     dv.setInt32(p + 12, 0, true);
   }
 
@@ -3476,6 +3480,15 @@ export function createPionRuntime(options = {}) {
         syncViews();
         for (let i = 0; i < n; i++) dv.setBigInt64(p + i * 8, 0n, true);
       },
+      pion_rt_budget_counters: (out, count) => {
+        const p = pNum(out);
+        const n = Number(count);
+        if (p && n > 0) {
+          syncViews();
+          for (let i = 0; i < n; i++) dv.setBigInt64(p + i * 8, 0n, true);
+        }
+        return 0;
+      },
       pion_rt_allocator_slab_classes: () => 0,
       pion_rt_allocator_slab_sample: () => 0,
       pion_panic, pion_panic_oob, pion_debug_assert,
@@ -3712,6 +3725,63 @@ export async function runPionTestBatch(argv, fs, timed = false) {
     } else {
       process.stdout.write(`${token}\t${idx}\t${code}\t${chunks.join(",")}\n`);
     }
+  }
+  return 0;
+}
+
+// Internal multi-module batch runner (not a user CLI):
+//   node pion_wasm_rt.mjs --pion-run-batch <token>
+// Reads one JSON object per line from stdin: {"wasm":"<path>","args":[...]}
+// Caches compiled WebAssembly.Module by (path, size, mtimeMs) while giving
+// every entry a fresh createPionRuntime + WebAssembly.Instance (fresh linear
+// memory, globals and data segments). Emits one receipt line per entry:
+//   <token>\t<index>\t<exit code>\t<chunks>\n
+// using the same `o<hex>` / `e<hex>` chunk encoding as `--pion-test-batch`.
+export async function runPionRunBatch(argv, fs) {
+  const [token] = argv;
+  if (!token) {
+    process.stderr.write("usage: node pion_wasm_rt.mjs --pion-run-batch <token>\n");
+    return 2;
+  }
+  const crypto = HAS_GET_BUILTIN ? undefined : await import("node:crypto");
+  const raw = fs.readFileSync(0, "utf8");
+  const lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
+  const modCache = new Map();
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  for (let i = 0; i < lines.length; i++) {
+    const chunks = [];
+    const out = (s) => { if (s.length > 0) chunks.push("o" + hex(s)); };
+    let code = 1;
+    try {
+      const spec = JSON.parse(lines[i]);
+      const wasmPath = spec.wasm;
+      const args = [wasmPath, ...(Array.isArray(spec.args) ? spec.args : [])];
+      const st = fs.statSync(wasmPath);
+      const cacheKey = `${wasmPath}\0${st.size}\0${st.mtimeMs}`;
+      let entry = modCache.get(cacheKey);
+      if (!entry) {
+        const wasmBytes = fs.readFileSync(wasmPath);
+        const mod = await WebAssembly.compile(wasmBytes);
+        entry = { wasmBytes, mod };
+        modCache.set(cacheKey, entry);
+      }
+      const rt = createPionRuntime({
+        fs, crypto, args, wasmBytes: entry.wasmBytes,
+        print: out,
+        println: (s) => out(s + "\n"),
+        eprintln: (s) => { chunks.push("e" + hex(s)); },
+      });
+      const instance = await WebAssembly.instantiate(entry.mod, rt.imports);
+      rt.bindExports(instance.exports);
+      const mainFn = instance.exports.main || instance.exports._start || instance.exports.pion_main;
+      if (typeof mainFn !== "function") throw new Error("Wasm module does not export main()");
+      const rc = mainFn(args.length | 0, 0n);
+      code = typeof rc === "number" ? rc | 0 : 0;
+    } catch (err) {
+      chunks.push("e" + hex(err && err.stack ? err.stack : String(err)));
+      code = 1;
+    }
+    process.stdout.write(`${token}\t${i}\t${code}\t${chunks.join(",")}\n`);
   }
   return 0;
 }

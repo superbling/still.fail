@@ -108,12 +108,17 @@ fn leave_to_next(db : sql_db::Db, key : String, turn : String, unread : Bool) ->
   })
 }
 
+// The chat `key` a turn cut off may go on in here: none where it was archived, handed over, is on its way or gone.
+fn resumable_session(db : sql_db::Db, key : String) -> Result[Option[Map[String, base_codec::Json]], sql_db::SqlError] {
+  db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%' AND ws NOT LIKE 'retired:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=sessions.key)", [base_codec::json_str(key)])
+}
+
 // What would have gone on by itself with `turn` of `key`, cut off by the last restart, and has not yet: the next process's,
 // told whether its words may have reached nobody. Where that cannot take it up (a newer turn stands since, the store
 // refuses), a person is left to; a chat archived, handed over or gone meanwhile is let be, as `auto_resume_turn_with` does.
 fn leave_restart_to_next(db : sql_db::Db, owner : TurnOwner, key : String, turn : String, at : Int64) -> Unit {
   let k = [base_codec::json_str(key)]
-  match db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%' AND ws NOT LIKE 'retired:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=sessions.key)", k) {
+  match resumable_session(db, key) {
     Ok(None) => return
     _ => ()
   }
@@ -123,7 +128,8 @@ fn leave_restart_to_next(db : sql_db::Db, owner : TurnOwner, key : String, turn 
   manual_resume_notice(None, db, owner, key, turn, at)
 }
 
-// Whether a restart's resume of `key` waits for its room or for its workspace (maintenance.pion, unbound.pion).
+// Whether a restart's resume of `key` waits for its room, its workspace or its process (maintenance.pion, unbound.pion,
+// written_held.pion).
 fn resume_put_off(owner : TurnOwner, key : String) -> Bool { owner.rooms.recovery_put_off(key) || owner.failover.unbound_resumes.contains(key) }
 
 // That resume let go of, as a person stopped it: nothing goes on once what it waited for is there, here or in the next
@@ -132,6 +138,7 @@ fn stop_put_off_resume(owner : TurnOwner, key : String) -> Bool {
   let waited = resume_put_off(owner, key)
   let _ = owner.rooms.take_deferred_recovery(key)
   let _ = owner.failover.unbound_resumes.remove(key)
+  if waited { wake_turn_waiters(owner, key) }
   waited
 }
 

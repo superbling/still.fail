@@ -1,4 +1,4 @@
-// No polling between still.fail's own parts (the root AGENTS.md): a line a change adds to the station or the cloud
+// No polling between still.fail's own parts (the root AGENTS.md): a line a change adds to the cloud
 // that sets a timer going says on it which timer it is with "timer:" (a heartbeat, a sample of this machine, a retry
 // after a failure, a timeout or deadline, a debounce, an outside system that tells nothing). A timer is any way to be
 // woken later or again: an interval, a repeat or a schedule of Effect's, a sleep or a tick of it, a Durable Object's

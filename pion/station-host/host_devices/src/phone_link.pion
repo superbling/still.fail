@@ -107,12 +107,12 @@ fn phone_retry_delay_ms(failures : Int) -> Int64 {
   if wait > PHONE_RETRY_MOST_MS { PHONE_RETRY_MOST_MS } else { wait }
 }
 
-/// Conditional reconnect rule matching Node `adb/link.ts:412-419`.
+/// Conditional reconnect rule matching Node `adb/link.ts:412-419`, also treating
+/// an idle `"connecting"` state (e.g. a superseded probe cleared during GRACE) as needing reconnect.
 fn should_reconnect_phone(
   before_adbd : Bool,
   before_connect : Option[Int],
   before_state_adb : String,
-  before_connecting : Bool,
   next_adbd : Bool,
   next_connect : Option[Int],
 ) -> Bool {
@@ -120,7 +120,7 @@ fn should_reconnect_phone(
     (Some(a), Some(b)) => a != b
     _ => false
   }
-  let waiting_for_phone = before_state_adb == "unpaired" || (before_state_adb == "connecting" && before_connecting)
+  let waiting_for_phone = before_state_adb == "unpaired" || before_state_adb == "connecting"
   before_adbd != next_adbd || moved || before_state_adb == "failed" || before_state_adb == "missing" || waiting_for_phone
 }
 
@@ -376,6 +376,7 @@ fn handle_finish_phone_connect_probe(
   next_adb : String,
   next_msg : String,
   now_ms : Int64,
+  adb_available : Option[Bool] = None,
 ) -> Unit {
   let ph = match phones.get(phone_key) {
     Some(p) if p.alive.load() != 0 => p
@@ -383,21 +384,36 @@ fn handle_finish_phone_connect_probe(
   }
   if ph.offer_id != probe_offer_id && !ph.link.connect_again { return }
   ph.link.connecting = false
-  let _ = push_phone_state_locked(store, event_subs, ph, next_adb, next_msg, now_ms)
-  if ph.link.connect_again && ph.link.streams > 0 {
+  if ph.link.connect_again {
     ph.link.connect_again = false
     ph.link.failures = 0
     ph.link.retry_at_ms = None
-    if !ph.link.adbd {
-      let _ = push_phone_state_locked(store, event_subs, ph, "off", phone_tr(ph.link.lang, product, "station.adb.wirelessOff"), now_ms)
-    } else if find_adb_bin(w).is_none() {
-      let _ = push_phone_state_locked(store, event_subs, ph, "missing", phone_tr(ph.link.lang, product, "station.adb.install"), now_ms)
-    } else {
-      spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, ph)
+    if ph.link.streams > 0 {
+      if !ph.link.adbd {
+        if ph.state.adb != "off" {
+          let _ = push_phone_state_locked(store, event_subs, ph, "off", phone_tr(ph.link.lang, product, "station.adb.wirelessOff"), now_ms)
+        } else {
+          notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, "off", now_ms)
+        }
+      } else {
+        let has_adb = match adb_available { Some(v) => v; None => find_adb_bin(w).is_some() }
+        if !has_adb {
+          if ph.state.adb != "missing" {
+            let _ = push_phone_state_locked(store, event_subs, ph, "missing", phone_tr(ph.link.lang, product, "station.adb.install"), now_ms)
+          } else {
+            notify_phone_link_change(store, event_subs, ph.owner_email, ph.workspace, "missing", now_ms)
+          }
+        } else {
+          if ph.state.adb != "connecting" {
+            let _ = push_phone_state_locked(store, event_subs, ph, "connecting", "", now_ms)
+          }
+          spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, ph)
+        }
+      }
     }
     return
   }
-  ph.link.connect_again = false
+  let _ = push_phone_state_locked(store, event_subs, ph, next_adb, next_msg, now_ms)
   if next_adb == "failed" && ph.link.streams > 0 {
     let wait = phone_retry_delay_ms(ph.link.failures)
     ph.link.failures = ph.link.failures + 1
@@ -611,6 +627,7 @@ fn handle_reclaim_retired_phone(
 fn handle_share_phone_reverse(
   w : World,
   s : Scope,
+  store : DevicesStore,
   actor_mailbox : host_runtime::Mailbox[DeviceCommand],
   actor_token : host_runtime::CancelToken,
   phones : Map[String, ActivePhone],
@@ -625,6 +642,7 @@ fn handle_share_phone_reverse(
   owner_name : String,
   workspace : String,
   handoff_ch : Channel[ReverseTunnelHandoff],
+  now_ms : Int64,
   reply : Channel[Result[SharePhoneResult, String]],
 ) -> Unit {
   let parsed = match read_ndjson_line(w, conn_fd, actor_token, 16384, 5000) {
@@ -664,7 +682,6 @@ fn handle_share_phone_reverse(
           old.link.adbd,
           old.link.connect_port,
           old.state.adb,
-          old.link.connecting,
           adbd_on,
           ask.connect,
         )
@@ -757,6 +774,8 @@ fn handle_share_phone_reverse(
   if online_ch.recv() == Some(true) {
     if should_spawn_probe {
       spawn_phone_connect_probe(w, s, actor_mailbox, tcp_asked, product, entry)
+    } else if entry.state.adb == "off" || entry.state.adb == "missing" {
+      notify_phone_link_change(store, event_subs, entry.owner_email, entry.workspace, entry.state.adb, now_ms)
     }
     let _ = reply.send(Ok(SharePhoneResult::{ serial: "", offer_id: offer_id }))
   } else {

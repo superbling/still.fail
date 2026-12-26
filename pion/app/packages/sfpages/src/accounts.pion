@@ -2829,6 +2829,20 @@ fn profile_settings_node(b : view::View, core : settings::Core, here : () -> set
               }
             }, busy=fn() { settings::is_doing(core, ["profile.fusion"], [("station", address), ("id", id)]) }, loc="src/sfpages/accounts.pion@stillfail")
           }, loc="src/sfpages/accounts.pion@stillfail")
+          g.show(at_once=true, fn() { profile_runtimes_row_shown(p()) }, fn(rt_row) {
+            sf::link_row_node(rt_row, fn() { sf::t("web-pages.profiles.availableRuntimes") }, fn() {
+              sf::panel_nodes(sf::t("web-pages.profiles.availableRuntimes"), fn(v, _) {
+                profile_runtimes_node(v, core, address, id, p)
+              }, from=.Unanchored, hugs=true)
+            }, note=fn() { sf::t("web-pages.profiles.availableRuntimesNote") }, value=fn() {
+              let active = settings::strings(p(), "runtimes")
+              if active.is_empty() {
+                sf::t("web-pages.profiles.disabled")
+              } else {
+                collections::arr_map(active, settings::runtime_label).join(sf::t("core-views.list_separator"))
+              }
+            }, value_cut=true, busy=asker("runtimes").busy, lost=failed_there(asker("runtimes").failed), loc="src/sfpages/accounts.pion@stillfail")
+          }, loc="src/sfpages/accounts.pion@stillfail")
           g.show(at_once=true, fn() { !profile_copy(p()) && machine() }, fn(m_row) {
             let runtime = fn() { settings::runtime_label(settings::text(p(), "runtime")) }
             said_row_node(m_row, fn() {
@@ -3336,6 +3350,158 @@ fn newest_models(series : Array[(String, Array[String])]) -> Array[String] {
     }
   }
   out
+}
+
+// ── its runtimes' panel (enable/disable and priority order) ──────────────────
+
+///|
+/// All runtimes supported by this profile's provider (minus station-disabled ones), as explicitly reported by the
+/// station's `supportedRuntimes` field. Empty when talking to an older station that does not support per-profile
+/// runtime configuration.
+fn profile_supported_runtimes(p : Option[codec::Json]) -> Array[String] {
+  settings::strings(p, "supportedRuntimes")
+}
+
+///|
+/// Whether the account settings page shows the "Available runtimes" row: owned accounts where the station explicitly
+/// reports `supportedRuntimes` and either >1 runtime is supported or an explicit override is present.
+fn profile_runtimes_row_shown(p : Option[codec::Json]) -> Bool {
+  let sup = profile_supported_runtimes(p)
+  !profile_copy(p) && !sup.is_empty() && (sup.length() > 1 || !settings::strings(p, "disabledRuntimes").is_empty() || !settings::strings(p, "runtimeOrder").is_empty())
+}
+
+///|
+/// All supported runtimes of `p` in their current priority order (`runtimeOrder`, then provider default order).
+fn profile_ordered_runtimes(p : Option[codec::Json]) -> Array[String] {
+  let sup = profile_supported_runtimes(p)
+  let out : Array[String] = []
+  for r in settings::strings(p, "runtimeOrder") {
+    if sup.contains(r) && !out.contains(r) { out.push(r) }
+  }
+  for r in sup {
+    if !out.contains(r) { out.push(r) }
+  }
+  out
+}
+
+///|
+/// Merge reordered visible runtimes `vis` back with any hidden entries in `raw_order` (e.g. station-disabled
+/// runtimes) so reordering visible items never drops hidden ones.
+fn merge_hidden_runtime_order(raw_order : Array[String], vis : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut vi = 0
+  for r in raw_order {
+    if vis.contains(r) {
+      if vi < vis.length() {
+        let next = vis[vi]
+        vi += 1
+        if !out.contains(next) { out.push(next) }
+      }
+    } else if !out.contains(r) {
+      out.push(r)
+    }
+  }
+  while vi < vis.length() {
+    let next = vis[vi]
+    vi += 1
+    if !out.contains(next) { out.push(next) }
+  }
+  out
+}
+
+///|
+/// Panel for enabling/disabling a profile's supported runtimes and reordering their priority (`disabledRuntimes`
+/// and `runtimeOrder` via `profile.put`).
+fn profile_runtimes_node(v : view::View, core : settings::Core, address : String, id : String, p : () -> Option[codec::Json]) -> Unit {
+  let tips = sf::panel_tips_of(v)
+  let saving = pf_asker(core, address, id, "runtimes").busy
+  let active_rt = signals::signal("")
+  let active_dir = signals::signal(0)
+  let toggle_rt = fn(rt : String, want_on : Bool) {
+    if signals::untracked(saving) { return }
+    active_rt.set(rt)
+    active_dir.set(0)
+    let pv = signals::untracked(p)
+    let cur_dis = settings::strings(pv, "disabledRuntimes")
+    let next_dis : Array[String] = []
+    for d in cur_dis {
+      if d != rt && !next_dis.contains(d) { next_dis.push(d) }
+    }
+    if !want_on && !next_dis.contains(rt) { next_dis.push(rt) }
+    let dis_val = if next_dis.is_empty() { codec::Json::Null } else { codec::Json::Array(collections::arr_map(next_dis, settings::str)) }
+    pf_put(core, address, id, "runtimes", sf::t("web-pages.profiles.availableRuntimes"), settings::obj([("disabledRuntimes", dis_val)]), done=sf::t("web-pages.profiles.runtimesSaved"))
+  }
+  let move_rt = fn(rt : String, delta : Int) {
+    if signals::untracked(saving) { return }
+    active_rt.set(rt)
+    active_dir.set(delta)
+    let pv = signals::untracked(p)
+    let cur_order = profile_ordered_runtimes(pv)
+    let mut idx = -1
+    for i in 0..<cur_order.length() {
+      if cur_order[i] == rt { idx = i; break }
+    }
+    let target = idx + delta
+    if idx < 0 || target < 0 || target >= cur_order.length() { return }
+    let next_vis = cur_order.copy()
+    let tmp = next_vis[idx]
+    next_vis[idx] = next_vis[target]
+    next_vis[target] = tmp
+    let next_order = merge_hidden_runtime_order(settings::strings(pv, "runtimeOrder"), next_vis)
+    let ord_val = if next_order.is_empty() { codec::Json::Null } else { codec::Json::Array(collections::arr_map(next_order, settings::str)) }
+    pf_put(core, address, id, "runtimes", sf::t("web-pages.profiles.availableRuntimes"), settings::obj([("runtimeOrder", ord_val)]), done=sf::t("web-pages.profiles.runtimesSaved"))
+  }
+  v.box(fn(body) {
+    sf::style_node(body, fn() { pf_models_body().then(sf::panel_words_in_node(body)) }, loc="src/sfpages/accounts.pion@stillfail")
+    body.gap(.Is(sf::panel_parts_gap_node(body)), loc="src/sfpages/accounts.pion@stillfail") |> ignore
+    body.box(fn(head) {
+      sf::style_node(head, pf_rt_head, loc="src/sfpages/accounts.pion@stillfail")
+      sf::words_node(head, fn() { sf::t("web-pages.profiles.availableRuntimesNote") }, fn() { pf_muted }, loc="src/sfpages/accounts.pion@stillfail").shrink(.Is(1.0)).min_width(.Is(Some(0.0))) |> ignore
+      head.show(at_once=true, saving, fn(sp) {
+        sf::words_node(sp, fn() { sf::t("common.saving") }, fn() { pf_muted }, loc="src/sfpages/accounts.pion@stillfail").shrink(.Is(0.0)) |> ignore
+      }, loc="src/sfpages/accounts.pion@stillfail")
+    }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+    body.box(fn(list) {
+      sf::style_node(list, pf_model_rows, loc="src/sfpages/accounts.pion@stillfail")
+      list.each(fn() { profile_ordered_runtimes(p()) }, fn(rt) { rt }, fn(row, rt_sig) {
+        let rt = signals::untracked(fn() { rt_sig.get() })
+        let is_on = fn() { !settings::strings(p(), "disabledRuntimes").contains(rt) }
+        let is_first_on = fn() {
+          let active = settings::strings(p(), "runtimes")
+          !active.is_empty() && active[0] == rt
+        }
+        let pos_info = fn() -> (Int, Int) {
+          let all = profile_ordered_runtimes(p())
+          for i in 0..<all.length() {
+            if all[i] == rt { return (i, all.length()) }
+          }
+          (0, all.length())
+        }
+        row.box(fn(r) {
+          sf::style_node(r, fn() { pf_model_row().then(sf::row_least_h()) }, loc="src/sfpages/accounts.pion@stillfail")
+          sf::check_node(r, is_on, fn(on) { toggle_rt(rt, on) }, fn() { settings::runtime_label(rt) }, disabled=saving, loc="src/sfpages/accounts.pion@stillfail")
+          sf::maker_mark_node(r, "", rt, pf_chip_glyph, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+          r.box(fn(mid) {
+            sf::style_node(mid, pf_rt_mid, loc="src/sfpages/accounts.pion@stillfail")
+            mid.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0))) |> ignore
+            sf::words_node(mid, fn() { settings::runtime_label(rt) }, fn() { pf_model_words }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+            mid.show(at_once=true, is_first_on, fn(badge) {
+              sf::pill_node(badge, fn() { sf::t("web-pages.profiles.runtimePreferred") }, tone=.Blue, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+            }, loc="src/sfpages/accounts.pion@stillfail")
+          }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+          r.box(fn(btns) {
+            sf::style_node(btns, pf_rt_btns, loc="src/sfpages/accounts.pion@stillfail")
+            btns.shrink(.Is(0.0)) |> ignore
+            sf::icon_button_node(btns, "chevron-up", fn() { sf::t("web-pages.profiles.runtimeMoveUp") }, fn() { move_rt(rt, -1) }, disabled=fn() { saving() || pos_info().0 <= 0 }, busy=fn() { saving() && active_rt.get() == rt && active_dir.get() < 0 }, tips?=tips, size=pf_chip_off, icon_size=pf_chip_glyph, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+            sf::icon_button_node(btns, "chevron-down", fn() { sf::t("web-pages.profiles.runtimeMoveDown") }, fn() { move_rt(rt, 1) }, disabled=fn() { saving() || { let (i, n) = pos_info(); i < 0 || i >= n - 1 } }, busy=fn() { saving() && active_rt.get() == rt && active_dir.get() > 0 }, tips?=tips, size=pf_chip_off, icon_size=pf_chip_glyph, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+          }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+        }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+      }, loc="src/sfpages/accounts.pion@stillfail")
+    }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+    body.box(fn(foot) {
+      sf::style_node(foot, pf_models_foot, loc="src/sfpages/accounts.pion@stillfail")
+    }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
+  }, loc="src/sfpages/accounts.pion@stillfail") |> ignore
 }
 
 // ── its models' panel (a presenter's, made as nodes) ─────────────────────────

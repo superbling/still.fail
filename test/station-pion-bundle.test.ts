@@ -303,7 +303,8 @@ const KEYED: [string, string][] = [
   ["launcher", "win32-arm64"],
   ...["launcher", "mesh", "runner", "rescue", "pion-reader"].flatMap((p) => STATION.map((t): [string, string] => [p, t])),
   ["screen", "win32-x64"], ["agent-desktop", "win32-x64"], ["agent-desktop", "darwin-arm64"],
-  ["shell-station", "linux-x64"], ["shell-station", "linux-arm64"], ["shell-station", "win32-x64"],
+  ["shell-station", "linux-x64"], ["shell-station", "linux-arm64"], ["shell-station", "win32-x64"], ["shell-station", "win32-arm64"],
+  ["shell-apple-station", "darwin-arm64"],
   ["shell", "win32-x64"], ["shell", "win32-arm64"],
   ["ghostty-vt", "win32-x64"], ["ghostty-vt", "win32-arm64"],
   ["shell-apple", "darwin-arm64"], ["shell-apple", "ios-arm64"], ["shell-apple", "ios-sim-arm64"],
@@ -348,6 +349,17 @@ test("existing targets' cache keys remain byte-for-byte identical to those at th
   // Add only the patched DHT lookup (client/Cargo.toml) to an older base's shell. Readers embed the shell key.
   if (!source.includes('"vendor/iroh-mainline-address-lookup"')) {
     source = source.replace('"client/Cargo.lock", "vendor/libadb", ...VENDORED]', '"client/Cargo.lock", "vendor/libadb", "vendor/iroh-mainline-address-lookup", ...VENDORED]');
+  }
+  // Give only the stations' SQLite its own flags (a page cache for each connection) on an older base. Readers embed the shell key.
+  if (!source.includes("const STATION_SQLITE = ")) {
+    const flags = '{ LIBSQLITE3_FLAGS: "-USQLITE_ENABLE_MEMORY_MANAGEMENT" }';
+    for (const [was, now] of [
+      ["recipe: (t) => ({ cargo: shellStation(t) }),", `recipe: (t) => ({ cargo: shellStation(t), c: ${flags} }),`],
+      ["cargo: shellAppleStation(t), min: APPLE_MIN[t], c: appleCOldest(t) }),", `cargo: shellAppleStation(t), min: APPLE_MIN[t], c: { ...appleCOldest(t), ...${flags} } }),`],
+    ] as const) {
+      assert.equal(source.split(was).length, 2, `the merge base's recipe: ${was}`);
+      source = source.replace(was, now);
+    }
   }
   const baseScript = keying(tmp, "native-base.ts", source);
   // (the reader serves the usage summary pion/rules' usage_summary computes: where the merge base does not key it by that

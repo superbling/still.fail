@@ -1,0 +1,358 @@
+// Example `provider.runtime` adapter speaking HTTP+SSE (`transports: ["http_sse"]`, `framing: "sse"`).
+// Demonstrates zero-subprocess streaming sessions, non-2xx HTTP error handling, `$monoid_blob:` passthrough,
+// cancellation via `runtime_http_stream_close`, and clean/error EOF handling via `OP_RUNTIME_STREAM_EOF`.
+
+import "plugin_proto" as proto
+import "plugin_sdk" as sdk
+
+struct SseState {
+  mut session_id : String
+  mut model : String
+  mut endpoint : String
+  mut secret_ref : String
+  mut turn_id : String
+  mut turn_ended : Bool
+  mut saw_turn_event : Bool
+  mut is_sse : Bool
+  mut active_stream : Int64
+  mut reopen_endpoint : String
+}
+
+let STATE : SseState = SseState::{
+  session_id: "",
+  model: "",
+  endpoint: "https://runtime.example.com/v1/stream",
+  secret_ref: "",
+  turn_id: "",
+  turn_ended: false,
+  saw_turn_event: false,
+  is_sse: true,
+  active_stream: 0L,
+  reopen_endpoint: "",
+}
+
+fn reset_state() -> Unit {
+  STATE.session_id = ""
+  STATE.model = ""
+  STATE.endpoint = "https://runtime.example.com/v1/stream"
+  STATE.secret_ref = ""
+  STATE.turn_id = ""
+  STATE.turn_ended = false
+  STATE.saw_turn_event = false
+  STATE.is_sse = true
+  STATE.active_stream = 0L
+  STATE.reopen_endpoint = ""
+}
+
+fn starts_with_json_obj(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() && s.code_unit_at(i) == 32 {
+    i = i + 1
+  }
+  i < s.length() && s.code_unit_at(i) == 123
+}
+
+fn emit_error(fx : sdk::Effects, code : String, msg : String) -> Unit {
+  let _ = fx.runtime_emit(proto::obj([("type", proto::js("error")), ("code", proto::js(code)), ("message", proto::js(msg))]))
+}
+
+fn emit_turn_ended(fx : sdk::Effects, tid : String, reason : String) -> Unit {
+  if tid.length() == 0 || STATE.turn_ended {
+    return
+  }
+  STATE.turn_ended = true
+  if STATE.active_stream > 0L {
+    let _ = fx.runtime_http_stream_close(STATE.active_stream)
+    STATE.active_stream = 0L
+  }
+  let _ = fx.runtime_emit(proto::obj([("type", proto::js("turn.ended")), ("turnId", proto::js(tid)), ("stopReason", proto::js(reason))]))
+}
+
+fn open(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  let tr = proto::jstr_or(req, "transport", "")
+  if tr.length() > 0 && tr != "http_sse" {
+    return sdk::fail("unsupported_transport", "only http_sse is supported")
+  }
+  reset_state()
+  STATE.session_id = proto::jstr_or(req, "sessionId", "s1")
+  STATE.model = proto::jstr_or(req, "model", "demo-model")
+  let ep = proto::jstr_or(ctx.config, "endpoint", "")
+  if ep.length() > 0 {
+    STATE.endpoint = ep
+  }
+  STATE.secret_ref = proto::jstr_or(ctx.config, "secretRef", "")
+  STATE.is_sse = proto::jstr_or(ctx.config, "framing", "") != "ndjson"
+  let models : Array[proto::Json] = match proto::jget(ctx.config, "models") {
+    Some(proto::Json::Arr(xs)) => xs
+    _ => [proto::obj([("id", proto::js(if STATE.model.length() > 0 { STATE.model } else { "demo-model" })), ("name", proto::js("HTTP+SSE Demo Model"))])]
+  }
+  let fx = sdk::effects()
+  let _ = fx.runtime_emit(
+    proto::obj([
+      ("type", proto::js("session.ready")),
+      ("runtimeSessionId", proto::js(STATE.session_id)),
+      ("models", proto::Json::Arr(models)),
+    ]),
+  )
+  fx.finish()
+}
+
+fn turn_start(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  let tid = proto::jstr_or(req, "turnId", "")
+  if tid.length() == 0 {
+    return sdk::fail("bad_request", "turnId is required")
+  }
+  STATE.turn_id = tid
+  STATE.turn_ended = false
+  STATE.saw_turn_event = false
+  let body = proto::obj([
+    ("sessionId", proto::js(STATE.session_id)),
+    ("turnId", proto::js(tid)),
+    ("model", proto::js(STATE.model)),
+    ("input", proto::jget(req, "input").unwrap_or(proto::js(""))),
+  ])
+  let fx = sdk::effects()
+  let _ = fx.runtime_http_stream_post_json(STATE.endpoint, body, STATE.secret_ref)
+  fx.then("open_stream:" + tid)
+}
+
+fn steer(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(req)
+  sdk::done(proto::Json::Null)
+}
+
+fn cancel(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  let tid = proto::jstr_or(req, "turnId", STATE.turn_id)
+  let fx = sdk::effects()
+  if STATE.active_stream > 0L {
+    let _ = fx.runtime_http_stream_close(STATE.active_stream)
+    STATE.active_stream = 0L
+  }
+  emit_turn_ended(fx, tid, "cancelled")
+  fx.finish()
+}
+
+fn compact(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(req)
+  sdk::fail("unsupported_op", "compact is not supported")
+}
+
+fn close(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(req)
+  let fx = sdk::effects()
+  if STATE.active_stream > 0L {
+    let _ = fx.runtime_http_stream_close(STATE.active_stream)
+    STATE.active_stream = 0L
+  }
+  STATE.turn_id = ""
+  STATE.turn_ended = true
+  fx.finish()
+}
+
+fn copy_int_field(dst : Array[(String, proto::Json)], src : proto::Json, key : String) -> Unit {
+  match proto::jget(src, key) {
+    Some(proto::Json::Int(n)) => dst.push((key, proto::ji(n)))
+    _ => ()
+  }
+}
+
+fn handle_sse_line(fx : sdk::Effects, raw : String) -> Unit {
+  if raw.length() == 0 {
+    return
+  }
+  let (ev_name, data) = if STATE.is_sse && !starts_with_json_obj(raw) {
+    let tab = raw.index_of("\t")
+    if tab >= 0 {
+      (raw.slice(0, tab), raw.slice(tab + 1, raw.length()))
+    } else {
+      ("", raw)
+    }
+  } else {
+    ("", raw)
+  }
+  if data.length() == 0 {
+    return
+  }
+  let j = match proto::parse_json(data) {
+    Ok(v) => v
+    Err(e) => {
+      emit_error(fx, "bad_sse_json", e)
+      return
+    }
+  }
+  let kind = if ev_name.length() > 0 { ev_name } else { proto::jstr_or(j, "type", "") }
+  if kind == "text.delta" || kind == "text_delta" {
+    STATE.saw_turn_event = true
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("text_delta")), ("text", proto::js(proto::jstr_or(j, "text", "")))]))
+  } else if kind == "thinking.delta" || kind == "thinking_delta" {
+    STATE.saw_turn_event = true
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("thinking_delta")), ("text", proto::js(proto::jstr_or(j, "text", "")))]))
+  } else if kind == "tool.start" || kind == "tool_call" {
+    STATE.saw_turn_event = true
+    let call_id = proto::jstr_or(j, "callId", "")
+    let name = proto::jstr_or(j, "name", "")
+    let fs = [
+      ("type", proto::js("tool_call")),
+      ("callId", proto::js(call_id)),
+      ("name", proto::js(name)),
+    ]
+    match proto::jget(j, "input") {
+      Some(a) => fs.push(("input", a))
+      None =>
+      match proto::jget(j, "args") {
+        Some(a) => fs.push(("input", a))
+        None => ()
+      }
+    }
+    let _ = fx.runtime_emit(proto::Json::Obj(fs))
+  } else if kind == "tool.end" || kind == "tool_result" {
+    STATE.saw_turn_event = true
+    let status = match proto::jstr(j, "status") {
+      Some(st) if st.length() > 0 => st
+      _ => if proto::jbool(j, "isError").unwrap_or(false) { "failed" } else { "completed" }
+    }
+    let fs = [
+      ("type", proto::js("tool_result")),
+      ("callId", proto::js(proto::jstr_or(j, "callId", ""))),
+      ("status", proto::js(status)),
+      ("output", proto::js(proto::jstr_or(j, "output", ""))),
+    ]
+    let name = proto::jstr_or(j, "name", "")
+    if name.length() > 0 {
+      fs.push(("name", proto::js(name)))
+    }
+    let _ = fx.runtime_emit(proto::Json::Obj(fs))
+  } else if kind == "usage" {
+    STATE.saw_turn_event = true
+    let fs : Array[(String, proto::Json)] = [("type", proto::js("usage"))]
+    copy_int_field(fs, j, "inputTokens")
+    copy_int_field(fs, j, "outputTokens")
+    copy_int_field(fs, j, "cachedReadTokens")
+    copy_int_field(fs, j, "cachedWriteTokens")
+    copy_int_field(fs, j, "totalTokens")
+    copy_int_field(fs, j, "used")
+    copy_int_field(fs, j, "size")
+    if fs.length() > 1 {
+      let _ = fx.runtime_emit(proto::Json::Obj(fs))
+    }
+  } else if kind == "turn.ended" {
+    STATE.saw_turn_event = true
+    emit_turn_ended(fx, proto::jstr_or(j, "turnId", STATE.turn_id), proto::jstr_or(j, "stopReason", "end_turn"))
+  } else if kind == "error" {
+    STATE.saw_turn_event = true
+    emit_error(fx, proto::jstr_or(j, "code", "runtime_error"), proto::jstr_or(j, "message", "stream error"))
+  } else {
+    ()
+  }
+}
+
+fn chunk_raw(raw : String) -> proto::InvokeResult {
+  let fx = sdk::effects()
+  handle_sse_line(fx, raw)
+  fx.finish()
+}
+
+fn chunk_batch(batch : String) -> proto::InvokeResult {
+  let fx = sdk::effects()
+  for line in batch.split("\n") {
+    handle_sse_line(fx, line)
+  }
+  fx.finish()
+}
+
+fn stream_eof(ctx : sdk::Ctx, stream : Int64, err : String) -> proto::InvokeResult {
+  if stream == STATE.active_stream {
+    STATE.active_stream = 0L
+  }
+  let fx = sdk::effects()
+  if err.length() > 0 {
+    emit_error(fx, "stream_eof", err)
+    emit_turn_ended(fx, STATE.turn_id, if err == "cancelled" { "cancelled" } else { "error" })
+    return fx.finish()
+  }
+  let reopen = proto::jstr_or(ctx.config, "reopenOnEof", "")
+  if reopen.length() > 0 && STATE.reopen_endpoint.length() == 0 && !STATE.turn_ended {
+    STATE.reopen_endpoint = reopen
+    let body = proto::obj([("sessionId", proto::js(STATE.session_id)), ("turnId", proto::js(STATE.turn_id))])
+    let _ = fx.runtime_http_stream_post_json(reopen, body, STATE.secret_ref)
+    return fx.then("open_stream:" + STATE.turn_id)
+  }
+  if !STATE.turn_ended && !STATE.saw_turn_event {
+    emit_error(fx, "empty_stream", "stream closed without emitting any turn event")
+    emit_turn_ended(fx, STATE.turn_id, "error")
+  } else {
+    emit_turn_ended(fx, STATE.turn_id, "end_turn")
+  }
+  fx.finish()
+}
+
+fn timer(ctx : sdk::Ctx, id : Int64) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(id)
+  sdk::done(proto::Json::Null)
+}
+
+fn resume(ctx : sdk::Ctx, state : String, results : Array[proto::AsyncResult]) -> proto::InvokeResult {
+  ignore(ctx)
+  if state.starts_with("open_stream:") {
+    let tid = state.slice(12, state.length())
+    match sdk::runtime_http_stream_opened(results, 1L) {
+      Some((stream, _, _)) => {
+        STATE.active_stream = stream
+        return sdk::done(proto::Json::Null)
+      }
+      None => ()
+    }
+    let fx = sdk::effects()
+    match sdk::http_result(results, 1L) {
+      Some((status, body)) => {
+        emit_error(fx, "http_" + status.to_string(), body)
+        emit_turn_ended(fx, tid, "error")
+        return fx.finish()
+      }
+      None => ()
+    }
+    match sdk::failure(results, 1L) {
+      Some((code, msg)) => {
+        emit_error(fx, code, msg)
+        emit_turn_ended(fx, tid, "error")
+        return fx.finish()
+      }
+      None => return sdk::fail("bad_result", "missing stream open result")
+    }
+  }
+  sdk::fail("bad_state", state)
+}
+
+pub fn plugin() -> sdk::Plugin {
+  sdk::Plugin::new().with_runtime(sdk::RuntimePlugin::{
+    open,
+    turn_start,
+    steer,
+    cancel,
+    compact,
+    close,
+    chunk_raw,
+    chunk_batch,
+    stream_eof,
+    timer,
+    resume,
+  })
+}
+
+pub extern "C" fn monoid_plugin_abi() -> Int = "monoid_plugin_abi" {
+  sdk::ABI_VERSION
+}
+
+pub extern "C" fn monoid_plugin_init(p : Int, n : Int) -> Int64 = "monoid_plugin_init" {
+  sdk::serve_init(p, n, plugin())
+}
+
+pub extern "C" fn monoid_plugin_invoke(op : Int, p : Int, n : Int) -> Int64 = "monoid_plugin_invoke" {
+  sdk::serve(plugin(), op, p, n)
+}

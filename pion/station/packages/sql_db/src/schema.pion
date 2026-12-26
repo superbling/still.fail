@@ -178,7 +178,7 @@ fn shared_schema_put(file_key : String, cookie : Int64, names : Map[String, Int6
               used.remove(oldest)
             }
           }
-          shared.set(schema_own_str(file_key), entry)
+          shared.set(schema_own_str(file_key), move entry)
           used.set(schema_own_str(file_key), shared_schema_tick())
         })
       })
@@ -253,19 +253,19 @@ fn shared_schema_col_put(file_key : String, cookie : Int64, got : Array[(String,
             }
             None => added = true
           }
-          let entry : Map[String, Int64] = Map::new()
+          let known : Array[(String, Int64)] = []
           match existing {
             Some(e) => {
               for k in e.keys() {
-                entry.set(schema_own_str(k), e.get(k).unwrap_or(0L))
+                known.push((schema_own_str(k), e.get(k).unwrap_or(0L)))
               }
             }
             None => ()
           }
           for g in got {
-            entry.set(schema_own_str(g.0), if g.1 { 1L } else { 0L })
+            known.push((schema_own_str(g.0), if g.1 { 1L } else { 0L }))
           }
-          entry.set(schema_own_str(SCHEMA_META_COOKIE), cookie)
+          known.push((schema_own_str(SCHEMA_META_COOKIE), cookie))
           if !cols.contains(file_key) {
             while cols.length() >= SHARED_SCHEMA_MOST {
               let oldest = match shared_schema_oldest(cols.keys(), used) { Some(k) => k; None => break }
@@ -275,7 +275,11 @@ fn shared_schema_col_put(file_key : String, cookie : Int64, got : Array[(String,
               }
             }
           }
-          cols.set(schema_own_str(file_key), entry)
+          let entry : Map[String, Int64] = Map::new()
+          for kv in known {
+            entry.set(kv.0, kv.1)
+          }
+          cols.set(schema_own_str(file_key), move entry)
           used.set(schema_own_str(file_key), shared_schema_tick())
         })
       })
@@ -305,17 +309,17 @@ fn shared_schema_sql_put(file_key : String, cookie : Int64, key : String, got : 
     SHARED_SCHEMA_COLS.with_lock(fn(cols : Map[String, Map[String, Int64]]) -> Unit {
       SHARED_SCHEMA_SQL.with_lock(fn(sqls : Map[String, Map[String, String]]) -> Unit {
         SHARED_SCHEMA_USED.with_lock(fn(used : Map[String, Int64]) -> Unit {
-          let entry : Map[String, String] = Map::new()
+          let known : Array[(String, String)] = []
           match sqls.get(file_key) {
             Some(e) if e.get(SCHEMA_META_COOKIE) == Some(text) => {
               for k in e.keys() {
-                entry.set(schema_own_str(k), schema_own_str(e.get(k).unwrap_or("0")))
+                known.push((schema_own_str(k), schema_own_str(e.get(k).unwrap_or("0"))))
               }
             }
             _ => ()
           }
-          entry.set(schema_own_str(key), match got { Some(t) => schema_own_str("1:" + t); None => schema_own_str("0") })
-          entry.set(schema_own_str(SCHEMA_META_COOKIE), schema_own_str(text))
+          known.push((schema_own_str(key), match got { Some(t) => schema_own_str("1:" + t); None => schema_own_str("0") }))
+          known.push((schema_own_str(SCHEMA_META_COOKIE), schema_own_str(text)))
           if !sqls.contains(file_key) {
             while sqls.length() >= SHARED_SCHEMA_MOST {
               let oldest = match shared_schema_oldest(sqls.keys(), used) { Some(k) => k; None => break }
@@ -325,7 +329,11 @@ fn shared_schema_sql_put(file_key : String, cookie : Int64, key : String, got : 
               }
             }
           }
-          sqls.set(schema_own_str(file_key), entry)
+          let entry : Map[String, String] = Map::new()
+          for kv in known {
+            entry.set(kv.0, kv.1)
+          }
+          sqls.set(schema_own_str(file_key), move entry)
           used.set(schema_own_str(file_key), shared_schema_tick())
         })
       })
@@ -365,10 +373,55 @@ fn shared_schema_forget_path(path : String) -> Unit {
 
 /// After `exec` ran `sql`, the connection in a transaction before it or not (`was_auto`): a transaction begun or ended
 /// starts over; anything but beginning or ending one is taken as a write (a `PRAGMA`, `ROLLBACK TO` too).
-fn Db::schema_after_exec(self : Db, sql : String, was_auto : Bool, succeeded : Bool) -> Unit {
-  if self.skipped_readonly_temp_probe { self.flush_shared_writes_with(succeeded); return }
+fn Db::schema_after_exec(
+  self : Db,
+  sql : String,
+  was_auto : Bool,
+  succeeded : Bool,
+  err_code~ : Int = 0,
+  is_rb~ : Bool = false,
+  is_rb_to~ : Bool = false,
+  multi~ : Bool = false,
+) -> Unit {
+  if self.skipped_readonly_temp_probe { self.flush_shared_writes_with(succeeded, err_code=err_code); return }
   let auto = self.raw.autocommit()
-  if auto || !is_tx_control_sql(sql) {
+  if is_rb || is_rb_to {
+    if was_auto && !succeeded {
+      // Rejected autocommit rollback changed nothing and opened no barriers or file commit;
+      // leave any enclosing streaming write (`each_row ... RETURNING ...`) untouched.
+      return
+    }
+    self.in_read_snapshot = false
+    self.read_snap_ext_token = None
+    self.read_snap_opened_gen = None
+    self.read_snap_answers_gen = None
+    self.read_snap_identities_gen = None
+    self.read_snap_account_emails_gen = None
+    self.read_snap_chat_shares_gen = None
+    self.read_snap_thread_project_gen = None
+    self.read_snap_outflow_gen = None
+    self.read_snap_usage_gen = None
+    self.schema.checked = false
+    if is_rb {
+      if auto {
+        self.schema.dirty = false
+      }
+    } else if !auto {
+      self.schema.dirty = true
+    }
+    self.any_table_gen = self.any_table_gen + 1L
+    if is_rb && succeeded && !was_auto && auto && self.iter_depth == 0 {
+      self.clear_pending_shared_writes()
+      self.tx_untracked_write = false
+      self.tx_had_write = false
+      self.tx_before_tc = -1L
+      self.tx_before_cw = -1L
+    }
+    self.flush_shared_writes_with(succeeded, err_code=err_code)
+    return
+  }
+  let single_tx_ctrl = !multi && is_tx_control_sql(sql)
+  if auto || !single_tx_ctrl {
     self.in_read_snapshot = false
     self.read_snap_ext_token = None
     self.read_snap_opened_gen = None
@@ -384,14 +437,28 @@ fn Db::schema_after_exec(self : Db, sql : String, was_auto : Bool, succeeded : B
     self.schema.checked = false
     self.schema.dirty = false
   }
-  if !is_tx_control_sql(sql) {
-    self.note_table_write(sql, false)
+  if !single_tx_ctrl {
+    self.note_table_write(sql, false, shared_src=OUTFLOW_SHARED_EXEC)
     self.schema.checked = false
     if !auto {
       self.schema.dirty = true
     }
   }
-  self.flush_shared_writes_with(succeeded)
+  if multi && !auto {
+    if self.iter_depth == 0 {
+      self.publish_shared_writes()
+    } else {
+      self.iter_publish_on_exit = true
+    }
+    self.flush_shared_writes_with(succeeded, err_code=err_code)
+    if !self.isolated_shared_writes {
+      self.note_all_shared_writes(src=OUTFLOW_SHARED_EXEC)
+    }
+    self.tx_had_write = true
+    self.tx_untracked_write = true
+    return
+  }
+  self.flush_shared_writes_with(succeeded, err_code=err_code)
 }
 
 /// Whether `sql` is one `INSERT`, `REPLACE`, `UPDATE` or `DELETE` of a table named plainly, not `sqlite_master`'s:
@@ -422,7 +489,7 @@ fn Db::schema_note(self : Db, sql : String, sqlite_readonly : Bool) -> Unit {
   let reads_only = sqlite_readonly && !sql_starts(sql, "attach")
   if !reads_only || (self.query_only && sql_starts(sql, "pragma")) { let _ = self.before_pragma(sql) }
   if !reads_only && self.readonly_temp_probe(sql) { self.skipped_readonly_temp_probe = true; return }
-  self.note_table_write(sql, reads_only)
+  self.note_table_write(sql, reads_only, shared_src=OUTFLOW_SHARED_STMT)
   if !reads_only || is_tx_word(sql) {
     self.in_read_snapshot = false
     self.read_snap_ext_token = None

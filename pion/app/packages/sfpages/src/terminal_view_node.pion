@@ -361,6 +361,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
   let kb_up : signals::Signal[Bool] = signals::signal(asked == "kb")
   let keys_open : signals::Signal[Bool] = signals::signal(asked == "keys")
   // Font zoom persisted per device (`prefs.terminalZoom`, 60..200, default 100) with optimistic local override
+  let (zoom_least, zoom_most) = (60, 200)
   let local_zoom : signals::Signal[Option[Int]] = signals::signal(Option::None, same=fn(a, b) { a == b })
   let zoom_pct = fn() -> Int {
     match local_zoom.get() {
@@ -380,19 +381,31 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
               ok = false
             }
           } }
-          if !ok || parsed == 0 { 100 } else if parsed < 60 { 60 } else if parsed > 200 { 200 } else { parsed }
+          if !ok || parsed == 0 { 100 } else if parsed < zoom_least { zoom_least } else if parsed > zoom_most { zoom_most } else { parsed }
         }
       }
     }
   }
+  // (how large its text is drawn: the zoom, or as much of it as 适应 80 列 leaves)
+  let font_scale = fn() {
+    let user_z = zoom_pct().to_double() / 100.0
+    if fit80.get() && base_cell > 0.0 {
+      sf::dmin(user_z, sf::dmax(0.68, (pane_w() - 2.0 * terminal_in) / (80.0 * base_cell)))
+    } else {
+      user_z
+    }
+  }
+  let font_pct = fn() { (font_scale() * 100.0).round().to_int() }
+  // (a size chosen is the size from then on, 适应 80 列 let go; a step is from what is drawn)
   let set_zoom = fn(next_raw : Int) {
-    let clamped = if next_raw < 60 { 60 } else if next_raw > 200 { 200 } else { next_raw }
+    fit80.set(false)
+    let clamped = if next_raw < zoom_least { zoom_least } else if next_raw > zoom_most { zoom_most } else { next_raw }
     local_zoom.set(Some(clamped))
     let zval : codec::Json = if clamped == 100 { codec::Json::Null } else { codec::Json::String(clamped.to_string()) }
     (src.call)("prefs.set", codec::Json::Object(({ let pairs : Array[(String, codec::Json)] = [("terminalZoom", zval)]; collections::ordered_map_from_array(pairs) })), sfbase::answer_unread)
   }
   let step_zoom = fn(delta : Int) {
-    set_zoom(signals::untracked(zoom_pct) + delta)
+    set_zoom(signals::untracked(font_pct) + delta)
   }
   let is_new_ask = at.terminal == "new" || at.terminal.starts_with("new#")
   let existing_sess = if is_new_ask { None } else { collections::ordered_map_get_mapkey(terminal_sessions, term_sess_key(at.station, at.terminal)) }
@@ -447,11 +460,14 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
   }
   let listed = src.topic("terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", settings::str(at.station))]; collections::ordered_map_from_array(pairs) }))
   let screens_topic = src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", settings::str(at.station))]; collections::ordered_map_from_array(pairs) }))
-  // Display/layout capability (avoids strip-height jump while retained); write actions must use `may_act`.
+  // Display/layout capability (avoids strip-height jump while retained); a write, as it is pressed, asks `may_act`, which
+  // says it where it waits for the station's answer, or the person may no more.
   let may = fn() { settings::flag(listed.get().value, "open") }
   let may_act = fn() {
-    let st = listed.get()
-    st.is_confirmed_known() && settings::flag(st.value, "open")
+    let st = listed.untracked()
+    let may_now = st.is_confirmed_known() && settings::flag(st.value, "open")
+    if !may_now { sfbase::station_wait_said(src, at.station, st) }
+    may_now
   }
   let typing_here : signals::Computed[Bool] = signals::computed(fn(was) {
     match settings::text(s(), "phase") {
@@ -463,16 +479,6 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
   let keys_shown = fn() { keys_open.get() && typing_here.get() && !full.get() }
   let kb_shown = fn() { (v.keyboard_inset() > 0.0 || kb_up.get()) && typing_here.get() && !keys_open.get() }
   let deck_shown = fn() { (if wide { keys_open.get() } else { sf::soft_keyboard() }) && typing_here.get() && !full.get() }
-  let font_scale = fn() {
-    let user_z = zoom_pct().to_double() / 100.0
-    if fit80.get() && base_cell > 0.0 {
-      let avail = pane_w() - 2.0 * terminal_in
-      let want = 80.0 * base_cell
-      if avail < want { sf::dmax(0.68, avail / want) } else { user_z }
-    } else {
-      user_z
-    }
-  }
   let size_now = fn() { terminal_size * font_scale() }
   let line_now = fn() { terminal_line * font_scale() }
   let head_h = fn() {
@@ -766,15 +772,9 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
     sfbase::copy_then(if origin != "" { origin + path } else { path }, fn() { sfbase::toast_later(sf::t("web-pages.remote.linkCopied")) })
   }
   let open_url_in_station_browser = fn(url : String) {
-    let sr = signals::untracked(fn() { screens_topic.get() })
-    if !sr.is_confirmed_known() || !(settings::flag(sr.value, "browser") && settings::flag(sr.value, "control")) {
-      return
+    if sfbase::station_new_tab(src, at.station, screens_topic.untracked(), url=url) is Some(screen) {
+      sfbase::open_screen(at.station, screen, Option::None)
     }
-    let scs = settings::items(sr.value, "screens")
-    let listed_ids = collections::arr_map(collections::arr_filter(scs, fn(sc) {
-      settings::flag(Some(sc), "userTab") || settings::text(Some(sc), "id").starts_with("browser:u_")
-    }), fn(sc) { settings::text(Some(sc), "id") })
-    sfbase::open_remote_browser(src, at.station, listed_ids, url=url)
   }
   let title = fn() { settings::terminal_name(cwd()) }
   let meta = fn() {
@@ -785,7 +785,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
     None => ""
   }
   let set_control = fn(control : Bool) {
-    if sfbase::is_window_switching_away(v, station_ws) || !signals::untracked(may_act) {
+    if sfbase::is_window_switching_away(v, station_ws) || !may_act() {
       return
     }
     cur_watch.v = !control
@@ -795,7 +795,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
     (src.call)("terminal.take", settings::obj([("view", settings::str(sess.view)), ("control", (if control { codec::Json::True } else { codec::Json::False }))]), sfbase::answer_unread)
   }
   let take = fn() {
-    if sfbase::is_window_switching_away(v, station_ws) || !signals::untracked(may_act) {
+    if sfbase::is_window_switching_away(v, station_ws) || !may_act() {
       return
     }
     cur_watch.v = false
@@ -830,17 +830,23 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
       Option::None => ()
     }
   }
-  let copy_selection = fn() {
-    match kept.v {
-      Some(t) => {
-        let txt = t.text(selection_only=true)
-        if txt != "" {
-          ui::clipboard_set(txt)
-        }
-      }
-      Option::None => ()
+  // (what a menu's item or a button copied is said, or that there was nothing to copy; ⌘C is silent, as any program's;
+  // one refused says so whichever it was)
+  let copy = fn(words : String, said : Option[String]) {
+    if words != "" {
+      sfbase::copy_out(words, said?=said)
+    } else if said is Some(_) {
+      sfbase::toast_later(sf::t("web-pages.terminal.copyNone"))
     }
   }
+  let words_of = fn(selection_only : Bool) {
+    match kept.v {
+      Some(t) => t.text(selection_only=selection_only)
+      Option::None => ""
+    }
+  }
+  let copy_selection = fn(said : Option[String]) { copy(words_of(true), said) }
+  let copy_screen = fn() { copy(words_of(false), Some(sf::t("common.copied"))) }
   // Clipboard reading state (reactive Signal so async Web clipboard completion triggers v.reacts)
   let clip_reading : signals::Signal[Option[ui::ClipboardRead]] = signals::signal_ref(Option::None)
   let finish_paste = fn(words : String) {
@@ -881,7 +887,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
     let modes = sync_modes()
     if terminal_copy_key(k) {
       if (modes & hostapi::term_mode_has_selection) != 0 {
-        copy_selection()
+        copy_selection(None)
       }
       return
     }
@@ -952,56 +958,39 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
     // 结束会话) stands in its place from the start, quiet until the answer lets it, and stays so where it does not)
     let at_open = screens_topic.untracked()
     let screens_known = settings::flag(at_open.value, "known")
+    let tab_at_open = sfbase::new_tab_offered(at_open)
     let terms_at_open = listed.untracked()
     let terms_known = settings::flag(terms_at_open.value, "known")
     let may_waits = terms_at_open.value is None
+    let term_waits = sfbase::new_terminal_waits(terms_at_open)
     sf::panel_nodes(sf::t("web-pages.screen.panel"), fn(p, done) {
       let terms = fn() { if terms_known { settings::items(listed.get().value, "terminals") } else { [] } }
       let scs = fn() { if screens_known { settings::items(screens_topic.get().value, "screens") } else { [] } }
-      let can_browser = fn() {
-        let sr = screens_topic.get()
-        at_open.is_confirmed_known() && sr.is_confirmed_known() && settings::flag(sr.value, "browser") && settings::flag(sr.value, "control")
-      }
+      let can_browser = fn() { tab_at_open && sfbase::new_tab_offered(screens_topic.get()) }
+      let can_term = fn() { settings::flag(sfbase::cap_said(listed.get()), "open") }
       let other_scs = fn() { collections::arr_filter(scs(), fn(sc) { settings::text(Some(sc), "kind") != "browser" }) }
       let user_browser_ids = fn() {
         collections::arr_map(collections::arr_filter(scs(), fn(sc) { settings::flag(Some(sc), "userTab") || settings::text(Some(sc), "id").starts_with("browser:u_") }), fn(sc) { settings::text(Some(sc), "id") })
       }
-      p.show(fn() { terms().length() > 0 || may_waits || may() || !other_scs().is_empty() || !user_browser_ids().is_empty() || can_browser() }, fn(sec) {
+      p.show(fn() { terms().length() > 0 || term_waits || can_term() || !other_scs().is_empty() || !user_browser_ids().is_empty() || can_browser() }, fn(sec) {
         sf::panel_group_node(sec, fn() { sf::t("web-pages.remote.switchSession") }, fn(g) {
-          // The New row stays lit while its submenu is open. Keep adjacent hover grounds apart.
-          g.gap(.Is(2.0), loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
+          // The New row stays lit while its submenu is open. Keep adjacent hover grounds apart, the one under the group too.
+          g.gap(.Is(2.0), loc="src/sfpages/terminal_view_node.pion@stillfail").padding(.Is((0.0, 0.0, 0.0, 2.0)), loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
           g.each(other_scs, fn(sc) { settings::text(Some(sc), "id") }, fn(row, sc) {
             let sv = fn() { Some(sc.get()) }
             let sid = settings::text(signals::untracked(sv), "id")
             let stitle = settings::text(signals::untracked(sv), "title")
             let kind = settings::text(signals::untracked(sv), "kind")
             sf::panel_row_node(row, fn() { settings::text(sv(), "title") }, fn() {
-              let sr = screens_topic.untracked()
-              if !sfbase::live_screen_confirmed(sr, sid) {
-                return
-              }
               done()
               switch_page(.Screen(sfbase::ScreenAt::{ station: at.station, screen: sid, title: stitle, until_gone: false }))
             }, icon=fn() { if kind == "simulator" { "phone" } else { "monitor" } }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           g.show(fn() { !user_browser_ids().is_empty() || can_browser() }, fn(br) {
             sf::panel_row_node(br, fn() { sf::t("web-pages.remote.openBrowser") }, fn() {
-              let sr = screens_topic.untracked()
-              if !sr.is_confirmed_known() {
-                return
-              }
-              let ids = sfbase::confirmed_user_browser_ids(sr)
-              let target = match settings::browser_tab_to_open(at.station, ids) {
-                Some(id) => id
-                Option::None => {
-                  if !(settings::flag(sr.value, "browser") && settings::flag(sr.value, "control")) {
-                    return
-                  }
-                  settings::new_browser_tab(src.call, at.station, ids, sfbase::answer_unread)
-                }
-              }
+              guard sfbase::station_browser_screen(src, at.station, screens_topic.untracked()) is Some(screen) else { return }
               done()
-              switch_page(.Screen(sfbase::ScreenAt::{ station: at.station, screen: target, title: "", until_gone: false }))
+              switch_page(.Screen(sfbase::ScreenAt::{ station: at.station, screen, title: "", until_gone: false }))
             }, icon=fn() { "web" }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           g.each(terms, fn(t) { settings::text(Some(t), "id") }, fn(row, t) {
@@ -1009,56 +998,22 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
             let tid = settings::text(signals::untracked(tv), "id")
             let here = fn() { tid == cur_terminal_id() }
             sf::panel_row_node(row, fn() { terminal_title(tv()) }, fn() {
-              let tr = listed.untracked()
-              if !tr.is_confirmed_known() || !collections::arr_iter(settings::items(tr.value, "terminals")).any(fn(x) { settings::text(Some(x), "id") == tid && !settings::flag(Some(x), "ended") }) {
-                return
-              }
               done()
               if !signals::untracked(here) {
-                go_terminal(tid, !settings::flag(tr.value, "open"), settings::text(signals::untracked(tv), "cwd"))
+                go_terminal(tid, !settings::flag(listed.untracked().value, "open"), settings::text(signals::untracked(tv), "cwd"))
               }
             }, icon=fn() { if here() { "check" } else { "terminal" } }, note=fn() { settings::text(tv(), "cwd") }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           let open_new_browser = fn() {
-            let sr = screens_topic.untracked()
-            if !sr.is_confirmed_known() || !(settings::flag(sr.value, "browser") && settings::flag(sr.value, "control")) {
-              return
-            }
-
-            let ids = collections::arr_map(collections::arr_filter(settings::items(sr.value, "screens"), fn(sc) { settings::flag(Some(sc), "userTab") || settings::text(Some(sc), "id").starts_with("browser:u_") }), fn(sc) { settings::text(Some(sc), "id") })
-
-            let target = settings::new_browser_tab(src.call, at.station, ids, failed_said(sf::t("web-pages.screen.openBrowserWhat")))
-            let nu = screen_ui(screen_key(at.station, target))
+            guard sfbase::station_new_tab(src, at.station, screens_topic.untracked()) is Some(screen) else { return }
+            let nu = screen_ui(screen_key(at.station, screen))
             nu.address_asked.set(nu.address_asked.untracked() + 1)
-            switch_page(.Screen(sfbase::ScreenAt::{ station: at.station, screen: target, title: "", until_gone: false }))
+            switch_page(.Screen(sfbase::ScreenAt::{ station: at.station, screen, title: "", until_gone: false }))
           }
-          remote_new_session_rows_node(g, may, may_waits, can_browser, done, fn() {
-            if !signals::untracked(may_act) {
-              return
-            }
-            go_terminal("new", false, signals::untracked(cwd))
-          }, open_new_browser)
+          remote_new_session_rows_node(g, can_term, term_waits, can_browser, done, fn() { go_terminal("new", false, signals::untracked(cwd)) }, open_new_browser)
         }, loc="src/sfpages/terminal_view_node.pion@stillfail")
       }, loc="src/sfpages/terminal_view_node.pion@stillfail")
       sf::panel_group_node(p, fn() { "" }, fn(g) {
-        // Font zoom stepper row (- / 100% / +)
-        g.box(fn(zrow) {
-          zrow.row(.Is(true), loc="src/sfpages/terminal_view_node.pion@stillfail").padding(.Is((12.0, 6.0, 8.0, 6.0)), loc="src/sfpages/terminal_view_node.pion@stillfail").gap(.Is(6.0), loc="src/sfpages/terminal_view_node.pion@stillfail").lines_up(.Is(Some(.Middle)), loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
-          zrow.box(fn(lbl) {
-            lbl.grow(.Is(1.0), loc="src/sfpages/terminal_view_node.pion@stillfail").min_width(.Is(Some(0.0)), loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
-            sf::words_node(lbl, fn() { sf::t("web-pages.remote.fontSize") + " · " + zoom_pct().to_string() + "%" }, fn() {
-              ui::text_style(size=.Body, color=.Fg, wrap=false, w=.Cut)
-            }, loc="src/sfpages/terminal_view_node.pion@stillfail")
-            |> ignore
-          }, loc="src/sfpages/terminal_view_node.pion@stillfail")
-          |> ignore
-          sf::button_node(zrow, fn() { "−" }, fn() { step_zoom(-10) }, tone=.Ghost, loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
-          zrow.show(fn() { zoom_pct() != 100 }, fn(rst) {
-            sf::button_node(rst, fn() { "100%" }, fn() { set_zoom(100) }, tone=.Ghost, loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
-          }, loc="src/sfpages/terminal_view_node.pion@stillfail")
-          sf::button_node(zrow, fn() { "+" }, fn() { step_zoom(10) }, tone=.Ghost, loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
-        }, loc="src/sfpages/terminal_view_node.pion@stillfail")
-        |> ignore
         g.show(fn() { cwd() != "" }, fn(fd) {
           sf::panel_row_node(fd, fn() { sf::t("web-pages.remote.openInFiles") }, fn() {
             done()
@@ -1105,6 +1060,13 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
             }, loc="src/sfpages/terminal_view_node.pion@stillfail")
           }, loc="src/sfpages/terminal_view_node.pion@stillfail")
         }
+        // (a step down, how large it is now, back to 100% as that is pressed, and a step up: that as wide at 60% as at 200%,
+        // so a press moves none of them from under the hand)
+        sf::panel_control_row_node(g, fn() { sf::t("web-pages.remote.fontSize") }, fn(steps) {
+          sf::button_node(steps, fn() { "−" }, fn() { step_zoom(-10) }, disabled=fn() { font_pct() <= zoom_least }, compact=true, loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
+          sf::button_node(steps, fn() { font_pct().to_string() + "%" }, fn() { set_zoom(100) }, disabled=fn() { font_pct() == 100 }, in_turn=fn() { [zoom_most.to_string() + "%"] }, compact=true, loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
+          sf::button_node(steps, fn() { "+" }, fn() { step_zoom(10) }, disabled=fn() { font_pct() >= zoom_most }, compact=true, loc="src/sfpages/terminal_view_node.pion@stillfail") |> ignore
+        }, loc="src/sfpages/terminal_view_node.pion@stillfail")
         sf::panel_switch_row_node(g, fn() { sf::t("web-pages.terminal.fit80") }, fn() { fit80.get() }, fn(on) {
           fit80.set(on)
         }, loc="src/sfpages/terminal_view_node.pion@stillfail")
@@ -1115,29 +1077,25 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
             set_control(!look_only)
           }, disabled=fn() { !looks() }, loc="src/sfpages/terminal_view_node.pion@stillfail")
         }, loc="src/sfpages/terminal_view_node.pion@stillfail")
-        // (结束终端 the panel's last where it shows; else 复制当前目录)
+        // (结束会话 the panel's last where it shows; else 复制工作目录, or 复制屏幕文字 where no folder is said)
         let its_own = fn() { !ended() && cur_terminal_id() != "" && !cur_terminal_id().starts_with("new") }
         let can_end = fn() { may() && its_own() && !ending() }
         let end_waits = may_waits && signals::untracked(its_own)
         let ends = fn() { end_waits || can_end() }
         sf::panel_row_node(g, fn() { sf::t("web-pages.terminal.copyScreen") }, fn() {
-          let txt = match kept.v {
-            Some(t) => t.text()
-            Option::None => ""
-          }
-          if txt != "" {
-            ui::clipboard_set(txt)
-          }
+          copy_screen()
           done()
-        }, icon=fn() { "copy" }, loc="src/sfpages/terminal_view_node.pion@stillfail")
-        sf::panel_row_node(g, fn() { sf::t("web-pages.terminal.copyCwd") }, fn() {
-          ui::clipboard_set(signals::untracked(cwd))
-          done()
-        }, icon=fn() { "copy" }, note=cwd, last=fn() { !ends() }, loc="src/sfpages/terminal_view_node.pion@stillfail")
+        }, icon=fn() { "copy" }, last=fn() { cwd() == "" && !ends() }, loc="src/sfpages/terminal_view_node.pion@stillfail")
+        g.show(fn() { cwd() != "" }, fn(cd) {
+          sf::panel_row_node(cd, fn() { sf::t("web-pages.terminal.copyCwd") }, fn() {
+            copy(signals::untracked(cwd), Some(sf::t("web-pages.drive.pathCopied")))
+            done()
+          }, icon=fn() { "copy" }, note=cwd, last=fn() { !ends() }, loc="src/sfpages/terminal_view_node.pion@stillfail")
+        }, loc="src/sfpages/terminal_view_node.pion@stillfail")
         g.show(ends, fn(e) {
           sf::panel_rule_node(e, loc="src/sfpages/terminal_view_node.pion@stillfail")
           sf::panel_row_node(e, fn() { sf::t("web-pages.terminal.end") }, fn() {
-            if sfbase::is_window_switching_away(v, station_ws) || !signals::untracked(may_act) || signals::untracked(ending) {
+            if sfbase::is_window_switching_away(v, station_ws) || !may_act() || signals::untracked(ending) {
               return
             }
             let id = signals::untracked(cur_terminal_id)
@@ -1539,7 +1497,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
       let found_url = terminal_url_at(kept.v, mrow, mcol, has_sel)
       let menu_items : Array[Option[sf::MenuItem]] = []
       match found_url {
-        Some(u) => {
+        Some(u) => if sfbase::new_tab_offered(screens_topic.untracked()) {
           menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.remote.openInRemoteBrowser"), fn() {
             open_url_in_station_browser(u)
           }, icon="web"),))
@@ -1549,7 +1507,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
       }
       if has_sel {
         menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.terminal.copySelection"), fn() {
-          copy_selection()
+          copy_selection(Some(sf::t("common.copied")))
           keep_catcher_focus()
         }, icon="copy"),))
       }
@@ -1560,15 +1518,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
         }, icon="paste"),))
       }
       menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.terminal.copyScreen"), fn() {
-        match kept.v {
-          Some(t) => {
-            let txt = t.text()
-            if txt != "" {
-              ui::clipboard_set(txt)
-            }
-          }
-          Option::None => ()
-        }
+        copy_screen()
         keep_catcher_focus()
       }, icon="copy"),))
       if has_sel {
@@ -1654,7 +1604,8 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
         let _ = drawn.get()
         sf::soft_keyboard() &&
         (modes_sig.get() & hostapi::term_mode_has_selection) != 0 &&
-        terminal_url_at(kept.v, -1, -1, true) is Some(_)
+        terminal_url_at(kept.v, -1, -1, true) is Some(_) &&
+        sfbase::new_tab_offered(screens_topic.get())
       }, fn(ob) {
         float_pill(ob, fn() { sf::t("web-pages.remote.openInRemoteBrowser") }, fn() {
           match terminal_url_at(kept.v, -1, -1, true) {
@@ -1668,7 +1619,7 @@ pub fn terminal_pane_node(v : view::View, src : sfbase::Source, at : sfbase::Ter
       }, loc="src/sfpages/terminal_view_node.pion@stillfail")
       fl.show(fn() { sf::soft_keyboard() && (modes_sig.get() & hostapi::term_mode_has_selection) != 0 }, fn(cp) {
         float_pill(cp, fn() { sf::t("web-pages.terminal.copySelection") }, fn() {
-          copy_selection()
+          copy_selection(Some(sf::t("common.copied")))
           clear_selection()
         })
       }, loc="src/sfpages/terminal_view_node.pion@stillfail")

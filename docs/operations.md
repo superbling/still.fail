@@ -20,11 +20,11 @@ station 必须加入 workspace 才接 Slack、运行 agent。数据默认在 `~/
 
 station 在用哪个引擎、为什么、什么时候换回来：`stillfail engine`。它只读不改，输出不含账号和聊天内容，报告问题时可以直接贴上。station 自己卡住退出（退出码 75）与崩溃分开计：30 分钟内 5 次才先换上一个能用的 Pion 版，1 小时后自动再试新版，再失败间隔翻倍，最长 24 小时。没有能换的版本时 station 停着，启动器约 1 分钟后自己再试，之后每次间隔翻倍，最长 1 小时；同时检查更新，装上新版本就立刻启动。启动器不再启动 Node 版：配置里选 Node 的选项（`config.json` 的 `"engine"`、`STILLFAIL_STATION_ENGINE`）已经不起作用，旧记录里写着 Node 也一样，都只启动 Pion。更新失败、安装器放回旧版本后，如果旧版本带的是另一个启动器，现在的启动器不会替它启动 station，而是交给它自己的启动器。
 
-查内存：station 每 10 分钟在日志里记一行 `memory: now`（主线程的 heap、external，各读取线程的 heap）。`stillfail heap` 让运行中的 station 把主线程的堆快照写到 `<数据目录>/run/heap-*.heapsnapshot`（只留最新一份，0600：里面有 station 持有的 token），用 Chrome DevTools 的 Memory 打开；写的几秒里 station 不响应（station/src/ops/heap.ts）。macOS 上看进程占用以 footprint 为准（`footprint -p <pid>`），RSS 含共享库。
+查内存：station 每 30 秒往 `<数据目录>/run/memory-trend.jsonl` 追加一行自己的内存（RSS、分配器、SQLite、线程数、打开的文件），更新和交接前后都连着记；每 5 分钟在日志里记一行 `memory heartbeat`。`stillfail heap` 让运行中的 station 把诊断快照写到 `<数据目录>/run/heap-*.pion-heap.json`（只留最新一份，0600）：RSS、CPU 时间、打开的文件、对象数和内存走势。它是 JSON，不是 Chrome DevTools 的堆快照（`pion/station-host/host_main/src/diagnostics.pion`）。macOS 上看进程占用以 footprint 为准（`footprint -p <pid>`），RSS 含共享库。
 
-查主线程 CPU 卡顿：`stillfail cpu-profile [秒数]` 让运行中的 Node station 在进程内通过 `node:inspector` 采集主线程 V8 CPU profile（默认 30 秒，范围 1–300 秒；走 `<数据目录>/run` 下的请求/应答文件，不发 SIGUSR1，同一时间只跑一个），把结果写到 `<数据目录>/run/cpu-*.cpuprofile`（只留最新一份，0600），用 Chrome DevTools 的 Performance 面板或 speedscope 打开（station/src/ops/cpu-profile.ts）。采集结束时会在主线程上 `JSON.stringify` 整份 profile，采得越久文件越大，这一步会把主线程占住几百毫秒；在本来就卡顿的站上建议先采 30–60 秒。
+查 station 卡顿：会话 actor 有一步超过 10 秒没走完，日志里会记下卡在哪一步，macOS 上还会把各线程的栈采样到 `<数据目录>/run/`（`pion/station-host/host_sessions/src/actor_watch.pion`）。`stillfail cpu-profile` 采的是 Node station 的 V8 profile，Pion station 不支持，会直接报错。
 
-更新支持原地交接：启动器（`pion/launcher`，pid 不变）收到 SIGUSR2，在旁边起新版本的 station 进程，新的就绪后放掉旧的，轮次、运行时和 job 不断（`pion/launcher/launcher/src/run.pion`、`station/src/ops/launcher.ts`）；不支持交接的旧版本（Rust station），安装器会先排空再重启。
+更新支持原地交接：启动器（`pion/launcher`，pid 不变）收到 SIGUSR2，在旁边起新版本的 station 进程，新的就绪后放掉旧的，轮次、运行时和 job 不断（`pion/launcher/launcher/src/run.pion`、`pion/station-host/host_main/src/lifecycle.pion`）；不支持交接的旧版本（Rust station），安装器会先排空再重启。
 
 ## 独立 mesh 中继
 

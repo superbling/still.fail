@@ -72,7 +72,7 @@ fn DedupSession::compatible(self : DedupSession, roots : Array[DedupRoot], l : D
 }
 
 fn DedupReport::pause(self : DedupReport, l : DedupLimits) -> Bool {
-  if sth_dd_stopped(l.token) != 0 { self.cancelled = true; return true }
+  if (unsafe { sth_dd_stopped(l.token) }) != 0 { self.cancelled = true; return true }
   host_shim::now_ms() - self.started >= l.ms
 }
 
@@ -129,32 +129,32 @@ fn DedupSession::walk(self : DedupSession, l : DedupLimits, r : DedupReport) -> 
     if r.pause(l) || r.scanned >= l.walk {
       if !r.cancelled {
         r.truncated = true
-        let seen = ptr_read_i64(bytes_data_ptr(d.cursor), 16L)
+        let seen = unsafe { ptr_read_i64(bytes_data_ptr(d.cursor), 16L) }
         r.cursor = "walk:" + d.root.to_string() + ":" + d.rel + (if seen > 0L { "#" + seen.to_string() } else { "" })
       }
       return
     }
     let root = self.roots[d.root]
-    let dir = sth_dd_dir(root.path.as_cstr(), d.rel.as_cstr(), root.dev, bytes_data_ptr(d.cursor))
+    let dir = unsafe { sth_dd_dir(root.path.as_cstr(), d.rel.as_cstr(), root.dev, bytes_data_ptr(d.cursor)) }
     if ptr_is_null(dir) { let _ = self.dirs.pop(); continue }
     let mut ended = false
     while self.total < l.total && r.scanned < l.walk && !r.pause(l) {
-      let n = sth_dd_next(dir, root.dev, l.min, l.max, bytes_data_ptr(d.cursor), bytes_data_ptr(meta), bytes_data_ptr(name))
+      let n = unsafe { sth_dd_next(dir, root.dev, l.min, l.max, bytes_data_ptr(d.cursor), bytes_data_ptr(meta), bytes_data_ptr(name)) }
       if n < 0 { ended = true; break }
       r.scanned = r.scanned + 1L
       if n == 0 { continue }
-      let leaf = bytes_from_ptr(bytes_data_ptr(name), n).to_string()
+      let leaf = unsafe { bytes_from_ptr(bytes_data_ptr(name), n) }.to_string()
       let rel = if d.rel == "" { leaf } else { d.rel + "/" + leaf }
-      let size = ptr_read_i64(bytes_data_ptr(meta), 8L)
+      let size = unsafe { ptr_read_i64(bytes_data_ptr(meta), 8L) }
       if size < 0L {
         if (self.dirs.length()-1+d.children.length()).to_int64() < l.total { d.children.push(rel) }
         else { self.truncated = true }
       } else {
-        self.add(root.dev, DedupFile::{ root: d.root, rel: rel, size: size, ino: ptr_read_i64(bytes_data_ptr(meta), 0L),
-          sec: ptr_read_i64(bytes_data_ptr(meta), 16L), ns: ptr_read_i64(bytes_data_ptr(meta), 24L) })
+        self.add(root.dev, DedupFile::{ root: d.root, rel: rel, size: size, ino: unsafe { ptr_read_i64(bytes_data_ptr(meta), 0L) },
+          sec: unsafe { ptr_read_i64(bytes_data_ptr(meta), 16L) }, ns: unsafe { ptr_read_i64(bytes_data_ptr(meta), 24L) } })
       }
     }
-    sth_dd_end(dir)
+    unsafe { sth_dd_end(dir) }
     if ended {
       let _ = self.dirs.pop()
       merge_sort_by(d.children, fn(a, b) { if a > b { -1 } else if a == b { 0 } else { 1 } })
@@ -175,23 +175,23 @@ struct DedupReader {
 fn DedupSession::open_file(self : DedupSession, reader : DedupReader, f : DedupFile, writeable : Int, offset : Int64) -> Int {
   let root = self.roots[f.root]
   if reader.root != f.root {
-    sth_dd_close(reader.fd)
+    unsafe { sth_dd_close(reader.fd) }
     let meta = Bytes::new(16)
-    reader.fd = sth_dd_root(root.path.as_cstr(), bytes_data_ptr(meta))
+    reader.fd = unsafe { sth_dd_root(root.path.as_cstr(), bytes_data_ptr(meta)) }
     reader.root = f.root
-    if reader.fd >= 0 && ptr_read_i64(bytes_data_ptr(meta), 0L) != root.dev {
-      sth_dd_close(reader.fd)
+    if reader.fd >= 0 && (unsafe { ptr_read_i64(bytes_data_ptr(meta), 0L) }) != root.dev {
+      unsafe { sth_dd_close(reader.fd) }
       reader.fd = -1
     }
   }
-  sth_dd_file(reader.fd, f.rel.as_cstr(), root.dev, f.ino, f.size, f.sec, f.ns, writeable, offset)
+  unsafe { sth_dd_file(reader.fd, f.rel.as_cstr(), root.dev, f.ino, f.size, f.sec, f.ns, writeable, offset) }
 }
 
 fn DedupSession::copy_pair(self : DedupSession, p : DedupPair, reader : DedupReader, l : DedupLimits, r : DedupReport) -> Bool {
   let a = self.open_file(reader, p.src, 0, 0L)
   if a < 0 { return true }
   let b = self.open_file(reader, p.dst, 1, 0L)
-  if b < 0 { sth_dd_close(a); return true }
+  if b < 0 { unsafe { sth_dd_close(a) }; return true }
   let block = self.roots[p.src.root].block
   let mut yielded = false
   while p.offset < p.src.size {
@@ -199,7 +199,7 @@ fn DedupSession::copy_pair(self : DedupSession, p : DedupPair, reader : DedupRea
     let left = p.src.size - p.offset
     let chunk = if left <= 16777216L { left } else { 16777216L / block * block }
     if chunk == 0L { r.unsupported = r.unsupported + 1; break }
-    let saved = sth_dd_range(a, b, p.offset, chunk)
+    let saved = unsafe { sth_dd_range(a, b, p.offset, chunk) }
     if saved == -1L { r.differs = r.differs + 1; break }
     if saved < 0L || saved > chunk { r.unsupported = r.unsupported + 1; break }
     let step = if saved == 0L { chunk } else { saved }
@@ -208,8 +208,8 @@ fn DedupSession::copy_pair(self : DedupSession, p : DedupPair, reader : DedupRea
     r.advanced = r.advanced + step
     r.bytes = r.bytes + saved
   }
-  sth_dd_close(b)
-  sth_dd_close(a)
+  unsafe { sth_dd_close(b) }
+  unsafe { sth_dd_close(a) }
   if p.offset == p.src.size && p.saved > 0L { r.files = r.files + 1 }
   !yielded
 }
@@ -219,13 +219,13 @@ fn DedupSession::hash_file(self : DedupSession, f : DedupFile, reader : DedupRea
   if fd == -2 { self.hashed = 0L; fd = self.open_file(reader, f, 0, 0L) }
   if fd < 0 { return true }
   while true {
-    if r.pause(l) || r.hashed >= l.hash { sth_dd_close(fd); return false }
-    let n = sth_dd_hash(fd, bytes_data_ptr(reader.buf), bytes_data_ptr(self.state), self.hashed, f.size)
+    if r.pause(l) || r.hashed >= l.hash { unsafe { sth_dd_close(fd) }; return false }
+    let n = unsafe { sth_dd_hash(fd, bytes_data_ptr(reader.buf), bytes_data_ptr(self.state), self.hashed, f.size) }
     if n < 0 { break }
     self.hashed = self.hashed + n.to_int64()
     r.hashed = r.hashed + n.to_int64()
     if self.hashed == f.size {
-      let digest = bytes_from_ptr(bytes_data_ptr(self.state), 32).to_string()
+      let digest = unsafe { bytes_from_ptr(bytes_data_ptr(self.state), 32) }.to_string()
       match self.known.get(digest) {
         Some(src) => {
           if src.ino != f.ino {
@@ -238,7 +238,7 @@ fn DedupSession::hash_file(self : DedupSession, f : DedupFile, reader : DedupRea
       break
     }
   }
-  sth_dd_close(fd)
+  unsafe { sth_dd_close(fd) }
   true
 }
 
@@ -268,7 +268,7 @@ fn DedupSession::process(self : DedupSession, l : DedupLimits, r : DedupReport) 
     self.index = self.index + 1
     self.hashed = 0L
   }
-  sth_dd_close(reader.fd)
+  unsafe { sth_dd_close(reader.fd) }
   if self.bucket == r.buckets { r.phase = "done" }
   else if !r.cancelled {
     let f = self.buckets[self.bucket][0]

@@ -1,6 +1,6 @@
 // A wait on another thread's answer that a stop ends too.
 
-/// What a wait on a channel ended with (`wait_until`).
+/// What a wait on a channel ended with.
 pub enum Waited[T] {
   Got(T)
   // the channel closed with nothing left in it
@@ -11,34 +11,101 @@ pub enum Waited[T] {
   Stopped
 }
 
-let WAIT_SLICE_MS : Int64 = 50L
+// The channel owns the FIFO, its capacity and the wait for room. A receiver that also
+// waits for a stop sleeps on its own gate. Both the sender and the stop can close it.
+pub struct WaitChan[T] {
+  queue : Channel[T]
+  waiters : Mutex[Array[Channel[Unit]]]
+}
 
-/// What `ch` brings within `ms`, or that `stop` was cancelled first (said within `WAIT_SLICE_MS`: a channel has nothing
-/// a stop could wake). What came before the stop was seen is taken, not dropped.
-pub fn wait_until[T](ch : Channel[T], stop : CancelToken, ms : Int64) -> Waited[T] {
-  let deadline = clock_monotonic_us() + ms * 1000L
+/// A capacity of zero leaves the queue unbounded, as for Channel::new.
+pub fn[T : Send] WaitChan::new(cap : Int) -> WaitChan[T] {
+  WaitChan::{ queue: Channel::new(cap), waiters: Mutex::new([]) }
+}
+
+// Never hold the waiters' lock while waiting for room. After putting the message
+// in the queue wake every current waiter, even if the first one has just stopped.
+pub fn[T : Send] WaitChan::send(self : WaitChan[T], msg : T) -> Bool {
+  if !self.queue.send(move msg) { return false }
+  close_gates(self.waiters)
+  true
+}
+
+pub fn[T : Send] WaitChan::try_send(self : WaitChan[T], msg : T) -> Bool {
+  if self.queue.try_send(move msg) is Ok(true) {
+    close_gates(self.waiters)
+    return true
+  }
+  false
+}
+
+pub fn[T : Send] WaitChan::close(self : WaitChan[T]) -> Unit {
+  self.queue.close()
+  close_gates(self.waiters)
+}
+
+pub fn[T : Send] WaitChan::recv(self : WaitChan[T]) -> Option[T] { self.queue.recv() }
+
+pub fn[T : Send] WaitChan::try_recv(self : WaitChan[T]) -> Result[Option[T], Unit] { self.queue.try_recv() }
+
+pub fn[T : Send] WaitChan::recv_timeout(self : WaitChan[T], ms : Int64) -> Result[Option[T], Unit] {
+  self.queue.recv_timeout(ms)
+}
+
+fn wait_on_gate(gate : Channel[Unit], left : Option[Int64]) -> Unit {
+  match left {
+    Some(ms) => if ms > 0L { let _ = gate.recv_timeout(ms) }
+    None => { let _ = gate.recv() }
+  }
+}
+
+// Sample the stop before the read, so the read includes anything already
+// queued when the stop was observed. A queued value also wins over a close.
+fn[T : Send] WaitChan::poll(self : WaitChan[T], stop : CancelToken, expired : Bool) -> Option[Waited[T]] {
+  let stopped = cancelled(stop)
+  match self.queue.try_recv() {
+    Ok(Some(v)) => Some(Waited::Got(v))
+    Ok(None) => Some(Waited::Closed)
+    Err(_) => if stopped { Some(Waited::Stopped) } else if expired { Some(Waited::Late) } else { None }
+  }
+}
+
+fn[T : Send] WaitChan::receive(
+  self : WaitChan[T],
+  stop : CancelToken,
+  timeout : Option[Int64],
+  park~ : (Channel[Unit], Option[Int64]) -> Unit = wait_on_gate,
+  now~ : () -> Int64 = fn() { clock_monotonic_us() },
+) -> Waited[T] {
+  let start = if timeout.is_some() { now() } else { 0L }
+  let expired = fn() -> Bool { match timeout { Some(ms) => ms <= (now() - start) / 1000L; None => false } }
   while true {
-    let left = (deadline - clock_monotonic_us() + 999L) / 1000L
-    let step = if cancelled(stop) || left <= 0L { 0L } else if left > WAIT_SLICE_MS { WAIT_SLICE_MS } else { left }
-    let got = if step == 0L { ch.try_recv() } else { ch.recv_timeout(step) }
-    match got {
-      Ok(Some(v)) => return Waited::Got(v)
-      Ok(None) => return Waited::Closed
-      Err(_) => ()
+    if let Some(result) = self.poll(stop, expired()) { return result }
+    let gate : Channel[Unit] = Channel::new(1)
+    self.waiters.with_lock(fn(waiters) { waiters.push(gate) })
+    attach_gate(stop, gate)
+    // Check again after registration. A send, close or stop that missed our
+    // gate is visible here. Anything later closes the gate, even before park.
+    let ready = self.poll(stop, expired())
+    if ready.is_none() {
+      // Another receiver may take the message first. Charge every wake to the
+      // same budget. Subtract elapsed milliseconds so a large timeout fits.
+      let left = match timeout { Some(ms) => Some(ms - (now() - start) / 1000L); None => None }
+      park(gate, left)
     }
-    if cancelled(stop) { return Waited::Stopped }
-    if left <= 0L { return Waited::Late }
+    detach_gate(stop, gate)
+    remove_gate(self.waiters, gate)
+    if let Some(result) = ready { return result }
   }
   Waited::Late
 }
 
-/// What `ch` brings, however long that takes, or that `stop` was cancelled first (never `Late`).
-pub fn wait_unless[T](ch : Channel[T], stop : CancelToken) -> Waited[T] {
-  while true {
-    match wait_until(ch, stop, 3600000L) {
-      Late => ()
-      got => return got
-    }
-  }
-  Waited::Closed
+/// Take what arrived before the stop was seen, even at the deadline.
+pub fn[T : Send] WaitChan::recv_until(self : WaitChan[T], stop : CancelToken, ms : Int64) -> Waited[T] {
+  self.receive(stop, Some(ms))
+}
+
+/// Wait without a deadline. Only a value, a close or a stop ends the wait.
+pub fn[T : Send] WaitChan::recv_unless(self : WaitChan[T], stop : CancelToken) -> Waited[T] {
+  self.receive(stop, None)
 }

@@ -1,0 +1,417 @@
+// A notice owns its turn's failure key. The bell shows only the latest one per chat.
+// Use the actual SQLite rows, subscriptions and writes for both inbox modes.
+import "base_codec"
+import "effect"
+import "i18n"
+import "present"
+import "views"
+
+fn cfn_core() -> ClientCore {
+  let (core, _) = pcs_open(effect::Runtime::new(), 1)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  core
+}
+
+fn cfn_agent(key : String, seq : Int, ended : Int, outcome : String = "failed", detail : String = "network: reset", more : String = "") -> String {
+  let n = seq.to_string()
+  "{\"key\":\"" + key + "\",\"connect\":\"chat\"" + more + ",\"lastTurn\":{\"kind\":\"message\",\"outcome\":\"" + outcome + "\",\"detail\":\"" + detail + "\"," +
+  "\"endedAt\":" + ended.to_string() + ",\"about\":{\"thread\":8,\"seq\":" + n + ",\"ts\":\"t" + n + "\"}}}"
+}
+
+fn cfn_seed(core : ClientCore, seq : Int, agents : String, owner : String = "\"mine\":true,\"creator\":{\"id\":\"u-alice\"}") -> Unit {
+  let n = seq.to_string()
+  let row = "{\"id\":\"c8\",\"session\":\"k\",\"thread\":8,\"title\":\"T\"," + owner + "," +
+  "\"lastActiveAt\":9000,\"last\":{\"seq\":" + n + "},\"agents\":[" + agents + "]}"
+  mis_put(core, DL_ST, [row])
+  core.workspace_marks_changed(DL_ST, ["c8"])
+  let members : Array[base_codec::Json] = []
+  for a in present::cj_arr(mis_parse(row), "agents") {
+    members.push(base_codec::json_obj([("session", present::cj_at(a, "key"))]))
+  }
+  let thread = b6a_q("{'id':8,'surface':'chat','last':" + n + ",'sessions':" + b6a_json(base_codec::json_arr(members)) + "}")
+  imt_must(core.events.put_thread_one(thread, listed=Some(1)), "thread")
+  cfn_entry(core, seq)
+}
+
+fn cfn_entry(core : ClientCore, seq : Int, code : String = "station.notice.network", text : String = "⚠️ Disconnected\n\n```\nconnection reset\n```", failed : Bool = true) -> Unit {
+  let n = seq.to_string()
+  let content = "\"text\":" + b6a_json(base_codec::json_str(text)) + ",\"noticeCode\":{\"key\":\"" + code + "\",\"failed\":" + failed.to_string() + "}"
+  io_put_entry(core, 8, seq, "{\"thread\":8,\"n\":" + n + ",\"kind\":\"message\",\"ts\":\"t" + n + "\",\"authorKind\":\"ember\",\"author\":\"station\",\"at\":5000," + content + "}")
+}
+
+fn cfn_open(core : ClientCore, id : Int) -> base_codec::Json {
+  let f = psr_wire(core, "{\"id\":" + id.to_string() + ",\"keyed\":true,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + DL_ST + "\",\"thread\":8}}")
+  let page = present::cj_at(mis_parse(f), "value")
+  imt_must(present::cj_arr(page, "messages").length() > 0, "no messages: " + f)
+  page
+}
+
+fn cfn_notice(page : base_codec::Json) -> base_codec::Json {
+  let messages = present::cj_arr(page, "messages")
+  present::cj_at(messages[messages.length() - 1], "notice")
+}
+
+fn cfn_check(page : base_codec::Json, key : String, gone : Bool, action : String = "againSession", detail : Option[String] = Some("connection reset")) -> Unit {
+  cfn_check_turn(cfn_notice(page), "k", key, gone, action~, detail~)
+}
+
+fn cfn_check_turn(notice : base_codec::Json, session : String, key : String, gone : Bool, action : String = "againSession", detail : Option[String] = Some("connection reset")) -> Unit {
+  let standing = present::cj_at(notice, "standing")
+  imt_must(cj_string(standing, "state") == Some("stopped") && cj_string(standing, "session") == Some(session) && cj_string(notice, action) == Some(session) &&
+    cj_string(notice, "detail") == detail, "stopped with " + action + " and original detail: " + b6a_json(notice))
+  imt_must(cj_string(standing, "failure") == Some(key), "expected " + key + " on " + b6a_json(notice))
+  imt_must(if gone { base_codec::json_get(standing, "dismissed") is Some(base_codec::Json::Bool(true)) } else { base_codec::json_get(standing, "dismissed").is_none() }, "dismissed: " + b6a_json(notice))
+}
+
+test "chat failure notice: the bell and the stopped turn have one key" {
+  let core = cfn_core()
+  cfn_seed(core, 1, cfn_agent("k", 1, 5000))
+  let key = DL_ST + "/c8@5000"
+  imt_must(ig_marks(core).contains("\"failure\":\"" + key + "\""), "bell: " + ig_marks(core))
+  cfn_check(cfn_open(core, 1), key, false)
+}
+
+fn cfn_write(core : ClientCore, id : Int, inbox : Bool, key : String) -> Unit {
+  if inbox {
+    imt_ok(core, id, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + key + "\"}")
+  } else {
+    imt_ok(core, id, "prefs.set", "{\"failsGone\":{\"" + OPS_WS + "\":[\"" + key + "\"]}}")
+  }
+}
+
+fn cfn_dismiss(inbox : Bool) -> Unit {
+  let core = cfn_core()
+  cfn_seed(core, 1, cfn_agent("k", 1, 5000))
+  if inbox { imt_ok(core, 2, "prefs.set", "{\"experimental\":{\"inbox\":true}}") }
+  let page = cfn_open(core, 1)
+  let key = DL_ST + "/c8@5000"
+  let _ = ops_frames(core)
+  cfn_write(core, 3, inbox, key)
+  let frames = ops_frames(core)
+  imt_must(b6a_of(frames, 1).length() == 1, "expected one update to open chat: " + b6a_json(base_codec::json_arr(frames)))
+  let updated = b6a_follow(page, frames, 1)
+  cfn_check(updated, key, true)
+  imt_must(base_codec::json_eq(present::cj_at(page, "agents"), present::cj_at(updated, "agents")) &&
+    present::cj_arr(updated, "messages").length() == 1, "a dismissal changed the agents or removed the message")
+  let _ = psr_wire(core, "{\"id\":1,\"unsubscribe\":true}")
+  cfn_check(cfn_open(core, 4), key, true)
+  imt_must(!ig_marks(core).contains(key), "bell still asks: " + ig_marks(core))
+  let _ = psr_wire(core, "{\"id\":4,\"unsubscribe\":true}")
+  // The next failure can say exactly the same thing. Even when the notices fold together,
+  // the newer turn must still be actionable after a second press on the old one.
+  dns_ok(core.db.flush_soon())
+  cfn_seed(core, 2, cfn_agent("k", 2, 9000))
+  let next = DL_ST + "/c8@9000"
+  let current = cfn_open(core, 5)
+  cfn_check(current, next, false)
+  imt_must(ig_marks(core).contains(next), "the bell missed the second failure: " + ig_marks(core))
+  cfn_write(core, 6, inbox, key)
+  let repeated = b6a_of(ops_frames(core), 5)
+  imt_must(repeated.length() == 0, "stale press changed chat: " + b6a_json(base_codec::json_arr(repeated)))
+  imt_must(ig_marks(core).contains(next), "stale press changed bell: " + ig_marks(core))
+  cfn_write(core, 7, inbox, next)
+  cfn_check(b6a_follow(current, ops_frames(core), 5), next, true)
+}
+
+test "chat failure notice: prefs.set updates the open chat and survives reopen" {
+  cfn_dismiss(false)
+}
+
+test "chat failure notice: inbox.dismiss updates the open chat and survives reopen" {
+  cfn_dismiss(true)
+}
+
+fn cfn_absent(notice : base_codec::Json, state : String) -> Unit {
+  let standing = present::cj_at(notice, "standing")
+  imt_must(cj_string(standing, "state") == Some(state) && base_codec::json_get(standing, "failure").is_none() &&
+    base_codec::json_get(standing, "dismissed").is_none(), "expected " + state + " without a failure key: " + b6a_json(notice))
+}
+
+/// Dismissing the alert updates both subscriptions, leaving this notice's own action and detail intact.
+fn cfn_dismiss_action(core : ClientCore, action : String, detail : Option[String]) -> Unit {
+  let key = DL_ST + "/c8@5000"
+  let bell = ch_topic(core, 2, "{\"topic\":\"workspaceMarks\"}")
+  imt_must(b6a_json(bell).contains("\"failure\":\"" + key + "\""), "bell: " + b6a_json(bell))
+  let page = cfn_open(core, 1)
+  cfn_check(page, key, false, action~, detail~)
+  let _ = ops_frames(core)
+  cfn_write(core, 3, false, key)
+  let frames = ops_frames(core)
+  cfn_check(b6a_follow(page, frames, 1), key, true, action~, detail~)
+  imt_must(!b6a_json(b6a_follow(bell, frames, 2)).contains(key), "failure still in the bell")
+}
+
+test "chat failure notice: stopping retries with a held message leaves a dismissible failure" {
+  let core = cfn_core()
+  // Stopping a retry clears the wait, but the station keeps the failure and the original notice.
+  let held = ",\"process\":\"cold\",\"startFailed\":true,\"pending\":1"
+  cfn_seed(core, 1, cfn_agent("k", 1, 5000, detail="other: stopped while waiting", more=held))
+  cfn_entry(core, 1, code="station.notice.networkRetrying", text="⚠️ Connection interrupted")
+  cfn_dismiss_action(core, "againSession", None)
+}
+
+test "chat failure notice: a failed turn can be continued and dismissed independently" {
+  for example in [
+    ("station.notice.blocked", "blocked: blocked request", ""),
+    ("station.notice.denied", "denied: blocked request", ""),
+    ("station.notice.context", "context: blocked request", ",\"runtimeSessionId\":\"r\",\"contextActions\":[\"compact\"],\"compactionTimes\":[6000]"),
+  ] {
+    let core = cfn_core()
+    mt_run(core.db, "UPDATE station SET json=json_set(json, '$.continueFailed', json('true')) WHERE address=? AND kind='overview'", params=[base_codec::json_str(DL_ST)])
+    cfn_seed(core, 1, cfn_agent("k", 1, 5000, detail=example.1, more=example.2))
+    cfn_entry(core, 1, code=example.0, text="⚠️ Stopped\n\n```\nblocked request\n```")
+    cfn_dismiss_action(core, "continueSession", Some("blocked request"))
+  }
+}
+
+test "chat failure notice: a completed turn without a result is unexpected and dismissible" {
+  let core = cfn_core()
+  cfn_seed(core, 1, cfn_agent("k", 1, 5000, outcome="completed", detail=""))
+  cfn_entry(core, 1, code="station.notice.noResult", text="⚠️ This turn stopped without a result; reply to continue")
+  cfn_dismiss_action(core, "continueSession", None)
+}
+
+test "chat failure notice: only a participant who started an active, independent chat" {
+  for owner in [
+    "\"mine\":true,\"creator\":{\"id\":\"u-lee\"}",
+    "\"mine\":true,\"creator\":\"lee@example.com\"",
+    "\"mine\":false,\"creator\":\"lin@example.com\"",
+    "\"mine\":true,\"opener\":{\"led\":true}",
+    "\"mine\":true,\"archived\":true",
+  ] {
+    let core = cfn_core()
+    cfn_seed(core, 1, cfn_agent("k", 1, 5000), owner=owner)
+    cfn_absent(cfn_notice(cfn_open(core, 1)), "stopped")
+    imt_must(!ig_marks(core).contains("/c8@5000"), "bell: " + owner)
+  }
+  let core = cfn_core()
+  cfn_seed(core, 1, cfn_agent("k", 1, 5000), owner="\"mine\":true,\"creator\":\"LIN@EXAMPLE.COM\"")
+  cfn_check(cfn_open(core, 1), DL_ST + "/c8@5000", false)
+}
+
+test "chat failure notice: waits, interruptions and ordinary notices have no key" {
+  let failed = cfn_agent("k", 1, 5000)
+  let waiting = failed.replace("\"kind\":", "\"ending\":\"waiting\",\"kind\":")
+  for example in [
+    (waiting, "retry"),
+    (waiting.replace("network: reset", "borrow_not_lent: offline"), "host"),
+    (failed.replace("network: reset", "rate_limit: pause"), "refill"),
+    (failed.replace("network: reset", "other: session_cap"), "slot"),
+    (failed.replace("network: reset", "other: rate_cap"), "calls"),
+    (failed.replace("failed", "aborted").replace("network: reset", "other: cut off by restart"), "stopped"),
+  ] {
+    let core = cfn_core()
+    cfn_seed(core, 1, example.0)
+    cfn_absent(cfn_notice(cfn_open(core, 1)), example.1)
+  }
+  let core = cfn_core()
+  cfn_seed(core, 1, failed)
+  cfn_entry(core, 1, code="station.notice.compacted", text="compacted", failed=false)
+  cfn_absent(cfn_notice(cfn_open(core, 1)), "stopped")
+}
+
+test "chat failure notice: a real completion or abort has no alert to dismiss" {
+  for agent in [
+    cfn_agent("k", 1, 5000, outcome="completed", detail="").replace("\"kind\":", "\"ending\":\"all_done\",\"kind\":"),
+    cfn_agent("k", 1, 5000, outcome="aborted", detail="other: stopped while waiting"),
+  ] {
+    let core = cfn_core()
+    cfn_seed(core, 1, agent)
+    let notice = cfn_notice(cfn_open(core, 1))
+    imt_must(base_codec::json_get(notice, "standing").is_none() && !ig_marks(core).contains("/c8@5000"), "finished: " + b6a_json(notice))
+  }
+}
+
+test "chat failure notice: the list and the thread must agree on outcome and status even at the same entry" {
+  let failed = cfn_agent("k", 1, 5000)
+  let unexpected = cfn_agent("k", 1, 5000, outcome="completed", detail="")
+  // An absent outcome can also read as unexpected. A failed start can override the same completed turn.
+  let missing = unexpected.replace("\"completed\"", "null")
+  let held = cfn_agent("k", 1, 5000, outcome="completed", detail="", more=",\"startFailed\":true,\"pending\":1")
+  for pair in [(failed, unexpected), (unexpected, failed), (missing, unexpected), (held, unexpected)] {
+    let core = cfn_core()
+    cfn_seed(core, 1, pair.0)
+    mt_run(core.db, "INSERT INTO session (station, key, listed, ord, summary) VALUES (?, 'k', 1, 0, ?)", params=[base_codec::json_str(DL_ST), base_codec::json_str(pair.1)])
+    imt_must(ig_marks(core).contains("/c8@5000"), "the bell has an alert")
+    cfn_absent(cfn_notice(cfn_open(core, 1)), "stopped")
+  }
+}
+
+fn cfn_two_stopped(inbox : Bool, reverse : Bool, newer_first : Bool) -> Unit {
+  let core = cfn_core()
+  let older = cfn_agent("other", 1, 3000)
+  let newer = cfn_agent("k", 2, 5000)
+  cfn_seed(core, 2, if reverse { newer + "," + older } else { older + "," + newer })
+  cfn_entry(core, 1)
+  if inbox { imt_ok(core, 2, "prefs.set", "{\"experimental\":{\"inbox\":true}}") }
+  let old = DL_ST + "/c8@3000"
+  let next = DL_ST + "/c8@5000"
+  let check = fn(page : base_codec::Json, old_gone : Bool, new_gone : Bool) -> Unit {
+    cfn_check_turn(cfn_prior(page, session="other"), "other", old, old_gone)
+    cfn_check(page, next, new_gone)
+    mfu_check(mis_view(core, false), if new_gone { "" } else { next }, false)
+  }
+  let page = cfn_open(core, 1)
+  check(page, false, false)
+  let _ = ops_frames(core)
+  let (first, second) = if newer_first { (next, old) } else { (old, next) }
+  cfn_write(core, 3, inbox, first)
+  let after = b6a_follow(page, ops_frames(core), 1)
+  check(after, !newer_first, newer_first)
+  let untouched = if newer_first { 0 } else { 1 }
+  imt_must(base_codec::json_eq(present::cj_arr(page, "messages")[untouched], present::cj_arr(after, "messages")[untouched]), "changed the other message")
+  cfn_write(core, 4, inbox, second)
+  let both = b6a_follow(after, ops_frames(core), 1)
+  check(both, true, true)
+  dns_ok(core.db.flush_soon())
+  check(cfn_open(core, 5), true, true)
+  if inbox {
+    cfn_undo(core, 6, first)
+    let restored = b6a_follow(both, ops_frames(core), 1)
+    check(restored, newer_first, !newer_first)
+    cfn_undo(core, 7, second)
+    check(b6a_follow(restored, ops_frames(core), 1), false, false)
+  }
+}
+
+test "chat failure notice: prefs dismiss each stopped agent independently in either order" {
+  for reverse in [false, true] {
+    cfn_two_stopped(false, reverse, false)
+    cfn_two_stopped(false, reverse, true)
+  }
+}
+
+test "chat failure notice: inbox dismisses and restores each stopped agent independently in either order" {
+  for reverse in [false, true] {
+    cfn_two_stopped(true, reverse, false)
+    cfn_two_stopped(true, reverse, true)
+  }
+}
+
+test "chat failure notice: neither agent can dismiss two failures at the same time" {
+  let one = cfn_agent("k", 1, 5000)
+  let tie = cfn_agent("other", 2, 5000)
+  for agents in [one + "," + tie, tie + "," + one] {
+    let core = cfn_core()
+    cfn_seed(core, 2, agents)
+    cfn_entry(core, 1)
+    let messages = present::cj_arr(cfn_open(core, 1), "messages")
+    imt_must(messages.length() == 2, "both notices stay")
+    for m in messages { cfn_absent(present::cj_at(m, "notice"), "stopped") }
+  }
+}
+
+fn cfn_alert_line(other : String, seq : Int, ended : Int, detail : String) -> Unit {
+  let first = cfn_agent("k", 1, 3000)
+  for agents in [other + "," + first, first + "," + other] {
+    let core = cfn_core()
+    cfn_seed(core, 2, agents, owner="\"mine\":true")
+    let (list, row) = lf_open(core, 1)
+    let day = b6a_ix(present::cj_at(list, "days"), 0)
+    let why = views::failure_text(detail, core.lang)
+    let text = i18n::tr(core.lang, "core-views.present.failed", args=[("why", why)])
+    for item in [b6a_ix(present::cj_at(day, "items"), 0), row] {
+      imt_must(ch_s(item, "stateAbout") == seq.to_string() && ch_s(item, "stateText") == text, "wrong turn: " + b6a_json(item))
+    }
+    let bell = mis_view(core, false)
+    mfu_check(bell, DL_ST + "/c8@" + ended.to_string(), false)
+    imt_must(ch_s(imt_items(bell, OPS_WS)[0], "what") == why, "wrong reason: " + b6a_json(bell))
+  }
+}
+
+test "chat failure notice: both rows and the bell explain the failure even when the interrupted agent comes first" {
+  cfn_alert_line(cfn_agent("other", 2, 5000, outcome="aborted", detail="other: cut off by restart"), 1, 3000, "network")
+}
+
+test "chat failure notice: both rows and the bell explain the newer of two different failures in either order" {
+  cfn_alert_line(cfn_agent("other", 2, 5000, detail="context: too long"), 2, 5000, "context")
+}
+
+test "chat failure notice: interruptions alone still explain the first stop without an alert" {
+  let core = cfn_core()
+  let first = cfn_agent("k", 1, 3000, outcome="aborted", detail="other: stopped")
+  let other = cfn_agent("other", 2, 5000, outcome="aborted", detail="other: cut off by restart")
+  cfn_seed(core, 2, first + "," + other, owner="\"mine\":true")
+  let row = lf_open(core, 1).1
+  imt_must(ch_s(row, "stateAbout") == "1" && ch_s(row, "stateText") == i18n::tr(core.lang, "core-logic.format.status.aborted"), b6a_json(row))
+  mfu_check(mis_view(core, false), "", false)
+}
+
+test "chat failure notice: dismissing the failure clears the alert after another agent is interrupted" {
+  let key = DL_ST + "/c8@5000"
+  let interrupted = cfn_agent("other", 2, 6000, outcome="aborted", detail="other: cut off by restart")
+  for inbox in [false, true] {
+    let core = cfn_core()
+    cfn_seed(core, 2, cfn_agent("k", 1, 5000) + "," + interrupted, owner="\"mine\":true")
+    cfn_entry(core, 1)
+    if inbox { imt_ok(core, 2, "prefs.set", "{\"experimental\":{\"inbox\":true}}") }
+    let page = cfn_open(core, 1)
+    cfn_check_turn(cfn_prior(page), "k", key, false)
+    cfn_absent(cfn_notice(page), "stopped")
+    let bell = ch_topic(core, 3, "{\"topic\":\"workspaceMarks\"}")
+    mfu_check(bell, key, false)
+    let group = ch_topic(core, 4, lf_collapsed(core))
+    lf_counts(group, 1)
+    let rows = lf_open(core, 5)
+    lf_check(rows, false)
+    let _ = ops_frames(core)
+    cfn_write(core, 7, inbox, key)
+    let frames = ops_frames(core)
+    let after = b6a_follow(page, frames, 1)
+    cfn_check_turn(cfn_prior(after), "k", key, true)
+    cfn_absent(cfn_notice(after), "stopped")
+    mfu_check(b6a_follow(bell, frames, 3), "", false)
+    lf_counts(b6a_follow(group, frames, 4), 0)
+    lf_check((b6a_follow(rows.0, frames, 5), b6a_follow(rows.1, frames, 6)), true)
+  }
+}
+
+test "chat failure notice: an interruption cannot revive a dismissed alert, but a new failure can" {
+  let interrupted = cfn_agent("other", 2, 6000, outcome="aborted", detail="other: cut off by restart")
+  for inbox in [false, true] {
+    let core = cfn_core()
+    let page = cfn_with_other(core, interrupted, inbox, true)
+    cfn_still_dismissed(page)
+    cfn_absent(cfn_notice(page), "stopped")
+    mfu_check(mis_view(core, false), "", false)
+    let _ = psr_wire(core, "{\"id\":4,\"unsubscribe\":true}")
+    dns_ok(core.db.flush_soon())
+    cfn_seed(core, 3, interrupted + "," + cfn_agent("k", 3, 7000))
+    let next = DL_ST + "/c8@7000"
+    cfn_check(cfn_open(core, 5), next, false)
+    mfu_check(mis_view(core, false), next, false)
+  }
+}
+
+test "chat failure notice: a stale summary cannot give a previous message the current key" {
+  for summary in [cfn_agent("k", 1, 3000), cfn_agent("k", 1, 5000), cfn_agent("k", 2, 3000)] {
+    let core = cfn_core()
+    cfn_seed(core, 2, cfn_agent("k", 2, 5000))
+    cfn_entry(core, 1)
+    mt_run(core.db, "INSERT INTO session (station, key, listed, ord, summary) VALUES (?, 'k', 1, 0, ?)", params=[base_codec::json_str(DL_ST), base_codec::json_str(summary)])
+    imt_must(ig_marks(core).contains("/c8@5000"), "the bell has the new failure")
+    let page = cfn_open(core, 1)
+    imt_must(!b6a_json(present::cj_at(page, "messages")).contains("\"failure\":"), "stale chat: " + b6a_json(page))
+  }
+}
+
+test "chat failure notice: only failure dismissals and their undo refresh chat" {
+  let core = cfn_core()
+  cfn_seed(core, 1, cfn_agent("k", 1, 5000))
+  let page = cfn_open(core, 1)
+  let key = DL_ST + "/c8@5000"
+  let _ = core.take_device_touched()
+  imt_ok(core, 2, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"" + imt_key(2) + "\"}")
+  imt_ok(core, 3, "inbox.snooze", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"" + imt_key(3) + "\",\"until\":9999999999999}")
+  imt_must(!core.take_device_touched().contains("chat"), "other inbox writes asked for chat")
+  // The runtime drains touched topics after dispatch. Re-entering a chat projection within the write would
+  // let a subscriber see only part of that dispatch.
+  core.with_deferred_marks_push(true, fn() -> Unit { cfn_write(core, 4, true, key) })
+  imt_must(core.take_device_touched().contains("chat"), "missed failure write")
+  imt_must(b6a_of(ops_frames(core), 1).length() == 0, "chat pushed before the runtime drained the touch")
+  core.push_topic_changes("chat")
+  let gone = b6a_follow(page, ops_frames(core), 1)
+  cfn_check(gone, key, true)
+  imt_ok(core, 5, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + key + "\",\"undo\":true}")
+  cfn_check(b6a_follow(gone, ops_frames(core), 1), key, false)
+}

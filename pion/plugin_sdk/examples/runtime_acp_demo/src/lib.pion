@@ -1,0 +1,633 @@
+// Reference `provider.runtime` adapter speaking ACP NDJSON in a resident Wasm instance.
+// Session state stays in guest linear memory across frames (no per-frame `state` JSON round-trip).
+// Large >32 KiB JSON string values arrive as session-unique `$monoid_blob:<nonce>:<seq>$` placeholders
+// over `OP_RUNTIME_CHUNK_RAW`; they are restored only inside the same call's `runtime_emit` events and
+// must never be saved across calls or written to external I/O / HTTP.
+
+import "plugin_proto" as proto
+import "plugin_sdk" as sdk
+
+struct AcpState {
+  mut session_id : String
+  mut acp_session_id : String
+  mut cwd : String
+  mut resume_id : String
+  mut mcp_servers : proto::Json
+  mut active_turn_id : String
+  mut loading : Bool
+  mut retried_open : Bool
+  tools : Map[String, String]
+}
+
+let STATE : AcpState = AcpState::{
+  session_id: "",
+  acp_session_id: "",
+  cwd: "",
+  resume_id: "",
+  mcp_servers: proto::Json::Arr([]),
+  active_turn_id: "",
+  loading: false,
+  retried_open: false,
+  tools: Map([]),
+}
+
+fn rpc_call(id : String, method : String, params : proto::Json) -> String {
+  proto::json_text(proto::obj([("jsonrpc", proto::js("2.0")), ("id", proto::js(id)), ("method", proto::js(method)), ("params", params)])) + "\n"
+}
+
+fn rpc_notify(method : String, params : proto::Json) -> String {
+  proto::json_text(proto::obj([("jsonrpc", proto::js("2.0")), ("method", proto::js(method)), ("params", params)])) + "\n"
+}
+
+fn rpc_reply(id : proto::Json, result : proto::Json) -> String {
+  proto::json_text(proto::obj([("jsonrpc", proto::js("2.0")), ("id", id), ("result", result)])) + "\n"
+}
+
+fn rpc_err_reply(id : proto::Json, code : Int64, message : String) -> String {
+  proto::json_text(proto::obj([("jsonrpc", proto::js("2.0")), ("id", id), ("error", proto::obj([("code", proto::ji(code)), ("message", proto::js(message))]))])) + "\n"
+}
+
+fn open(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  STATE.session_id = proto::jstr_or(req, "sessionId", "")
+  STATE.acp_session_id = ""
+  STATE.cwd = proto::jstr_or(req, "cwd", "")
+  STATE.resume_id = proto::jstr_or(req, "resumeId", "")
+  STATE.mcp_servers = match proto::jget(req, "mcpServers") {
+    Some(proto::Json::Arr(xs)) => proto::Json::Arr(xs)
+    _ => proto::Json::Arr([])
+  }
+  STATE.active_turn_id = ""
+  STATE.loading = false
+  STATE.retried_open = false
+  STATE.tools.clear()
+  let init_params = proto::obj([
+    ("protocolVersion", proto::ji(1L)),
+    ("clientCapabilities", proto::obj([])),
+    ("clientInfo", proto::obj([("name", proto::js("still.fail")), ("version", proto::js("1"))])),
+  ])
+  let fx = sdk::effects()
+  let _ = fx.runtime_io_write(rpc_call("init", "initialize", init_params))
+  fx.finish()
+}
+
+fn turn_start(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  if STATE.acp_session_id.length() == 0 {
+    return sdk::fail("not_ready", "ACP session is not ready yet")
+  }
+  let tid = proto::jstr_or(req, "turnId", "")
+  STATE.active_turn_id = tid
+  STATE.tools.clear()
+  let params = proto::obj([
+    ("sessionId", proto::js(STATE.acp_session_id)),
+    ("prompt", proto::Json::Arr([proto::obj([("type", proto::js("text")), ("text", proto::js(proto::jstr_or(req, "input", "")))])])),
+  ])
+  let fx = sdk::effects()
+  let _ = fx.runtime_io_write(rpc_call("prompt:" + tid, "session/prompt", params))
+  fx.finish()
+}
+
+fn steer(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(req)
+  sdk::fail("unsupported_op", "ACP demo does not declare steer")
+}
+
+fn cancel(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  let req_tid = proto::jstr_or(req, "turnId", "")
+  if req_tid.length() > 0 && req_tid != STATE.active_turn_id {
+    return sdk::done(proto::obj([("ignored", proto::Json::Bool(true))]))
+  }
+  let fx = sdk::effects()
+  let _ = fx.runtime_io_write(rpc_notify("session/cancel", proto::obj([("sessionId", proto::js(STATE.acp_session_id))])))
+  fx.finish()
+}
+
+fn compact(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(req)
+  sdk::fail("unsupported_op", "ACP demo does not declare compact")
+}
+
+fn close(ctx : sdk::Ctx, req : proto::Json) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(req)
+  STATE.session_id = ""
+  STATE.acp_session_id = ""
+  STATE.cwd = ""
+  STATE.resume_id = ""
+  STATE.mcp_servers = proto::Json::Arr([])
+  STATE.active_turn_id = ""
+  STATE.loading = false
+  STATE.retried_open = false
+  STATE.tools.clear()
+  sdk::done(proto::obj([("closed", proto::Json::Bool(true))]))
+}
+
+fn trim_cr(s : String) -> String {
+  if s.ends_with("\r") { s.slice(0, s.length() - 1) } else { s }
+}
+
+fn is_non_blank(s : String) -> Bool {
+  for i in 0..<s.length() {
+    if (s.code_unit_at(i) & 0xFF) > 32 {
+      return true
+    }
+  }
+  false
+}
+
+fn acp_text(content : Option[proto::Json]) -> String {
+  match content {
+    Some(c) =>
+    match proto::jstr(c, "text") {
+      Some(t) => t
+      None =>
+      if proto::jstr_or(c, "type", "") == "content" {
+        acp_text(proto::jget(c, "content"))
+      } else {
+        ""
+      }
+    }
+    None => ""
+  }
+}
+
+fn tool_name_from_update(u : proto::Json) -> String {
+  match proto::jget(u, "_meta") {
+    Some(meta) => {
+      match proto::jget(meta, "x.ai/tool") {
+        Some(t) =>
+        match proto::jstr(t, "name") {
+          Some(n) if n.length() > 0 => return n
+          _ => ()
+        }
+        None => ()
+      }
+      match proto::jstr(meta, "cognition.ai/inferenceToolName") {
+        Some(n) if n.length() > 0 => return n
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  proto::jstr_or(u, "title", proto::jstr_or(u, "name", ""))
+}
+
+fn json_has_blob(v : proto::Json) -> Bool {
+  match v {
+    proto::Json::Str(s) => s.contains("$monoid_blob:")
+    proto::Json::Arr(xs) => {
+      for x in xs {
+        if json_has_blob(x) {
+          return true
+        }
+      }
+      false
+    }
+    proto::Json::Obj(fs) => {
+      for f in fs {
+        if json_has_blob(f.1) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn first_blob_str(v : proto::Json) -> String {
+  match v {
+    proto::Json::Str(s) => if s.contains("$monoid_blob:") { s } else { "" }
+    proto::Json::Arr(xs) => {
+      for x in xs {
+        let hit = first_blob_str(x)
+        if hit.length() > 0 {
+          return hit
+        }
+      }
+      ""
+    }
+    proto::Json::Obj(fs) => {
+      for k in ["text", "output", "stdout", "stderr", "content"] {
+        match proto::jget(v, k) {
+          Some(fv) => {
+            let hit = first_blob_str(fv)
+            if hit.length() > 0 {
+              return hit
+            }
+          }
+          None => ()
+        }
+      }
+      for f in fs {
+        let hit = first_blob_str(f.1)
+        if hit.length() > 0 {
+          return hit
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+fn tool_output_from_update(u : proto::Json) -> String {
+  match proto::jget(u, "content") {
+    Some(proto::Json::Arr(items)) => {
+      let sb = StringBuilder::new()
+      let mut wrote = false
+      for item in items {
+        let t = acp_text(Some(item))
+        if t.length() > 0 {
+          if wrote {
+            sb.write_string("\n")
+          }
+          sb.write_string(t)
+          wrote = true
+        }
+      }
+      let joined = sb.to_string()
+      if joined.length() > 0 {
+        return joined
+      }
+    }
+    other => {
+      let t = acp_text(other)
+      if t.length() > 0 {
+        return t
+      }
+    }
+  }
+  match proto::jget(u, "rawOutput") {
+    Some(proto::Json::Str(s)) => return s
+    Some(proto::Json::Null) | None => ()
+    Some(other) =>
+    if !json_has_blob(other) {
+      return proto::json_text(other)
+    } else {
+      let blob = first_blob_str(other)
+      if blob.length() > 0 {
+        return blob
+      }
+      for k in ["text", "output", "stdout", "stderr", "content"] {
+        match proto::jstr(other, k) {
+          Some(s) if s.length() > 0 => return s
+          _ => ()
+        }
+      }
+    }
+  }
+  match proto::jget(u, "output") {
+    Some(proto::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn ascii_lower_guest(s : String) -> String {
+  let src = s.to_bytes()
+  let out = Bytes::new(src.length())
+  for i in 0..<src.length() {
+    let c = src[i].to_int()
+    out[i] = (if c >= 65 && c <= 90 { c + 32 } else { c }) as Byte
+  }
+  out.to_string()
+}
+
+fn is_refused_rpc_error(e : proto::Json) -> Bool {
+  let lower = ascii_lower_guest(proto::json_text(e))
+  for term in [
+    "mcp", "unauthorized", "unauthorised", "forbidden", "authenticat", "permission",
+    "access denied", "credential", "api key", "api-key", "signin", "sign in", "sign-in",
+    "login", "log in", "log-in",
+  ] {
+    if lower.contains(term) {
+      return true
+    }
+  }
+  false
+}
+
+fn can_retry_after_load_error(e : proto::Json) -> Bool {
+  if is_refused_rpc_error(e) {
+    return false
+  }
+  if proto::jint(e, "code") == Some(-32601L) {
+    return true
+  }
+  let lower = ascii_lower_guest(proto::json_text(e))
+  lower.contains("session") && (
+    lower.contains("not found") || lower.contains("unknown") ||
+    lower.contains("expired") || lower.contains("unsupported") ||
+    lower.contains("missing session")
+  )
+}
+
+fn update_of(j : proto::Json) -> proto::Json {
+  let params = proto::jget(j, "params").unwrap_or(proto::Json::Null)
+  proto::jget(params, "update").unwrap_or(params)
+}
+
+fn rpc_err_event(e : proto::Json) -> proto::Json {
+  let code = match proto::jget(e, "code") {
+    Some(proto::Json::Str(s)) => s
+    Some(proto::Json::Int(n)) => n.to_string()
+    _ => "rpc_error"
+  }
+  proto::obj([("type", proto::js("error")), ("code", proto::js(code)), ("message", proto::js(proto::jstr_or(e, "message", "runtime error")))])
+}
+
+fn push_usage_field(fs : Array[(String, proto::Json)], u : proto::Json, meta : Option[proto::Json], key : String, meta_key : String) -> Unit {
+  match proto::jint(u, key) {
+    Some(n) => fs.push((key, proto::ji(n)))
+    None =>
+    if meta_key.length() > 0 {
+      match meta {
+        Some(m) =>
+        match proto::jint(m, meta_key) {
+          Some(n) => fs.push((key, proto::ji(n)))
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn emit_update(fx : sdk::Effects, u : proto::Json) -> Unit {
+  let kind = proto::jstr_or(u, "sessionUpdate", "")
+  if kind == "agent_message_chunk" {
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("text_delta")), ("text", proto::js(acp_text(proto::jget(u, "content"))))]))
+  } else if kind == "agent_thought_chunk" {
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("thinking_delta")), ("text", proto::js(acp_text(proto::jget(u, "content"))))]))
+  } else if kind == "tool_call" {
+    let call_id = proto::jstr_or(u, "toolCallId", "")
+    let name = tool_name_from_update(u)
+    if call_id.length() > 0 && !name.contains("$monoid_blob:") {
+      STATE.tools.set(call_id, name)
+    }
+    let _ = fx.runtime_emit(
+      proto::obj([
+        ("type", proto::js("tool_call")),
+        ("callId", proto::js(call_id)),
+        ("name", proto::js(name)),
+        ("input", proto::jget(u, "rawInput").unwrap_or(proto::Json::Null)),
+      ]),
+    )
+  } else if kind == "tool_call_update" {
+    let status = proto::jstr_or(u, "status", "")
+    if status != "completed" && status != "failed" {
+      return
+    }
+    let call_id = proto::jstr_or(u, "toolCallId", "")
+    let name = STATE.tools.get(call_id).unwrap_or("")
+    let _ = STATE.tools.remove(call_id)
+    let _ = fx.runtime_emit(
+      proto::obj([
+        ("type", proto::js("tool_result")),
+        ("callId", proto::js(call_id)),
+        ("name", proto::js(name)),
+        ("status", proto::js(status)),
+        ("output", proto::js(tool_output_from_update(u))),
+      ]),
+    )
+  } else if kind == "usage_update" {
+    let meta = proto::jget(u, "_meta")
+    let fs : Array[(String, proto::Json)] = [("type", proto::js("usage"))]
+    push_usage_field(fs, u, meta, "inputTokens", "cognition.ai/inputTokens")
+    push_usage_field(fs, u, meta, "outputTokens", "cognition.ai/outputTokens")
+    push_usage_field(fs, u, meta, "cachedReadTokens", "cognition.ai/cachedReadTokens")
+    push_usage_field(fs, u, meta, "cachedWriteTokens", "")
+    push_usage_field(fs, u, meta, "totalTokens", "")
+    push_usage_field(fs, u, meta, "used", "")
+    push_usage_field(fs, u, meta, "size", "")
+    if fs.length() > 1 {
+      let _ = fx.runtime_emit(proto::obj(fs))
+    }
+  }
+}
+
+fn handle_permission(fx : sdk::Effects, id : proto::Json, params : proto::Json) -> Unit {
+  let req_id = match id {
+    proto::Json::Str(s) => s
+    proto::Json::Int(n) => n.to_string()
+    other => proto::json_text(other)
+  }
+  let mut chosen = ""
+  let mut fallback = ""
+  if STATE.active_turn_id.length() > 0 {
+    for opt in proto::jarr(params, "options") {
+      let kind = proto::jstr_or(opt, "kind", "")
+      let opt_id = proto::jstr_or(opt, "optionId", "")
+      if kind == "allow_once" && is_non_blank(opt_id) {
+        chosen = opt_id
+        break
+      } else if kind == "allow_always" && is_non_blank(opt_id) && fallback.length() == 0 {
+        fallback = opt_id
+      }
+    }
+    if chosen.length() == 0 {
+      chosen = fallback
+    }
+  }
+  if chosen.length() > 0 {
+    let outcome = proto::obj([("outcome", proto::js("selected")), ("optionId", proto::js(chosen))])
+    let _ = fx.runtime_io_write(rpc_reply(id, proto::obj([("outcome", outcome)])))
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("permission_request")), ("requestId", proto::js(req_id)), ("outcome", proto::js("selected")), ("optionId", proto::js(chosen))]))
+  } else {
+    let outcome = proto::obj([("outcome", proto::js("cancelled"))])
+    let _ = fx.runtime_io_write(rpc_reply(id, proto::obj([("outcome", outcome)])))
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("permission_request")), ("requestId", proto::js(req_id)), ("outcome", proto::js("cancelled"))]))
+  }
+}
+
+fn handle_response(fx : sdk::Effects, id : String, j : proto::Json) -> Unit {
+  if id == "init" {
+    match proto::jget(j, "error") {
+      Some(e) => {
+        let _ = fx.runtime_emit(rpc_err_event(e))
+        return
+      }
+      None => ()
+    }
+    let res = proto::jget(j, "result").unwrap_or(proto::Json::Null)
+    if proto::jint(res, "protocolVersion") != Some(1L) {
+      let _ = fx.runtime_emit(proto::obj([("type", proto::js("error")), ("code", proto::js("bad_protocol")), ("message", proto::js("ACP agent did not negotiate protocolVersion 1"))]))
+      return
+    }
+    let can_load = match proto::jget(res, "agentCapabilities") {
+      Some(caps) => proto::jbool(caps, "loadSession").unwrap_or(false)
+      None => false
+    }
+    if STATE.resume_id.length() > 0 && can_load {
+      STATE.loading = true
+      let params = proto::obj([("sessionId", proto::js(STATE.resume_id)), ("cwd", proto::js(STATE.cwd)), ("mcpServers", STATE.mcp_servers)])
+      let _ = fx.runtime_io_write(rpc_call("open", "session/load", params))
+    } else {
+      STATE.loading = false
+      let params = proto::obj([("cwd", proto::js(STATE.cwd)), ("mcpServers", STATE.mcp_servers)])
+      let _ = fx.runtime_io_write(rpc_call("open", "session/new", params))
+    }
+    return
+  }
+  if id == "open" {
+    let was_loading = STATE.loading
+    STATE.loading = false
+    match proto::jget(j, "error") {
+      Some(e) => {
+        if was_loading && !STATE.retried_open && can_retry_after_load_error(e) {
+          STATE.retried_open = true
+          STATE.resume_id = ""
+          let params = proto::obj([("cwd", proto::js(STATE.cwd)), ("mcpServers", STATE.mcp_servers)])
+          let _ = fx.runtime_io_write(rpc_call("open", "session/new", params))
+          return
+        }
+        let _ = fx.runtime_emit(rpc_err_event(e))
+        return
+      }
+      None => ()
+    }
+    let res = proto::jget(j, "result").unwrap_or(proto::Json::Null)
+    let fallback = if was_loading { STATE.resume_id } else { "" }
+    let sid = proto::jstr_or(res, "sessionId", fallback)
+    if sid.length() > 0 {
+      STATE.acp_session_id = sid
+      let _ = fx.runtime_emit(proto::obj([("type", proto::js("session.ready")), ("runtimeSessionId", proto::js(sid))]))
+    } else {
+      let _ = fx.runtime_emit(proto::obj([("type", proto::js("error")), ("code", proto::js("bad_open")), ("message", proto::js("ACP open response missing sessionId"))]))
+    }
+    return
+  }
+  if STATE.active_turn_id.length() > 0 && id == "prompt:" + STATE.active_turn_id {
+    let tid = STATE.active_turn_id
+    STATE.active_turn_id = ""
+    STATE.tools.clear()
+    match proto::jget(j, "error") {
+      Some(e) => {
+        let _ = fx.runtime_emit(rpc_err_event(e))
+        let _ = fx.runtime_emit(proto::obj([("type", proto::js("turn.ended")), ("turnId", proto::js(tid)), ("stopReason", proto::js("error"))]))
+        return
+      }
+      None => ()
+    }
+    let res = proto::jget(j, "result").unwrap_or(proto::Json::Null)
+    let reason = proto::jstr_or(res, "stopReason", "end_turn")
+    let _ = fx.runtime_emit(proto::obj([("type", proto::js("turn.ended")), ("turnId", proto::js(tid)), ("stopReason", proto::js(reason))]))
+    return
+  }
+  match proto::jget(j, "error") {
+    Some(e) => {
+      let _ = fx.runtime_emit(rpc_err_event(e))
+    }
+    None => ()
+  }
+}
+
+fn handle_line(fx : sdk::Effects, raw : String) -> Unit {
+  let line = trim_cr(raw)
+  if line.length() == 0 {
+    return
+  }
+  let j = match proto::parse_json(line) {
+    Ok(j) => j
+    Err(_) => return
+  }
+  let method = proto::jstr_or(j, "method", "")
+  if method == "session/update" {
+    if STATE.loading {
+      return
+    }
+    emit_update(fx, update_of(j))
+    return
+  }
+  if method == "session/request_permission" {
+    match proto::jget(j, "id") {
+      Some(proto::Json::Null) | None => ()
+      Some(id) => handle_permission(fx, id, proto::jget(j, "params").unwrap_or(proto::Json::Null))
+    }
+    return
+  }
+  if method.length() > 0 {
+    match proto::jget(j, "id") {
+      Some(proto::Json::Null) | None => ()
+      Some(id) => {
+        let _ = fx.runtime_io_write(rpc_err_reply(id, -32601L, "Method not found"))
+      }
+    }
+    return
+  }
+  match proto::jstr(j, "id") {
+    Some(id) => handle_response(fx, id, j)
+    None =>
+    match proto::jget(j, "error") {
+      Some(e) => {
+        let _ = fx.runtime_emit(rpc_err_event(e))
+      }
+      None => ()
+    }
+  }
+}
+
+fn chunk_raw(raw : String) -> proto::InvokeResult {
+  let fx = sdk::effects()
+  handle_line(fx, raw)
+  fx.finish()
+}
+
+fn chunk_batch(batch : String) -> proto::InvokeResult {
+  let fx = sdk::effects()
+  for line in batch.split("\n") {
+    handle_line(fx, line)
+  }
+  fx.finish()
+}
+
+fn stream_eof(ctx : sdk::Ctx, stream : Int64, err : String) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(stream)
+  ignore(err)
+  sdk::done(proto::Json::Null)
+}
+
+fn timer(ctx : sdk::Ctx, id : Int64) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(id)
+  sdk::done(proto::Json::Null)
+}
+
+fn resume(ctx : sdk::Ctx, state : String, results : Array[proto::AsyncResult]) -> proto::InvokeResult {
+  ignore(ctx)
+  ignore(results)
+  sdk::fail("bad_state", state)
+}
+
+pub fn plugin() -> sdk::Plugin {
+  sdk::Plugin::new().with_runtime(sdk::RuntimePlugin::{
+    open,
+    turn_start,
+    steer,
+    cancel,
+    compact,
+    close,
+    chunk_raw,
+    chunk_batch,
+    stream_eof,
+    timer,
+    resume,
+  })
+}
+
+pub extern "C" fn monoid_plugin_abi() -> Int = "monoid_plugin_abi" {
+  sdk::ABI_VERSION
+}
+
+pub extern "C" fn monoid_plugin_init(p : Int, n : Int) -> Int64 = "monoid_plugin_init" {
+  sdk::serve_init(p, n, plugin())
+}
+
+pub extern "C" fn monoid_plugin_invoke(op : Int, p : Int, n : Int) -> Int64 = "monoid_plugin_invoke" {
+  sdk::serve(plugin(), op, p, n)
+}

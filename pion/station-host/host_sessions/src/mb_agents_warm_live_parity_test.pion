@@ -7,6 +7,7 @@ import "base_codec"
 import "host_http"
 import "host_runtime"
 import "host_shim"
+import "host_upkeep"
 import "pieces"
 import "station_drivers"
 import "station_sys"
@@ -17,6 +18,7 @@ fn mbw_make_owner(data : String) -> TurnOwner {
   let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
   let req_box = match req_r { Ok(m) => m; Err(e) => panic(e) }
   TurnOwner::{
+    vault: None,
     runners_stop: host_runtime::CancelToken::new(),
     signin_values: Map::new(),
     memory: None,
@@ -31,7 +33,7 @@ fn mbw_make_owner(data : String) -> TurnOwner {
     tags_told: Map::new(),
     failover: FailoverState::new(), chat_made: None, sayer: None, model_servers: ModelServersHub::new(), said_turns: Map::new(), device_tunnels: LocalDeviceTunnels::new(), link: LinkRooms::new(), retries: SessionRetries::new(),
     site_instructions: "",
-    rooms: RoomUses::new(),
+    rooms: RoomUses::new(), cascades: Map::new(),
     inbox_changed: false,
     assets: "",
     notices: InboxNotices::new(),
@@ -126,14 +128,14 @@ test "parity(mb-agents-closed): live stillfail-runner cancel before/during attac
   // 1. Spawn a live stillfail-runner running a forever-sleep process, then immediately cancel/close it on attach
   // (mirrors `runner_attach_ex` CancelledAttached -> link.close(w) + `finalize_spawned_exit`).
   let (id1, ready1) = mbw_spawn_runner_script(bin, data, station_drivers::RuntimeKind::Dsh, "k-closed-1", "#!/bin/sh\nsleep 30\n", 940001L)
-  let fd1 = host_runner_connect(ready1.socket.as_cstr(), ready1.runner)
+  let fd1 = unsafe { host_runner_connect(ready1.socket.as_cstr(), ready1.runner) }
   debug_assert(fd1 >= 0, "connect runner 1")
-  let eh1 = host_runner_exit_handle(fd1)
+  let eh1 = unsafe { host_runner_exit_handle(fd1) }
   rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   // Immediately kill+done (exact wire sequence of `RunnerSocket::close`).
   rl_send(fd1, RunnerCommand::{ op: "signal", signal: Some("KILL"), group: Some(true) }.to_json() + "\n" + RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh1)
-  let _ = close(fd1)
+  unsafe { host_runner_wait_exit(eh1) }
+  let _ = unsafe { close(fd1) }
   let waited1 = wait_pid_exited(ready1.runner, 3000L).is_ok()
   debug_assert(waited1, "runner 1 exited after cancel close")
   debug_assert(finalize_spawned_exit(SpawnedOutcome::AttachedLink(waited1), true, runners, id1), "finalize_spawned_exit confirms exit")
@@ -149,7 +151,7 @@ test "parity(mb-agents-closed): live stillfail-runner cancel before/during attac
   debug_assert(host_runtime::cancelled(wstop) && owner.left.contains(id2), "detach_warm_for_retry tracks live runner in owner.left")
   let soonest = trim_left_runners(owner, clock_monotonic_us() / 1000L + 1000L)
   debug_assert(soonest == -1L && !owner.left.contains(id2), "trim_left_runners reaped live runner")
-  debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready2.runner, station_sys::SIG_PROBE, false)), "runner 2 pid gone")
+  debug_assert(host_upkeep::process_over(ready2.runner), "runner 2 pid gone")
   debug_assert(match left_runners_sys(runners) { Ok(xs) => xs.length() == 0; Err(e) => panic(e) }, "zero live runners left after cancel 2")
   rl_rm_tree(data)
 }
@@ -163,9 +165,9 @@ test "parity(mb-agents-end): live stillfail-runner preserves unterminated stderr
 
   // 1. Unterminated stderr line on exit=1 is delivered intact before `exit` frame.
   let (_, ready1) = mbw_spawn_runner_script(bin, data, station_drivers::RuntimeKind::Claude, "k-err-1", "#!/bin/sh\nprintf 'starting\\nError: model claude-x not found' >&2\nexit 1\n", 940003L)
-  let fd1 = host_runner_connect(ready1.socket.as_cstr(), ready1.runner)
+  let fd1 = unsafe { host_runner_connect(ready1.socket.as_cstr(), ready1.runner) }
   debug_assert(fd1 >= 0, "connect err runner")
-  let eh1 = host_runner_exit_handle(fd1)
+  let eh1 = unsafe { host_runner_exit_handle(fd1) }
   rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   let p1 = pieces::Pieces::new()
   let q1 : Array[String] = []
@@ -187,29 +189,29 @@ test "parity(mb-agents-end): live stillfail-runner preserves unterminated stderr
     }
   }
   rl_send(fd1, RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh1)
-  let _ = close(fd1)
+  unsafe { host_runner_wait_exit(eh1) }
+  let _ = unsafe { close(fd1) }
   debug_assert(wait_pid_exited(ready1.runner, 3000L).is_ok(), "err runner exited")
   debug_assert(saw_exit_code == 1, "exit code 1 received")
   debug_assert(err_sb.to_string() == "starting\nError: model claude-x not found", "unterminated stderr preserved: " + err_sb.to_string())
 
   // 2. SIGTERM-ignoring child under live stillfail-runner: signal:KILL + done terminates runner cleanly.
   let (_, ready2) = mbw_spawn_runner_script(bin, data, station_drivers::RuntimeKind::Claude, "k-kill-2", "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n", 940004L)
-  let fd2 = host_runner_connect(ready2.socket.as_cstr(), ready2.runner)
+  let fd2 = unsafe { host_runner_connect(ready2.socket.as_cstr(), ready2.runner) }
   debug_assert(fd2 >= 0, "connect kill runner")
-  let eh2 = host_runner_exit_handle(fd2)
+  let eh2 = unsafe { host_runner_exit_handle(fd2) }
   rl_send(fd2, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   rl_send(fd2, RunnerCommand::{ op: "signal", signal: Some("KILL"), group: Some(true) }.to_json() + "\n" + RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh2)
-  let _ = close(fd2)
+  unsafe { host_runner_wait_exit(eh2) }
+  let _ = unsafe { close(fd2) }
   debug_assert(wait_pid_exited(ready2.runner, 3000L).is_ok(), "stubborn runner exited after KILL+done")
-  debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready2.runner, station_sys::SIG_PROBE, false)), "stubborn runner pid gone")
+  debug_assert(host_upkeep::process_over(ready2.runner), "stubborn runner pid gone")
 
   // 3. Live stubborn runner via `end_left_runner_hard`: kills via socket KILL+done and cleans disk metadata.
   let (id3, ready3) = mbw_spawn_runner_script(bin, data, station_drivers::RuntimeKind::Claude, "k-hard-3", "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n", 940005L)
   let hard_res = end_left_runner_hard(runners, id3)
   debug_assert(hard_res.is_ok(), "end_left_runner_hard succeeded on stubborn runner: " + match hard_res { Ok(_) => "ok"; Err(e) => e })
-  debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready3.runner, station_sys::SIG_PROBE, false)), "hard-killed runner pid gone")
+  debug_assert(host_upkeep::process_over(ready3.runner), "hard-killed runner pid gone")
 
   // 4. Live runner whose socket's file is gone: kept while a station is connected to it, ended with its agent once none
   // is, and its metadata cleaned.
@@ -228,7 +230,7 @@ test "parity(mb-agents-end): live stillfail-runner preserves unterminated stderr
     Err(_) => 0
   }
   debug_assert(k4_agent_pgid > 1, "expected agent pgid in k-hard-4 runner metadata")
-  let fd4 = host_runner_connect(ready4.socket.as_cstr(), ready4.runner)
+  let fd4 = unsafe { host_runner_connect(ready4.socket.as_cstr(), ready4.runner) }
   debug_assert(fd4 >= 0, "connect runner 4")
   rl_send(fd4, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   // (answered: until the runner takes the connection, no station is seen connected to it)
@@ -266,7 +268,7 @@ test "parity(mb-agents-leave): live stillfail-runner ack deferral, leave detach,
   let (id, ready) = mbw_spawn_runner_script(bin, data, station_drivers::RuntimeKind::Dsh, "k-leave-1", script, 940006L)
 
   // Attach 1: send turn 1, receive line 1, defer ack until consumed, then send ack + leave.
-  let fd1 = host_runner_connect(ready.socket.as_cstr(), ready.runner)
+  let fd1 = unsafe { host_runner_connect(ready.socket.as_cstr(), ready.runner) }
   debug_assert(fd1 >= 0, "connect leave runner 1")
   rl_send(fd1, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   rl_send(fd1, RunnerWrite::{ op: "write", data: base_codec::base64_encode("turn1\n".to_bytes()) }.to_json() + "\n")
@@ -297,7 +299,7 @@ test "parity(mb-agents-leave): live stillfail-runner ack deferral, leave detach,
   rl_send(fd1, runner_ack(out_from, taken, 0L))
   rl_send(fd1, RunnerCommand::{ op: "leave", signal: None, group: None }.to_json() + "\n")
   rl_drain_leave_eof(fd1, host_shim::now_ms() + 5000L)
-  let _ = close(fd1)
+  let _ = unsafe { close(fd1) }
 
   // Verify `left_runners_sys` and `resolve_left_runner_from` rediscover and adopt the live runner.
   let left = match left_runners_sys(runners) { Ok(xs) => xs; Err(e) => panic(e) }
@@ -310,7 +312,7 @@ test "parity(mb-agents-leave): live stillfail-runner ack deferral, leave detach,
     true,
     fn() -> Bool { true },
     fn(sock : String, pid : Int) -> Result[Int, String] {
-      let fd = host_runner_connect(sock.as_cstr(), pid)
+      let fd = unsafe { host_runner_connect(sock.as_cstr(), pid) }
       if fd < 0 { Err("connect failed") } else { Ok(fd) }
     },
   ) {
@@ -318,7 +320,7 @@ test "parity(mb-agents-leave): live stillfail-runner ack deferral, leave detach,
     _ => panic("resolve_left_runner_from must adopt live left runner")
   }
 
-  let eh2 = host_runner_exit_handle(adopted_fd)
+  let eh2 = unsafe { host_runner_exit_handle(adopted_fd) }
   rl_send(adopted_fd, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   rl_send(adopted_fd, RunnerWrite::{ op: "write", data: base_codec::base64_encode("turn2\n".to_bytes()) }.to_json() + "\n")
   let p2 = pieces::Pieces::new()
@@ -338,8 +340,8 @@ test "parity(mb-agents-leave): live stillfail-runner ack deferral, leave detach,
     }
   }
   rl_send(adopted_fd, RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh2)
-  let _ = close(adopted_fd)
+  unsafe { host_runner_wait_exit(eh2) }
+  let _ = unsafe { close(adopted_fd) }
   debug_assert(wait_pid_exited(ready.runner, 3000L).is_ok(), "re-adopted runner exited cleanly")
   debug_assert(lines2.length() == 1 && lines2[0].contains("\"two\""), "re-adopted runner received only turn 2 without duplicating turn 1")
   debug_assert(match left_runners_sys(runners) { Ok(xs) => xs.length() == 0; Err(e) => panic(e) }, "zero live runners left")

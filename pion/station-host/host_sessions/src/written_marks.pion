@@ -22,8 +22,8 @@ let MARKS_NOTED_MS : Int64 = 10000L
 struct RunnerNames {
   // The next line written.
   write : (String) -> Unit
-  // What went into `turn` under the agent's `id`, or (`READ_FIRST`) what it began with, or ("") all that did: told with
-  // the next ack.
+  // What went into `turn` under the agent's `id` (Claude Code's: the `uuid` of its line), or (`READ_FIRST`) what it began
+  // with, or ("") all that did: told with the next ack.
   read : (String, String) -> Unit
 }
 
@@ -47,7 +47,7 @@ fn RunnerSocket::named(self : RunnerSocket, mark : String) -> Unit {
 fn RunnerSocket::was_read(self : RunnerSocket, turn : String, id : String) -> Unit {
   let mut i = 0
   while i < self.written.length() {
-    let hit = match base_codec::json_parse(self.written[i]) { Ok(m) => field(m, "turn") == turn && (id == "" || (if id == READ_FIRST { prop(m, "first") is Bool(true) } else { field(m, "id") == id })); Err(_) => false }
+    let hit = match base_codec::json_parse(self.written[i]) { Ok(m) => field(m, "turn") == turn && (id == "" || (if id == READ_FIRST { prop(m, "first") is Bool(true) } else { field(m, "id") == id || field(m, "uuid") == id })); Err(_) => false }
     if hit { self.read.push(self.written.remove(i)) } else { i += 1 }
   }
 }
@@ -75,13 +75,17 @@ fn mark_read(mark : String) -> String {
 }
 
 // What the write of `p` into `turn` is named: `{"turn","first","refs":[[kind,thread,n]…]}`, `first` where the turn begins
-// with it. "": nothing in it to give again.
-fn written_mark(turn : String, p : Option[PendingInput], first~ : Bool = false) -> String {
+// with it. "": nothing in it to give again, nor a name.
+// `uuid`: what Claude Code is to know it by (written_ids.pion). One of the station's own notices alone has that and no
+// `refs`: the name kept for it is the one it goes under.
+fn written_mark(turn : String, p : Option[PendingInput], first~ : Bool = false, uuid~ : String = "") -> String {
   let refs = match p { Some(v) => written_refs(v); None => [] }
-  if refs.length() == 0 { return "" }
+  if refs.length() == 0 && uuid == "" { return "" }
   let items : Array[base_codec::Json] = []
   for r in refs { items.push(base_codec::json_arr([base_codec::json_int(r.0), r.1, r.2])) }
-  base_codec::json_stringify(base_codec::json_obj([("turn", base_codec::json_str(turn)), ("first", base_codec::json_bool(first)), ("refs", base_codec::json_arr(items))]))
+  let said = [("turn", base_codec::json_str(turn)), ("first", base_codec::json_bool(first)), ("refs", base_codec::json_arr(items))]
+  if uuid != "" { said.push(("uuid", base_codec::json_str(uuid))) }
+  base_codec::json_stringify(base_codec::json_obj(said))
 }
 
 // What `marks` say `turn` was written, and whether it was no more than what the turn begins with.
@@ -91,8 +95,10 @@ fn written_marked(marks : String, turn : String) -> (PendingInput, Bool) {
   let read = marks_read(marks, turn)
   for mark in marks_of(marks, turn) {
     if prop(mark, "read") is Bool(true) { continue }
+    let refs = mark_refs(mark)
+    if refs.length() == 0 { continue }
     first = prop(mark, "first") is Bool(true)
-    for r in mark_refs(mark) { if !read.contains(ref_name(r)) { p.hold(r) } }
+    for r in refs { if !read.contains(ref_name(r)) { p.hold(r) } }
   }
   (p, first)
 }
@@ -116,6 +122,15 @@ fn marks_read(marks : String, turn : String) -> Map[String, (Int, base_codec::Js
   let out : Map[String, (Int, base_codec::Json, base_codec::Json)] = Map::new()
   for mark in marks_of(marks, turn) {
     if prop(mark, "read") is Bool(true) { for r in mark_refs(mark) { out.set(ref_name(r), r) } }
+  }
+  out
+}
+
+// The same by the names Claude Code knows its writes by: nothing waits for them any more.
+fn marks_settled(marks : String, turn : String) -> Array[MarkTaken] {
+  let out : Array[MarkTaken] = []
+  for mark in marks_of(marks, turn) {
+    if prop(mark, "read") is Bool(true) && field(mark, "uuid") != "" { out.push(MarkTaken::{ seq: 0, first: false, id: field(mark, "uuid"), text: "" }) }
   }
   out
 }
@@ -259,7 +274,7 @@ fn written_marks_told(db : sql_db::Db, owner : TurnOwner, key : String, turn : S
   }
   if run.queue.exact && !run.compact {
     let (p, first) = written_marked(marks, turn)
-    let kept = match written_steers_keep(db, key, turn, p) { Ok(_) => written_steers_taken_up(db, key, run, run.input); Err(e) => Err(e) }
+    let kept = match written_steers_keep(db, key, turn, p) { Ok(_) => written_steers_taken_up(db, key, run, run.input, read=marks_settled(marks, turn)); Err(e) => Err(e) }
     if let Err(e) = kept { log_err("messages its runner took not noted: " + e.message) }
     // (said apart from the taking up: a station before this one may have kept it, so it was taken up as the turn was)
     if first && written_only(run, p) { let _ = run.input.send("seq:" + run.queue.seq.to_string() + " " + STEER_FIRST + "\n") }

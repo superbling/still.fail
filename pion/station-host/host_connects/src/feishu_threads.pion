@@ -1,5 +1,6 @@
 import "base_codec"
 import "host_native"
+import "host_runtime"
 import "host_upkeep"
 
 // Node's `<data>/feishu-threads.json` (`station/src/feishu/threads.ts`): for each Feishu connect, the current
@@ -90,6 +91,39 @@ pub fn feishu_threads_heard_topic(data : String, connect : String, topic : Strin
   feishu_threads_set(data, connect, "topics", topic, root)
 }
 
+// How long the same failure of the same step of a connect is not said again.
+let UNKEPT_AGAIN_MS : Int64 = 600000L
+
+// When each failure was last said, by connect, step and error.
+let UNKEPT_SAID : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+// Whether `what` is to be said at `now_ms`, noted as said then. What is old enough to be said again is let go, so the
+// map holds only the failures of the last `UNKEPT_AGAIN_MS`.
+fn unkept_due(said : Map[String, Int64], what : String, now_ms : Int64) -> Bool {
+  let over : Array[String] = []
+  for k in said.keys() { if now_ms - said[k] >= UNKEPT_AGAIN_MS { over.push(k) } }
+  for k in over { said.remove(k) }
+  if said.contains(what) { return false }
+  said.set(what, now_ms)
+  true
+}
+
+// Says in the log that connect `connect` could not keep `step` (fixed words, never a message's, a chat's or a
+// person's), for a caller that goes on without it. True where it was said now: a failure said within `UNKEPT_AGAIN_MS`
+// is not said again, another error is. The error names the file without the station's own directory. `out`: the log.
+pub fn feishu_threads_say_unkept(data : String, connect : String, step : String, kept : Result[Unit, String], out~ : (String) -> Unit = host_runtime::log_out) -> Bool {
+  match kept {
+    Ok(_) => false
+    Err(e) => {
+      let line = "feishu: cannot keep " + step + " of " + connect + ": " + e.replace(data + "/", "")
+      let now = clock_monotonic_us() / 1000L
+      let due = UNKEPT_SAID.with_lock(fn(said) { unkept_due(said, line, now) })
+      if due { out(line + "\n") }
+      due
+    }
+  }
+}
+
 // Shared Feishu topic-group predicate (matches `relay_platforms.pion` and Node `surface.ts` `chatInfo`):
 // recognizes both `group_message_type == "thread"` and `chat_mode == "topic"`.
 pub fn feishu_chat_is_topic(info : base_codec::Json) -> Bool {
@@ -150,25 +184,29 @@ pub fn feishu_inbound_thread_ts(
 ) -> String {
   if msg_thread_id != "" && !p2p && is_topic_group {
     let root = if root_id != "" { root_id } else { mid }
-    let _ = feishu_threads_heard_topic(data, connect, msg_thread_id, root)
+    let _ = feishu_threads_say_unkept(data, connect, "a topic's root message", feishu_threads_heard_topic(data, connect, msg_thread_id, root))
     return msg_thread_id
   }
   let effective_addressed = addressed || !require_mention
   let use_threads = if p2p { direct_threads } else { thread_mode }
   if use_threads {
     let ts = if msg_thread_id != "" { if root_id != "" { root_id } else { mid } } else { mid }
-    if msg_thread_id != "" || effective_addressed { let _ = feishu_threads_heard_topic(data, connect, ts, ts) }
+    if msg_thread_id != "" || effective_addressed {
+      let _ = feishu_threads_say_unkept(data, connect, "a thread's root message", feishu_threads_heard_topic(data, connect, ts, ts))
+    }
     return ts
   }
   match feishu_threads_current(data, connect, chat_id) {
     None => {
-      if effective_addressed { let _ = feishu_threads_begin(data, connect, chat_id, mid) }
+      if effective_addressed {
+        let _ = feishu_threads_say_unkept(data, connect, "a chat's first conversation", feishu_threads_begin(data, connect, chat_id, mid))
+      }
       mid
     }
     Some(cur) => {
       if fresh {
         if effective_addressed {
-          let _ = feishu_threads_begin(data, connect, chat_id, mid)
+          let _ = feishu_threads_say_unkept(data, connect, "a chat's new conversation", feishu_threads_begin(data, connect, chat_id, mid))
           mid
         } else {
           cur

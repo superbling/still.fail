@@ -45,9 +45,9 @@ test("a reset on the first try is retried, passing every argument and the low-sp
 });
 
 test("a clean first try runs git once and says nothing", (t) => {
-  const r = run(t, ["add", "/station/src/", "/package.json"], 0);
+  const r = run(t, ["add", "/station/assets/", "/package.json"], 0);
   assert.equal(r.status, 0);
-  assert.deepEqual(r.calls, ["-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 sparse-checkout add /station/src/ /package.json"]);
+  assert.deepEqual(r.calls, ["-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=20 sparse-checkout add /station/assets/ /package.json"]);
   assert.equal(r.stderr, "");
 });
 

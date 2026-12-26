@@ -193,7 +193,7 @@ fn resolve_sse_endpoint(base_url : String, raw_endpoint : String) -> Result[Stri
 pub struct SseMcp {
   pub name : String
   pub url : String
-  headers : Mutex[Array[(String, String)]]
+  headers : Mutex[ImmArray[(String, String)]]
   endpoint : Mutex[String]
   next : AtomicInt
   // Pending JSON-RPC waiters: `(ok, has_result, body_json_or_error)`.
@@ -204,7 +204,7 @@ pub struct SseMcp {
   egress : Mutex[EgressProxy]
 }
 
-pub fn SseMcp::new(name : String, url : String, headers : Array[(String, String)], stop : host_runtime::CancelToken, egress : Mutex[EgressProxy] = Mutex::new(EgressProxy::none())) -> SseMcp {
+pub fn SseMcp::new(name : String, url : String, headers : ImmArray[(String, String)], stop : host_runtime::CancelToken, egress : Mutex[EgressProxy] = Mutex::new(EgressProxy::none())) -> SseMcp {
   SseMcp::{
     name,
     url,
@@ -218,10 +218,8 @@ pub fn SseMcp::new(name : String, url : String, headers : Array[(String, String)
   }
 }
 
-pub fn SseMcp::update_headers(self : SseMcp, headers : Array[(String, String)]) -> Unit {
-  self.headers.with_lock(fn(_) {
-    self.headers.set(headers)
-  })
+pub fn SseMcp::update_headers(self : SseMcp, headers : ImmArray[(String, String)]) -> Unit {
+  self.headers.set(headers)
 }
 
 pub fn SseMcp::is_closed(self : SseMcp) -> Bool {
@@ -251,7 +249,7 @@ pub fn SseMcp::close(self : SseMcp) -> Unit {
   let _ = self.close_and_fail("MCP server " + self.name + " closed")
 }
 
-fn sse_cstr(p : Ptr, cap : Int) -> String {
+unsafe fn sse_cstr(p : Ptr, cap : Int) -> String {
   if ptr_is_null(p) || cap <= 0 { return "" }
   let bs = bytes_from_ptr(p, cap)
   let mut n = 0
@@ -433,16 +431,16 @@ pub fn SseMcp::pump_stream(
   let wake = host_runtime::subscribe(self.stop)
   if wake < 0 {
     let err = "cannot watch MCP SSE cancellation"
-    hn_http_stream_close(stream_id)
+    unsafe { hn_http_stream_close(stream_id) }
     // Deliver the endpoint outcome before publishing close/cancel so finish_connect cannot discard it.
     let _ = endpoint_tx.send(Err(err))
     let was_open = self.close_and_fail(err)
     if was_open { on_exit(err) }
     return
   }
-  let kind_ptr = ptr_alloc(4L)
-  let len_ptr = ptr_alloc(4L)
-  let err_ptr = ptr_alloc(SSE_ERR_CAP.to_int64())
+  let kind_ptr = unsafe { ptr_alloc(4L) }
+  let len_ptr = unsafe { ptr_alloc(4L) }
+  let err_ptr = unsafe { ptr_alloc(SSE_ERR_CAP.to_int64()) }
   let parser = SseStreamParser::new(max_bytes=MCP_MAX_FRAME)
   let got_endpoint = SseEndpointFlag::{ seen: false }
   let mut drop_reason = "SSE stream closed by server"
@@ -452,22 +450,22 @@ pub fn SseMcp::pump_stream(
   }
 
   while self.closed.load() == 0 && !host_runtime::cancelled(self.stop) {
-    ptr_write_i32(kind_ptr, 0L, -1)
-    ptr_write_i32(len_ptr, 0L, 0)
-    ptr_write_i32(err_ptr, 0L, 0)
-    let raw = hn_http_stream_read(stream_id, wake, 0, kind_ptr, len_ptr, err_ptr, SSE_ERR_CAP)
-    let kind = ptr_read_i32(kind_ptr, 0L)
-    let blen = ptr_read_i32(len_ptr, 0L)
+    unsafe { ptr_write_i32(kind_ptr, 0L, -1) }
+    unsafe { ptr_write_i32(len_ptr, 0L, 0) }
+    unsafe { ptr_write_i32(err_ptr, 0L, 0) }
+    let raw = unsafe { hn_http_stream_read(stream_id, wake, 0, kind_ptr, len_ptr, err_ptr, SSE_ERR_CAP) }
+    let kind = unsafe { ptr_read_i32(kind_ptr, 0L) }
+    let blen = unsafe { ptr_read_i32(len_ptr, 0L) }
     if kind == 1 {
       if !ptr_is_null(raw) && blen > 0 {
-        let chunk = bytes_from_ptr(raw, blen)
-        ptr_free(raw)
+        let chunk = unsafe { bytes_from_ptr(raw, blen) }
+        unsafe { ptr_free(raw) }
         match parser.feed_chunk(chunk, on_event) {
           Some(err) => { fatal = Some(err); break }
           None => ()
         }
       } else if !ptr_is_null(raw) {
-        ptr_free(raw)
+        unsafe { ptr_free(raw) }
       }
     } else if kind == 0 {
       match parser.finish(on_event) {
@@ -480,18 +478,18 @@ pub fn SseMcp::pump_stream(
       drop_reason = "cancelled"
       break
     } else {
-      let msg = sse_cstr(err_ptr, SSE_ERR_CAP)
+      let msg = unsafe { sse_cstr(err_ptr, SSE_ERR_CAP) }
       drop_reason = if msg != "" { msg } else { "SSE stream read failed" }
       break
     }
   }
 
   match fatal { Some(e) => drop_reason = e; None => () }
-  hn_http_stream_close(stream_id)
+  unsafe { hn_http_stream_close(stream_id) }
   host_runtime::unsubscribe(w, self.stop, wake)
-  ptr_free(kind_ptr)
-  ptr_free(len_ptr)
-  ptr_free(err_ptr)
+  unsafe { ptr_free(kind_ptr) }
+  unsafe { ptr_free(len_ptr) }
+  unsafe { ptr_free(err_ptr) }
 
   // Deliver the endpoint outcome before publishing close/cancel so finish_connect cannot discard it.
   if !got_endpoint.seen {
@@ -512,15 +510,15 @@ pub fn SseMcp::open_stream(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HA
   let hdrs = self.format_headers([("accept", "text/event-stream")])?
   let wake = host_runtime::subscribe(self.stop)
   if wake < 0 { return Err("cannot watch MCP SSE cancellation") }
-  let status_ptr = ptr_alloc(4L)
-  let err_ptr = ptr_alloc(SSE_ERR_CAP.to_int64())
-  ptr_write_i32(status_ptr, 0L, 0)
-  ptr_write_i32(err_ptr, 0L, 0)
+  let status_ptr = unsafe { ptr_alloc(4L) }
+  let err_ptr = unsafe { ptr_alloc(SSE_ERR_CAP.to_int64()) }
+  unsafe { ptr_write_i32(status_ptr, 0L, 0) }
+  unsafe { ptr_write_i32(err_ptr, 0L, 0) }
   let (mode, proxy) = egress_now(self.egress, self.url)
-  let stream_id = hn_http_stream_open_via("GET".as_cstr(), self.url.as_cstr(), hdrs.as_cstr(), wake, timeout_ms.to_int(), mode, proxy.as_cstr(), status_ptr, err_ptr, SSE_ERR_CAP)
-  let err_msg = sse_cstr(err_ptr, SSE_ERR_CAP)
-  ptr_free(status_ptr)
-  ptr_free(err_ptr)
+  let stream_id = unsafe { hn_http_stream_open_via("GET".as_cstr(), self.url.as_cstr(), hdrs.as_cstr(), wake, timeout_ms.to_int(), mode, proxy.as_cstr(), status_ptr, err_ptr, SSE_ERR_CAP) }
+  let err_msg = unsafe { sse_cstr(err_ptr, SSE_ERR_CAP) }
+  unsafe { ptr_free(status_ptr) }
+  unsafe { ptr_free(err_ptr) }
   host_runtime::unsubscribe(w, self.stop, wake)
   if stream_id < 0L {
     return Err(if err_msg != "" { err_msg } else { "SSE connect failed" })
@@ -615,10 +613,10 @@ fn SseMcp::post(
   )?
   let wake = host_runtime::subscribe(eff_stop)
   if wake < 0 { return Err("cannot watch MCP request cancellation") }
-  let out = ptr_alloc(12L)
+  let out = unsafe { ptr_alloc(12L) }
   let payload = body.to_bytes()
   let (mode, proxy) = egress_now(self.egress, url)
-  let raw = hn_http_full_via(
+  let raw = unsafe { hn_http_full_via(
     "POST".as_cstr(),
     url.as_cstr(),
     hdrs.as_cstr(),
@@ -632,16 +630,16 @@ fn SseMcp::post(
     out,
     ptr_offset(out, 4L),
     ptr_offset(out, 8L),
-  )
+  ) }
   let _ = payload.length()
   host_runtime::unsubscribe(w, eff_stop, wake)
   if ptr_is_null(raw) {
-    ptr_free(out)
+    unsafe { ptr_free(out) }
     return Err(if host_runtime::cancelled(eff_stop) { "cancelled" } else { "request to " + self.name + " failed or timed out" })
   }
-  let status = ptr_read_i32(out, 0L)
-  ptr_free(out)
-  ptr_free(raw)
+  let status = unsafe { ptr_read_i32(out, 0L) }
+  unsafe { ptr_free(out) }
+  unsafe { ptr_free(raw) }
   Ok(status)
 }
 

@@ -327,13 +327,17 @@ test "exclusive_paths cannot keep paths while a writer waits for the write lock"
   let file = dir + "/test.db"
   ds_must(exclusive_paths(db, "self"), "prime")
   scope(w, fn(s : Scope) -> Unit {
+    // (begun here, held until `go`: only the scope's own callback starts its threads)
+    let go : Channel[Unit] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      if go.recv() is None { return }
+      let wr = match sql_db::Db::attach(file, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      ds_must(wr.run("UPDATE sessions SET workspace=(SELECT workspace FROM sessions WHERE key='self') WHERE key='1'", []).is_ok(), "writer")
+      wr.close()
+    })
     let r = blocker.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
       let _ = t.run("UPDATE sessions SET key='next' WHERE key='1'", [])?
-      spawn(s, fn() -> Unit {
-        let wr = match sql_db::Db::attach(file, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-        ds_must(wr.run("UPDATE sessions SET workspace=(SELECT workspace FROM sessions WHERE key='self') WHERE key='1'", []).is_ok(), "writer")
-        wr.close()
-      })
+      let _ = go.send(())
       let end = clock_monotonic_us() + 5000000L
       while !sql_db::session_paths_committing() && clock_monotonic_us() < end { () }
       ds_must(sql_db::session_paths_cache_gen().is_none(), "held generation")
@@ -341,6 +345,7 @@ test "exclusive_paths cannot keep paths while a writer waits for the write lock"
       ds_must(!exclusive_paths_cached(db, "self", cache=Some(c)) && c.rows.is_empty(), "no hit or fill")
       Err(sql_db::sql_error(1, "release"))
     })
+    go.close()
     ds_must(r.is_err() && blocker.autocommit(), "rolled back")
   })
   ds_must(!sql_db::session_paths_committing() && !exclusive_paths(db, "self"), "committed conflict")

@@ -68,7 +68,7 @@ test "acp_exchange tags silent stall as TurnFailKind::Silent without overwriting
   let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
 }
 
-test "silent retry: retries 2 times (30 s, 60 s) without NET_PROBES, leaves on 3rd, preserves count across network error, clears on net_forget and completion" (w : World) {
+test "silent retry: retries 2 times (30 s, 60 s) waiting on no model, leaves on 3rd, preserves count across network error, clears on net_forget and completion" (w : World) {
   station_sys::set_world(w)
   let (dir, db, owner, engine) = nr_setup("silent")
   let now : Int64 = 1_800_000_000_000L
@@ -85,18 +85,18 @@ test "silent retry: retries 2 times (30 s, 60 s) without NET_PROBES, leaves on 3
   fo_seed_session(db, "s1", "agy", "cc1", 0, "NULL", "gemini-4-neon")
   fo_seed_session(db, "s2", "agy", "cc1", 0, "NULL", "gemini-4-neon")
 
-  // 1st silent -> 30 s wait, no NET_PROBES, retrying notice posted once.
+  // 1st silent -> 30 s wait, on no model, retrying notice posted once.
   debug_assert(end_kind("s1", "t1", Some(silent_msg), TurnFailKind::Silent, now, mono), "1st silent retries")
   let w1 = match owner.waiting.get("s1") { Some(t) => t; None => panic("missing 1st wait") }
   debug_assert(w1.seconds == 30L && w1.due_mono_ms == mono + 30_000L, "1st wait is 30 s")
   debug_assert(silent_retries_of(owner, "s1") == 1 && net_failures_of(owner, "s1") == 0, "counted in SILENT_RETRIES only")
   debug_assert(is_silent_wait(owner, "s1"), "marked silent wait")
-  debug_assert(!net_model_waited_on(owner, "agy"), "does not populate NET_PROBES")
+  debug_assert(!net_model_waited_on(owner, "agy"), "waits on no model")
   debug_assert(sr_notices(db, "s1", "station.notice.silentRetrying") == 1, "retrying notice posted once")
 
-  // net_waits_taken skips pure silent waits (must not populate NET_PROBES).
+  // Taken up again it waits on no model either.
   net_waits_taken(db, owner)
-  debug_assert(!net_model_waited_on(owner, "agy") && net_failures_of(owner, "s1") == 0, "net_waits_taken skips silent-only wait")
+  debug_assert(!net_model_waited_on(owner, "agy") && net_failures_of(owner, "s1") == 0, "net_waits_taken keeps a silent wait one")
 
   // Another session on the same runtime reaching its model does NOT wake s1's pure silent wait.
   let _ = end_kind("s2", "u1", None, TurnFailKind::Other, now + 5_000L, mono + 5_000L)
@@ -108,7 +108,7 @@ test "silent retry: retries 2 times (30 s, 60 s) without NET_PROBES, leaves on 3
   debug_assert(end_kind("s1", "t2", Some(silent_msg), TurnFailKind::Silent, now + 31_000L, mono + 31_000L), "2nd silent retries")
   let w2 = match owner.waiting.get("s1") { Some(t) => t; None => panic("missing 2nd wait") }
   debug_assert(w2.seconds == 60L, "2nd wait is 60 s")
-  debug_assert(silent_retries_of(owner, "s1") == 2 && !net_model_waited_on(owner, "agy"), "2nd silent counted without NET_PROBES")
+  debug_assert(silent_retries_of(owner, "s1") == 2 && !net_model_waited_on(owner, "agy"), "2nd silent counted, waiting on no model")
   debug_assert(sr_notices(db, "s1", "station.notice.silentRetrying") == 1, "retrying notice still told once")
 
   // 3rd silent -> exhausted, left for a person with station.notice.network.
@@ -193,7 +193,7 @@ test "silent retry handover: preserves silentRetries and netWaiting=false across
   settle_and_restore_handed(db, owner2, claimed1, now + 1000L, mono + 1000L)
   debug_assert(silent_retries_of(owner2, "s1") == 1, "restored silent_retries=1")
   debug_assert(is_silent_wait(owner2, "s1"), "restored SILENT_WAITING=true")
-  debug_assert(!net_model_waited_on(owner2, "agy") && net_failures_of(owner2, "s1") == 0, "NET_PROBES empty and NET_RETRIES=0 after restore")
+  debug_assert(!net_model_waited_on(owner2, "agy") && net_failures_of(owner2, "s1") == 0, "waits on no model and NET_RETRIES=0 after restore")
   debug_assert(owner2.waiting.contains("s1"), "waiting timer restored")
 
   let _ = owner2.waiting.remove("s1")
@@ -231,7 +231,7 @@ test "silent retry handover: preserves silentRetries and netWaiting=false across
   settle_and_restore_handed(db, owner3, claimed2, now + 32_000L, mono + 32_000L)
   debug_assert(silent_retries_of(owner3, "s_run") == 1 && !is_silent_wait(owner3, "s_run"), "running turn preserves silentRetries=1 without SILENT_WAITING")
 
-  // (c) Network error (NET_RETRIES > 0) followed by silent timeout: is_silent_wait=true, netWaiting=false, no NET_PROBES after handover.
+  // (c) Network error (NET_RETRIES > 0) followed by silent timeout: is_silent_wait=true, netWaiting=false, waiting on no model after handover.
   fo_seed_session(db, "s_ns", "agy", "cc1", 0, "NULL", "gemini-4-neon")
   debug_assert(end_kind(owner3, engine3, "s_ns", "tn1", Some(lost_msg), TurnFailKind::Network, now, mono), "s_ns network error")
   debug_assert(net_failures_of(owner3, "s_ns") == 1 && !is_silent_wait(owner3, "s_ns"), "s_ns in network wait")
@@ -250,15 +250,13 @@ test "silent retry handover: preserves silentRetries and netWaiting=false across
   debug_assert(write_handover_file(run_dir, snaps3).is_ok(), "write handover 3")
 
   net_forget(owner3, "s_ns")
-  // Simulate a fresh OS process starting with empty in-memory NET_PROBES.
-  let _ = owner3.retries.net_probes.remove("agy")
   let (owner4, engine4) = sr_make_owner(dir)
   let (claimed3, said3) = claim_handover_file(run_dir)
   debug_assert(said3.is_none() && claimed3.silent_retries.get("s_ns") == Some(1) && claimed3.net_waiting.get("s_ns") == Some(false), "claimed s_ns handover")
   reconcile_claimed_handover(db, claimed3)
   settle_and_restore_handed(db, owner4, claimed3, now + 32_000L, mono + 32_000L)
   debug_assert(silent_retries_of(owner4, "s_ns") == 1 && is_silent_wait(owner4, "s_ns"), "s_ns restored as silent wait")
-  debug_assert(!net_model_waited_on(owner4, "agy") && net_failures_of(owner4, "s_ns") == 0, "s_ns handover does not re-populate NET_PROBES")
+  debug_assert(!net_model_waited_on(owner4, "agy") && net_failures_of(owner4, "s_ns") == 0, "s_ns handover waits on no model")
 
   // abandon_waiting must not clear NET_STARTS / silent retry budgets (pending_turns calls it on redelivery).
   owner4.retries.set_count(RetryCountKind::NetStarts, "s_ns", 2)
@@ -278,70 +276,26 @@ test "silent retry handover: preserves silentRetries and netWaiting=false across
   let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
 }
 
-test "silent retry: run_waiting_wake wakes silent wait on time even when another session holds NET_PROBES" (w : World) {
+test "silent retry: a silent chat is tried at the time it was told, 2 s from the others, by no other turn's word sooner" (w : World) {
   station_sys::set_world(w)
-  let (dir, db, owner, engine) = nr_setup("silent-wake")
+  let (dir, db, owner, engine) = nr_setup("silent-apart")
   let now : Int64 = 1_800_000_000_000L
   let mono : Int64 = 50_000L
-  let silent_msg = "Antigravity CLI heard nothing from its model for 15 minutes with no tool running: its process was ended"
-  let lost_msg = "API Error: Can't reach the API server (EAI_AGAIN)"
-
-  let end_kind = fn(key : String, turn : String, error : Option[String], kind : TurnFailKind, at : Int64, mono_at : Int64) -> Bool {
-    r2_seed_turn(db, key, turn, "cc1", "message", at)
+  let end_kind = fn(key : String, turn : String, error : Option[String], kind : TurnFailKind, at : Int64) -> Unit {
+    r2_seed_turn(db, key, turn, "cc1", "message", now + at)
     owner.active.set(key, r2_make_run("cc1", turn, ["cc1"]))
-    actor_handle_ended_with(None, None, engine, db, owner, key, turn, error, dir, at, mono_at, fail_kind=kind)
+    let _ = actor_handle_ended_with(None, None, engine, db, owner, key, turn, error, dir, now + at, mono + at, fail_kind=kind)
   }
-
-  let turn_count = fn(key : String) -> Int {
-    match db.first("SELECT COUNT(*) AS n FROM turns WHERE session_key=?1", [base_codec::json_str(key)]) {
-      Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
-      _ => 0
-    }
-  }
-
-  fo_seed_session(db, "s_probe", "agy", "cc1", 1, "NULL", "gemini-4-neon")
-  fo_seed_session(db, "s_net", "agy", "cc1", 0, "NULL", "gemini-4-neon")
-  fo_seed_session(db, "s_sil", "agy", "cc1", 0, "NULL", "gemini-4-neon")
-
-  // s_net enters network wait; s_sil enters network wait then silent wait (explicitly SILENT_WAITING even with NET_RETRIES > 0).
-  debug_assert(end_kind("s_net", "tn1", Some(lost_msg), TurnFailKind::Network, now, mono), "s_net network wait")
-  debug_assert(end_kind("s_sil", "ts0", Some(lost_msg), TurnFailKind::Network, now, mono), "s_sil prior network wait")
-  let _ = owner.waiting.remove("s_sil")
-  debug_assert(end_kind("s_sil", "ts1", Some(silent_msg), TurnFailKind::Silent, now + 1000L, mono + 1000L), "s_sil silent wait")
-  debug_assert(is_silent_wait(owner, "s_sil") && !is_silent_wait(owner, "s_net"), "s_sil silent, s_net network")
-
-  // s_probe actively holds NET_PROBES for "agy".
-  owner.active.set("s_probe", r2_make_run("cc1", "tp1", ["cc1"]))
-  owner.retries.net_probes.set("agy", "s_probe")
-
-  let srow_net = match db.first("SELECT * FROM sessions WHERE key='s_net'", []) { Ok(Some(r)) => r; _ => panic("missing s_net") }
-  let last_net = match db.first("SELECT * FROM turns WHERE session_key='s_net' ORDER BY started_at DESC, rowid DESC LIMIT 1", []) { Ok(Some(r)) => r; _ => panic("missing last_net") }
-  let srow_sil = match db.first("SELECT * FROM sessions WHERE key='s_sil'", []) { Ok(Some(r)) => r; _ => panic("missing s_sil") }
-  let last_sil = match db.first("SELECT * FROM turns WHERE session_key='s_sil' ORDER BY started_at DESC, rowid DESC LIMIT 1", []) { Ok(Some(r)) => r; _ => panic("missing last_sil") }
-
-  let _ = owner.waiting.remove("s_net")
-  let _ = owner.waiting.remove("s_sil")
-  let net_before = turn_count("s_net")
-  let sil_before = turn_count("s_sil")
-
-  scope(w, fn(s : Scope) -> Unit {
-    // Control: s_net is deferred by net_try_now because s_probe holds NET_PROBES.
-    let net_deferred = run_waiting_wake(w, s, engine, db, owner, "s_net", srow_net, last_net, 30L, mono + 35_000L)
-    debug_assert(net_deferred && owner.waiting.contains("s_net"), "s_net deferred while s_probe holds NET_PROBES")
-    debug_assert(turn_count("s_net") == net_before, "s_net did not start a turn")
-
-    // Subject: s_sil bypasses net_try_now and starts its resume turn on time.
-    let sil_deferred = run_waiting_wake(w, s, engine, db, owner, "s_sil", srow_sil, last_sil, 30L, mono + 35_000L)
-    debug_assert(!sil_deferred && !owner.waiting.contains("s_sil"), "s_sil not deferred by s_probe NET_PROBES")
-    debug_assert(turn_count("s_sil") == sil_before + 1, "s_sil started its resume turn")
-  })
-
-  let holder = owner.retries.net_probes.get("agy").unwrap_or("")
-  debug_assert(holder == "s_probe", "s_sil did not overwrite NET_PROBES holder")
-
-  net_forget(owner, "s_probe")
-  net_forget(owner, "s_net")
-  net_forget(owner, "s_sil")
+  let left = fn(key : String) -> Int64 { match owner.waiting.get(key) { Some(t) => t.due_mono_ms - mono; None => panic(key + " does not wait") } }
+  for k in ["s_net", "s_sil", "s_goes"] { fo_seed_session(db, k, "agy", "cc1", 0, "NULL", "gemini-4-neon") }
+  // (silent after its model was not reached: silent all the same)
+  owner.retries.set_count(RetryCountKind::NetRetries, "s_net", 4)
+  owner.retries.set_count(RetryCountKind::NetRetries, "s_sil", 1)
+  end_kind("s_sil", "ts", Some("Antigravity CLI heard nothing from its model for 15 minutes with no tool running: its process was ended"), TurnFailKind::Silent, 0L)
+  end_kind("s_net", "tn", Some("API Error: Can't reach the API server (EAI_AGAIN)"), TurnFailKind::Network, 0L)
+  debug_assert(left("s_sil") == 30_000L && left("s_net") == 480_000L && is_silent_wait(owner, "s_sil"), "each its own time")
+  end_kind("s_goes", "tg", None, TurnFailKind::Other, 5_000L)
+  debug_assert(left("s_sil") == 30_000L && left("s_net") == 32_000L, "the other alone is brought forward, 2 s from it: " + left("s_net").to_string())
   engine.close()
   db.close()
   let _ = (station_jobs::sys_fs().remove_dir_all)(dir)

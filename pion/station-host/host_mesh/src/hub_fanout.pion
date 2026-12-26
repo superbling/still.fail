@@ -54,12 +54,13 @@ struct HubSleeping {
   mut next_sample : Int64
 }
 
-// What keeps a station awake: a turn running, a job, a terminal open (hub-sleep.ts `idle`). Each part says its own,
+// What keeps a station awake: a turn running, a job, a terminal open (hub-sleep.ts `idle`), an update under way. Each part says its own,
 // read by the plane as it samples; never waited on.
 pub struct StationBusy {
   turns : AtomicInt
   jobs : AtomicInt
   working : AtomicInt
+  updates : AtomicInt
   hub_sleep_enabled : AtomicInt
   // The terminals' own count (host_connects `ConnectsHandle.open_terminals`), once told where it is.
   terminals : Mutex[Option[AtomicInt]]
@@ -67,11 +68,11 @@ pub struct StationBusy {
 }
 
 pub fn StationBusy::new() -> StationBusy {
-  StationBusy::{ turns: AtomicInt::new(0), jobs: AtomicInt::new(0), working: AtomicInt::new(1), hub_sleep_enabled: AtomicInt::new(0), terminals: Mutex::new(None), memory: HubMemoryBridge::new() }
+  StationBusy::{ turns: AtomicInt::new(0), jobs: AtomicInt::new(0), working: AtomicInt::new(1), updates: AtomicInt::new(0), hub_sleep_enabled: AtomicInt::new(0), terminals: Mutex::new(None), memory: HubMemoryBridge::new() }
 }
 
 pub fn StationBusy::any(self : StationBusy) -> Bool {
-  if self.turns.load() > 0 || self.jobs.load() > 0 || self.working.load() != 0 { return true }
+  if self.turns.load() > 0 || self.jobs.load() > 0 || self.working.load() != 0 || self.updates.load() != 0 { return true }
   let open = match self.terminals.lock() { Some(n) => n.load(); None => 0 }
   self.terminals.unlock()
   open > 0
@@ -85,6 +86,9 @@ pub fn PlaneInbox::busy_sessions(self : PlaneInbox, turns : Int, jobs : Int, wor
   self.busy.jobs.store(jobs)
   self.busy.working.store(if working { 1 } else { 0 })
 }
+
+// Whether the station or a runtime is being updated now.
+pub fn PlaneInbox::busy_updates(self : PlaneInbox, active : Bool) -> Unit { self.busy.updates.store(if active { 1 } else { 0 }) }
 
 // Where the member terminals open now are counted.
 pub fn PlaneInbox::busy_terminals(self : PlaneInbox, open : AtomicInt) -> Unit {
@@ -329,7 +333,7 @@ fn Plane::hub_answers_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
 // How often idleness is looked at: every 30 s, or as often as a shorter idle wait (a test's) needs.
 fn Plane::hub_sample_ms(self : Plane) -> Int64 { if self.hub.idle_ms < HUB_SAMPLE_MS { self.hub.idle_ms } else { HUB_SAMPLE_MS } }
 
-// Whether nothing runs here now: no turn, job or terminal, no mailbox message being handled.
+// Whether nothing runs here now: no turn, job, terminal or update, no mailbox message being handled.
 fn Plane::hub_idle(self : Plane) -> Bool {
   if self.inbox.busy.any() || self.hub.machine.inbox.busy() { return false }
   for token in self.hub.inbound.keys() { if self.hub.inbound[token].seq > 0L { return false } }

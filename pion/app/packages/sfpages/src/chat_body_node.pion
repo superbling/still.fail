@@ -1,5 +1,6 @@
 import "codec"
 import "collections"
+import "core_bus"
 import "motion"
 import "settings"
 import "sf"
@@ -681,7 +682,7 @@ fn chat_body_shape(here : MessageNodeHere, r : ChatBodyRow, piece : Option[sf::M
         guard card.phone is None && card.signin is None && card.rig is None && card.password is None && card.plugin is None else { return Option::None }
         // A legacy vault request may have no ask. The ask itself can select an editor even without a vault ID.
         if card.vault != "" || card.ask is Some(_) {
-          guard card.ask is Some(ask) && !ask.typed else { return Option::None }
+          guard card.ask is Some(ask) && !(match ask.save { Some(sv) => sv.typed.unwrap_or(false); _ => false }) else { return Option::None }
         }
         return Some(chat_approval_shape)
       }
@@ -1027,7 +1028,7 @@ fn chat_table_kept(tables : collections::OrderedMap[String, (view::Scroll, view:
 /// what covers the list's top comes to be (the bar's second row measured as the bar is laid out, after the list was
 /// made, or pressed open or shut; none: never another), where the list the page put somewhere and the reader has not
 /// moved since glides on with it, what it put there not under it (chat_stand_again).
-fn chat_body_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, entries : () -> Array[sfbase::Entry], sending? : () -> Array[sfbase::LocalSent], core? : Option[settings::Core], cover? : () -> Double, cover_to? : () -> Double, room? : Double, foot? : () -> Double, foot_clear_extra? : () -> Double, composer? : (view::View) -> Unit, lead? : Double, scroll? : view::Scroll, place? : view::ListPlace[String], keeps? : ChatBodyKeeps, made? : (String, view::View) -> Unit, read? : (view::ListPlace[String], view::Scroll, ChatBodyList, () -> Bool, signals::Ref[(Bool) -> Unit]) -> Unit, to? : sfbase::ChatRef, shows? : () -> Bool, msgs? : () -> Option[sfbase::ChatMessages], feedback_held? : signals::Computed[Option[codec::Json]], top_fade? : Double, prewarmer? : () -> ui::RichPrewarmer) -> view::View {
+fn chat_body_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, entries : () -> Array[sfbase::Entry], sending? : () -> Array[sfbase::LocalSent], core? : Option[settings::Core], cover? : () -> Double, cover_to? : () -> Double, room? : Double, foot? : () -> Double, foot_clear_extra? : () -> Double, composer? : (view::View) -> Unit, lead? : Double, scroll? : view::Scroll, place? : view::ListPlace[String], keeps? : ChatBodyKeeps, made? : (String, view::View) -> Unit, read? : (view::ListPlace[String], view::Scroll, ChatBodyList, () -> Bool, signals::Ref[(Bool) -> Unit]) -> Unit, to? : sfbase::ChatRef, shows? : () -> Bool, msgs? : () -> Option[sfbase::ChatMessages], feedback_held? : signals::Computed[Option[core_bus::TypedChatFeedbackView]], top_fade? : Double, prewarmer? : () -> ui::RichPrewarmer) -> view::View {
   let agent_keys = signals::computed(fn(_) {
     let keys : Array[String] = []
     for a in (here.view)().agents {
@@ -1282,22 +1283,14 @@ fn chat_body_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, 
   // fed into the raw key list before ListStage so it participates in barrier deferral and predecessor rekeying)
   let feedback_held = match feedback_held {
     Some(h) => Some(h)
-    Option::None => collections::opt_map(to, fn(r) { sfbase::topic_value_held(src, "chatFeedback", sfbase::chat_params(r)) })
+    Option::None => collections::opt_map(to, fn(r) { sfbase::chat_feedback_held(src, r) })
   }
-  let feedback_report = fn() -> Option[codec::Json] {
-    match feedback_held {
-      Some(held) => {
-        let mut found : Option[codec::Json] = Option::None
-        for f in settings::items(held.get(), "reports") {
-          if !report_dismissed(f) {
-            found = Some(f)
-            break
-          }
-        }
-        found
-      }
-      Option::None => Option::None
+  let feedback_report = fn() -> Option[core_bus::TypedChatFeedbackReport] {
+    guard feedback_held is Some(held) && held.get() is Some(fb) else { return Option::None }
+    for f in fb.reports.items {
+      if !report_dismissed(f) { return Some(f) }
     }
+    Option::None
   }
   let has_feedback = fn() -> Bool { !(here.view)().newer && feedback_report() is Some(_) }
   // Stage presentation through @motion.ListStage: barrier holds, co-moving activity rows, deferred trailer rows,
@@ -2112,9 +2105,9 @@ fn chat_body_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, 
       // the list: it goes to its end as it is sent (where the window is short of the chat's end, as its latest page,
       // asked by the send, comes in: chat_jump_node's)
       v.reacts(fn() { sfbase::sent_here_count(chat) }, fn(_) {
-        if signals::untracked(here.view).newer {
-          jump.latest = true
-        } else if !scroll.at_foot_now() {
+        if !signals::untracked(here.view).newer {
+          sfbase::take_latest(chat) |> ignore
+          if scroll.at_foot_now() || sfbase::message_target(chat).is_some() { return }
           // (a go-to: words sent from the composer take the reader to its foot in the send's frame, their bubble
           // flying in as at its foot with no glide beside a flight; an answer picked on a card has no flight, so the
           // list glides smoothly to its end as the old list did)
@@ -2317,12 +2310,12 @@ fn chat_body_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, 
 /// the middle of the room over the row `under` its last (that row's room as the list has it; none under it, as far
 /// again as it starts under its own top), so the bands of two messages meet; never a piece of it each row's (2026-11-17:
 /// a long answer's 11 rows each lit apart, a pixel between each where the list set their tops on the pixels). Lit so: the
-/// message gone to whole (its flash, `jump`'s, chat_band_lit), and the last whose menu showed, right clicked or its ⋯'s
-/// (lit while it shows, going as it closes, till another's shows).
+/// message gone to whole (its flash, `jump`'s, chat_band_lit), and the last whose menu lights a whole row, right clicked or
+/// its ⋯'s (lit while it shows, going as it closes, till another's shows). Comma's own text bubbles light themselves.
 fn chat_body_bands(o : view::View, list : ChatBodyList, under : (String) -> Option[String], jump : ChatJump, here : MessageNodeHere) -> (() -> Array[view::ListBand[String]], (view::View, () -> view::ListBand[String]) -> Unit) {
   let menu_last : signals::Signal[String] = signals::signal("", same=fn(a, b) { a == b })
   o.reacts(fn() {
-    let k = sfbase::message_menu.get()
+    let k = sfbase::message_row_menu()
     if k != "" {
       k
     } else {
@@ -2368,7 +2361,7 @@ fn chat_body_bands(o : view::View, list : ChatBodyList, under : (String) -> Opti
 /// as it is now (`key`): one key all along for a block made for it, or the key of each row a block put by is taken for
 /// in turn (View::scrolls_window's `reused`, chat_body_shape), what it shows of its row read through it, so the block
 /// shows a row taken for it as one made for that row would.
-fn chat_body_row(slot : view::View, src : sfbase::Source, here : MessageNodeHere, key : () -> String, slice : () -> Int, picked : Option[ChatBodyKind], rows : ChatBodyList, side : () -> Double, list_top : () -> Double, core : Option[settings::Core], keeps : ChatBodyKeeps, made : (String, view::View) -> Unit, jump : ChatJump, came : () -> Option[Double], out_plan : () -> Option[AgentOutPlan], lands : (Double) -> Unit, stick_top? : () -> Double, working_shows? : (String) -> Double, to? : sfbase::ChatRef, feedback_report? : () -> Option[codec::Json]) -> Unit {
+fn chat_body_row(slot : view::View, src : sfbase::Source, here : MessageNodeHere, key : () -> String, slice : () -> Int, picked : Option[ChatBodyKind], rows : ChatBodyList, side : () -> Double, list_top : () -> Double, core : Option[settings::Core], keeps : ChatBodyKeeps, made : (String, view::View) -> Unit, jump : ChatJump, came : () -> Option[Double], out_plan : () -> Option[AgentOutPlan], lands : (Double) -> Unit, stick_top? : () -> Double, working_shows? : (String) -> Double, to? : sfbase::ChatRef, feedback_report? : () -> Option[core_bus::TypedChatFeedbackReport]) -> Unit {
   let working_shows = match working_shows { Some(x) => x, None => fn(_) { -1.0 } }
   let feedback_report = match feedback_report { Some(x) => x, None => fn() { Option::None } }
 

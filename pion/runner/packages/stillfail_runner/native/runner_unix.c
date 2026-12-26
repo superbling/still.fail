@@ -354,6 +354,38 @@ int rr_resize(int c, int r) {
   struct winsize w = {.ws_col = c, .ws_row = r};
   return vt_resize(c, r) || ioctl(fd[0], TIOCSWINSZ, &w);
 }
+// What the runner leaves as the system ends it (SIGTERM: the machine or the service stops; no station sends it one):
+// a file that says which run of it that was. Its station only sees the line drop, and an agent may end 0 on the same
+// signal, so nothing else tells it from a crash. All of it is made ready here: the handler opens, writes, closes, and
+// the signal then ends the runner as it always did, whether that worked or not.
+static char told_path[PATH_MAX], told_run[64];
+static size_t told_len;
+static void told(int sig) {
+  int f = open(told_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (f >= 0) {
+    ssize_t n = write(f, told_run, told_len);
+    (void)n;
+    close(f);
+  }
+  // (SA_RESETHAND: the default is back, and the signal, held while this runs, comes as it returns)
+  raise(sig);
+}
+int rr_mark_stop(const char *path, const char *run) {
+  size_t n = strlen(path);
+  told_len = strlen(run);
+  // (one an earlier run of this id left is not this run's)
+  if (n >= sizeof told_path || told_len >= sizeof told_run || (unlink(path) && errno != ENOENT))
+    return -1;
+  memcpy(told_path, path, n + 1);
+  memcpy(told_run, run, told_len + 1);
+  struct sigaction sa = {0}, was;
+  if (sigaction(SIGTERM, NULL, &was) || was.sa_handler != SIG_DFL)
+    return -1;
+  sa.sa_handler = told;
+  sa.sa_flags = SA_RESETHAND;
+  sigfillset(&sa.sa_mask);
+  return sigaction(SIGTERM, &sa, NULL);
+}
 void rr_clean(const char *meta, const char *out, const char *err) {
   if (*socket_name) {
     unlink(socket_name);

@@ -6,7 +6,7 @@
 # the chat and says things in it. Nothing reaches app.still.fail, the machine's own station or ~/.stillfail: every part
 # has its own ports and directories under $E2E_WORK, the station its own HOME.
 #
-#   scripts/e2e-local.sh install    what `up` installs first, alone: still.fail's packages, the station built, the natives
+#   scripts/e2e-local.sh install    what `up` installs first, alone: still.fail's packages, the station's files, the natives
 #                                   (fetched or built): ios-smoke.sh's, while the app builds
 #  scripts/e2e-local.sh up the cloud, relay, station, the chat
 #   scripts/e2e-local.sh down       stops what `up` started
@@ -32,14 +32,15 @@
 #                                   beside it, each on the test channel so that moving is on there: E2E_STATION_EXTRA, E2E_MORE_EXTRA)
 #   scripts/e2e-local.sh move-all   up, move, down (the side run's, scripts/side.sh move); move failed, kept as locks-all's
 #   scripts/e2e-local.sh crash NAME   that station's machine as it loses power: every process of its own SIGKILLed at
-#                                   once (its launcher, Node, runners, agents and jobs: what runs on its data directory
+#                                   once (its launcher, station, runners, agents and jobs: what runs on its data directory
 #                                   or in it); NAME station (the test station) or as second-station names them
 #   scripts/e2e-local.sh again NAME   and started again on its data, nothing enrolled
 #   scripts/e2e-local.sh halt NAME    that station stopped as `down` stops it (its data kept, for `again`)
 #   scripts/e2e-local.sh kept locks|rigs   what this run wrote, copied to $E2E_WORK/kept (emptied first, and by up):
 #                                   the cloud's and relay's logs, each station's (station, second, third, rig: its
 #                                   launcher's, its enrollment's, its data/logs, its kept locks of data/mesh), each
-#                                   device's record (devices/NAME.log); a file over 5 MB its last 5 MB
+#                                   device's record (devices/NAME.log), what the agents were handed and what the
+#                                   station answered their tools (agents/); a file over 5 MB its last 5 MB
 #   scripts/e2e-local.sh snapshot NAME [CORE]   a starting point: the cloud's, the station's, the peer's and the app's
 #                                   core data (CORE) as they are now ($E2E_WORK/snapshots/NAME)
 #   scripts/e2e-local.sh restore NAME          back to it (the station and the cloud stopped, put back, started)
@@ -189,7 +190,8 @@ checkout_source() {
   rm -f "$WORK/stillfail.ready"
 }
 
-# still.fail, cloned (read only from $SF_SRC: never built or installed in), its packages installed, the station built
+# still.fail, cloned (read only from $SF_SRC: never built or installed in), its packages installed, the files a release
+# has beside its station (the agents' scripts and skills, station/assets) laid out as there
 sources() {
   local want
   want=$(git -C "$SF_SRC" rev-parse --verify HEAD) || die "no source revision in $SF_SRC"
@@ -200,7 +202,7 @@ sources() {
     for p in cloud station; do
       (cd $E/$p && pnpm install --frozen-lockfile >>$WORK/install.log 2>&1) || die "install of $p failed"
     done
-    (cd $E/station && pnpm run build:node >>$WORK/install.log 2>&1) || die "station build failed"
+    (cd $E/station && pnpm run build >>$WORK/install.log 2>&1) || die "station build failed"
     echo $want > $WORK/stillfail.ready
   fi
 }
@@ -237,7 +239,7 @@ start_cloud() {
 
 # the test station (enrolled), its launcher over its own data
 # Where a station's Slack is: the move drill's stand-in for it (e2e/slack-stand-in.ts), a port a station, as
-# `<its dir>/slack-api` names it (the station's own seam, $STILLFAIL_SLACK_API, station/src/slack/web.ts); none, Slack.
+# `<its dir>/slack-api` names it (the station's own seam, $STILLFAIL_SLACK_API); none, Slack.
 slack_api() { [ ! -f "$1/slack-api" ] || export STILLFAIL_SLACK_API="$(cat "$1/slack-api")"; }
 start_station() {
   local launcher=$(native launcher)
@@ -342,6 +344,9 @@ EOF
   # (E2E_STATION_EXTRA: more of it, `,"key":value…`: the move drill's test channel, e2e/move.ts)
   echo '{"profiles":[{"id":"cc","runtime":"claude","home":"homes/cc","models":["claude-sonnet-5-5"]}],"autoUpdate":false'"${E2E_STATION_EXTRA:-}"'}' > $STATION/data/config.json
   echo '{}' > $STATION/data/homes/cc/.credentials.json
+  # (the station program as a link of this run's own: the move drill points it for one start at one that dies,
+  # e2e/move.ts 7c)
+  ln -sfn "$(native station-pion)" $RUN/stillfail-station-pion
   # (what this shell has of the machine's own station, a job's notify address and token, is not the test station's)
   cat > $RUN/station-env.sh <<EOF
 for v in \$(env | grep -Eo '^(STILLFAIL|CLAUDE|CODEX)[A-Z0-9_]*=' | tr -d =); do unset \$v; done
@@ -349,19 +354,21 @@ export HOME=$STATION/home
 export PATH=$E2E/fake:$E/station/test/fake:\$PATH
 export STILLFAIL_NO_DISCOVERY=1
 export STILLFAIL_TEST_HOST=1
+# no adb: the fake one on that PATH knows no \`track-devices\`, so the station asked and logged it every 1.5 s
+export STILLFAIL_ADB=/nonexistent/adb
 export STILLFAIL_DATA=$STATION/data
-export STILLFAIL_MESH_NATIVE=$(native mesh)
 export STILLFAIL_RUNNER=$(native runner)
-# the one station the launcher starts: the Node station of station/dist in the Pion one's place
-export STILLFAIL_STATION_PION=$E/station/test/fake/node-engine.sh
-# the station's reader, as a release has it beside main.js: its readers and the front that keeps its iroh
+# the one station the launcher starts, the one a release ships
+export STILLFAIL_STATION_PION=$RUN/stillfail-station-pion
+# the station's reader, as a release has it beside the station: its readers and the front that keeps its iroh
 # endpoint across handovers (pion/launcher/launcher/src/renew.pion front_generation)
 export STILLFAIL_PION_READER=$(native pion-reader)
+# a station this run kills (thaw) did not crash: from the third such end within 900 s the launcher takes it for a broken
+# release and tries it again only after a minute, then two (pion/launcher/launcher/src/breaker.pion, self_heal.pion)
+export STILLFAIL_LAUNCHER_TIMES=heal_retry=1000,heal_retry_max=1000
 export FAKE_DUMP=$STATION/fake-claude.jsonl
-# (E2E_DRILL_HOLD: the move drill's hold at a hand-over's step, given to a build of the station that has it: e2e/move.ts 9m)
-${E2E_DRILL_HOLD:+export STILLFAIL_DRILL_HOLD=$E2E_DRILL_HOLD}
 EOF
-  (. $RUN/station-env.sh && node $E/station/dist/main.js enroll $ORIGIN $token --data $STATION/data >$RUN/enroll.log 2>&1) \
+  (. $RUN/station-env.sh && "$STILLFAIL_STATION_PION" enroll $ORIGIN $token --data $STATION/data >$RUN/enroll.log 2>&1) \
     || { cat $RUN/enroll.log; die "enrolling the station failed"; }
   start_station
   # alice's other device: the chat the app opens, made on the station, with its first words
@@ -378,7 +385,7 @@ EOF
 stop() {
   if alive $1; then
     local pid=$(cat $RUN/$1.pid)
-    # its process group: it and what it started (pnpm → tsx → node → workerd; the launcher → node → runner)
+    # its process group: it and what it started (pnpm → tsx → node → workerd; the launcher → the station → its runners)
     kill -TERM -- -$pid 2>/dev/null || true
     # (its end as the system tells it, pion/app's chk logwait --pid: kqueue's; 5 s at most, then killed: its
     # deadline passed is no failure, under set -e it ended `down` there and left the relay running, a run's each)
@@ -550,8 +557,10 @@ again() {
 # What a failed locks or rigs leaves to be read (the side run uploads it: .github/workflows/side.yml), copied before
 # down ends it all: the logs of this run, the cloud's, the relay's and each station's apart (side run 42815367472's
 # job's log had a device's handshake refused five times and did not say which process refused it), each device's
-# record of what its links did (e2e/device.ts), and the locks each station kept as they stood (public keys and signed
-# entries of the test accounts). Nothing else of the data directories: no database, keys, config or sealed values,
+# record of what its links did (e2e/device.ts), the locks each station kept as they stood (public keys and signed
+# entries of the test accounts), and what the fake agents were handed and were answered (e2e/fake/claude.mjs: side run
+# 51950119754's rigs lost an agent's post, and nothing kept said what the station had answered it; never $FAKE_DUMP
+# itself, which holds their environment). Nothing else of the data directories: no database, keys, config or sealed values,
 # but a move's (the drill's own stations, never uploaded): each station's database (a `.backup` copy, as it stood),
 # its hand-overs in and out (replica/handover) and a listing of its transcripts, to read what moved where.
 # Only files written since this run's up (its auth-key), so another run's left in $WORK never pass for this one's. A
@@ -589,6 +598,7 @@ kept() {
     [ "$part" = move ] && [ -d "$d"/data ] && moved_kept "$d"/data $n
   done
   for f in $WORK/$part/*/record.log; do keep "$f" devices/"$(basename "$(dirname "$f")")".log; done
+  for f in turns tools; do keep $STATION/fake-claude.jsonl.$f agents/$f.jsonl; done
   say "kept $KEPT ($(find $KEPT -type f | wc -l | tr -d ' ') files)"
 }
 
@@ -689,7 +699,7 @@ lock_reset() {
   [ -z "${1:-}" ] || [ "${1:-}" = "station" ] || at=$(more_dir "$1")
   local ws=${2:-}
   (. $RUN/station-env.sh && export STILLFAIL_DATA=$at/data && \
-    node $E/station/dist/main.js lock reset ${ws:+--workspace "$ws"} --data "$at/data")
+    "$STILLFAIL_STATION_PION" lock reset ${ws:+--workspace "$ws"} --data "$at/data")
 }
 
 # the emulator's screen lock (EMU_PORT): a PIN set, as a person's phone has one (what the vault's box key asks for);
@@ -711,9 +721,9 @@ android_pin() {
 
 sql() { sqlite3 -readonly $STATION/data/stillfail.db "$@"; }
 
-# the test station's Node (not the launcher, which would start another): frozen, it neither answers nor goes, as a
+# the test station's own process (not the launcher, which would start another): frozen, it neither answers nor goes, as a
 # station whose network went away; thawed, it goes on
-station_node() { pgrep -f "station/main.js run .*$STATION/data" | head -1; }
+station_pid() { pgrep -f "stillfail-station-pion run .*$STATION/data" | head -1; }
 # the emulator's own keyboard (Gboard) off or back on (EMU_PORT; nothing where no emulator runs): a composition the
 # run makes through the field's InputConnection is one Gboard did not make, and it ends it at once (finishComposingText)
 android_ime() {
@@ -884,13 +894,13 @@ second_station() {
   # (E2E_MORE_EXTRA: more of it, as E2E_STATION_EXTRA for the test station's)
   echo '{"autoUpdate":false'"${E2E_MORE_EXTRA:-}"'}' > $B/data/config.json
   (. $RUN/station-env.sh && export HOME=$B/home STILLFAIL_DATA=$B/data && \
-    node $E/station/dist/main.js enroll $ORIGIN $token ${lock:+--lock $lock} ${rig:+--rig $rig} --data $B/data >$RUN/$n-enroll.log 2>&1) \
+    "$STILLFAIL_STATION_PION" enroll $ORIGIN $token ${lock:+--lock $lock} ${rig:+--rig $rig} --data $B/data >$RUN/$n-enroll.log 2>&1) \
     || { cat $RUN/$n-enroll.log; die "enrolling the $n station failed"; }
   more_launch $n
   say "$n station up ($(cat $RUN/$n.pid)), enrolled: $(tr '\n' ' ' < $RUN/$n-enroll.log)"
 }
 # a station beside the test station's (NAME) started on its directory as start_station starts the first: up once its
-# launcher says a Node has taken over (its log $RUN/NAME.log, a minute at most), its pid in $RUN/NAME.pid
+# launcher says a station has taken over (its log $RUN/NAME.log, a minute at most), its pid in $RUN/NAME.pid
 more_launch() {
   local n=$1 B=$(more_dir $1)
   local launcher=$(native launcher)
@@ -1033,39 +1043,39 @@ pins() {
   local s=$(python3 -c "import json; print(json.load(open('$WORK/peer/chat.json'))['session'])")
   echo "PINS $(sql "select count(*) from pins where viewer = 'alice@example.test' and session = '$s'")"
 }
-# the station's Node and all it started (its mesh, its runners): frozen together, or a part left running (the mesh)
+# the station's process and all it started (its mesh, its runners): frozen together, or a part left running (the mesh)
 # would still take a message in
 station_tree() { local p=$1 c; echo $p; for c in $(pgrep -P $p); do station_tree $c; done; }
 freeze() {
-  local p=$(station_node); [ -n "$p" ] || die "no station to freeze"
+  local p=$(station_pid); [ -n "$p" ] || die "no station to freeze"
   kill -STOP $(station_tree $p)
   say "station frozen ($(station_tree $p | tr '\n' ' '))"
 }
 # the cloud frozen (it answers nothing, as one down or holding everything back), and let go on again
 cloud_freeze() { local p=$(cat $RUN/cloud.pid); kill -STOP $(station_tree $p); say "cloud frozen ($(station_tree $p | tr '\n' ' '))"; }
 cloud_thaw() { local p=$(cat $RUN/cloud.pid); kill -CONT $(station_tree $p); say "cloud thawed"; }
-# the station up again: the Node the launcher starts anew says so in its log once it is (main.ts's "station up": its
+# the station up again: the one the launcher starts anew says so in its log once it is (its "station up": its
 # mesh and its parts made, the launcher told it is ready), what was written after FROM (a byte offset of the log)
 station_up_after() {
   waitfor 90 --what "the station up again" --from $1 --log $RUN/station.log --line 'station up'
 }
-# thawed, the frozen Node and its own are ended and the launcher starts them anew: what the system's sockets kept for
+# thawed, the frozen station and its own are ended and the launcher starts them anew: what the system's sockets kept for
 # them while they were stopped (a message sent "offline") goes with them, as it would have with the network gone; let
 # go on (CONT), they would still read it and take the message after all. Either way it returns once the station is
 # up again (its log says so), so the next flow does not start on one still starting.
 thaw() {
-  local p=$(station_node) from=$(wc -c < $RUN/station.log | tr -d ' ')
+  local p=$(station_pid) from=$(wc -c < $RUN/station.log | tr -d ' ')
   if [ -n "$p" ] && case "$(ps -o state= -p $p 2>/dev/null)" in T*) true ;; *) false ;; esac; then
     kill -KILL $(station_tree $p)
     say "station ended ($p), started anew"
     station_up_after $from || die "the station did not start again ($RUN/station.log)"
   fi
-  [ -n "$(station_node)" ] || die "no station ($RUN/station.log)"
-  say "station thawed ($(station_node))"
+  [ -n "$(station_pid)" ] || die "no station ($RUN/station.log)"
+  say "station thawed ($(station_pid))"
 }
 
 case "${1:-all}" in
-  install) sources; for n in iroh-relay mesh runner launcher pion-reader; do native $n > /dev/null; done ;;
+  install) sources; for n in iroh-relay runner launcher pion-reader station-pion; do native $n > /dev/null; done ;;
   up) up ;;
   snapshot) shift; snapshot "$@" ;;
   restore) shift; restore "$@" ;;

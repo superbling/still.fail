@@ -1,8 +1,11 @@
-// A turn whose session's run was changed while it goes on (mb-actor.ts `hasStaleTurn`, sessions_actors `Actor.stale`):
-// its settings by an agent or a person for the next turn, its account's login, what every process starts with. It ends
-// on the run it began with, its posts say that run, and what people say meanwhile waits for the next turn, on the new.
+// A turn whose session's run was changed while it goes on: its settings by an agent or a person for the next turn, its
+// account's login, what every process starts with. It ends on the run it began with, and its posts say that run. What
+// people say meanwhile is given to it as to any turn. Never hold that back for the next turn, as the Node station did
+// (mb-actor.ts `hasStaleTurn`, sessions_actors `Actor.stale`). Why: a turn may go on for hours, and all that time people
+// were not heard, though its agent was there to read them.
 import "base_codec"
 import "sql_db"
+import "station_drivers"
 
 struct RunChanged {
   turn : String
@@ -24,7 +27,6 @@ fn note_run_changed(owner : TurnOwner, key : String, identity : Option[String]) 
   let run = match owner.active.get(key) { Some(r) if r.turn != "" => r; _ => return }
   let before = match changed_under_turn(owner, key) { Some(c) => c.identity; None => None }
   owner.failover.turn_ends.changed_runs.set(key, RunChanged::{ turn: run.turn, identity: if before.is_some() { before } else { identity } })
-  run.steerable = false
 }
 
 fn changed_under_turn(owner : TurnOwner, key : String) -> Option[RunChanged] {
@@ -39,8 +41,25 @@ fn posts_as(owner : TurnOwner, key : String) -> Option[String] {
   match changed_under_turn(owner, key) { Some(c) => c.identity; None => None }
 }
 
+// The runtime the turn under way runs on, where its session's settings say `runtime`: that may be the next turn's.
+fn running_runtime(owner : TurnOwner, key : String, runtime : String) -> String {
+  let on = match posts_as(owner, key) { Some(raw) => match base_codec::json_parse(raw) { Ok(j) => field(j, "runtime"); Err(_) => "" }; None => "" }
+  if on == "" { runtime } else { on }
+}
+
+// What a message its running turn did not take was given to, for the log.
+fn steered_runtime(db : sql_db::Db, owner : TurnOwner, key : String) -> String {
+  match db.first("SELECT runtime FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => {
+      let on = running_runtime(owner, key, text_column(r, "runtime"))
+      match station_drivers::runtime_kind_from_str(on) { Some(k) => station_drivers::runtime_label(k); None => on }
+    }
+    _ => "The agent"
+  }
+}
+
 // The turns on a run from before said so in what is handed over, as Node's snapshot says them (`stale`, `restart`,
-// `identity`): the next station gives them nothing more either, and starts their session's next turn anew.
+// `identity`): the next station has them post as that run too, and starts their session's next turn anew.
 fn with_changed_runs(owner : TurnOwner, snaps : Array[base_codec::Json]) -> Array[base_codec::Json] {
   let out : Array[base_codec::Json] = []
   for snap in snaps {

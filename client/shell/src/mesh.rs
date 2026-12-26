@@ -39,6 +39,7 @@ pub struct Scopes {
     /// unknown scopes, keeping this map bounded by concurrent in-flight operations.
     in_flight: Arc<std::sync::Mutex<BTreeMap<Scope, u64>>>,
     next_op_id: AtomicU64,
+    next_watch_id: AtomicU64,
     changed: tokio::sync::watch::Sender<u64>,
     subscriptions: std::sync::Mutex<BTreeMap<u64, Task>>,
     configure_lock:Mutex<()>,
@@ -78,6 +79,7 @@ impl Default for Scopes {
             closed: AtomicBool::new(false),
             in_flight: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             next_op_id: AtomicU64::new(0),
+            next_watch_id: AtomicU64::new(0),
             changed: tokio::sync::watch::channel(0).0, subscriptions: std::sync::Mutex::new(BTreeMap::new()),
             configure_lock:Mutex::new(()),
             relay_token_lock: Mutex::new(()),
@@ -96,6 +98,8 @@ impl Default for Scopes {
 }
 struct Kept {
     _address_watch: Task,
+    watch_id: u64,
+    published_address: EndpointAddr,
     runtime: Runtime,
     endpoint: Endpoint,
     binding: Binding,
@@ -155,6 +159,110 @@ struct GivenPeer {
     binding: Binding,
     address: EndpointAddr,
 }
+/// How long pure local-IP address changes on a scope endpoint are coalesced before waking
+/// announcement subscribers. Relay URL changes still notify immediately.
+const SCOPE_IP_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Slow keep-alive and idle timeout for per-scope underlay/bootstrap endpoints (matching `keep.rs`):
+/// active mesh neighbor routes run their own path probes, so idle underlay connections do not need
+/// rapid QUIC keep-alives.
+const SCOPE_CONN_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const SCOPE_PATH_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const SCOPE_PATH_IDLE: Duration = Duration::from_secs(60);
+const SCOPE_BACKUP_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const SCOPE_BACKUP_PATH_IDLE: Duration = Duration::from_secs(45);
+
+fn scope_transport() -> iroh::endpoint::QuicTransportConfig {
+    iroh::endpoint::QuicTransportConfig::builder()
+        .keep_alive_interval(SCOPE_CONN_KEEP_ALIVE)
+        .default_path_keep_alive_interval(SCOPE_PATH_KEEP_ALIVE)
+        .default_path_max_idle_timeout(SCOPE_PATH_IDLE)
+        .build()
+}
+
+async fn commit_published_address(
+    scopes: &WeakScopes,
+    scope: Scope,
+    watch_id: u64,
+    next: EndpointAddr,
+    changed: &tokio::sync::watch::Sender<u64>,
+) -> bool {
+    let Some(scopes) = scopes.upgrade() else {
+        return false;
+    };
+    {
+        let mut scopes = scopes.lock().await;
+        let Some(kept) = scopes.get_mut(&scope) else {
+            return false;
+        };
+        if kept.watch_id != watch_id {
+            return false;
+        }
+        kept.published_address = next;
+    }
+    changed.send_modify(|version| *version = version.wrapping_add(1));
+    true
+}
+
+async fn run_address_watch<S>(
+    scopes: WeakScopes,
+    scope: Scope,
+    watch_id: u64,
+    mut last_bounded: EndpointAddr,
+    mut addresses: S,
+    changed: tokio::sync::watch::Sender<u64>,
+) where
+    S: futures::Stream<Item = EndpointAddr> + Unpin,
+{
+    let mut pending_ip: Option<EndpointAddr> = None;
+    let debounce = tokio::time::sleep(SCOPE_IP_DEBOUNCE);
+    tokio::pin!(debounce);
+    loop {
+        tokio::select! {
+            biased;
+            maybe = addresses.next() => {
+                let Some(raw) = maybe else { break };
+                let next = bounded_address(raw);
+                if next == last_bounded {
+                    pending_ip = None;
+                    continue;
+                }
+                if relay_urls_of(&next) != relay_urls_of(&last_bounded) {
+                    last_bounded = next.clone();
+                    pending_ip = None;
+                    if !commit_published_address(&scopes, scope, watch_id, next, &changed).await {
+                        break;
+                    }
+                } else {
+                    if pending_ip.is_none() {
+                        debounce.as_mut().reset(tokio::time::Instant::now() + SCOPE_IP_DEBOUNCE);
+                    }
+                    pending_ip = Some(next);
+                }
+            }
+            () = &mut debounce, if pending_ip.is_some() => {
+                if let Some(next) = pending_ip.take() {
+                    if next != last_bounded {
+                        last_bounded = next.clone();
+                        if !commit_published_address(&scopes, scope, watch_id, next, &changed).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn relay_urls_of(addr: &EndpointAddr) -> BTreeSet<RelayUrl> {
+    addr.addrs
+        .iter()
+        .filter_map(|a| match a {
+            iroh::TransportAddr::Relay(url) => Some(url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A scope's underlay or bootstrap endpoint, as the main endpoint is built (iroh_ops.rs `bind`): home on every relay
 /// of its own, so net_report has no home to choose and runs neither its HTTPS `/ping` probes (three a relay) nor its
 /// captive-portal check, and no portmapper. A scope's relays take no QAD (`scope_relay`), so those probes were the
@@ -165,6 +273,8 @@ fn scope_endpoint_builder() -> iroh::endpoint::Builder {
         .home_on_every_relay()
         .net_report_config(iroh::NetReportConfig::minimal())
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .transport_config(scope_transport())
+        .backup_path_timing(SCOPE_BACKUP_KEEP_ALIVE, SCOPE_BACKUP_PATH_IDLE)
 }
 /// A scope endpoint's config of `relay`: the root endpoint's relay token on it, handed on to `own` where that is not the
 /// root's key (a neighbor key, `neighbor_secret`), as still.fail's relays admit only the endpoint a token names.
@@ -252,7 +362,7 @@ impl Scopes {
                         #[cfg(test)]
                         scopes_lock_wait.notify_waiters();
                         let snapshot: Vec<Value> = scopes.lock().await.iter().map(|(scope, kept)|
-                            json!({"scope":hex::encode(scope), "descriptor":{"binding":kept.binding,"address":bounded_address(kept.endpoint.addr())}})).collect();
+                            json!({"scope":hex::encode(scope), "descriptor":{"binding":kept.binding,"address":kept.published_address}})).collect();
                         if send(snapshot).await.is_err() { break; }
                         if changed.changed().await.is_err() { break; }
                     }
@@ -411,7 +521,7 @@ impl Scopes {
                     kept.binding = binding;
                     self.changed.send_modify(|version| *version = version.wrapping_add(1));
                 }
-                return Ok(json!({"binding":kept.binding,"address":bounded_address(kept.endpoint.addr())}));
+                return Ok(json!({"binding":kept.binding,"address":kept.published_address}));
             }
             if scopes.len() >= 32 {
                 return Err("too many mesh scopes".into());
@@ -448,7 +558,8 @@ impl Scopes {
                 return Err(error);
             }
         };
-        let answer = json!({"binding":binding,"address":bounded_address(endpoint.addr())});
+        let initial_address = bounded_address(endpoint.addr());
+        let answer = json!({"binding":binding,"address":initial_address});
         loop {
             let current = self.relay_token.lock().unwrap().clone();
             if current != token_used {
@@ -479,15 +590,20 @@ impl Scopes {
                 close_bound_lane(endpoint, runtime).await;
                 return Err(error.to_string());
             }
-            let mut addresses = endpoint.watch_addr().stream();
+            let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let weak = Arc::downgrade(&self.scopes);
+            let addresses = endpoint.watch_addr().stream();
             let changed = self.changed.clone();
+            let initial_watch_addr = initial_address.clone();
             let address_watch = Task(tokio::spawn(async move {
-                while addresses.next().await.is_some() { changed.send_modify(|version| *version = version.wrapping_add(1)); }
+                run_address_watch(weak, scope, watch_id, initial_watch_addr, addresses, changed).await;
             }));
             scopes.insert(
                 scope,
                 Kept {
                     _address_watch: address_watch,
+                    watch_id,
+                    published_address: initial_address,
                     runtime,
                     endpoint,
                     binding,
@@ -702,7 +818,7 @@ async fn bootstrap_own(scopes:&WeakScopes,scope:Scope,node:iroh::EndpointId,vers
     let scopes=scopes.lock().await;
     let kept=scopes.get(&scope).ok_or("mesh scope removed")?;
     if kept.bootstraps.get(&node).map(|b|b.version)!=Some(version) {return Err("mesh bootstrap replaced".into());}
-    Ok(mesh_transport::announcement::Descriptor {binding:kept.binding.clone(),address:bounded_address(kept.endpoint.addr())})
+    Ok(mesh_transport::announcement::Descriptor {binding:kept.binding.clone(),address:kept.published_address.clone()})
 }
 async fn bootstrap_peer(scopes:&WeakScopes,scope:Scope,node:iroh::EndpointId,version:u64,descriptor:mesh_transport::announcement::Descriptor)->Result<(),String> {
     let scopes=scopes.upgrade().ok_or("mesh scopes closed")?;
@@ -1082,6 +1198,187 @@ mod tests {
         })
         .await
         .expect("detached close task must finish closing endpoint");
+    }
+
+    #[test]
+    fn relay_urls_of_extracts_only_relay_entries_and_ignores_ip_flaps() {
+        let id = SecretKey::from([61; 32]).public();
+        let r1: RelayUrl = "https://relay-1.example/".parse().unwrap();
+        let r2: RelayUrl = "https://relay-2.example/".parse().unwrap();
+        let a = EndpointAddr::new(id)
+            .with_relay_url(r1.clone())
+            .with_ip_addr("192.168.1.10:5000".parse().unwrap());
+        let b = EndpointAddr::new(id)
+            .with_relay_url(r1.clone())
+            .with_ip_addr("192.168.1.10:5000".parse().unwrap())
+            .with_ip_addr("192.168.156.0:5000".parse().unwrap());
+        let c = EndpointAddr::new(id)
+            .with_relay_url(r1.clone())
+            .with_relay_url(r2.clone())
+            .with_ip_addr("192.168.1.10:5000".parse().unwrap());
+        assert_eq!(relay_urls_of(&a), relay_urls_of(&b), "IP-only flap keeps identical relay set");
+        assert_ne!(relay_urls_of(&a), relay_urls_of(&c), "relay change differs");
+    }
+
+    struct AddrStream(tokio::sync::mpsc::UnboundedReceiver<EndpointAddr>);
+    impl futures::Stream for AddrStream {
+        type Item = EndpointAddr;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debounced_ip_rollback_never_leaks_uncommitted_address_to_snapshots_or_bootstrap() {
+        let scopes = Scopes::default();
+        let root = SecretKey::from([71; 32]);
+        let scope_a = [72; 32];
+        let scope_b = [73; 32];
+        let r1: RelayUrl = "https://relay-1.example/".parse().unwrap();
+        let r2: RelayUrl = "https://relay-2.example/".parse().unwrap();
+        let cfg_a = json!({"scope": hex::encode(scope_a), "peers": [], "relayUrls": [r1.to_string()]});
+        let cfg_b = json!({"scope": hex::encode(scope_b), "peers": []});
+        scopes.configure(&root, &cfg_a).await.unwrap();
+        scopes.configure(&root, &cfg_b).await.unwrap();
+
+        let (addr_tx, addr_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ep_id, watch_id, addr_a, addr_b, addr_c) = {
+            let mut guard = scopes.scopes.lock().await;
+            let kept = guard.get_mut(&scope_a).unwrap();
+            let ep_id = kept.endpoint.id();
+            let addr_a = EndpointAddr::new(ep_id)
+                .with_relay_url(r1.clone())
+                .with_ip_addr("192.168.1.10:5000".parse().unwrap());
+            let addr_b = EndpointAddr::new(ep_id)
+                .with_relay_url(r1.clone())
+                .with_ip_addr("192.168.1.11:5000".parse().unwrap());
+            let addr_c = EndpointAddr::new(ep_id)
+                .with_relay_url(r1.clone())
+                .with_relay_url(r2.clone())
+                .with_ip_addr("192.168.1.11:5000".parse().unwrap());
+            kept.published_address = addr_a.clone();
+            let watch_id = scopes.next_watch_id.fetch_add(1, Ordering::Relaxed) + 1;
+            kept.watch_id = watch_id;
+            let weak = Arc::downgrade(&scopes.scopes);
+            let changed = scopes.changed.clone();
+            let initial = addr_a.clone();
+            kept._address_watch = Task(tokio::spawn(async move {
+                run_address_watch(weak, scope_a, watch_id, initial, AddrStream(addr_rx), changed).await;
+            }));
+            (ep_id, watch_id, addr_a, addr_b, addr_c)
+        };
+        let _ = (ep_id, watch_id);
+
+        let (snap_tx, mut snap_rx) = tokio::sync::mpsc::unbounded_channel();
+        scopes
+            .subscribe_updates(91, move |snapshot| {
+                let _ = snap_tx.send(snapshot);
+                async { Ok(()) }
+            })
+            .unwrap();
+        let addr_of = |snapshot: &[Value], target: Scope| -> EndpointAddr {
+            let key = hex::encode(target);
+            let entry = snapshot.iter().find(|v| v["scope"] == key).unwrap();
+            serde_json::from_value(entry["descriptor"]["address"].clone()).unwrap()
+        };
+
+        let first = tokio::time::timeout(Duration::from_secs(1), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr_of(&first, scope_a), addr_a);
+
+        // A -> B (IP-only flap enters 5s debounce window).
+        addr_tx.send(addr_b.clone()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+
+        // Cross-scope change, new subscriber, reuse configure, and bootstrap_own all see committed A.
+        scopes.notify_changed();
+        let cross = tokio::time::timeout(Duration::from_secs(1), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr_of(&cross, scope_a), addr_a, "cross-scope snapshot must keep committed A");
+        let (late_tx, mut late_rx) = tokio::sync::mpsc::unbounded_channel();
+        scopes
+            .subscribe_updates(92, move |snapshot| {
+                let _ = late_tx.send(snapshot);
+                async { Ok(()) }
+            })
+            .unwrap();
+        let late = tokio::time::timeout(Duration::from_secs(1), late_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr_of(&late, scope_a), addr_a, "new subscriber must see committed A");
+        let reused = scopes.configure(&root, &cfg_a).await.unwrap();
+        let reused_addr: EndpointAddr = serde_json::from_value(reused["address"].clone()).unwrap();
+        assert_eq!(reused_addr, addr_a, "reused configure must return committed A");
+        {
+            let mut guard = scopes.scopes.lock().await;
+            let kept = guard.get_mut(&scope_a).unwrap();
+            let node = SecretKey::from([74; 32]).public();
+            kept.bootstraps.insert(
+                node,
+                Bootstrap {
+                    generation: 1,
+                    address: addr_a.clone(),
+                    version: 1,
+                    _task: Task(tokio::spawn(std::future::pending())),
+                },
+            );
+            drop(guard);
+            let own = bootstrap_own(&Arc::downgrade(&scopes.scopes), scope_a, node, 1)
+                .await
+                .unwrap();
+            assert_eq!(own.address, addr_a, "bootstrap_own must return committed A");
+        }
+
+        // B -> A within the 5s window cancels pending commit; no snapshot fires after 10s.
+        addr_tx.send(addr_a.clone()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(snap_rx.try_recv().is_err(), "rollback inside debounce window emits no update");
+
+        // Stable IP-only change B commits after 5s and updates snapshot before notify.
+        addr_tx.send(addr_b.clone()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(snap_rx.try_recv().is_err(), "B is still held before 5s");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let committed_b = tokio::time::timeout(Duration::from_secs(1), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr_of(&committed_b, scope_a), addr_b, "B commits after 5s debounce");
+
+        // Relay URL change commits C immediately before waking subscribers.
+        addr_tx.send(addr_c.clone()).unwrap();
+        let committed_c = tokio::time::timeout(Duration::from_secs(1), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr_of(&committed_c, scope_a), addr_c, "relay change commits immediately");
+
+        scopes.clear().await;
+    }
+
+    #[tokio::test]
+    async fn scope_endpoint_builder_binds_with_slow_keepalive_and_backup_timing() {
+        let ep = scope_endpoint_builder()
+            .secret_key(SecretKey::from([62; 32]))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        close_endpoint_bounded(ep, Duration::from_secs(2)).await;
     }
 
     #[tokio::test]

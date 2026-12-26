@@ -319,6 +319,7 @@ pub struct Exporter {
   transcript_pass_deletes : Int
   chunk_gc_grace_ms : Double
   chunk_cache_bytes : Double
+  chunk_cache_hard_bytes : Double
   compact_after_ms : Double
   compact_pending_max : Int
   full_transcript_sweep_ms : Double
@@ -348,6 +349,10 @@ pub struct Exporter {
   // The chunk files in `chunks/` by name: size and when last written or asked for (`chunk_cache.pion`); None until
   // `chunks/` is first listed.
   mut chunk_cache : Option[ChunkCache]
+  pinned_chunks : Map[String, Map[String, Bool]]
+  pinned_counts : Map[String, Int]
+  mut chunk_cache_hard_evicts : Int
+  sources_misses : Array[(String, String, String)]
   // Where each chunk the rows of `transcript_files` name is in its transcript, by path, offset and length
   // (`chunk_cache.pion`); None until a chunk gone from `chunks/` is asked for.
   mut chunk_origins : Option[Map[String, Array[(String, Int64, Int)]]]
@@ -460,6 +465,7 @@ pub fn Exporter::new(
   transcript_pass_deletes : Int = TRANSCRIPT_PASS_DELETES,
   chunk_gc_grace_ms : Double = CHUNK_GC_GRACE_MS,
   chunk_cache_bytes : Double = CHUNK_CACHE_MAX_BYTES,
+  chunk_cache_hard_bytes : Double = 0.0,
   compact_after_ms : Double = COMPACT_AFTER_MS,
   compact_pending_max : Int = COMPACT_PENDING_MAX,
   full_transcript_sweep_ms : Double = FULL_TRANSCRIPT_SWEEP_MS,
@@ -515,6 +521,14 @@ pub fn Exporter::new(
       return Err(e.message)
     }
   }
+  let zst_raw_migrated = match migrate_zst_raw_chunks(state) {
+    Ok(m) => m
+    Err(e) => {
+      reading.close()
+      state.close()
+      return Err(e)
+    }
+  }
   let run_id = match files.random(4) {
     Ok(r) => r
     Err(e) => {
@@ -538,6 +552,7 @@ pub fn Exporter::new(
     transcript_pass_deletes: if transcript_pass_deletes > 0 { transcript_pass_deletes } else { TRANSCRIPT_PASS_DELETES },
     chunk_gc_grace_ms: if chunk_gc_grace_ms >= 0.0 { chunk_gc_grace_ms } else { CHUNK_GC_GRACE_MS },
     chunk_cache_bytes: if chunk_cache_bytes >= 0.0 { chunk_cache_bytes } else { CHUNK_CACHE_MAX_BYTES },
+    chunk_cache_hard_bytes: chunk_cache_hard_limit(if chunk_cache_bytes >= 0.0 { chunk_cache_bytes } else { CHUNK_CACHE_MAX_BYTES }, chunk_cache_hard_bytes),
     compact_after_ms: if compact_after_ms >= 0.0 { compact_after_ms } else { COMPACT_AFTER_MS },
     compact_pending_max: if compact_pending_max > 0 { compact_pending_max } else { COMPACT_PENDING_MAX },
     full_transcript_sweep_ms: if full_transcript_sweep_ms >= 0.0 { full_transcript_sweep_ms } else { FULL_TRANSCRIPT_SWEEP_MS },
@@ -549,13 +564,17 @@ pub fn Exporter::new(
     now: now,
     places: Places::{ home: None, workspaces: [] },
     known: false,
-    transcripts_pending: false,
+    transcripts_pending: zst_raw_migrated,
     no_transcripts: false,
     tf_cache: Map::new(),
     refs: None,
     gc_gone: [],
     gc_whole: true,
     chunk_cache: None,
+    pinned_chunks: Map::new(),
+    pinned_counts: Map::new(),
+    chunk_cache_hard_evicts: 0,
+    sources_misses: [],
     chunk_origins: None,
     chunk_origins_capped: Map::new(),
     chunk_rows_naming_scans: 0,
@@ -4965,6 +4984,7 @@ pub fn Exporter::last_sources_steps(self : Exporter) -> Int {
 
 pub fn Exporter::sources(self : Exporter, hashes : Array[String]) -> Result[js_json::JValue, String] {
   self.sources_steps = 0
+  self.sources_misses.clear()
   let uniq : Array[String] = []
   let by_hash : Map[String, Array[String]] = Map::new()
   for hi in 0..<hashes.length() {
@@ -8053,12 +8073,12 @@ fn Exporter::gc_transcript_chunks(self : Exporter) -> Result[Unit, String] {
       }
       ChunkFate::Hold => true
       ChunkFate::Remove => {
-        if self.removed(self.files.join([chunks_dir, ch])) {
-          self.chunk_gone(ch)
-          false
-        } else {
+        if self.is_chunk_pinned(ch) || !self.removed(self.files.join([chunks_dir, ch])) {
           again.push(ch)
           true
+        } else {
+          self.chunk_gone(ch)
+          false
         }
       }
     }

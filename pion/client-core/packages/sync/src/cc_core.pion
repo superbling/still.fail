@@ -80,6 +80,13 @@ fn empty_lock_slot() -> WorkspaceLockSlot {
 
 let PENDING_WIRE_MAX : Int = 256
 
+/// All accounts on this device share the order of its push changes, even when another
+/// account takes over after sign-out. The random ID lasts only for this run.
+pub struct PushOrder {
+  mut run : String
+  mut off : Int64
+}
+
 pub struct ClientCore {
   pub mut workspace : String
   pub mut station : String
@@ -262,6 +269,7 @@ pub struct ClientCore {
   /// Workspaces whose legacy pace rows of stations in `profile_pace` are swept this run (`false` while due).
   pace_legacy_swept : Map[String, Bool]
   profiles_overview : present::ProfilesOverviewMemo
+  model_cache_memo : ModelCacheMemo
   mut profiles_yield_now : Option[() -> Bool]
   mut profiles_yielded : Bool
   profiles_resume : ProfilesResume
@@ -370,6 +378,8 @@ pub struct ClientCore {
   mut progress_seq : Int64
   /// The publication of the person's reply suggestion preference in this run (`cc_reply_suggest.pion`), from 1.
   mut reply_suggest_seq : Int64
+  // Whether each workspace's Garden offers suggestions, as a station of it said (`cc_reply_suggest.pion`).
+  garden_suggests : Map[String, GardenSaid]
   /// Single deadline wakeup generation and target timestamp for snoozed inbox items (`cc_inbox_state.pion`).
   mut inbox_wake_gen : Int64
   mut inbox_wake_at : Option[Int64]
@@ -390,8 +400,9 @@ pub struct ClientCore {
   /// Whether this device's push registration was given to the cloud (`attend.ts` `#pushing`): a notice then shows on a
   /// page only while one is in view, the push saying it otherwise.
   mut push_pushing : Bool
-  /// How many times the push registration was let go of this run: a giving begun before writes nothing back after.
-  mut push_gen : Int64
+  pub mut push_order : PushOrder
+  push_languages : Map[String, PushLanguageUpdate]
+  pub mut push_address : PushAddress
   /// What a chat runs on, chosen: drafts, borrowings, pending chats' keys (`cc_choose.pion`).
   choose : ChooseState
   /// The forms a page fills in (`cc_forms.pion`).
@@ -423,6 +434,7 @@ pub struct ClientCore {
   /// read of what is kept going on for them (`cc_calls_cache.pion`).
   cache_usage_requests : Array[(Int64, Int64, Int)]
   mut cache_usage_read : Option[CacheUsageGoing]
+  pub publish_preview : PublishPreviewQueue
   pub mut drive_kept : DriveKept
   /// The composer's files going up or waiting to (`composer_upload.pion`).
   composer_uploads : ComposerUploads
@@ -640,6 +652,8 @@ pub struct ClientCore {
   /// The host's monotonic clock in µs (`core_runtime`'s `pion_core_mono_us`), over `spent_clock`: what lasts less than a
   /// millisecond counted as it is, not as nothing.
   mut spent_clock_us : Option[() -> Int64]
+  /// Optional clock and recorder timing sub-parts of `client.focus` (`focus:history`, `focus:place`, `focus:drafts`).
+  mut focus_step_parts : Option[FocusStepParts]
   /// Where each station stream's chunk says what it took (`StreamParts`), given to every station's events as they are
   /// wired (`set_stream_parts`).
   mut stream_parts : Option[StreamParts]
@@ -845,6 +859,7 @@ pub fn ClientCore::new(
     pace_ov_due: Map::new(),
     pace_legacy_swept: Map::new(),
     profiles_overview: present::ProfilesOverviewMemo::new(),
+    model_cache_memo: ModelCacheMemo::new(),
     profiles_yield_now: None, profiles_yielded: false, profiles_resume: ProfilesResume::new(),
     profile_rows_memo: Map::new(),
     profiles_overview_rows_memo: Map::new(),
@@ -917,6 +932,7 @@ pub fn ClientCore::new(
     ws_records_ws_gen: Map::new(),
     progress_seq: 1L,
     reply_suggest_seq: 1L,
+    garden_suggests: Map::new(),
     inbox_wake_gen: 0L,
     inbox_wake_at: None,
     inbox_memo: InboxMemo::new(),
@@ -930,7 +946,9 @@ pub fn ClientCore::new(
     board_lanes: Map::new(),
     board_going: Map::new(),
     push_pushing: false,
-    push_gen: 0L,
+    push_order: PushOrder::{ run: "", off: 0L },
+    push_languages: Map::new(),
+    push_address: PushAddress::{ revision: 0L },
     choose: ChooseState::new(),
     forms: FormsState::new(),
     adb: AdbState::new(),
@@ -946,6 +964,7 @@ pub fn ClientCore::new(
     on_stars_changed: None,
     cache_usage_requests: [],
     cache_usage_read: None,
+    publish_preview: PublishPreviewQueue::new(),
     drive_kept: DriveKept::none(fn() -> Int64 { rt.now() }),
     composer_uploads: ComposerUploads::new(),
     station_files: StationFiles::new(),
@@ -1099,6 +1118,7 @@ pub fn ClientCore::new(
     chat_profile_parses: 0L,
     spent_clock: None,
     spent_clock_us: None,
+    focus_step_parts: None,
     stream_parts: None,
   }
   // The language its person's prefs say (`prefs.ts` `withLang`), any of the five, from the first view on.
@@ -1254,10 +1274,9 @@ fn ClientCore::arm_pending_made_hook(self : ClientCore) -> Unit {
     let archives = self.archives_moved()
     if self.defer_overlay_push {
       self.record_deferred_overlay(st, th_opt)
-      self.push_subs_where(fn(t) {
-        archives(t) ||
-        ((t.name == "search" || t.name == "chatSearch") && self.search_matches_station(t, st))
-      })
+      // `search` and `chatSearch` are emitted by `chat_tally_refresh` in the frame drain
+      // so foreground `defer_secondary_refreshes` can defer them to the next wake without double-evaluating.
+      self.push_subs_where(fn(t) { archives(t) })
       return
     }
     self.push_subs_where(fn(t : protocol::Topic) -> Bool {
@@ -1454,29 +1473,4 @@ fn loop_int(body : (Int, (Int) -> Unit) -> Unit, i : Int) -> Unit {
 /// `body(again)` run, `again()` running it once more; as `loop_int`.
 fn loop_unit(body : (() -> Unit) -> Unit) -> Unit {
   body(fn() -> Unit { loop_unit(body) })
-}
-
-/// The chats' agents' own profiles kept parsed at most (`chat_profiles`).
-let CHAT_PROFILES_KEPT : Int = 128
-
-/// Profile `id` of `station`'s `profiles` part as kept (`store::station_view_part`), read each time and parsed once while
-/// its text stays the same, across chats opened (`chat_profiles`): what is shown over it is put on by the caller.
-fn ClientCore::chat_profile_parsed(self : ClientCore, station : String, id : String) -> base_codec::Json {
-  let text = match store::station_view_part_text_result(self.db, station, "profiles", profile=Some(id)) {
-    sql::SqlResult::Ok(Some(t)) => t
-    _ => return base_codec::Json::Null
-  }
-  if text.length() == 0 { return base_codec::Json::Null }
-  self.overview_parts_used(station)
-  let key = station.length().to_string() + ":" + station + ":" + id
-  match self.chat_profiles.get(key) {
-    Some((_, was, parsed)) if was == text => parsed
-    held => {
-      self.chat_profile_parses += 1L
-      let parsed = store::station_part_parsed(text)
-      if held.is_none() && self.chat_profiles.length() >= CHAT_PROFILES_KEPT { self.chat_profiles.clear() }
-      self.chat_profiles.set(key, (station, text, parsed))
-      parsed
-    }
-  }
 }

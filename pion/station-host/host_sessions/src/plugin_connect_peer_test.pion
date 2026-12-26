@@ -177,6 +177,111 @@ test "plugin connect between stations: cut short before its claim is written, it
   let _ = (station_jobs::sys_fs().remove_dir_all)(root)
 }
 
+fn pcp_workspace_config() -> String {
+  "{\"profiles\":[{\"id\":\"g\",\"runtime\":\"agy\",\"home\":\"homes/google\",\"model\":\"gemini-helium\",\"access\":{\"kind\":\"subscription\"}}],\"pluginBinds\":{\"ws_a\":{\"plugin:" + PCP_ECHO + "\":{\"runtime\":\"agy\",\"model\":\"gemini-helium\"}}}}"
+}
+
+test "workspace channel: a refused chat gets a safe notice on the original plugin channel" (w : World) {
+  station_sys::set_world(w)
+  let root = station_sys::tmpdir() + "/workspace-refused-" + clock_monotonic_us().to_string()
+  let a = pcp_station(root, "st_a")
+  let owner = wt_test_owner(a.data)
+  let pool = WaitPool::new(1, 4)
+  owner.cmft.pool = Some(pool)
+  let ev = host_connects::ConnectInboundEvent::{ ..pcp_event("alice", "room-1", "hello", "msg"), thread_ts: station_store::WORKSPACE_THREAD, explicit_runtime: "", bind_runtime: "" }
+  let _ = station_store::open_plugin_identities("ws_a", [], ["owner@example.com"], trusted=[PCP_ECHO])
+  let cfg = "{\"language\":\"en\",\"pluginBinds\":{\"ws_a\":{\"plugin:" + PCP_ECHO + "\":{\"runtime\":\"agy\",\"profile\":\"deleted\"}}}}"
+  pcx_ck(station_sys::write_file_atomic(a.data + "/config.json", cfg.to_bytes()), "config")
+  pcx_ck(!handle_connect_inbound(Some(w), a.db, owner, ev), "refused")
+  let job = match pool.queue.try_recv() { Ok(Some(Job::ConnectRefused(j))) => j; _ => panic("no notice") }
+  let again = host_connects::ConnectInboundEvent::{ ..ev, message_ts: "msg-2" }
+  pcx_ck(!handle_connect_inbound(Some(w), a.db, owner, again) && !(pool.queue.try_recv() is Ok(Some(_))), "synthetic mentions do not repeat a refusal")
+  job.run(w, a.stop) // No driver yet. A failed post must not suppress the next one.
+  pcx_ck(!handle_connect_inbound(Some(w), a.db, owner, again), "still refused")
+  let retry = match pool.queue.try_recv() { Ok(Some(Job::ConnectRefused(j))) => j; _ => panic("failed post did not release the mark") }
+  let cid = host_upkeep::plugin_route_id("ws_a", PCP_ECHO)
+  let words = host_upkeep::config_lang(w, a.data)
+  let secret = "internal-east-671 / 23 of 29 / raw error"
+  say_session_failed(w, a.db, owner, ev, secret)
+  let failed = slk_drain(owner.box)
+  pcx_ck(failed.length() == 1 && failed[0].text == words.tr("station.connect.pluginFailed", []), "raw error never leaves in a session failure")
+  pcp_claim(a.data, "st_a", 1L)
+  let prepare = fn() { station_post_job(owner.poster(), ss_sayer(), "ws_a", ev.surface, ev.connect_id, ev.channel, ev.thread_ts, ev.workspace, "", 0L, secret, words=Some(words)) }
+  let pending = match prepare() { Some(j) => j; None => panic("missing station job") }
+  pcx_ck(pending.text == mark_station_notice(failed[0].text), "post boundary also drops raw errors")
+  let key = plugin_connect_key("ws_a", PCP_ECHO, "refused")
+  PLUGIN_CONNECTS.with_lock(fn(items) {
+    items.set(key, PluginConnectRun::{ serial: 1, inbox: a.inbox, stop: a.stop, hard: host_runtime::CancelToken::new(), ended: Channel::new(1) })
+  })
+  scope(w, fn(s : Scope) -> Unit {
+    let (inbox, stop, data, thread) = (a.inbox, a.stop, a.data, ev.thread_ts)
+    spawn(s, fn() -> Unit {
+      retry.run(w, stop)
+      for _i in 0..<2 {
+        post_connect_route_notice(w, stop, data, "ws_a", "ws_a", cid, "plugin", "offline", thread, secret, None)
+      }
+      host_runtime::cancel(stop)
+      inbox.nudge()
+    })
+    a.d.run(inbox, stop, Channel::new(1))
+  })
+  PLUGIN_CONNECTS.with_lock(fn(items) { let _ = items.remove(key) })
+  let _ = station_store::open_plugin_identities("ws_a", [], [])
+  let out = a.sent.join(" ")
+  pcx_ck(out.contains("room-1") && out.contains("workspace admin") && !out.contains(job.error) && !out.contains("deleted"), "channel notice: " + out)
+  pcx_ck(out.contains(words.tr("station.connect.pluginAway", [])) && !out.contains(secret) && out.split("offline\"").length() == 2, "one distinct offline notice: " + out)
+  away_told_clear(away_key_of("ws_a", cid, "offline", ev.thread_ts))
+  pcx_ck(prepare().is_none() && plugin_post_open(pending) is RemotePosted(Err(e)) && e.contains("not approved"), "revocation blocks new and already queued posts")
+  let request = acp_fixture_json("{\"op\":\"post\",\"args\":[{\"channel\":\"room-1\",\"threadTs\":\"@workspace\"},\"hi\"]}")
+  pcx_ck(plugin_connect_call(a.data, "st_a", "ws_a", PCP_ECHO, request) is Err(e) && e.contains("not approved"), "the holder checks its own grant")
+  say_session_failed(w, a.db, owner, ev, secret)
+  pcx_ck(slk_drain(owner.box).length() == 0, "no failure after revocation")
+  let _ = station_store::open_plugin_identities("ws_a", [], ["owner@example.com"], trusted=[PCP_ECHO])
+  let fixed = pcp_workspace_config()
+  pcx_ck(station_sys::write_file_atomic(a.data + "/config.json", fixed.to_bytes()) && handle_connect_inbound(Some(w), a.db, owner, again), "recovered")
+  pcx_ck(away_told_should_post(away_key_of("ws_a", cid, ev.channel, ev.thread_ts), false), "recovery clears the mark for forwarded and local messages")
+  away_told_clear(job.away)
+  let _ = station_store::open_plugin_identities("ws_a", [], [])
+  a.db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "workspace channel: a forwarded event needs both local approval and the current holder" (w : World) {
+  station_sys::set_world(w)
+  let root = station_sys::tmpdir() + "/host-sessions-plugin-workspace-" + clock_monotonic_us().to_string()
+  let a = pcp_station(root, "st_a")
+  pcp_claim(a.data, "st_b", 1L)
+  let ev = host_connects::ConnectInboundEvent::{ ..pcp_event("alice", "room-1", "hello", "p-ws"), thread_ts: station_store::WORKSPACE_THREAD, explicit_runtime: "", bind_runtime: "" }
+  let owner = wt_test_owner(a.data)
+  let cfg = acp_fixture_json(pcp_workspace_config())
+  let mut picks = 0
+  let take = fn(peer : String, ts : String) {
+    let rq = build_forward_connect_event("st_b", "ws_a", plugin_route_entry("ws_a", PCP_ECHO), "", host_connects::ConnectInboundEvent::{ ..ev, message_ts: ts })
+    handle_connect_event_db(a.db, a.data, "st_a", Some("ws_a"), 1L, peer, "ws_a", rq, account=Some(fn(e, _bind) {
+      picks += 1
+      workspace_channel_run(Some(w), a.db, owner, cfg, Some("ws_a"), e, 1L)
+    }))
+  }
+  let cid = host_upkeep::plugin_route_id("ws_a", PCP_ECHO)
+  for row in [("@alice/alice@example.com", "st_c"), ("room-1", "st_c"), (ev.thread_ts, "st_a")] {
+    pcx_ck(route_connect_thread_db(a.db, "st_b", cid, ev.channel, row.0, Some(row.1)) is Ok(_), "route")
+  }
+  pcx_ck(take("st_b", "unapproved") is Err(_), "the peer cannot grant trust")
+  let _ = station_store::open_plugin_identities("ws_a", [], ["owner@example.com"], trusted=[PCP_ECHO])
+  pcx_ck(plugin_thread_station(a.db, "ws_a", PCP_ECHO, ev) == ("st_a", ev.thread_ts), "only the shared route")
+  pcx_ck(take("st_c", "wrong") is Err(_), "not the holder")
+  match take("st_b", "first") { Ok(v) => pcx_ck(v, "approved holder"); Err(e) => panic(e) }
+  pcx_ck(take("st_b", "second") is Ok(true) && picks == 1, "no second account lookup")
+  let key = pcx_text(a.db, "SELECT key AS v FROM sessions")
+  pcx_ck(pcx_count(a.db, "SELECT COUNT(*) AS n FROM deliveries WHERE session='" + key + "'") == 2L, "two distinct forwarded messages persisted")
+  pcx_ck(key != "" && !is_external_plugin_session(a.db, key) && pcx_text(a.db, "SELECT runtime AS v FROM sessions") == "agy", "trusted with the receiving station's bind")
+  let _ = station_store::open_plugin_identities("ws_a", [], [])
+  pcx_ck(plugin_thread_station(a.db, "ws_a", PCP_ECHO, ev).0 == "", "no forwarding after revocation")
+  pcx_ck(take("st_b", "revoked") is Err(_) && is_external_plugin_session(a.db, key), "revoked")
+  a.db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
 test "plugin connect: another station's event is taken only as an external user's of that very plugin" {
   let m = fn(user : String, channel : String) -> base_codec::Json {
     let msg = base_codec::json_obj([("user", base_codec::json_str(user)), ("channel", base_codec::json_str(channel)), ("threadTs", base_codec::json_str("@alice/alice@example.com")), ("ts", base_codec::json_str("p-1")), ("text", base_codec::json_str("x")), ("model", base_codec::json_obj([("runtime", base_codec::json_str("codex"))]))])
@@ -266,7 +371,7 @@ test "plugin connect: a card answered in its thread is told the plugin holding i
   let _ = (station_jobs::sys_fs().remove_dir_all)(root)
 }
 
-test "plugin connect between stations: a claimed user's station gone, its own route alone is let go, and the message goes to the channel's chat" {
+test "plugin connect between stations: a claimed user's station gone, its own route alone is let go, and the message goes to the channel's chat" (w : World) {
   let ws = "ws_gone"
   let db = pcp_db("")
   let cid = host_upkeep::plugin_route_id(ws, PCP_ECHO)
@@ -295,7 +400,7 @@ test "plugin connect between stations: a claimed user's station gone, its own ro
       pcx_ck(k == rkey && tts == routed && pin == "" && drop_old, "that very route dropped: " + tts)
       let again : Array[String] = []
       let _ = route_intents_ensure(db)
-      settle_connect_route_core(db, k, c, ch, tts, pin, drop_old, fn(e) { panic(e) }, fn(_i) { panic("nothing begun here") }, fn(i) { match i { PendingInboundItem::Direct(e, _, _) => again.push(e.message_ts); _ => () } }, fn(_i) { panic("nothing failed") })
+      settle_connect_route_core_bare(w, db, k, c, ch, tts, pin, drop_old, fn(e) { panic(e) }, fn(_i) { panic("nothing begun here") }, fn(i) { match i { PendingInboundItem::Direct(e, _, _) => again.push(e.message_ts); _ => () } }, fn(_i) { panic("nothing failed") })
       pcx_ck(again == ["p-1"] && !thread_route_is_active(rkey), "the message looked at again, once")
     }
     _ => panic("not settled")

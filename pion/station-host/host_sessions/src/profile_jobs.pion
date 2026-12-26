@@ -1,8 +1,10 @@
 import "base_codec"
 import "host_http"
 import "host_connects"
+import "host_plugins"
 import "host_runtime"
 import "host_upkeep"
+import "host_vault"
 import "station_jobs"
 import "station_sys"
 
@@ -93,6 +95,8 @@ struct ProfileJob {
   share : Option[host_upkeep::ShareHandle]
   // The member who asked (0: none), as the actor keeps them.
   ask : Int64
+  // Workspace of the requesting member ("" when unsolicited or unknown).
+  ws : String
 }
 
 // What a job came to, for the sessions actor (`Request::Profiled`).
@@ -168,9 +172,9 @@ fn run_pool_hosts_job(share : Option[host_upkeep::ShareHandle], make_msg : (host
 fn run_move_profile_job(share : Option[host_upkeep::ShareHandle], id : String, to : String, ws : String, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Result[String, (Int, String)] {
   match share {
     Some(sh) => {
-      let reply : Channel[Result[(String,String),String]] = Channel::new(1)
+      let reply : host_runtime::WaitChan[Result[(String,String),String]] = host_runtime::WaitChan::new(1)
       if host_runtime::cancelled(stop) || !sh.send(host_upkeep::ShareMsg::MoveHost(id,to,ws,reply,"")) { return Err((409, "station is stopping")) }
-      match host_runtime::wait_unless(reply, stop) {
+      match reply.recv_unless(stop) {
         Got(Ok((there,_))) => Ok(there)
         Got(Err(e)) => Err((409, e))
         _ => Err((503, STOPPING_UNSURE))
@@ -182,8 +186,8 @@ fn run_move_profile_job(share : Option[host_upkeep::ShareHandle], id : String, t
 
 // What the share actor says of a borrowed account's host. None: the station stopped first, which is no word of the host's
 // (one told as its failure would be kept as the account's).
-fn share_said(reply : Channel[Result[String,String]], stop : host_runtime::CancelToken) -> Option[Result[String,String]] {
-  match host_runtime::wait_unless(reply, stop) { Got(r) => Some(r); _ => None }
+fn share_said(reply : host_runtime::WaitChan[Result[String,String]], stop : host_runtime::CancelToken) -> Option[Result[String,String]] {
+  match reply.recv_unless(stop) { Got(r) => Some(r); _ => None }
 }
 
 fn ProfileJob::told(self : ProfileJob, done : ProfileDone) -> Unit {
@@ -200,7 +204,21 @@ fn ProfileJob::run_check(self : ProfileJob, id : String, then : Bool, ticket : I
   self.told(Checked(self.ask,id,base_codec::json_stringify(c),then,ticket,generation,""))
 }
 
-fn ProfileJob::run_check_any(self : ProfileJob, w : World, id : String, profile_json : String, recheck : Bool, ticket : Int64, generation : String, prev_check_json : String, by_person : Bool, rediscover_decision~ : Bool, assets~ : String = "") -> Unit {
+fn ProfileJob::run_check_any(
+  self : ProfileJob,
+  w : World,
+  id : String,
+  profile_json : String,
+  recheck : Bool,
+  ticket : Int64,
+  generation : String,
+  prev_check_json : String,
+  by_person : Bool,
+  rediscover_decision~ : Bool,
+  assets~ : String = "",
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+) -> Unit {
   let prof = if profile_json == "" {
     match config_profile(w,self.data,id) {
       Some(p) => p
@@ -217,7 +235,7 @@ fn ProfileJob::run_check_any(self : ProfileJob, w : World, id : String, profile_
   } else {
     match base_codec::json_parse(prev_check_json) { Ok(j) => Some(j); Err(_) => None }
   }
-  let (check0,quota0) = check_profile_with_quota_person(w,self.stop,self.data,prof,recheck,by_person,share=self.share,assets=assets,prev_check=prev_check_opt,keep_models_on_codex_err=false)
+  let (check0,quota0) = check_profile_with_quota_person(w,self.stop,self.data,prof,recheck,by_person,share=self.share,assets=assets,prev_check=prev_check_opt,keep_models_on_codex_err=false,plugins=plugins,vault=vault,ws=self.ws)
   let check = attach_decision_to_check(w,self.stop,self.data,prof,check0,prev_check_json=prev_check_json,rediscover=rediscover_decision)
   let rt = field(prof,"runtime")
   let is_quota_rt = rt == "claude" || rt == "codex" || rt == "agy" || rt == "cursor" || rt == "grok"
@@ -236,7 +254,14 @@ fn ProfileJob::run_check_any(self : ProfileJob, w : World, id : String, profile_
 fn ProfileJob::refused(self : ProfileJob, status : Int, words : String) -> Unit { self.told(Refused(self.ask,status,words)) }
 
 // `leaving`: the station's stop begun, while the mesh still answers people (`WaitPool.leaving`).
-fn ProfileJob::run(self : ProfileJob, w : World, assets~ : String = "", leaving~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Unit {
+fn ProfileJob::run(
+  self : ProfileJob,
+  w : World,
+  assets~ : String = "",
+  leaving~ : host_runtime::CancelToken = host_runtime::CancelToken::new(),
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+) -> Unit {
   match self.work {
     OpenLoginPage(connects,ask,failed,nothing) => match connects.open_login_page(ask) {
       Ok(screen) => self.told(LoginPageOpened(self.ask,ask.id,ask.generation,screen,nothing))
@@ -267,8 +292,8 @@ fn ProfileJob::run(self : ProfileJob, w : World, assets~ : String = "", leaving~
         None => c0
       }
     })
-    CheckAny(id,profile_json,recheck,ticket,generation,prev_check_json,rediscover_decision) => self.run_check_any(w,id,profile_json,recheck,ticket,generation,prev_check_json,false,rediscover_decision=rediscover_decision,assets=assets)
-    CheckAnyByPerson(id,profile_json,recheck,ticket,generation,prev_check_json,rediscover_decision) => self.run_check_any(w,id,profile_json,recheck,ticket,generation,prev_check_json,true,rediscover_decision=rediscover_decision,assets=assets)
+    CheckAny(id,profile_json,recheck,ticket,generation,prev_check_json,rediscover_decision) => self.run_check_any(w,id,profile_json,recheck,ticket,generation,prev_check_json,false,rediscover_decision=rediscover_decision,assets=assets,plugins=plugins,vault=vault)
+    CheckAnyByPerson(id,profile_json,recheck,ticket,generation,prev_check_json,rediscover_decision) => self.run_check_any(w,id,profile_json,recheck,ticket,generation,prev_check_json,true,rediscover_decision=rediscover_decision,assets=assets,plugins=plugins,vault=vault)
     QuotaAny(id,profile_json,ticket,login_gen) => {
       let prof = match base_codec::json_parse(profile_json) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
       // (one restricted asked by hand that a short turn says Google still closes says so alone: `agy_still_closed`)
@@ -334,7 +359,7 @@ fn ProfileJob::run(self : ProfileJob, w : World, assets~ : String = "", leaving~
       }
       let got : Result[String,String] = match self.share {
         Some(sh) => {
-          let reply : Channel[Result[String,String]] = Channel::new(1)
+          let reply : host_runtime::WaitChan[Result[String,String]] = host_runtime::WaitChan::new(1)
           if sh.send(host_upkeep::ShareMsg::Status(id,recheck,restricted,reply)) {
             match share_said(reply,host_runtime::CancelToken::any(self.stop,leaving)) { Some(r) => r; None => return }
           } else { return }

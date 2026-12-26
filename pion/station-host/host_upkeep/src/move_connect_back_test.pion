@@ -1,0 +1,445 @@
+// Regression tests for non-routed connect `move.back` `stoppedFor`, `handover_in` account guard,
+// and unified receiver-side dependency release/self-heal in `move_arrive.pion`.
+
+import "base_codec"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn mcb_check(ok : Bool, why : String) -> Unit {
+  if !ok { panic(why) }
+}
+
+fn mcb_tmpdir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/host-upkeep-mcb-" + tag + "-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  mcb_check(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn mcb_seed_db(dir : String, rows : Array[(String, String, String, String)]) -> Unit {
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  mcb_check(station_store::init_schema(db, wait_ms=1).is_ok(), "init_schema")
+  mcb_check(db.exec("CREATE TABLE IF NOT EXISTS vault_plain (ws TEXT, owner TEXT); CREATE TABLE IF NOT EXISTS vaults (ws TEXT, body TEXT);").is_ok(), "vault tables")
+  for i in 0..<rows.length() {
+    let (key, conn, prof, ws) = rows[i]
+    let room = dir + "/sessions/chat/" + i.to_string() + "/workspace"
+    mcb_check(station_sys::mkdir_p(room), "mkdir room")
+    mcb_check(
+      db.run(
+        "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'thread','claude',?3,?4,?5,1,1,?6)",
+        [
+          base_codec::json_str(key),
+          base_codec::json_str(conn),
+          base_codec::json_str(prof),
+          base_codec::json_str(room),
+          base_codec::json_str("tok-" + i.to_string()),
+          base_codec::json_str(ws),
+        ],
+      ).is_ok(),
+      "insert session " + key,
+    )
+  }
+  db.close()
+}
+
+fn mcb_write_claim(dir : String, id : String, origin : String, ws : String, kind : String, mode : String, name : String, holder : String, epoch : Int64) -> Unit {
+  let claim = claim_made(id, origin, ws, kind, "fp-" + id, name, "", "", mode, [], holder, epoch, false)
+  mcb_check(directory_merge_one_with_prev(dir, claim).is_ok(), "merge claim " + id)
+}
+
+test "back_chat_stopped_for emits canonical connect@origin from connects-directory.json and fails closed on conflicts" (w : World) {
+  station_sys::set_world(w)
+  let dir = mcb_tmpdir("back-sf")
+  mcb_seed_db(dir, [
+    ("chat:tg", "tg-1", "p-ok", "handed:ws1"),
+    ("chat:tg-foreign", "tg-2@st-c", "p-ok", "handed:ws1"),
+    ("chat:slack-routed", "slack-r", "p-ok", "handed:ws1"),
+    ("chat:slack-single", "slack-s", "p-ok", "handed:ws1"),
+    ("chat:tg-other", "tg-other", "p-ok", "handed:ws1"),
+    ("chat:tg-conflict", "tg-conf", "p-ok", "handed:ws1"),
+    ("chat:tg-local", "tg-local", "p-ok", "handed:ws1"),
+    ("chat:both-miss", "tg-1", "p-gone", "handed:ws1"),
+  ])
+  let cfg = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[{\"id\":\"tg-local\",\"kind\":\"telegram\",\"workspace\":\"ws1\"}]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config")
+  mcb_check(mapped_set(w, dir, "ws1", "st-dst", "p-gone", "p-gone-2").is_ok(), "mapped_set")
+  mcb_write_claim(dir, "tg-1", "st-src", "ws1", "telegram", "multi-session", "TG Bot", "st-dst", 2L)
+  mcb_write_claim(dir, "tg-2", "st-c", "ws1", "telegram", "multi-session", "Foreign TG", "st-dst", 2L)
+  mcb_write_claim(dir, "slack-r", "st-src", "ws1", "slack", "multi-session", "Slack Routed", "st-dst", 2L)
+  mcb_write_claim(dir, "slack-s", "st-src", "ws1", "slack", "single-session", "Slack Single", "st-dst", 2L)
+  mcb_write_claim(dir, "tg-other", "st-src", "ws1", "telegram", "multi-session", "Other TG", "st-other", 2L)
+  mcb_write_claim(dir, "tg-conf", "st-src", "ws1", "telegram", "multi-session", "Conflict TG", "st-dst", 2L)
+  let remote_bad = "{\"tg-conf\":{\"station\":\"st-wrong\",\"described\":{\"kind\":\"telegram\",\"workspace\":\"ws1\",\"mode\":\"multi-session\"}}}"
+  mcb_check(station_sys::write_file_atomic(dir + "/remote-connects.json", remote_bad.to_bytes()), "write conflicting remote-connects")
+
+  // Origin-local connect MUST still carry canonical `@origin` on the wire so sender B matches origin accurately.
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:tg", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "connects" && jstr(sf, "id") == "tg-1@st-src" && jstr(sf, "label") == "TG Bot", "unexpected tg stoppedFor: " + base_codec::json_stringify(sf))
+    None => panic("expected stoppedFor for tg-1@st-src")
+  }
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:tg-foreign", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "connects" && jstr(sf, "id") == "tg-2@st-c", "unexpected foreign stoppedFor: " + base_codec::json_stringify(sf))
+    None => panic("expected stoppedFor for tg-2@st-c")
+  }
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:slack-single", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "connects" && jstr(sf, "id") == "slack-s@st-src", "unexpected single slack stoppedFor: " + base_codec::json_stringify(sf))
+    None => panic("expected stoppedFor for single-session slack")
+  }
+  mcb_check(back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:slack-routed", home="ws1").is_none(), "routed slack must not emit stoppedFor")
+  mcb_check(back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:tg-other", home="ws1").is_none(), "connect held by third station must not emit stoppedFor")
+  mcb_check(back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:tg-conflict", home="ws1").is_none(), "conflicting remote-connects must fail closed")
+  mcb_check(back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:tg-local", home="ws1").is_none(), "local enabled connect must not emit stoppedFor")
+  // When both account and connect are missing, account takes priority so sender does not bypass connectFirst.
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:both-miss", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "accounts", "expected accounts priority over connects, got: " + base_codec::json_stringify(sf))
+    None => panic("expected accounts stoppedFor when both missing")
+  }
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "handover.begin refuses missing account when stoppedFor is module=connects" (w : World) {
+  station_sys::set_world(w)
+  let dir = mcb_tmpdir("handin-guard")
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[]}".to_bytes(), 384), "write config")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  mcb_check(station_store::init_schema(db, wait_ms=1).is_ok(), "init_schema")
+  mcb_check(db.exec("CREATE TABLE IF NOT EXISTS vault_plain (ws TEXT, owner TEXT); CREATE TABLE IF NOT EXISTS vaults (ws TEXT, body TEXT);").is_ok(), "vault tables")
+  db.close()
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let ins = HandIns::{
+    data: dir, here: "st-src", home: "ws1", lang,
+    shown: fn(_ : Array[String]) -> Unit {},
+    hold: fn(_ : String) -> Bool { true },
+    release: fn(_ : String) -> Unit {},
+    machines: fn() -> Map[String, Bool] { Map::new() },
+    update_holds: Mutex::new(Map::new()),
+    in_index: Mutex::new(HandInIndex::new()),
+    stop: host_runtime::CancelToken::new(),
+  }
+  let req = base_codec::json_stringify(base_codec::json_obj([
+    ("method", base_codec::json_str("handover.begin")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("origin", base_codec::json_str("st-dst")),
+    ("id", base_codec::json_str("h-conn-miss-acct")),
+    ("keys", base_codec::json_arr([base_codec::json_str("chat:1")])),
+    ("dataDir", base_codec::json_str("/src")),
+    ("accounts", base_codec::json_obj([("p-miss", base_codec::json_obj([("own", base_codec::json_str("p-miss@st-dst")), ("name", base_codec::json_str("Missing Acct"))]))])),
+    ("stoppedFor", base_codec::json_obj([("module", base_codec::json_str("connects")), ("id", base_codec::json_str("tg-1@st-src")), ("label", base_codec::json_str("TG"))])),
+  ]))
+  match ins.answer_from(w, "st-dst", "ws1", req, None) {
+    Err(e) => mcb_check(e.contains("Missing Acct"), "expected missing account refusal, got: " + e)
+    Ok(_) => panic("stoppedFor.module=connects must NOT bypass accountsMissing")
+  }
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "move_arrive reconciles connects, keeps multi-dep chats stopped until ALL deps arrive, and handles lost move.arrived" (w : World) {
+  station_sys::set_world(w)
+  let dir = mcb_tmpdir("arrive-conn")
+  mcb_seed_db(dir, [
+    ("chat:only-conn", "tg-1", "p-ok", "ws1"),
+    ("chat:both", "tg-2", "p-later", "ws1"),
+    ("chat:wrong-ws", "tg-3", "p-ok", "ws1"),
+  ])
+  let cfg_initial = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[{\"id\":\"tg-3\",\"kind\":\"telegram\",\"workspace\":\"ws2\"}]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg_initial.to_bytes()), "cfg initial")
+  mcb_write_claim(dir, "tg-1", "st-src", "ws1", "telegram", "multi-session", "TG 1", "st-dst", 2L)
+  mcb_write_claim(dir, "tg-2", "st-src", "ws1", "telegram", "multi-session", "TG 2", "st-dst", 2L)
+  mcb_write_claim(dir, "tg-3", "st-src", "ws1", "telegram", "multi-session", "TG 3", "st-dst", 2L)
+  let w_conn = fn(id : String) -> base_codec::Json {
+    base_codec::json_obj([("module", base_codec::json_str("connects")), ("id", base_codec::json_str(id)), ("label", base_codec::json_str(id)), ("at", base_codec::json_str("st-dst"))])
+  }
+  mcb_check(note_arrived_stopped(dir, ["chat:only-conn"], "ws1", w_conn("tg-1@st-src")).is_ok(), "note only-conn")
+  mcb_check(note_arrived_stopped(dir, ["chat:both"], "ws1", w_conn("tg-2@st-src")).is_ok(), "note both")
+  mcb_check(note_arrived_stopped(dir, ["chat:wrong-ws"], "ws1", w_conn("tg-3@st-src")).is_ok(), "note wrong-ws")
+
+  // Before connect arrives locally, nothing releases.
+  mcb_check(take_arrived_ready(dir, "ws1", here="st-src") == Ok([]), "nothing ready before connects land")
+
+  // tg-1 and tg-2 land locally on st-src (lost move.arrived), but p-later is STILL missing for chat:both.
+  let cfg_conn_landed = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[{\"id\":\"tg-1\",\"kind\":\"telegram\",\"workspace\":\"ws1\"},{\"id\":\"tg-2\",\"kind\":\"telegram\",\"workspace\":\"ws1\"},{\"id\":\"tg-3\",\"kind\":\"telegram\",\"workspace\":\"ws2\"}]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg_conn_landed.to_bytes()), "cfg conn landed")
+  mcb_write_claim(dir, "tg-1", "st-src", "ws1", "telegram", "multi-session", "TG 1", "st-src", 3L)
+  mcb_write_claim(dir, "tg-2", "st-src", "ws1", "telegram", "multi-session", "TG 2", "st-src", 3L)
+  let r1 = match take_arrived_ready(dir, "ws1", here="st-src") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r1 == ["chat:only-conn"], "only chat:only-conn should release, got: " + r1.join(","))
+  // chat:both must remain stopped and retarget its waitsFor to the still-missing account p-later.
+  let left = arrived_stopped(dir)
+  mcb_check(left.length() == 2, "expected chat:both and chat:wrong-ws still stopped")
+  let mut saw_both_acct = false
+  for pair in left {
+    if pair.0 == "chat:both" && jstr(jget(pair.1, "waitsFor"), "module") == "accounts" {
+      saw_both_acct = true
+    }
+  }
+  mcb_check(saw_both_acct, "chat:both waitsFor should switch to accounts while p-later is missing")
+
+  // Now p-later arrives -> chat:both releases; wrong-ws stays stopped.
+  let cfg_all = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"},{\"id\":\"p-later\",\"name\":\"Later\",\"runtime\":\"claude\"}],\"connects\":[{\"id\":\"tg-1\",\"kind\":\"telegram\",\"workspace\":\"ws1\"},{\"id\":\"tg-2\",\"kind\":\"telegram\",\"workspace\":\"ws1\"},{\"id\":\"tg-3\",\"kind\":\"telegram\",\"workspace\":\"ws2\"}]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg_all.to_bytes()), "cfg all")
+  let r2 = match take_arrived_ready(dir, "ws1", here="st-src") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r2 == ["chat:both"], "chat:both should release once account arrives too, got: " + r2.join(","))
+  mcb_check(arrived_stopped(dir).length() == 1, "chat:wrong-ws must remain stopped")
+
+  // Symmetrically, take_arrived for accounts must keep a chat stopped if its non-routed connect is still missing.
+  mcb_check(note_arrived_stopped(dir, ["chat:wrong-ws"], "ws1", base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:p-ok@st-src")), ("label", base_codec::json_str("OK")), ("at", base_codec::json_str("st-dst"))])).is_ok(), "re-note wrong-ws on accounts")
+  let r3 = match take_arrived(dir, "ws1", "accounts", "own:p-ok@st-src", here="st-src", home="ws1") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r3.length() == 0, "accounts arrival must not release chat still missing non-routed connect")
+  let left2 = arrived_stopped(dir)
+  mcb_check(left2.length() == 1 && jstr(jget(left2[0].1, "waitsFor"), "module") == "connects", "waitsFor must shift to missing connect")
+
+  // Also test take_arrived matches normalized bare vs @origin connect IDs when all deps are ready.
+  mcb_check(note_arrived_stopped(dir, ["chat:only-conn"], "ws1", w_conn("tg-1")).is_ok(), "note bare tg-1")
+  let r4 = match take_arrived(dir, "ws1", "connects", "tg-1@st-src", here="st-src", home="ws1") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r4 == ["chat:only-conn"], "take_arrived must normalize bare vs @origin connect ids")
+
+  // Notification for a connect that is still unusable (wrong-ws) must NOT release unconditionally.
+  let r4b = match take_arrived(dir, "ws1", "connects", "tg-3@st-src", here="st-src", home="ws1") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r4b.length() == 0 && arrived_stopped(dir).length() == 1, "unusable notified connect must stay stopped")
+
+  // Empty `here` in take_stopped_if_unneeded must fail closed when chat has connect deps.
+  let db = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  mcb_check(db.run("UPDATE sessions SET connect='tg-1' WHERE key='chat:wrong-ws'", []).is_ok(), "switch connect")
+  let r5_empty_here = match take_stopped_if_unneeded(dir, db, "", "ws1", "chat:wrong-ws") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r5_empty_here.length() == 0, "empty here must fail closed on connect dep")
+
+  // take_stopped_if_unneeded releases chat:wrong-ws once switched to local tg-1 with real `here`.
+  let r5 = match take_stopped_if_unneeded(dir, db, "st-src", "ws1", "chat:wrong-ws") { Ok(xs) => xs; Err(e) => panic(e) }
+  db.close()
+  mcb_check(r5 == ["chat:wrong-ws"], "take_stopped_if_unneeded must release chat switched to local connect")
+  mcb_check(arrived_stopped(dir).length() == 0, "stopped.log empty")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "Astra P1/P2 fixes: thread_sessions/bindings, plugin/stillfail, multi-account, DB failure, empty pruning, unsupported stoppedFor" (w : World) {
+  station_sys::set_world(w)
+  let dir = mcb_tmpdir("astra-p1p2")
+  mcb_seed_db(dir, [
+    ("chat:thread-tg", "chat", "p-ok", "handed:ws1"),
+    ("chat:plug", "plugin:plug-a@ws1", "p-ok", "ws1"),
+    ("chat:legacy-sf", "stillfail", "p-ok", "ws1"),
+    ("chat:group-a", "chat", "p-miss1", "ws1"),
+    ("chat:group-b", "chat", "p-miss2", "ws1"),
+  ])
+  let db = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  // Attach thread_sessions Telegram connect to chat:thread-tg (sessions.connect is "chat").
+  mcb_check(db.run("INSERT INTO threads(id, surface, channel, thread_ts, title, created_at) VALUES(1, 'telegram', 'ch', '1.0', 't', 1)", []).is_ok(), "insert thread")
+  mcb_check(db.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(1, 'chat:thread-tg', 'tg-thr', 1)", []).is_ok(), "insert thread_sessions")
+  // Group chat:group-a and chat:group-b together via threads.home (matching handover_together).
+  mcb_check(db.run("INSERT INTO threads(id, surface, channel, thread_ts, title, home, created_at) VALUES(2, 'chat', 'chat', '2.0', 'grp', 'chat:group-a', 1)", []).is_ok(), "insert group thread")
+  mcb_check(db.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES(2, 'chat:group-a', 'chat', 1), (2, 'chat:group-b', 'chat', 1)", []).is_ok(), "link group")
+  db.close()
+
+  let cfg = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "cfg")
+  mcb_write_claim(dir, "tg-thr", "st-src", "ws1", "telegram", "multi-session", "TG Thread", "st-dst", 2L)
+  mcb_write_claim(dir, "plug-a", "plugin", "ws1", "plugin", "single-session", "Plug A", "st-dst", 2L)
+
+  // 1) back_chat_stopped_for sees thread_sessions.connect even when sessions.connect == "chat".
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:thread-tg", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "connects" && jstr(sf, "id") == "tg-thr@st-src", "thread_sessions connect missing: " + base_codec::json_stringify(sf))
+    None => panic("expected stoppedFor for thread_sessions connect")
+  }
+  // 2) Plugin connect resolves holder from directory without config.json entry and strips @ws suffix.
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:plug", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "connects" && jstr(sf, "id") == "plug-a@plugin", "plugin connect stoppedFor: " + base_codec::json_stringify(sf))
+    None => panic("expected stoppedFor for plugin connect")
+  }
+  // 3) Legacy native `stillfail` connect is skipped (never emits stillfail@st-src).
+  mcb_check(back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:legacy-sf", home="ws1").is_none(), "legacy stillfail must be skipped")
+  let w_acct = fn(id : String) -> base_codec::Json {
+    base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str(id)), ("label", base_codec::json_str(id)), ("at", base_codec::json_str("st-dst"))])
+  }
+  mcb_check(note_arrived_stopped(dir, ["chat:legacy-sf"], "ws1", w_acct("own:p-ok@st-src")).is_ok(), "note legacy-sf")
+  mcb_check(take_arrived_ready(dir, "ws1", here="st-src") == Ok(["chat:legacy-sf"]), "legacy stillfail must release when account is ready")
+
+  // 4) Plugin connect releases once directory holder becomes st-src (no config.json entry required).
+  mcb_check(note_arrived_stopped(dir, ["chat:plug"], "ws1", base_codec::json_obj([("module", base_codec::json_str("connects")), ("id", base_codec::json_str("plug-a@plugin")), ("label", base_codec::json_str("Plug A")), ("at", base_codec::json_str("st-dst"))])).is_ok(), "note plug")
+  mcb_check(take_arrived_ready(dir, "ws1", here="st-src") == Ok([]), "plug held by st-dst stays stopped")
+  mcb_write_claim(dir, "plug-a", "plugin", "ws1", "plugin", "single-session", "Plug A", "st-src", 3L)
+  mcb_check(take_arrived_ready(dir, "ws1", here="st-src") == Ok(["chat:plug"]), "plug released once holder is st-src")
+
+  // 5) Two missing accounts in a group: first arrival keeps held and retargets to second account,
+  //    then own:p-miss2@st-src arrival wakes the retargeted machine:p-miss2 wait immediately via DB re-evaluation.
+  mcb_check(note_arrived_stopped(dir, ["chat:group-a"], "ws1", w_acct("own:p-miss1@st-src")).is_ok(), "note group-a")
+  let cfg_m1 = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"},{\"id\":\"p-miss1\",\"name\":\"M1\",\"runtime\":\"claude\"}],\"connects\":[]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg_m1.to_bytes()), "cfg m1")
+  mcb_check(take_arrived_ready(dir, "ws1", here="st-src") == Ok([]), "group-a must stay stopped while p-miss2 is missing")
+  let g_left = arrived_stopped(dir)
+  mcb_check(g_left.length() == 1 && jstr(jget(g_left[0].1, "waitsFor"), "id").contains("p-miss2") && jstr(jget(g_left[0].1, "waitsFor"), "at") == "", "group-a must retarget waitsFor to p-miss2 without stale at")
+  let cfg_m2 = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"},{\"id\":\"p-miss1\",\"name\":\"M1\",\"runtime\":\"claude\"},{\"id\":\"p-miss2\",\"name\":\"M2\",\"runtime\":\"claude\"}],\"connects\":[]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg_m2.to_bytes()), "cfg m2")
+  mcb_check(take_arrived(dir, "ws1", "accounts", "own:p-miss2@st-src", here="st-src", home="ws1") == Ok(["chat:group-a"]), "own:p-miss2@st-src must release retargeted wait immediately")
+
+  // 6) Empty (non-existent / handed-away) chat is silently pruned without reporting resumed.
+  mcb_check(note_arrived_stopped(dir, ["chat:gone"], "ws1", base_codec::json_obj([("module", base_codec::json_str("connects")), ("id", base_codec::json_str("tg-thr@st-src")), ("label", base_codec::json_str("TG")), ("at", base_codec::json_str("st-dst"))])).is_ok(), "note gone")
+  let r_gone = match take_arrived_ready(dir, "ws1", here="st-src") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(r_gone.length() == 0, "gone chat must not be reported resumed")
+  let mut saw_gone = false
+  for pair in arrived_stopped(dir) { if pair.0 == "chat:gone" { saw_gone = true } }
+  mcb_check(!saw_gone, "gone chat must be pruned from stopped.log")
+
+  // 7) DB exists but corrupt/unopenable -> fail closed (keep stopped.log untouched).
+  let bad = mcb_tmpdir("bad-db")
+  mcb_check(station_sys::write_file_atomic(bad + "/stillfail.db", "not-a-sqlite-db".to_bytes()), "corrupt db")
+  mcb_check(station_sys::write_file_atomic(bad + "/config.json", "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}]}".to_bytes()), "bad cfg")
+  mcb_check(note_arrived_stopped(bad, ["chat:c1"], "ws1", w_acct("own:p-ok@st-src")).is_ok(), "note bad")
+  mcb_check(take_arrived_ready(bad, "ws1", here="st-src") == Ok([]), "corrupt DB must fail closed")
+  mcb_check(arrived_stopped(bad).length() == 1, "corrupt DB must preserve stopped.log")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), bad)
+
+  // 8) HandIns::begin rejects unsupported stoppedFor.module.
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let ins = HandIns::{
+    data: dir, here: "st-src", home: "ws1", lang,
+    shown: fn(_ : Array[String]) -> Unit {},
+    hold: fn(_ : String) -> Bool { true },
+    release: fn(_ : String) -> Unit {},
+    machines: fn() -> Map[String, Bool] { Map::new() },
+    update_holds: Mutex::new(Map::new()),
+    in_index: Mutex::new(HandInIndex::new()),
+    stop: host_runtime::CancelToken::new(),
+  }
+  let bad_req = base_codec::json_stringify(base_codec::json_obj([
+    ("method", base_codec::json_str("handover.begin")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("origin", base_codec::json_str("st-dst")),
+    ("id", base_codec::json_str("h-bad-sf-mod")),
+    ("keys", base_codec::json_arr([base_codec::json_str("chat:1")])),
+    ("dataDir", base_codec::json_str("/src")),
+    ("stoppedFor", base_codec::json_obj([("module", base_codec::json_str("vault")), ("id", base_codec::json_str("v1"))])),
+  ]))
+  match ins.answer_from(w, "st-dst", "ws1", bad_req, None) {
+    Err(e) => mcb_check(e.contains("unsupported stoppedFor module"), "unexpected error: " + e)
+    Ok(_) => panic("unsupported stoppedFor.module must be rejected")
+  }
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}
+
+test "Astra R2 fixes: bindings, unconfirmed outgoing/coming hold, strict group query error, own wire ID preservation" (w : World) {
+  station_sys::set_world(w)
+  let dir = mcb_tmpdir("astra-r2")
+  mcb_seed_db(dir, [
+    ("chat:bind-tg", "chat", "p-ok", "handed:ws1"),
+    ("chat:pending-out", "chat", "p-ok", "ws1"),
+    ("chat:coming-grp", "chat", "p-ok", "coming:ws1"),
+    ("chat:keep-own", "chat", "p-gone", "ws1"),
+  ])
+  let db = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  mcb_check(db.run("INSERT INTO bindings(connect, session_key) VALUES('tg-bind', 'chat:bind-tg')", []).is_ok(), "insert binding")
+  mcb_check(db.run("INSERT INTO handed_over(session, station, ws, at) VALUES('chat:pending-out', 'st-dst', 'ws1', 1)", []).is_ok(), "insert unconfirmed handed_over")
+  db.close()
+  let cfg = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[]}"
+  mcb_check(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "cfg")
+  mcb_write_claim(dir, "tg-bind", "st-src", "ws1", "telegram", "multi-session", "TG Bind", "st-dst", 2L)
+
+  // 1) bindings.connect is detected by back_chat_stopped_for.
+  match back_chat_stopped_for(dir, "st-src", "ws1", "st-dst", "chat:bind-tg", home="ws1") {
+    Some(sf) => mcb_check(jstr(sf, "module") == "connects" && jstr(sf, "id") == "tg-bind@st-src", "bindings connect missing: " + base_codec::json_stringify(sf))
+    None => panic("expected stoppedFor for bindings connect")
+  }
+  // 2) Unconfirmed outgoing (handed_over with non-handed ws) stays Unknown — NEVER pruned as Empty.
+  let w_acct = fn(id : String) -> base_codec::Json {
+    base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str(id)), ("label", base_codec::json_str(id)), ("at", base_codec::json_str("st-dst"))])
+  }
+  mcb_check(note_arrived_stopped(dir, ["chat:pending-out"], "ws1", w_acct("own:p-ok@st-src")).is_ok(), "note pending-out")
+  // 3) In-flight coming: row stays Unknown — never released prematurely before show commits bindings.
+  mcb_check(note_arrived_stopped(dir, ["chat:coming-grp"], "ws1", w_acct("own:p-ok@st-src")).is_ok(), "note coming-grp")
+  // 4) Existing own:<pid>@<origin> wire ID is preserved (not degraded to machine:<pid>).
+  mcb_check(note_arrived_stopped(dir, ["chat:keep-own"], "ws1", w_acct("own:p-gone@st-src")).is_ok(), "note keep-own")
+
+  mcb_check(take_arrived_ready(dir, "ws1", here="st-src") == Ok([]), "none of pending-out/coming-grp/keep-own should release")
+  let left = arrived_stopped(dir)
+  mcb_check(left.length() == 3, "all three stopped entries must stay preserved, got: " + left.length().to_string())
+  let mut kept_own_id = false
+  for pair in left {
+    if pair.0 == "chat:keep-own" && jstr(jget(pair.1, "waitsFor"), "id") == "own:p-gone@st-src" {
+      kept_own_id = true
+    }
+  }
+  mcb_check(kept_own_id, "own:p-gone@st-src must not degrade to machine:p-gone")
+
+  // 5) Missing threads table (strict handover_together_strict error while sessions is readable) fails closed,
+  //    even for an entry (`chat:ready-if-bug`) that would otherwise evaluate Ready.
+  let sdir = mcb_tmpdir("astra-r2-strict")
+  mcb_seed_db(sdir, [
+    ("chat:ready-if-bug", "chat", "p-ok", "ws1"),
+  ])
+  mcb_check(station_sys::write_file_atomic(sdir + "/config.json", cfg.to_bytes()), "strict cfg")
+  mcb_check(note_arrived_stopped(sdir, ["chat:ready-if-bug"], "ws1", w_acct("own:p-ok@st-src")).is_ok(), "note ready-if-bug")
+  let db2 = match sql_db::Db::attach(sdir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  mcb_check(db2.exec("DROP TABLE threads").is_ok(), "drop threads")
+  mcb_check(handover_together_strict(db2, "chat:ready-if-bug").is_err(), "handover_together_strict must return Err when threads fails")
+  db2.close()
+  mcb_check(take_arrived_ready(sdir, "ws1", here="st-src") == Ok([]), "strict group query failure must fail closed")
+  mcb_check(arrived_stopped(sdir).length() == 1, "strict group query failure must preserve stopped.log")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), sdir)
+
+  // 6) Cross-workspace and same-workspace alias precedence for remote-connects.json.
+  let rc_dir = mcb_tmpdir("rc-ws-scope")
+  mcb_seed_db(rc_dir, [
+    ("chat:local-ok", "tg-local", "p-ok", "ws1"),
+    ("chat:missing-tg", "tg-miss", "p-ok", "ws1"),
+    ("chat:hub-canon", "tg-hub-c", "p-ok", "ws1"),
+    ("chat:miss-canon", "tg-miss-c", "p-ok", "ws1"),
+  ])
+  let rc_cfg = "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[{\"id\":\"tg-local\",\"kind\":\"telegram\",\"workspace\":\"ws1\"}]}"
+  mcb_check(station_sys::write_file_atomic(rc_dir + "/config.json", rc_cfg.to_bytes()), "rc cfg")
+  let rc_entries = "{\"tg-local@st-src\":{\"station\":\"st-b\",\"described\":{\"kind\":\"telegram\",\"workspace\":\"ws2\",\"mode\":\"multi-session\"}},\"tg-miss@st-src\":{\"station\":\"hub\",\"described\":{\"kind\":\"slack\",\"workspace\":\"ws2\",\"mode\":\"multi-session\"}},\"tg-hub-c\":{\"station\":\"hub\",\"described\":{\"kind\":\"slack\",\"workspace\":\"ws1\",\"mode\":\"multi-session\"}},\"tg-hub-c@st-src\":{\"station\":\"st-b\",\"described\":{\"kind\":\"telegram\",\"workspace\":\"ws1\",\"mode\":\"multi-session\"}},\"tg-miss-c\":{\"station\":\"st-b\",\"described\":{\"kind\":\"telegram\",\"workspace\":\"ws1\",\"mode\":\"multi-session\"}},\"tg-miss-c@st-src\":{\"station\":\"hub\",\"described\":{\"kind\":\"slack\",\"workspace\":\"ws1\",\"mode\":\"multi-session\"}}}"
+  mcb_check(station_sys::write_file_atomic(rc_dir + "/remote-connects.json", rc_entries.to_bytes()), "rc entries")
+  let mk_c = fn(id : String) -> base_codec::Json {
+    base_codec::json_obj([("module", base_codec::json_str("connects")), ("id", base_codec::json_str(id)), ("label", base_codec::json_str(id)), ("at", base_codec::json_str("st-b"))])
+  }
+  mcb_check(note_arrived_stopped(rc_dir, ["chat:local-ok"], "ws1", mk_c("tg-local@st-src")).is_ok(), "note local-ok")
+  mcb_check(note_arrived_stopped(rc_dir, ["chat:missing-tg"], "ws1", mk_c("tg-miss@st-src")).is_ok(), "note missing-tg")
+  mcb_check(note_arrived_stopped(rc_dir, ["chat:hub-canon"], "ws1", mk_c("tg-hub-c@st-src")).is_ok(), "note hub-canon")
+  mcb_check(note_arrived_stopped(rc_dir, ["chat:miss-canon"], "ws1", mk_c("tg-miss-c@st-src")).is_ok(), "note miss-canon")
+  let rc_res = match take_arrived_ready(rc_dir, "ws1", here="st-src") { Ok(xs) => xs; Err(e) => panic(e) }
+  mcb_check(rc_res.length() == 2 && rc_res.contains("chat:local-ok") && rc_res.contains("chat:hub-canon"), "canonical bare key must win over stale qualified alias in same ws, and ws2 must be ignored; got: " + rc_res.join(","))
+  mcb_check(arrived_stopped(rc_dir).length() == 2, "chat:missing-tg and chat:miss-canon must remain stopped")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), rc_dir)
+
+  // 7) Preserve sender waitsFor.label and waitsFor.at when local metadata is absent, and drop stale `at` on retarget.
+  let lbl_dir = mcb_tmpdir("preserve-label")
+  mcb_seed_db(lbl_dir, [
+    ("chat:lbl-acct", "", "max", "ws1"),
+    ("chat:lbl-conn", "tg-unclaimed@st-alpha", "p-ok", "ws1"),
+  ])
+  mcb_check(station_sys::write_file_atomic(lbl_dir + "/config.json", "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}],\"connects\":[]}".to_bytes()), "lbl cfg")
+  let wf_acct = base_codec::json_obj([
+    ("module", base_codec::json_str("accounts")),
+    ("id", base_codec::json_str("own:max@st-alpha")),
+    ("label", base_codec::json_str("Claude Max")),
+    ("at", base_codec::json_str("st-alpha")),
+  ])
+  let wf_conn = base_codec::json_obj([
+    ("module", base_codec::json_str("connects")),
+    ("id", base_codec::json_str("tg-unclaimed@st-alpha")),
+    ("label", base_codec::json_str("Work Telegram")),
+    ("at", base_codec::json_str("st-alpha")),
+  ])
+  mcb_check(note_arrived_stopped(lbl_dir, ["chat:lbl-acct"], "ws1", wf_acct).is_ok(), "note lbl-acct")
+  mcb_check(note_arrived_stopped(lbl_dir, ["chat:lbl-conn"], "ws1", wf_conn).is_ok(), "note lbl-conn")
+  mcb_check(take_arrived_ready(lbl_dir, "ws1", here="st-beta") == Ok([]), "lbl chats remain stopped")
+  for pair in arrived_stopped(lbl_dir) {
+    let wf = jget(pair.1, "waitsFor")
+    if pair.0 == "chat:lbl-acct" {
+      mcb_check(jstr(wf, "id") == "own:max@st-alpha" && jstr(wf, "label") == "Claude Max" && jstr(wf, "at") == "st-alpha", "account waitsFor label/at must be preserved: " + base_codec::json_stringify(wf))
+    } else if pair.0 == "chat:lbl-conn" {
+      mcb_check(jstr(wf, "id") == "tg-unclaimed@st-alpha" && jstr(wf, "label") == "Work Telegram" && jstr(wf, "at") == "st-alpha", "connect waitsFor label/at must be preserved: " + base_codec::json_stringify(wf))
+    }
+  }
+  // Workspace-scoped take_arrived_ready only releases matching workspace chats.
+  let ws_dir = mcb_tmpdir("ready-ws-scope")
+  mcb_check(station_sys::write_file_atomic(ws_dir + "/config.json", "{\"profiles\":[{\"id\":\"p-ok\",\"name\":\"OK\",\"runtime\":\"claude\"}]}".to_bytes()), "ws cfg")
+  let w_ok = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:p-ok@st-a")), ("label", base_codec::json_str("OK"))])
+  mcb_check(note_arrived_stopped(ws_dir, ["chat:ws1-ok"], "ws1", w_ok).is_ok(), "note ws1-ok")
+  mcb_check(note_arrived_stopped(ws_dir, ["chat:ws2-ok"], "ws2", w_ok).is_ok(), "note ws2-ok")
+  mcb_check(take_arrived_ready(ws_dir, "ws1", here="st-a", ws="ws1") == Ok(["chat:ws1-ok"]), "ws-scoped ready must return only ws1")
+  let ws_left = arrived_stopped(ws_dir)
+  mcb_check(ws_left.length() == 1 && ws_left[0].0 == "chat:ws2-ok", "ws2 chat must remain stopped during ws1 back")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), ws_dir)
+  let _ = remove_tree_under_root(station_sys::tmpdir(), lbl_dir)
+  let _ = remove_tree_under_root(station_sys::tmpdir(), dir)
+}

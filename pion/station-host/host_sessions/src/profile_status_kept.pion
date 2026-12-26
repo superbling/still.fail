@@ -16,6 +16,7 @@
 // are made by the putting thread and never changed once put (one grown is made anew), and copied as they are taken out.
 
 import "base_codec"
+import "imm_map"
 import "sql_db"
 
 let PROFILE_STATUS_KEPT_MOST : Int = 16
@@ -26,7 +27,7 @@ struct ProfileStatusKept {
   data_version : Int64
   table_gen : Int64
   // The table read whole: every row by profile in `by_profile`, so a profile not there has none.
-  whole : Option[Array[(String, String, String)]]
+  whole : Option[ImmArray[(String, String, String)]]
   // `Some(None)`: the profile has no row.
   by_profile : Map[String, Option[(String, String)]]
   tick : Int64
@@ -78,14 +79,11 @@ fn profile_status_hit(book : ProfileStatusKeptBook, id : Int64, dv : Int64, tg :
 fn profile_status_try_cached(db : sql_db::Db) -> Option[Array[(String, String, String)]] {
   let (dv, tg) = profile_status_marks(db)?
   let id = db.conn_token()
-  let mut out : Option[Array[(String, String, String)]] = None
+  let mut kept : Option[ImmArray[(String, String, String)]] = None
   PROFILE_STATUS_KEPT.with_lock(fn(book) {
-    out = match profile_status_hit(book, id, dv, tg) {
-      Some(e) => match e.whole { Some(rows) => Some(profile_status_rows_copy(rows)); None => None }
-      None => None
-    }
+    kept = match profile_status_hit(book, id, dv, tg) { Some(e) => e.whole; None => None }
   })
-  out
+  match kept { Some(rows) => Some(profile_status_rows_copy(rows.to_array())); None => None }
 }
 
 /// Profile `profile`'s `(check_json, quota_json)` as kept of this connection where it still stands: `Some(None)` where
@@ -125,15 +123,13 @@ fn profile_status_room(book : ProfileStatusKeptBook, id : Int64) -> Unit {
 }
 
 fn profile_status_keep(id : Int64, dv : Int64, tg : Int64, rows : Array[(String, String, String)]) -> Unit {
-  let owned = profile_status_rows_copy(rows)
-  let by : Map[String, Option[(String, String)]] = Map::new()
-  for r in owned {
-    by.set(r.0, Some((r.1, r.2)))
-  }
+  let owned = profile_status_rows_copy(rows).to_imm()
   PROFILE_STATUS_KEPT.with_lock(fn(book) {
+    let by : Map[String, Option[(String, String)]] = Map::new()
+    for r in owned { by.set(r.0, Some((r.1, r.2))) }
     profile_status_room(book, id)
     book.tick += 1L
-    book.kept.set(id, ProfileStatusKept::{ data_version: dv, table_gen: tg, whole: Some(owned), by_profile: by, tick: book.tick })
+    book.kept.set(id, ProfileStatusKept::{ data_version: dv, table_gen: tg, whole: Some(owned), by_profile: move by, tick: book.tick })
   })
 }
 
@@ -155,7 +151,7 @@ fn profile_status_keep_one(id : Int64, dv : Int64, tg : Int64, profile : String,
         let by : Map[String, Option[(String, String)]] = Map::new()
         by.set(key, owned)
         book.tick += 1L
-        book.kept.set(id, ProfileStatusKept::{ data_version: dv, table_gen: tg, whole: None, by_profile: by, tick: book.tick })
+        book.kept.set(id, ProfileStatusKept::{ data_version: dv, table_gen: tg, whole: None, by_profile: move by, tick: book.tick })
       }
     }
   })
@@ -167,8 +163,8 @@ struct ProfileStatusShared {
   ring_seq : Int
   ext_key : String
   ext_gen : Int
-  whole : Option[Array[(Int64, String, String, String)]]
-  by_profile : Map[String, Option[(String, String)]]
+  whole : Option[ImmArray[(Int64, String, String, String)]]
+  by_profile : imm_map::ImmMap[String, Option[(String, String)]]
   tick : Int64
 }
 
@@ -205,7 +201,7 @@ fn profile_status_candidate(db : sql_db::Db, path : String) -> Option[(ProfileSt
   Some((e, (gens.0, gens.1, e.ext_key, e.ext_gen)))
 }
 
-fn profile_status_rows_hit(db : sql_db::Db, path : String) -> Option[(ProfileStatusShared, Array[(Int64, String, String, String)], Array[String], (Int, Int, String, Int))] {
+fn profile_status_rows_hit(db : sql_db::Db, path : String) -> Option[(ProfileStatusShared, ImmArray[(Int64, String, String, String)], Array[String], (Int, Int, String, Int))] {
   let (e, marks) = profile_status_candidate(db, path)?
   let rows = e.whole?
   let limit = if rows.length() == 0 || rows.length() / 2 >= PROFILE_STATUS_PATCH_MAX { PROFILE_STATUS_PATCH_MAX } else { rows.length() / 2 }
@@ -253,17 +249,18 @@ fn profile_status_shared_room(book : ProfileStatusSharedBook, path : String) -> 
   match oldest { Some((k, _)) => book.kept.remove(k); None => () }
 }
 
-fn profile_status_export(rows : Array[(Int64, String, String, String)]) -> Array[(String, String, String)] {
+fn profile_status_export(rows : ImmArray[(Int64, String, String, String)]) -> Array[(String, String, String)] {
   let out : Array[(String, String, String)] = []
   for r in rows { out.push((own_str(r.1), own_str(r.2), own_str(r.3))) }
   out
 }
 
-fn profile_status_shared_keep(path : String, before : (Int, Int, String, Int), rows : Array[(Int64, String, String, String)]) -> Unit {
+fn profile_status_shared_keep(path : String, before : (Int, Int, String, Int), rows : ImmArray[(Int64, String, String, String)]) -> Unit {
   let key = own_str(path)
   let ext_key = own_str(before.2)
-  let by : Map[String, Option[(String, String)]] = Map::new()
-  for r in rows { by.set(r.1, Some((r.2, r.3))) }
+  let draft : Map[String, Option[(String, String)]] = Map::new()
+  for r in rows { draft.set(r.1, Some((r.2, r.3))) }
+  let by = imm_map::take_imm(draft)
   PROFILE_STATUS_SHARED.with_lock(fn(book) {
     match book.kept.get(key) { Some(e) if profile_status_newer(e, before) => return; _ => () }
     profile_status_shared_room(book, key)
@@ -279,7 +276,7 @@ let PROFILE_STATUS_BATCH_SQL : String = "SELECT p.rowid, p.profile, p.check_json
 
 // The full scan follows rowid order. REPLACE can move a profile. Sort only
 // the small set of new rows, then merge it with the unchanged rows once.
-fn profile_status_patch(db : sql_db::Db, path : String, old : Array[(Int64, String, String, String)], ids : Array[String], marks : (Int, Int, String, Int)) -> Result[Option[Array[(Int64, String, String, String)]], sql_db::SqlError] {
+fn profile_status_patch(db : sql_db::Db, path : String, old : ImmArray[(Int64, String, String, String)], ids : Array[String], marks : (Int, Int, String, Int)) -> Result[Option[ImmArray[(Int64, String, String, String)]], sql_db::SqlError] {
   let dirty : Map[String, Bool] = Map::new()
   for id in ids { dirty.set(id, true) }
   let fresh : Array[(Int64, String, String, String)] = []
@@ -322,8 +319,9 @@ fn profile_status_patch(db : sql_db::Db, path : String, old : Array[(Int64, Stri
   }
   // A commit during either read path invalidates the entire patch.
   if !profile_status_shared_still(db, marks) { return Ok(None) }
-  profile_status_shared_keep(path, marks, rows)
-  Ok(Some(rows))
+  let patched = rows.take_imm()
+  profile_status_shared_keep(path, marks, patched)
+  Ok(Some(patched))
 }
 
 fn profile_status_shared_keep_one(path : String, before : (Int, Int, String, Int), profile : String, one : Option[(String, String)]) -> Unit {
@@ -353,13 +351,10 @@ fn profile_status_shared_keep_one(path : String, before : (Int, Int, String, Int
         if e.whole is Some(_) { return }
         if !e.by_profile.contains(who) && e.by_profile.length() >= PROFILE_STATUS_KEPT_ONE_MOST { return }
         // (an entry put is never changed: other threads may be reading it)
-        let by : Map[String, Option[(String, String)]] = Map::new()
-        for k in e.by_profile.keys() {
-          match e.by_profile.get(k) { Some(v) => by.set(k, v); None => () }
-        }
+        let by = e.by_profile.to_map()
         by.set(who, owned)
         book.tick += 1L
-        book.kept.set(key, ProfileStatusShared::{ ..e, by_profile: by, tick: book.tick })
+        book.kept.set(key, ProfileStatusShared::{ ..e, by_profile: imm_map::take_imm(by), tick: book.tick })
       }
       Some(e) if profile_status_newer(e, before) => return
       _ => {
@@ -367,7 +362,7 @@ fn profile_status_shared_keep_one(path : String, before : (Int, Int, String, Int
         let by : Map[String, Option[(String, String)]] = Map::new()
         by.set(who, owned)
         book.tick += 1L
-        book.kept.set(key, ProfileStatusShared::{ gen: before.0, ring_seq: before.1, ext_key, ext_gen: before.3, whole: None, by_profile: by, tick: book.tick })
+        book.kept.set(key, ProfileStatusShared::{ gen: before.0, ring_seq: before.1, ext_key, ext_gen: before.3, whole: None, by_profile: imm_map::take_imm(by), tick: book.tick })
       }
     }
   })
@@ -419,10 +414,11 @@ pub fn profile_status_load_rows(db : sql_db::Db) -> Result[Array[(String, String
         None => ()
       }
       let before = profile_status_shared_before(db)
-      let rows : Array[(Int64, String, String, String)] = []
+      let read : Array[(Int64, String, String, String)] = []
       db.each_row("SELECT rowid, profile, check_json, quota_json FROM profile_status", [], fn(cur : sql_db::RowCursor) -> Unit {
-        rows.push((cur.raw_i64(0), cur.str(1), cur.str(2), cur.str(3)))
+        read.push((cur.raw_i64(0), cur.str(1), cur.str(2), cur.str(3)))
       })?
+      let rows = read.take_imm()
       match before {
         Some(b) if profile_status_shared_still(db, b) => profile_status_shared_keep(path, b, rows)
         _ => ()

@@ -380,7 +380,9 @@ fn is_transient_station_transport_error(e : effect::EffectError) -> Bool {
   }
 }
 
-fn SyncScheduler::run_lock_refresh_loop_k(
+/// One round of the lock's refresh loop, on the task it was begun on (`lock_refresh_round`), which lives until its read
+/// ended.
+fn SyncScheduler::run_lock_refresh_k(
   self : SyncScheduler,
   rt : effect::Runtime,
   enqueue_epoch : Int64,
@@ -403,58 +405,47 @@ fn SyncScheduler::run_lock_refresh_loop_k(
       return
     }
     match out {
-      LockFetchOutcome::Done(_) => {
-        if self.pending_lock_refresh {
-          self.run_lock_refresh_loop_k(rt, enqueue_epoch, 0, k)
-        } else {
-          self.lock_refresh_running = false
-          k(effect::Exit::Succeeded(()))
-        }
-      }
       LockFetchOutcome::Interrupted => {
         self.lock_refresh_running = false
         k(effect::Exit::Interrupted)
+        return
       }
-      LockFetchOutcome::PermanentFail(_) => {
-        if self.pending_lock_refresh {
-          self.run_lock_refresh_loop_k(rt, enqueue_epoch, 0, k)
-        } else {
-          self.lock_refresh_running = false
-          k(effect::Exit::Succeeded(()))
-        }
-      }
-      LockFetchOutcome::TransientFail(_) => {
-        if attempt >= MAX_LOCK_RETRY_ATTEMPTS {
-          if self.pending_lock_refresh {
-            self.run_lock_refresh_loop_k(rt, enqueue_epoch, 0, k)
-          } else {
-            self.lock_refresh_running = false
-            k(effect::Exit::Succeeded(()))
-          }
-          return
-        }
+      LockFetchOutcome::TransientFail(_) if attempt < MAX_LOCK_RETRY_ATTEMPTS => {
         self.pending_lock_refresh = true
-        let delay = lock_retry_backoff_ms(attempt)
-        // (waited on a task of its own: the read answers on the task of whichever station answered last)
-        let _ = rt.fork_quiet_named("lock-retry:" + self.station, fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
-          // timer: bounded exponential backoff retry on typed transient GET /lock or SQLite persist failure.
-          effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
-            dk(effect::Exit::Succeeded(()))
-            if self.transport_epoch != enqueue_epoch {
-              k(effect::Exit::Succeeded(()))
-              return
-            }
-            match sex {
-              effect::Exit::Interrupted => {
-                self.lock_refresh_running = false
-                k(effect::Exit::Interrupted)
-              }
-              _ => self.run_lock_refresh_loop_k(rt, enqueue_epoch, attempt + 1, k)
-            }
-          })
-        })
+        self.lock_refresh_round(rt, enqueue_epoch, attempt + 1, lock_retry_backoff_ms(attempt))
+      }
+      _ => if self.pending_lock_refresh {
+        self.lock_refresh_round(rt, enqueue_epoch, 0, 0)
+      } else {
+        self.lock_refresh_running = false
       }
     }
+    k(effect::Exit::Succeeded(()))
+  })
+}
+
+/// A round of the lock's refresh loop begun `delay` ms from now, always on a task of its own. The read before it answers
+/// on the task of whichever request came last, which ends with that answer, and a wait for the lane's room made there is
+/// never heard: the lane would keep the lock's place for it, and no read of the lock of this station go again till the
+/// app starts anew.
+fn SyncScheduler::lock_refresh_round(self : SyncScheduler, rt : effect::Runtime, enqueue_epoch : Int64, attempt : Int, delay : Int) -> Unit {
+  let _ = rt.fork_quiet_named("lock-refresh:" + self.station, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if delay <= 0 {
+      self.run_lock_refresh_k(rt, enqueue_epoch, attempt, k)
+      return
+    }
+    // timer: bounded exponential backoff retry on typed transient GET /lock or SQLite persist failure.
+    effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
+      match sex {
+        effect::Exit::Interrupted => {
+          if self.transport_epoch == enqueue_epoch {
+            self.lock_refresh_running = false
+          }
+          k(effect::Exit::Interrupted)
+        }
+        _ => self.run_lock_refresh_k(rt, enqueue_epoch, attempt, k)
+      }
+    })
   })
 }
 
@@ -468,10 +459,7 @@ pub fn SyncScheduler::schedule_lock_refresh(self : SyncScheduler, rt : effect::R
     return
   }
   self.lock_refresh_running = true
-  let enqueue_epoch = self.transport_epoch
-  let _ = rt.fork_quiet_named("lock-refresh:" + self.station, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
-    self.run_lock_refresh_loop_k(rt, enqueue_epoch, 0, k)
-  })
+  self.lock_refresh_round(rt, self.transport_epoch, 0, 0)
 }
 
 /// The viewer's marks of this station asked as shown (its workspace come into view: sync.ts `focusMoved`'s `#marksAsk`

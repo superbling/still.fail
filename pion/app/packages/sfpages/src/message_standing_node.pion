@@ -73,10 +73,11 @@ fn standing_title_words(words : String) -> String {
 
 ///|
 /// Where the chat may go on (`sw`'s stations, the best first): the button's words, and what is known of the quota there.
-fn standing_elsewhere(sw : sfbase::ChatSwitchStation) -> (String, String) {
-  guard sw.targets.length() > 0 else { return (sf::t("web-main.chat.switchStation.elsewhere"), "") }
-  let best = sw.targets[0]
-  let words = if sw.targets.length() == 1 && best.name != "" {
+fn standing_elsewhere(sw : core_bus::TypedChatSwitchStation) -> (String, String) {
+  let ts = sfbase::switch_targets(sw)
+  guard ts.length() > 0 else { return (sf::t("web-main.chat.switchStation.elsewhere"), "") }
+  let best = ts[0]
+  let words = if ts.length() == 1 && best.name != "" {
     sf::t("web-main.chat.standing.goTo", args=[("station", best.name)])
   } else {
     sf::t("web-main.chat.switchStation.elsewhere")
@@ -95,7 +96,7 @@ fn standing_elsewhere(sw : sfbase::ChatSwitchStation) -> (String, String) {
 fn standing_under_way(n : sfbase::Message) -> Option[(String, Option[Double], String)] {
   match (n.install, n.notice_software) {
     (Some(i), _) => Some((i.title, i.percent, i.note))
-    (_, Some(s)) if s.title != "" => Some((s.title, s.percent, if s.kind == "updating" { "" } else { n.notice_note }))
+    (_, Some(s)) if s.title.unwrap_or("") != "" => Some((s.title.unwrap_or(""), match s.percent { Some(p) => Some(p.to_double()); None => None }, if s.kind == "updating" { "" } else { n.notice_note }))
     _ => Option::None
   }
 }
@@ -140,7 +141,7 @@ fn standing_ways(n : sfbase::Message, state : String, goes_on : Bool) -> Array[S
 /// What the row of notice `m` says and offers, or of a chat whose agent may go on at another station (`sw`) where no
 /// notice says why. The switch is the way on wherever it is offered; else, where a person is needed, the first of what
 /// the notice offers; the rest, and all of it where the agent goes on by itself, stand beside in words.
-fn standing_of(m : Option[sfbase::Message], sw : Option[sfbase::ChatSwitchStation], v : sfbase::ChatView) -> Standing {
+fn standing_of(m : Option[sfbase::Message], sw : Option[core_bus::TypedChatSwitchStation], v : sfbase::ChatView) -> Standing {
   let room = match sw {
     Some(s) => standing_elsewhere(s)
     Option::None => ("", "")
@@ -170,9 +171,18 @@ fn standing_of(m : Option[sfbase::Message], sw : Option[sfbase::ChatSwitchStatio
     Some(st) => (st.session, st.state)
     Option::None => ("", "")
   }
-  let goes_on = stands is Some(st) && st.goes_on()
+  let goes_on = stands is Some(st) && st.state != "stopped"
+  let runs = (n.install is Some(i) && i.state == "installing") || (n.notice_software is Some(s) && s.kind == "updating")
+  // The offer belongs to this row. Acknowledge only the failure, never a station offer that may have changed.
+  let failure = match stands {
+    Some(st) if state == "stopped" && !runs && n.notice_retry_session == "" && st.failure.unwrap_or("") != "" => Some(st)
+    _ => Option::None
+  }
+  let dismissed = failure is Some(st) && st.dismissed.unwrap_or(false)
   let ways = standing_ways(n, state, goes_on)
-  let main = if elsewhere is Some(_) {
+  let main = if dismissed {
+    Option::None
+  } else if elsewhere is Some(_) {
     elsewhere
   } else if !goes_on && ways.length() > 0 {
     Some(ways.remove(0))
@@ -181,16 +191,17 @@ fn standing_of(m : Option[sfbase::Message], sw : Option[sfbase::ChatSwitchStatio
   }
   if n.notice_retry_session != "" {
     ways.push(.Call(sf::t(if state == "retry" { "web-main.chat.standing.stopRetry" } else { "web-main.chat.standing.stopWait" }), "session.cancelRetry", n.notice_retry_session))
+  } else if failure is Some(st) {
+    if !dismissed { ways.push(.DismissFailure(st.failure.unwrap_or(""))) }
   } else if sw is Some(_) {
     // (a wait stopped puts the offer away too: nothing more to say it with)
     ways.push(let_go)
   }
-  let runs = (n.install is Some(i) && i.state == "installing") || (n.notice_software is Some(s) && s.kind == "updating")
   let clock : StandingClock = match stands {
     Some(st) => match (st.state, st.at) {
-      ("retry", Some(at)) => .Retries(at)
-      ("refill", Some(at)) => .GoesOn(at)
-      ("stopped", Some(at)) => .Refills(at)
+      ("retry", Some(at)) => .Retries(at.to_double())
+      ("refill", Some(at)) => .GoesOn(at.to_double())
+      ("stopped", Some(at)) => .Refills(at.to_double())
       _ => .NoClock
     }
     Option::None => .NoClock
@@ -204,19 +215,22 @@ fn standing_of(m : Option[sfbase::Message], sw : Option[sfbase::ChatSwitchStatio
       .Turns
     } else if goes_on {
       .Waits
+    } else if dismissed {
+      .NoRing
     } else if stands is Some(_) || main is Some(_) || note != "" {
       .Stopped
     } else {
       .NoRing
     },
     title: standing_title_words(title),
+    // (said where its clock says nothing: standing_row_node)
     goes: match (percent, stands) {
       (Some(p), _) => p.to_int().to_string() + "%"
-      (_, Some(st)) if clock == .NoClock => st.goes
+      (_, Some(st)) => st.then.unwrap_or("")
       _ => ""
     },
     clock,
-    note: collections::arr_filter([note, room.1], fn(x) { x != "" }).join("\n"),
+    note: if dismissed { note } else { collections::arr_filter([note, room.1], fn(x) { x != "" }).join("\n") },
     main,
     others: ways,
   }
@@ -225,7 +239,7 @@ fn standing_of(m : Option[sfbase::Message], sw : Option[sfbase::ChatSwitchStatio
 ///|
 /// What the row of notice `m`, or of the switch `sw_of` offers, does as its things are pressed; `offered`: what it
 /// offers now, a press of what it offers no more doing nothing.
-fn standing_does(v : view::View, src : sfbase::Source, here : MessageNodeHere, m : () -> Option[sfbase::Message], sw_of : () -> Option[sfbase::ChatSwitchStation], offered : () -> Standing) -> StandingDoes {
+fn standing_does(v : view::View, src : sfbase::Source, here : MessageNodeHere, m : () -> Option[sfbase::Message], sw_of : () -> Option[core_bus::TypedChatSwitchStation], offered : () -> Standing) -> StandingDoes {
   let row = chat_row_view(v, here)
   let at_station = fn() {
     match (here.view)().thread_station {
@@ -246,6 +260,7 @@ fn standing_does(v : view::View, src : sfbase::Source, here : MessageNodeHere, m
     match a {
       .Call(_, call, session) => sfbase::doing(key_of(call, session)) || sfbase::core_doing(src, [call], [("station", at_station()), ("key", session)])
       .Install(i) => install_busy(src, at_station(), i)
+      .DismissFailure(failure) => sfbase::doing(sfbase::failure_dismiss_key(failure))
       .Software(s) => !src.read_only && s.kind != "settings" && software_notice_busy(src, false, at_station(), s)
       _ => false
     }
@@ -256,13 +271,14 @@ fn standing_does(v : view::View, src : sfbase::Source, here : MessageNodeHere, m
   }
   let off = fn(a : StandingAct) -> Bool {
     if opens_page(a) { return src.read_only }
-    src.read_only || (row.offline)() || (row.moving)() || (!busy(a) && any_busy())
+    // The client can dismiss a failure even when the station is offline.
+    src.read_only || (!(a is StandingAct::DismissFailure(_)) && (row.offline)()) || (row.moving)() || (!busy(a) && any_busy())
   }
-  let dismiss = fn(sw : sfbase::ChatSwitchStation) {
+  let dismiss = fn(sw : core_bus::TypedChatSwitchStation) {
     (src.call)("chat.dismissSwitchStation", settings::obj([
       ("station", settings::str(signals::untracked(at_station))),
       ("session", settings::str(sw.session)),
-      ("at", codec::Json::Number(sw.at, Option::None)),
+      ("at", codec::Json::Number(sw.at.to_double(), Option::None)),
     ]), sfbase::answer_unread)
   }
   let press = fn(a : StandingAct, _ : Option[view::View]) {
@@ -289,6 +305,7 @@ fn standing_does(v : view::View, src : sfbase::Source, here : MessageNodeHere, m
         })
       }
       .Install(i) => install_runtime(src, station, i)
+      .DismissFailure(failure) => sfbase::dismiss_failure(src, settings::workspace_of(station), failure, of_station=station)
       .Software(s) => software_notice_act(src, signals::untracked(fn() { (row.offline)() }), station, s)
       .Profile(_) =>
       match signals::untracked(m) {
@@ -316,7 +333,7 @@ fn standing_does(v : view::View, src : sfbase::Source, here : MessageNodeHere, m
 /// How an agent stands where notice `m` says it does, or, where no notice says why, why it may go on at another station
 /// (`sw_of`), as a row of `v`'s across the chat (standing_of), each as it changes. `opened`, `copied`: whether what
 /// failed is shown, and when it was copied, by the notice's ts.
-fn message_standing_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, m : () -> Option[sfbase::Message], sw_of : () -> Option[sfbase::ChatSwitchStation], opened : sf::LiveMap[String, Bool], copied : sf::LiveMap[String, Double]) -> Unit {
+fn message_standing_node(v : view::View, src : sfbase::Source, here : MessageNodeHere, m : () -> Option[sfbase::Message], sw_of : () -> Option[core_bus::TypedChatSwitchStation], opened : sf::LiveMap[String, Bool], copied : sf::LiveMap[String, Double]) -> Unit {
   let kept = signals::computed(fn(_) { standing_of(m(), sw_of(), (here.view)()) }, same=fn(a, b) { a == b }, loc="src/sfpages/message_standing_node.pion@stillfail")
   let s = fn() { kept.get() }
   let n = fn() { m().unwrap_or(chat_body_none) }

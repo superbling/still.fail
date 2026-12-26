@@ -24,6 +24,7 @@ struct AcpAsk {
 let AGY_NO_CATALOG_ERR : String = "Antigravity CLI could not load its model catalog: connection failed"
 let AGY_NO_EXPERIMENTS_ERR : String = "Antigravity CLI could not load its experiments: connection failed"
 let AGY_MCP_STATE_FAILED_ERR : String = "Antigravity CLI failed to write MCP server states: connection failed"
+let AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR : String = "Antigravity CLI failed to write MCP server states (force fold): connection failed"
 let AGY_UNREACHED_ERR : String = "Antigravity CLI could not reach its model service: connection failed"
 // How much of an Antigravity CLI startup log is read for an opening that ended before it opened (its end: agy.ts
 // `AGY_STARTUP_LOG_MAX`).
@@ -83,6 +84,11 @@ struct AcpRun {
   agy_consumer : Bool
   agy_auth : Option[String]
   mut agy_retry_experiments : Bool
+  mut agy_version : String
+  mut agy_lazy_mcp : Bool
+  mut agy_fold_tools : Bool
+  mut agy_force_fold : Bool
+  mut agy_eager_fallback : Bool
   // Devin: the key its profile's sign-in left, read once.
   devin_key : Option[String]
   // Kiro: its config options as last said (kiro.ts `absorb`: a session opened, an answer, `config_option_update`).
@@ -161,7 +167,7 @@ fn AcpRun::of(spec : station_drivers::DriverLaunchSpec, input : RunnerInput) -> 
   let key = match spec.runtime { Devin => devin_key(input.profile_home); _ => None }
   match key { Some(k) => secrets.push(k); None => () }
   let init_model = if spec.runtime is Devin && input.model != "" { station_sessions::devin_fusion_base(input.model) } else { input.model }
-  AcpRun::{runtime:runtime,label:station_drivers::runtime_label(spec.runtime),home:input.profile_home,asked:input.model,effort:input.effort,instructions:input.instructions,meta:meta,opening:opening,header:header,keeps:!(spec.runtime is Grok),secrets:secrets,agy_log:agy_log,agy_consumer:agy_consumer,agy_auth:agy_auth,agy_retry_experiments:false,devin_key:key,options:base_codec::json_null(),model:init_model,context:[0,0],devin_run:"",calls:0,last_call:"",windows:Map::new(),fx_hash:if spec.runtime is Fx || spec.runtime is Vibe || spec.runtime is Acp { station_drivers::fx_instructions_hash(input.instructions) } else { "" },fx_due:false,fx_sid:"",fx_said:false,generic_prompt:false,generic_mcp:base_codec::json_arr([]),data:input.data}
+  AcpRun::{runtime:runtime,label:station_drivers::runtime_label(spec.runtime),home:input.profile_home,asked:input.model,effort:input.effort,instructions:input.instructions,meta:meta,opening:opening,header:header,keeps:!(spec.runtime is Grok),secrets:secrets,agy_log:agy_log,agy_consumer:agy_consumer,agy_auth:agy_auth,agy_retry_experiments:false,agy_version:"",agy_lazy_mcp:false,agy_fold_tools:true,agy_force_fold:false,agy_eager_fallback:false,devin_key:key,options:base_codec::json_null(),model:init_model,context:[0,0],devin_run:"",calls:0,last_call:"",windows:Map::new(),fx_hash:if spec.runtime is Fx || spec.runtime is Vibe || spec.runtime is Acp { station_drivers::fx_instructions_hash(input.instructions) } else { "" },fx_due:false,fx_sid:"",fx_said:false,generic_prompt:false,generic_mcp:base_codec::json_arr([]),data:input.data}
 }
 
 // The key a Devin profile's sign-in left (devin.ts `devinKey`).
@@ -337,21 +343,26 @@ fn AcpRun::opened(self : AcpRun, sid : String, res : base_codec::Json, caps : ba
     "agy" => {
       // (its backend not reached as it started: no model it would take, agy.ts `ready` AgyNoCatalog)
       if agy_offered(prop(res,"models")).length() == 0 { return Err(AGY_NO_CATALOG_ERR) }
-      // (startup log checks while retries remain: eager MCP fallback applies to every subscription profile with
-      // `--log-file`, ListExperiments applies to consumer subscriptions; once retries exhaust with models loaded,
-      // open anyway rather than hard-failing, agy.ts `AgyMcpStateFailed` / `AgyNoExperiments`)
-      if self.agy_retry_experiments {
-        match self.agy_log {
-          Some(path) => match station_sys::read_file_strict_capped(path,2097152L) {
-            Ok(b) => {
-              let log_text = b.to_string()
-              if station_drivers::agy_mcp_state_failed(log_text) { return Err(AGY_MCP_STATE_FAILED_ERR) }
-              if self.agy_consumer && station_drivers::agy_experiments_failed(log_text) { return Err(AGY_NO_EXPERIMENTS_ERR) }
+      // (startup log checks: eager MCP fallback applies to every subscription profile with `--log-file`; when opened
+      // unfolded for lazy MCP, force one folded reopen even if catalog retries were exhausted; once already forced
+      // folded, proceed safely without reopening again. ListExperiments applies to consumer subscriptions while
+      // retries remain; agy.ts `AgyMcpStateFailed` / `AgyNoExperiments`)
+      match self.agy_log {
+        Some(path) => match station_sys::read_file_strict_capped(path,2097152L) {
+          Ok(b) => {
+            let log_text = b.to_string()
+            self.agy_eager_fallback = station_drivers::agy_mcp_state_failed(log_text)
+            if self.agy_eager_fallback {
+              if !self.agy_fold_tools { return Err(AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR) }
+              if !self.agy_force_fold && self.agy_retry_experiments { return Err(AGY_MCP_STATE_FAILED_ERR) }
             }
-            Err(_) => ()
+            if self.agy_retry_experiments && self.agy_consumer && station_drivers::agy_experiments_failed(log_text) {
+              return Err(AGY_NO_EXPERIMENTS_ERR)
+            }
           }
-          None => ()
+          Err(_) => ()
         }
+        None => ()
       }
       // (the model at the thinking level asked, among those the runtime offers: agy.ts `agyVariant`)
       let wanted = match agy_model_id_opt(self.asked,self.effort,prop(res,"models")) {

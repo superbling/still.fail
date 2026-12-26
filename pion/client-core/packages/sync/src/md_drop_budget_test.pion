@@ -1,0 +1,134 @@
+// Real-SQLite regression tests for `MdStores::drop_stations([])` during workspace prefix drops:
+// dropping a workspace whose station list is empty still deletes `md_kept` rows by workspace prefix
+// and must reset `budget.size` / `budget.evicting` so later default-station writes never prematurely evict.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn mdb_md_totals(db : sql::Sql) -> (Int, Int) {
+  let rows = match db.all("SELECT count(*), coalesce(sum(size), 0) FROM md_kept") {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => panic("md_kept totals query: " + e.to_string())
+  }
+  bp_must(rows.length() == 1, "expected 1 aggregate row")
+  let cnt = match rows[0][0] {
+    base_codec::Json::Num(n, _) => n.to_int()
+    _ => panic("count not number")
+  }
+  let bytes = match rows[0][1] {
+    base_codec::Json::Num(n, _) => n.to_int()
+    _ => panic("sum not number")
+  }
+  (cnt, bytes)
+}
+
+fn mdb_seed_rows(db : sql::Sql, station : String, count : Int, row_size : Int, last_size : Int) -> Unit {
+  let _ = db.exec(
+    "CREATE TABLE IF NOT EXISTS md_kept (station TEXT NOT NULL, key TEXT NOT NULL, of TEXT NOT NULL, size INTEGER NOT NULL, used INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (station, key))",
+  )
+  let burst = sql::Burst::new(db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for i in 0..<count {
+      let sz = if i == count - 1 { last_size } else { row_size }
+      let k = "seed-" + i.to_string()
+      match b.run_typed(
+        "INSERT OR REPLACE INTO md_kept(station, key, size, used, of, json) VALUES (?, ?, ?, ?, ?, ?)",
+        params=[
+          sql::SqlParam::Text(station),
+          sql::SqlParam::Text(k),
+          sql::SqlParam::Int(sz),
+          sql::SqlParam::Int64(100L + i.to_int64()),
+          sql::SqlParam::Text("c:0"),
+          sql::SqlParam::Text("[]"),
+        ],
+      ) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    sql::SqlResult::Ok(())
+  })
+  match res {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("seed md_kept rows: " + e.to_string())
+  }
+}
+
+test "md_kept budget resets on direct drop_workspace with empty station list (real SQLite)" {
+  let rt = effect::Runtime::new()
+  let (core, s) = idp_open_core(rt, [])
+  let ws_gone = "ws_gone"
+  idp_add_ws(core, ws_gone, [])
+  let def_st = OPS_WS + "/st1"
+
+  // Seed dropped workspace's md_kept rows up to 32 MiB and flush one more write to latch evicting=true.
+  let row_sz = 65536
+  let n_rows = store::md_kept_most() / row_sz
+  mdb_seed_rows(core.db, ws_gone + "/ghost", n_rows, row_sz, row_sz)
+  let gone_store = core.md_stores.for_station(ws_gone + "/ghost")
+  gone_store.put_prepared("over", "[]", "c:over", 900L)
+  bp_must(gone_store.flush_turn(allow_evict=false) is sql::SqlResult::Ok(_), "prime inflated budget")
+
+  // Drop ws_gone with empty bound stations: SQL deletes ws_gone/* by prefix and drop_stations([]) must reset budget.
+  bp_must(core.drop_workspace(ws_gone) is Ok(_), "drop_workspace succeeds")
+
+  // Write two default-station entries (4 B total) and flush with eviction enabled.
+  let def = core.md_stores.for_station(def_st)
+  def.put_prepared("k1", "[]", "c:1", 1000L)
+  def.put_prepared("k2", "[]", "c:2", 1001L)
+  bp_must(def.flush_turn(allow_evict=true) is sql::SqlResult::Ok(_), "flush default-station entries")
+
+  let (cnt, bytes) = mdb_md_totals(core.db)
+  bp_must(cnt == 2 && bytes == 4, "expected 2 persisted rows / 4 B after empty-station drop_workspace, got " + cnt.to_string() + " rows / " + bytes.to_string() + " B")
+
+  // Verify persisted read path through a fresh MdStore (bypassing any in-memory puts buffer).
+  let fresh = store::MdStore::new(core.db, def_st)
+  bp_must(fresh.get("k1", 1100L) == Some("[]") && fresh.get("k2", 1100L) == Some("[]"), "fresh MdStore reads persisted default-station rows from SQLite")
+  s.dispose()
+}
+
+test "md_kept budget resets on accept_account_me workspace drop with empty station list while keeping default-station writes (real SQLite)" {
+  let rt = effect::Runtime::new()
+  let (core, s) = idp_open_core(rt, [])
+  let ws_gone = "ws_gone"
+  idp_add_ws(core, ws_gone, [])
+  let def_st = OPS_WS + "/st1"
+
+  // Default station holds 512 rows totalling 32 MiB - 2 B; ws_gone holds 2 B (total exactly 32 MiB).
+  let row_sz = 65536
+  let n_rows = store::md_kept_most() / row_sz
+  mdb_seed_rows(core.db, def_st, n_rows, row_sz, row_sz - 2)
+  let gone_store = core.md_stores.for_station(ws_gone + "/ghost")
+  gone_store.put_prepared("gone-2b", "[]", "c:g", 900L)
+  bp_must(gone_store.flush_turn(allow_evict=true) is sql::SqlResult::Ok(_), "prime exact 32 MiB budget")
+  let (before_cnt, before_bytes) = mdb_md_totals(core.db)
+  bp_must(before_cnt == n_rows + 1 && before_bytes == store::md_kept_most(), "seeded exact 32 MiB before cloud commit")
+
+  // Buffer an unrelated default-station write before accept_account_me drops ws_gone.
+  let def = core.md_stores.for_station(def_st)
+  def.put_prepared("def-2b", "[]", "c:d", 1000L)
+
+  // Cloud commit keeps OPS_WS and omits ws_gone (dropping ws_gone with empty stations).
+  let me = CloudMe::{
+    sub: "u-alice",
+    email: "lin@example.com",
+    name: "Lin",
+    workspaces: [CloudWorkspaceRef::{ id: OPS_WS, name: "W", role: "member" }],
+    relays: [],
+    raw: cls_parse("{\"sub\":\"u-alice\",\"workspaces\":[{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"role\":\"member\"}]}"),
+  }
+  bp_must(core.accept_account_me(me, "", req_seq=1L, now_ms=1100L) is Ok(true), "accept_account_me drops ws_gone")
+
+  // Flush the preserved default-station 2 B write with eviction enabled: must NOT prematurely evict!
+  bp_must(def.flush_turn(allow_evict=true) is sql::SqlResult::Ok(_), "flush preserved default-station write")
+  let (cnt, bytes) = mdb_md_totals(core.db)
+  bp_must(cnt == n_rows + 1 && bytes == store::md_kept_most(), "expected " + (n_rows + 1).to_string() + " rows / 32 MiB without premature eviction, got " + cnt.to_string() + " rows / " + bytes.to_string() + " B")
+
+  let fresh = store::MdStore::new(core.db, def_st)
+  bp_must(fresh.get("def-2b", 1200L) == Some("[]"), "fresh MdStore reads preserved default-station write from SQLite")
+  bp_must(fresh.get("seed-0", 1200L) == Some("[]"), "oldest default-station row was not prematurely evicted")
+  s.dispose()
+}

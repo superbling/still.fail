@@ -9,7 +9,7 @@ Standalone manual deployment kit for the `monoid-link-server` Cloudflare Worker 
    - `deploy` runs inside `environment: production` with `concurrency: monoid-link-production`, installs the pinned `wrangler` from `cloud/`, downloads and decrypts the ciphertext into a fresh `$RUNNER_TEMP` directory, re-verifies the allowlist, and runs `cloud/monoid-link/deploy.py` (including for `dry_run`). It never executes any script from `monoid-link`.
 2. **Repository-owned config + strict allowlist (`deploy.py`)**:
    - Validates `manifest.json`, rejects symlinks/path traversal/extra files (including `wrangler.*` and `package.json`), verifies SHA-256 and byte counts, and stages verified files into a fresh temporary directory.
-   - Asserts exact equality (keys, values, and JSON types) for the Worker name, route (`link.monoid.build`, `custom_domain: true`), 5 DO bindings, `monoid-link-v1` SQLite migration, `CLI_ASSETS` binding, 2 `ratelimits` bindings, the `version_metadata` binding, and 8 `vars` (no `build` key).
+   - Asserts exact equality (keys, values, and JSON types) for the Worker name, route (`link.monoid.build`, `custom_domain: true`), 5 DO bindings, `monoid-link-v1` SQLite migration, `CLI_ASSETS` binding, 3 `ratelimits` bindings, the `version_metadata` binding, and 8 `vars` (no `build` key).
    - The `build` job stops when the Wrangler config of the source has a binding that this template does not have (`--check-source-bindings`). A binding that only the template has does not stop it, so that a rollback to an older source goes through. The log has only names.
 3. **Dynamic collision scan**:
    - Scans `cloud/wrangler*.jsonc` and `cloud/deploy.py` (plus a static floor) and rejects any overlap with existing Monoid Cloud Worker names or hostnames.

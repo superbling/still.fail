@@ -85,12 +85,9 @@ enum TabAct {
 /// Tab action `act` done (in a press's handler): `close` closes the viewer where its last tab closes.
 fn tab_do(s : ScreenSess, u : ScreenUi, act : TabAct, close : () -> Unit) -> Unit {
   match act {
-    .Show(id, title) => {
-      let sr = signals::untracked(fn() { s.src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(s.station))]; collections::ordered_map_from_array(pairs) })).get() })
-      if id != s.screen && sfbase::live_screen_confirmed(sr, id) {
-        switch_screen_to(s, u, id, title, false)
-      }
-    }
+    // (at once, whether its station answered in this run or this is what it said last: the core asks it before it
+    // shows any of the tab)
+    .Show(id, title) => if id != s.screen { switch_screen_to(s, u, id, title, false) }
     .Close(id) => close_tab(s, u, id, browser_tabs_of(s).1, close)
     .Add => new_tab_from(s, u)
   }
@@ -121,15 +118,16 @@ fn tab_closable(s : ScreenSess, sc : Option[codec::Json], listed : Array[codec::
 }
 
 ///|
-/// Browser tabs remain in the browser bar. Desktop sources have their own picker.
+/// Browser tabs remain in the browser bar. Desktop sources have their own picker. Each tab's × and the ＋ are there by
+/// what the station said in this run or last (sfbase::cap_said); pressed before it answers, they say what they wait for
+/// (close_tab, new_tab_from).
 fn view_tabs(s : ScreenSess) -> (Array[ViewTab], Bool) {
   if browser_shown(s) {
     let sr = s.src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(s.station))]; collections::ordered_map_from_array(pairs) })).get()
     let sc = sr.value
     guard sc is Some(_) else { return ([], false) }
-    let confirmed = sr.is_confirmed_known()
+    let said = sfbase::cap_said(sr) is Some(_)
     let listed = collections::arr_filter(settings::items(sc, "screens"), fn(item) { is_browser_screen(Some(item)) })
-    let can_add = confirmed && settings::flag(sc, "browser") && settings::flag(sc, "control")
     let tabs = collections::arr_map(listed, fn(item) {
       let id = settings::text(Some(item), "id")
       let current = id == s.screen
@@ -147,12 +145,12 @@ fn view_tabs(s : ScreenSess) -> (Array[ViewTab], Bool) {
         note: settings::text(Some(item), "site"),
         current: current,
         press: .Show(id, title),
-        close: if confirmed && listed_tab_closable(item) { Some(.Close(id)) } else { Option::None },
+        close: if said && listed_tab_closable(item) { Some(.Close(id)) } else { Option::None },
       }
     })
     if !collections::arr_iter(tabs).any(fn(t) { t.current }) {
       let title = settings::opt_text(s.state, "title").unwrap_or("")
-      let closable = confirmed && unlisted_tab_closable(s, sc, s.screen)
+      let closable = said && unlisted_tab_closable(s, sc, s.screen)
       tabs.push(ViewTab::{
         key: s.screen,
         words: tab_words(title),
@@ -162,7 +160,7 @@ fn view_tabs(s : ScreenSess) -> (Array[ViewTab], Bool) {
         close: if closable { Some(.Close(s.screen)) } else { Option::None },
       })
     }
-    return (tabs, can_add)
+    return (tabs, sfbase::new_tab_offered(sr))
   }
   ([], false)
 }
@@ -711,9 +709,7 @@ fn new_tab_from(s : ScreenSess, u : ScreenUi) -> Unit {
     return
   }
   let sr = signals::untracked(fn() { s.src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(s.station))]; collections::ordered_map_from_array(pairs) })).get() })
-  if !sr.is_confirmed_known() || !(settings::flag(sr.value, "browser") && settings::flag(sr.value, "control")) {
-    return
-  }
+  if !sr.is_confirmed_known() || !sfbase::new_tab_offered(sr) { return sfbase::station_wait_said(s.src, s.station, sr) }
 
   let cur_listed = collections::arr_iter(settings::items(sr.value, "screens")).find_first(fn(item) { settings::text(Some(item), "id") == s.screen })
   let is_login_tab = s.screen.starts_with("browser:") &&
@@ -746,9 +742,7 @@ fn new_tab_from(s : ScreenSess, u : ScreenUi) -> Unit {
     return
   }
 
-  let listed = collections::arr_map(collections::arr_filter(settings::items(sr.value, "screens"), fn(item) { is_browser_screen(Some(item)) }), fn(t) { settings::text(Some(t), "id") })
-
-  let next = settings::new_browser_tab(s.src.call, s.station, listed, failed_said(sf::t("web-pages.screen.openBrowserWhat")))
+  guard sfbase::station_new_tab(s.src, s.station, sr) is Some(next) else { return }
   let nu = screen_ui(screen_key(s.station, next))
   nu.address_asked.set(nu.address_asked.untracked() + 1)
   switch_screen_to(s, u, next, "", false)
@@ -762,9 +756,7 @@ fn close_tab(s : ScreenSess, u : ScreenUi, id : String, tabs : Array[codec::Json
     return
   }
   let sr = signals::untracked(fn() { s.src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(s.station))]; collections::ordered_map_from_array(pairs) })).get() })
-  if !sr.is_confirmed_known() {
-    return
-  }
+  if !sr.is_confirmed_known() { return sfbase::station_wait_said(s.src, s.station, sr) }
   let fresh_tabs = collections::arr_filter(settings::items(sr.value, "screens"), fn(item) { is_browser_screen(Some(item)) })
   if !tab_closable(s, sr.value, fresh_tabs, id) {
     return

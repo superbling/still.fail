@@ -75,7 +75,7 @@ class FaultTailFilterTest(unittest.TestCase):
             self.assertNotIn(forbidden, out)
         self.assertEqual(
             flt.summary_line(180),
-            "summary duration_s=180 events=2 faults=1 recovered=1 outcomes=ok:1,exception:1",
+            "summary duration_s=180 events=2 faults=1 recovered=1 client_4xx=0 client_4xx_alerts=0 outcomes=ok:1,exception:1",
         )
 
     def test_single_line_and_chunked_splits_including_utf8_and_noise(self) -> None:
@@ -113,8 +113,61 @@ class FaultTailFilterTest(unittest.TestCase):
         self.assertNotIn("bad$char", "\n".join(lines))
         self.assertEqual(
             summary,
-            "summary duration_s=60 events=3 faults=2 recovered=0 outcomes=ok:1,exceededCpu:1,unknown:1",
+            "summary duration_s=60 events=3 faults=2 recovered=0 client_4xx=0 client_4xx_alerts=0 outcomes=ok:1,exceededCpu:1,unknown:1",
         )
+
+    def test_aggregates_sanitized_4xx_counts_and_alerts_without_per_request_lines(self) -> None:
+        ev = _make_event(
+            "ok",
+            [
+                ["monoid_link_4xx method=POST path=/api/v1/channels/{id}/join status=410 code=join_link_expired"],
+                ["monoid_link_4xx method=POST path=/api/v1/channels/{id}/join status=410 code=join_link_expired"],
+                ["monoid_link_4xx method=POST path=/api/v1/channels/{id}/join status=410 code=join_link_expired"],
+                ["monoid_link_4xx method=POST path=/api/v1/channels/{id}/join status=426 code=cli_too_old"],
+                ["monoid_link_4xx method=POST path=/api/v1/channels/{id}/join status=400 code=join_proof_invalid"],
+                ["monoid_link_4xx method=POST path=/api/v1/channels/{id}/join status=400 code=join_proof_invalid"],
+                ["monoid_link_4xx method=GET path=/api/v1/me status=401 code=unauthorized"],
+                ["monoid_link_4xx method=PUT path=/api/v1/me/push-subscriptions/{device_id} status=400 code=invalid_args"],
+                # Hostile or malformed lines must be dropped silently.
+                ["monoid_link_4xx method=POST path=/api/v1/channels/11111111-1111-4111-8111-111111111111 status=404 code=not_found"],
+                ["monoid_link_4xx method=POST path=/api/v1/me?tok=SECRET status=401 code=unauthorized"],
+                ["monoid_link_4xx method=GET path=/api/v1/0123456789abcdef0123 status=404 code=not_found"],
+                ["monoid_link_4xx method=GET path=/api/v1/abcdefghijklmnopqrstuvwxyz status=404 code=not_found"],
+                ["monoid_link_4xx method=TRACE path=/api/v1/me status=401 code=unauthorized"],
+                ["monoid_link_4xx method=GET path=/api/v1/me status=500 code=internal_error"],
+                ["monoid_link_4xx method=GET path=/api/v1/me status=200 code=ok"],
+                ["monoid_link_4xx method=GET path=/api/v1/me status=401 code=unauthorized extra=LEAK"],
+                ["monoid_link_4xx method=GET path=/api/v1/me status=401 code=lin@example.com"],
+            ],
+        )
+        lines: list[str] = []
+        flt = tail_faults.FaultTailFilter(emit=lines.append)
+        raw = json.dumps(ev, indent=4).encode("utf-8")
+        for i in range(0, len(raw), 11):
+            flt.feed_bytes(raw[i : i + 11], final=False)
+        flt.feed_bytes(b"", final=True)
+        # Never emits per-request 4xx lines.
+        self.assertEqual(lines, [])
+        self.assertEqual(
+            flt.summary_line(300),
+            "summary duration_s=300 events=1 faults=0 recovered=0 client_4xx=8 client_4xx_alerts=4 outcomes=ok:1",
+        )
+        self.assertEqual(
+            flt.client_4xx_lines(),
+            [
+                "4xx_alert POST /api/v1/channels/{id}/join 400 join_proof_invalid × 2",
+                "4xx_alert GET /api/v1/me 401 unauthorized × 1",
+                "4xx_alert POST /api/v1/channels/{id}/join 426 cli_too_old × 1",
+                "4xx POST /api/v1/channels/{id}/join 410 join_link_expired × 3",
+                "4xx POST /api/v1/channels/{id}/join 400 join_proof_invalid × 2",
+                "4xx PUT /api/v1/me/push-subscriptions/{device_id} 400 invalid_args × 1",
+                "4xx GET /api/v1/me 401 unauthorized × 1",
+                "4xx POST /api/v1/channels/{id}/join 426 cli_too_old × 1",
+            ],
+        )
+        joined = "\n".join(flt.client_4xx_lines())
+        for forbidden in ("11111111", "SECRET", "0123456789abcdef", "abcdefghijklmnopqrstuvwxyz", "LEAK", "lin@example.com"):
+            self.assertNotIn(forbidden, joined)
 
     def test_zero_events_summary_distinguishes_quiet_tail(self) -> None:
         lines: list[str] = []
@@ -123,7 +176,7 @@ class FaultTailFilterTest(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(
             flt.summary_line(180),
-            "summary duration_s=180 events=0 faults=0 recovered=0 outcomes=none",
+            "summary duration_s=180 events=0 faults=0 recovered=0 client_4xx=0 client_4xx_alerts=0 outcomes=none",
         )
 
     def test_resolve_account_id_never_leaks_error_body(self) -> None:

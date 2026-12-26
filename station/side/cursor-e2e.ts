@@ -5,7 +5,8 @@
 // remembers).
 //
 //   CURSOR_E2E_AUTH=<a Cursor profile's cursor/auth.json> CURSOR_E2E_SDK=<a directory with node_modules/@cursor/sdk>
-//   node station/side/cursor-e2e.ts      (from a worktree with `pnpm run build` done in station/, the iroh dev relay
+//   node scripts/native.ts run station-pion -- node station/side/cursor-e2e.ts
+//                                        (from a worktree with `pnpm run build` done in station/, the iroh dev relay
 //                                         on :3340; PORT, default 8897, and PORT+1..+4 free)
 //
 // It spends the Cursor account's requests (a few turns on composer-2.5). It prints a line per check and a table at the
@@ -86,7 +87,7 @@ async function api(who: Account, method: string, path: string, body?: unknown): 
 
 // ── the station: a Cursor profile signed in (its auth.json), the SDK in the station's prefix (agents/cursor.ts) ──
 
-const env = () => ({ ...process.env, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner") });
+const env = () => ({ ...process.env, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner") });
 type Station = { name: string; data: string; id: string };
 function makeStation(name: string, enroll: string[]): Station {
   const dir = join(WORK, name);

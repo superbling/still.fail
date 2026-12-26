@@ -1,0 +1,263 @@
+// Tests for Antigravity CLI lazy MCP mode (`agy >= 1.5.26`, `fold_tools = false`):
+// 1. Strict SemVer version gate (`agy_supports_lazy_mcp`), fail-safe default folding on `TurnOwner`.
+// 2. Unfolded listing includes `session_send`, `chat_create`, and all visible tools without `station_tool`.
+// 3. Eager-loading fallback (`#15289`) forces `fold_tools = true` on reopen, at most 1 forced-fold reopen,
+//    covering both `session/new` and `session/load`, plus handover snapshot/take round-trip.
+// 4. Unfolded sessions still execute `station_tool({"name":"session_send"})` for backwards compatibility.
+// 5. Host-isolated unfolded sessions still omit and refuse `chat_post`, `chat_configure`, `chat_leave`.
+// 6. Folded mode (`fold_tools = Some(true)` and default `None`) matches `fitted(visible, AGY_TOOL_BUDGET)` byte-for-byte.
+
+import "base_codec"
+import "host_runtime"
+import "station_drivers"
+import "station_sys"
+import "station_tools"
+
+fn agy_lazy_visible_all() -> Array[station_tools::ToolDecl] {
+  let out : Array[station_tools::ToolDecl] = []
+  for d in station_tools::station_tools() {
+    if !station_tools::is_hidden(d.name) && d.name != station_tools::INDIRECT_TOOL {
+      out.push(d)
+    }
+  }
+  out
+}
+
+fn agy_lazy_tool_names(doc : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(doc, "tools") {
+    Some(Arr(xs)) => {
+      for x in xs {
+        let n = field(x, "name")
+        if n != "" { out.push(n) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+test "agy_supports_lazy_mcp enforces strict semver >= 1.5.26 and fails safe to folded" (w : World) {
+  station_sys::set_world(w)
+  for fold_ver in ["", "garbage", "1.4.99", "1.5.25", "1.5", "1.5.26.0", "01.6.0", "1.5.26-alpha.1", "1.5.26-rc.1", "1.6.0-", "1.6.0-a b", "1.6.0+", "v"] {
+    debug_assert(!station_drivers::agy_supports_lazy_mcp(fold_ver), "must fold for version: " + fold_ver)
+  }
+  for unfold_ver in ["1.5.26", "1.6.2", "1.6.3", "2.0.0", "1.10.0", "v1.5.26", "1.5.26+build.1", "1.5.27-rc.1"] {
+    debug_assert(station_drivers::agy_supports_lazy_mcp(unfold_ver), "must unfold for version: " + unfold_ver)
+  }
+  // TurnOwner fail-safe default: unknown agy session folds; non-agy never folds; runner-side synchronous write via
+  // `set_agy_fold_tools_input` is immediately visible to `owner.agy_fold_tools_for` without draining the actor mailbox.
+  let dir = scratch("agy-lazy-owner")
+  let owner = wt_test_owner(dir)
+  debug_assert(owner.agy_fold_tools_for("s-unknown", "agy"), "unknown agy session defaults to folded")
+  debug_assert(!owner.agy_fold_tools_for("s-unknown", "claude"), "claude never folds")
+  let runner_in = RunnerInput::{ ..warm_turn_for_test(dir, "s-lazy", "t-sync", false).input, mid_turn_waits: Some(owner.retries.mid_waits) }
+  set_agy_fold_tools_input(runner_in, false)
+  // Do NOT drain `owner.box` — synchronous Mutex write must be immediately visible.
+  debug_assert(!owner.agy_fold_tools_for("s-lazy", "agy"), "synchronous runner write unfolds agy immediately without actor drain")
+  set_agy_fold_tools_input(runner_in, true)
+  debug_assert(owner.agy_fold_tools_for("s-lazy", "agy"), "synchronous runner write folds agy immediately")
+  debug_assert(owner.agy_fold_tools_for("s-other", "agy"), "other sessions remain fail-safe folded")
+}
+
+test "agy unfolded listing exposes session_send, chat_create, and all visible tools without station_tool, while folded matches byte-for-byte" {
+  let visible = agy_lazy_visible_all()
+  let unfolded = listed_tools(visible, "agy", fold_tools=Some(false))
+  let unfolded_names = agy_lazy_tool_names(unfolded)
+  debug_assert(unfolded_names.length() == visible.length(), "unfolded lists every visible tool")
+  debug_assert(unfolded_names.contains("session_send"), "unfolded includes session_send")
+  debug_assert(unfolded_names.contains("chat_create"), "unfolded includes chat_create")
+  debug_assert(!unfolded_names.contains(station_tools::INDIRECT_TOOL), "unfolded omits station_tool")
+  for d in visible {
+    debug_assert(unfolded_names.contains(d.name), "unfolded includes " + d.name)
+  }
+  // undeclared_lines when unfolded lists all visible tools (same as non-agy).
+  debug_assert(undeclared_lines(visible, "agy", fold_tools=Some(false)) == undeclared_lines(visible, "claude"), "unfolded undeclared_lines matches non-agy")
+
+  // Folded mode (explicit true and fail-safe default None) matches fitted(AGY_TOOL_BUDGET) byte-for-byte.
+  let folded_default = base_codec::json_stringify(listed_tools(visible, "agy"))
+  let folded_explicit = base_codec::json_stringify(listed_tools(visible, "agy", fold_tools=Some(true)))
+  debug_assert(folded_default == folded_explicit, "default None matches explicit Some(true) byte-for-byte")
+  let fit = station_tools::fitted(visible, station_tools::AGY_TOOL_BUDGET)
+  let expected_tools : Array[base_codec::Json] = []
+  for d in fit.declared { expected_tools.push(station_tools::declared_json(d, None)) }
+  if fit.indirect.length() > 0 { expected_tools.push(station_tools::declared_json(station_tools::indirect_tool(fit.indirect, room=fit.room), None)) }
+  let expected_json = base_codec::json_stringify(base_codec::json_obj([("tools", base_codec::json_arr(expected_tools))]))
+  debug_assert(folded_explicit == expected_json, "folded listing matches fitted(AGY_TOOL_BUDGET) byte-for-byte")
+  debug_assert(undeclared_lines(visible, "agy") == undeclared_lines(visible, "agy", fold_tools=Some(true)), "folded undeclared_lines matches default")
+}
+
+test "agy eager MCP fallback forces folded reopen at most once across session/new and session/load, and handover preserves foldTools" (w : World) {
+  station_sys::set_world(w)
+  let dir = scratch("agy-lazy-fallback")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let log_path = station_drivers::agy_log_file(dir, "/")
+  debug_assert(
+    station_sys::write_file_atomic(
+      log_path,
+      "E1226 14:13:08.111 47232 mcp_manager.go:2482] Failed to write server states, eagerly loading all tools: rename /a/b.tmp /a/b: enoent\n".to_bytes(),
+    ),
+    "wrote eager fallback log",
+  )
+  let offered = json_of("{\"models\":{\"currentModelId\":\"gemini-4-neon-medium\",\"availableModels\":[{\"modelId\":\"gemini-4-neon-medium\"}]}}")
+
+  // Attempt 0: agy 1.6.3 opened unfolded (fold_tools=false, force_fold=false, even with agy_retry_experiments=false)
+  // must fail with AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR to trigger forced-fold reopen.
+  let run0 = AcpRun::{
+    ..acp_run_for("agy", dir, "gemini-4-neon", "medium", ""),
+    agy_log: Some(log_path),
+    agy_retry_experiments: false,
+    agy_version: "1.6.3",
+    agy_lazy_mcp: true,
+    agy_fold_tools: false,
+    agy_force_fold: false,
+  }
+  match run0.opened("s1", offered) {
+    Err(e) => debug_assert(e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR && agy_retryable_open_error(e) && run0.agy_eager_fallback, "unfolded eager fallback must request forced-fold reopen")
+    Ok(_) => debug_assert(false, "unfolded eager fallback must not open silently")
+  }
+  debug_assert(bridge_open_said(AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR) == AGY_MCP_STATE_FAILED_ERR, "bridge_open_said normalizes force-fold error")
+
+  // Attempt 1: reopened with force_fold=true -> fold_tools=true. Even when the log still reports eager fallback,
+  // opened() succeeds immediately without triggering a second reopen (at most 1 forced-fold reopen).
+  let run1 = AcpRun::{
+    ..run0,
+    agy_fold_tools: true,
+    agy_force_fold: true,
+    agy_eager_fallback: false,
+  }
+  match run1.opened("s1", offered) {
+    Ok(_) => debug_assert(run1.agy_eager_fallback && run1.agy_fold_tools, "forced-fold reopen succeeds safely")
+    Err(e) => debug_assert(false, "forced-fold reopen must not retry a second time: " + e)
+  }
+
+  // End-to-end retry loop (agy >= 1.5.26): attempt 0 unfolds -> RetryOpen(AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR) ->
+  // attempt 1 forces fold_tools=true and completes (total 2 attempts, at most 1 reopen), even when retry_ms is empty.
+  let seen_fold : Array[Bool] = []
+  let force_flag : Array[Bool] = [false]
+  let spec = station_drivers::DriverLaunchSpec::{
+    ..launch_of(station_drivers::RuntimeKind::Agy, [("STILLFAIL_AGY_STATE_DIR", dir + "/r0")]),
+    args: ["acp", "--log-file", log_path],
+  }
+  let (res, _, _) = run_agy_spawn_retries(
+    spec,
+    dir,
+    "s-retry",
+    warm_turn_for_test(dir, "s-retry", "t1", false),
+    fn() -> Bool { false },
+    fn() -> Bool { false },
+    fn() -> String { "11111111-1111-4111-8111-111111111111" },
+    fn(_ms : Int) -> Bool { true },
+    fn(_a : Int, e : String, _w : Int, _s : station_drivers::DriverLaunchSpec, _ex : Bool) -> Unit {
+      if e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR { force_flag[0] = true }
+    },
+    fn(_a : Int, turn : WarmTurn, _s : station_drivers::DriverLaunchSpec, _can_retry : Bool) -> (WarmSessionResult, Bool) {
+      let fold_now = force_flag[0] || !station_drivers::agy_supports_lazy_mcp("1.6.3")
+      seen_fold.push(fold_now)
+      let r = AcpRun::{
+        ..acp_run_for("agy", dir, "gemini-4-neon", "medium", ""),
+        agy_log: Some(log_path),
+        agy_version: "1.6.3",
+        agy_lazy_mcp: true,
+        agy_fold_tools: fold_now,
+        agy_force_fold: force_flag[0],
+      }
+      match r.opened("s-retry", offered) {
+        Err(e) => (WarmSessionResult::RetryOpen(e, turn), true)
+        Ok(_) => (WarmSessionResult::Done(Ok(())), true)
+      }
+    },
+    fn() -> Option[String] { None },
+    sep="/",
+    retry_ms=[],
+  )
+  debug_assert(res is Ok(()), "forced-fold reopen completes")
+  debug_assert(seen_fold == [false, true], "attempt 0 unfolded, attempt 1 folded, max 1 reopen")
+
+  // End-to-end retry loop (agy < 1.5.26, already folded): repeated AGY_MCP_STATE_FAILED_ERR with retry_ms=[0, 0]
+  // must run through ALL retry rounds (3 attempts total) instead of stopping after attempt 1, and keep force_fold=false.
+  let legacy_attempts : Array[Int] = []
+  let legacy_force_flag : Array[Bool] = [false]
+  let (legacy_res, _, _) = run_agy_spawn_retries(
+    spec,
+    dir,
+    "s-legacy",
+    warm_turn_for_test(dir, "s-legacy", "t-legacy", false),
+    fn() -> Bool { false },
+    fn() -> Bool { false },
+    fn() -> String { "22222222-2222-4222-8222-222222222222" },
+    fn(_ms : Int) -> Bool { true },
+    fn(_a : Int, e : String, _w : Int, _s : station_drivers::DriverLaunchSpec, _ex : Bool) -> Unit {
+      if e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR { legacy_force_flag[0] = true }
+    },
+    fn(attempt : Int, turn : WarmTurn, _s : station_drivers::DriverLaunchSpec, can_retry : Bool) -> (WarmSessionResult, Bool) {
+      legacy_attempts.push(attempt)
+      let fold_now = legacy_force_flag[0] || !station_drivers::agy_supports_lazy_mcp("1.5.25")
+      debug_assert(fold_now, "legacy < 1.5.26 is always folded")
+      debug_assert(!legacy_force_flag[0], "plain AGY_MCP_STATE_FAILED_ERR must not set force_fold")
+      let r = AcpRun::{
+        ..acp_run_for("agy", dir, "gemini-4-neon", "medium", ""),
+        agy_log: Some(log_path),
+        agy_retry_experiments: can_retry,
+        agy_version: "1.5.25",
+        agy_lazy_mcp: false,
+        agy_fold_tools: fold_now,
+        agy_force_fold: legacy_force_flag[0],
+      }
+      match r.opened("s-legacy", offered) {
+        Err(e) => {
+          debug_assert(e == AGY_MCP_STATE_FAILED_ERR, "already-folded eager fallback returns plain AGY_MCP_STATE_FAILED_ERR")
+          (WarmSessionResult::RetryOpen(e, turn), true)
+        }
+        Ok(_) => (WarmSessionResult::Done(Ok(())), true)
+      }
+    },
+    fn() -> Option[String] { None },
+    sep="/",
+    retry_ms=[0, 0],
+  )
+  debug_assert(legacy_res is Ok(()), "legacy opens after exhausting retries")
+  debug_assert(legacy_attempts == [0, 1, 2], "legacy < 1.5.26 runs all retry rounds (3 attempts total)")
+  debug_assert(!legacy_force_flag[0], "legacy force_fold remains false throughout")
+
+  // Handover snapshot/take preserves foldTools, and missing field in legacy snapshots fails safe to true.
+  let io = AgentIo::{ pid: 0, write: fn(_) { Ok(()) }, read: fn() { Ok(Idle) }, consumed: fn(_) {} }
+  let proc_spec = launch_of(station_drivers::RuntimeKind::Agy, [])
+  let proc_in = warm_turn_for_test(dir, "s-ho", "t-ho", false).input
+  let p = AcpProcess::new(io, proc_spec, proc_in, AgyState::unwatched())
+  p.session = "conv-1"
+  p.warm.agy_fold_tools = false
+  let snap_str = p.snapshot("agy-runner-1")
+  let snap_json = json_of(snap_str)
+  debug_assert(prop(snap_json, "foldTools") is Bool(false), "snapshot persists foldTools=false")
+  let p2 = AcpProcess::new(io, proc_spec, proc_in, AgyState::unwatched())
+  p2.take(snap_json, "conv-1", proc_in.mcp_url, true)
+  debug_assert(!p2.warm.agy_fold_tools, "take restores foldTools=false")
+  let p3 = AcpProcess::new(io, proc_spec, proc_in, AgyState::unwatched())
+  p3.take(json_of("{\"id\":\"conv-1\"}"), "conv-1", proc_in.mcp_url, true)
+  debug_assert(p3.warm.agy_fold_tools, "legacy snapshot without foldTools fails safe to true")
+}
+
+test "unfolded agy session still allows station_tool(session_send) and isolated unfolded session still hides/refuses host chat tools" {
+  // 4. Unfolded session calling station_tool({"name":"session_send"}) still resolves to session_send.
+  match mcp_indirect_decl(false, "session_send") {
+    Ok(d) => debug_assert(d.name == "session_send", "station_tool resolves session_send")
+    Err(e) => debug_assert(false, "station_tool(session_send) must remain callable: " + e)
+  }
+
+  // 5. Host-isolated session when unfolded omits and refuses chat_post, chat_configure, chat_leave.
+  let all = agy_lazy_visible_all()
+  let isolated_visible : Array[station_tools::ToolDecl] = []
+  for d in all {
+    if !mcp_tool_hidden_for_session(true, d.name) { isolated_visible.push(d) }
+  }
+  let isolated_listed = agy_lazy_tool_names(listed_tools(isolated_visible, "agy", fold_tools=Some(false)))
+  debug_assert(isolated_listed.contains("session_send"), "isolated unfolded keeps session_send")
+  debug_assert(isolated_listed.contains("chat_state"), "isolated unfolded keeps chat_state")
+  debug_assert(!isolated_listed.contains(station_tools::INDIRECT_TOOL), "isolated unfolded omits station_tool")
+  for forbidden in ["chat_post", "chat_configure", "chat_leave"] {
+    debug_assert(!isolated_listed.contains(forbidden), "isolated unfolded must omit " + forbidden)
+    debug_assert(mcp_tool_hidden_for_session(true, forbidden), "isolated must refuse direct " + forbidden)
+    debug_assert(mcp_indirect_decl(true, forbidden).is_err(), "isolated must refuse station_tool " + forbidden)
+  }
+}

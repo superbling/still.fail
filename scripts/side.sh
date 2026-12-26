@@ -15,33 +15,17 @@ status=0
 for part in $parts; do
   echo "· side: $part"
   case $part in
-    # The station's of real processes and the file system as they take their time (station/side): a lock across
-    # processes, logs followed by fs.watch, two endpoints on one station's key at a real iroh-relay, and iOS Simulators.
-    # The full Pion station E2E and scale files run separately under `station-pion` and `pion-scale` below so side-mac stays within its budget.
-    # Keep the native parts list in sync with `station/package.json` `test:side`.
+    # The scripts a release gives its agents (station/assets), on real processes as they take their time
+    # (station/side): the browser's against a real Chromium, a sandbox's connection gone silent. The full Pion station
+    # E2E and scale files run separately under `station-pion` and `pion-scale` below.
     station) (
       cd station
-      # Non-screen side tests each use isolated temp dirs and ephemeral ports, so run them concurrently
-      # to keep `side-mac` well under its 10-minute budget even when iOS Simulator rendering spikes under load;
-      # keep `side/screen-*.test.ts` serial because they share `SIM_SHARED_UDID`, `SIM_DUO_UDID`, and the desktop screen.
-      node ../scripts/native.ts run mesh runner archive-rs pion-reader iroh-relay mesh-relay -- sh -c '
-        rc=0
-        set --
-        for f in side/*.test.ts; do
-          case $f in side/pion-station-*.test.ts|side/pion-scale-gate.test.ts|side/screen-*.test.ts) ;; *) set -- "$@" "$f" ;; esac
-        done
-        if [ $# -gt 0 ]; then
-          node --import ./test/setup-env.mjs --test --test-concurrency="${STILLFAIL_SIDE_STATION_JOBS:-4}" "$@" || rc=1
-        fi
-        set --
-        for f in side/screen-*.test.ts; do
-          [ -e "$f" ] && set -- "$@" "$f"
-        done
-        if [ $# -gt 0 ]; then
-          node --import ./test/setup-env.mjs --test --test-concurrency=1 "$@" || rc=1
-        fi
-        exit $rc
-      '
+      # (each uses isolated temp dirs and ephemeral ports, so they run concurrently)
+      set --
+      for f in side/*.test.ts; do
+        case $f in side/pion-station-*.test.ts|side/pion-scale-gate.test.ts) ;; *) set -- "$@" "$f" ;; esac
+      done
+      node --import ./test/setup-env.mjs --test --test-concurrency="${STILLFAIL_SIDE_STATION_JOBS:-4}" "$@"
     ) || status=1 ;;
     # The full Pion station's real-machine E2E suite (station/side/pion-station-*.test.ts), using the prebuilt
     # `station-pion` and `pion-reader` binaries via scripts/native.ts instead of resolving/building per test file.
@@ -50,7 +34,7 @@ for part in $parts; do
     station-pion) (
       # The two-station run beside them takes the built host by its path.
       (cd station && \
-        node ../scripts/native.ts run mesh runner archive-rs pion-reader launcher station-pion cli -- sh -ec '
+        node ../scripts/native.ts run mesh runner archive-rs pion-reader launcher station-pion cli iroh-relay -- sh -ec '
           export STILLFAIL_MB_STATION_BIN="${STILLFAIL_STATION_PION:?}"
           exec node --import ./test/setup-env.mjs --test --test-concurrency="${STILLFAIL_SIDE_PION_JOBS:-3}" \
             side/pion-station-*.test.ts ../pion/station-host/tests/peer_multistation_e2e.mjs
@@ -100,7 +84,9 @@ for part in $parts; do
       E2E_PORT=28780 E2E_RELAY=28789 bash scripts/e2e-local.sh locks-all) || status=1 ;;
     # A rig end to end (e2e/rigs.ts): a machine enrolled as alice's rig beside the test station, asked for by
     # a chat's agent, granted, used, taken back (scripts/e2e-local.sh rigs-all), on ports and directories of its own.
-    rigs) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs E2E_STATION=/tmp/side-rigs-$(id -u) E2E_PORT=28720 \
+    # First what its stand-in agent does where the run comes to it by chance.
+    rigs) node --test e2e/fake/claude.test.mjs || status=1
+      (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs E2E_STATION=/tmp/side-rigs-$(id -u) E2E_PORT=28720 \
       E2E_RELAY=28729 bash scripts/e2e-local.sh rigs-all) || status=1 ;;
     # A station added by a code of six characters: the core's end, the cloud's mailbox and the Pion station's `enroll`.
     pair) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-pair E2E_STATION=/tmp/side-pair-$(id -u) E2E_PORT=28960 \
@@ -114,18 +100,6 @@ for part in $parts; do
     # ports and directories of its own.
     move) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-move E2E_STATION=/tmp/side-move-$(id -u) E2E_PORT=28820 \
       E2E_RELAY=28829 bash scripts/e2e-local.sh move-all) || status=1 ;;
-    # The same suites under the names they had while the TypeScript core drove those above (the Pion core drives
-    # every one now), on ports of their own (28840..28949) so they never collide with a run of those.
-    locks-pion) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-locks-pion E2E_STATION=/tmp/side-locks-pion-$(id -u) E2E_PORT=28840 \
-      E2E_RELAY=28849 bash scripts/e2e-local.sh locks-all) || status=1 ;;
-    locks-moved-pion) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-locks-moved-pion E2E_STATION=/tmp/side-moved-pion-$(id -u) E2E_PORT=28860 \
-      E2E_RELAY=28869 bash scripts/e2e-local.sh locks-moved-all) || status=1 ;;
-    locks-as-moved-pion) (E2E_LOCKS_MOVED=1 E2E_WORK=${RUNNER_TEMP:-/tmp}/side-locks-as-moved-pion E2E_STATION=/tmp/side-asmoved-pion-$(id -u) \
-      E2E_PORT=28880 E2E_RELAY=28889 bash scripts/e2e-local.sh locks-all) || status=1 ;;
-    rigs-pion) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs-pion E2E_STATION=/tmp/side-rigs-pion-$(id -u) E2E_PORT=28900 \
-      E2E_RELAY=28909 bash scripts/e2e-local.sh rigs-all) || status=1 ;;
-    rigs-as-moved-pion) (E2E_LOCKS_MOVED=1 E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs-as-moved-pion E2E_STATION=/tmp/side-rigsmoved-pion-$(id -u) \
-      E2E_PORT=28920 E2E_RELAY=28929 bash scripts/e2e-local.sh rigs-all) || status=1 ;;
     # The Pion core's C bridge to `core_api.h` (pion/client-core/packages/core_abi/native/core_abi_test.c): its threads,
     # wakes and timers on real time, each held to a bound of milliseconds (a timer fires in under 1000, a stop ends in
     # under 200), so a loaded machine can miss one; and the end-to-end runs' stdio driver's framing
@@ -134,7 +108,7 @@ for part in $parts; do
       d=$(mktemp -d) || exit 1
       trap 'rm -rf "$d"' EXIT
       n=pion/client-core/packages/core_abi/native &&
-        cc -O1 -Wall -Wextra -Werror -I pion/client-core/packages/core_abi/native -I "$n" -o "$d/core_abi_test" "$n/core_abi_test.c" "$n/core_pion.c" -lpthread &&
+        cc -O1 -Wall -Wextra -Werror -I pion/client-core/packages/core_abi/native -I "$n" -o "$d/core_abi_test" pion/client-core/packages/core_abi/native/core_abi_test.c "$n/core_pion.c" -lpthread &&
         "$d/core_abi_test" &&
         cc -O1 -Wall -Wextra -Werror -I "$n" -o "$d/core_queue_order_test" "$n/core_queue_order_test.c" -lpthread &&
         "$d/core_queue_order_test" &&

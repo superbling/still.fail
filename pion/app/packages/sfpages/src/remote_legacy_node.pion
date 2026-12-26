@@ -32,24 +32,10 @@ pub fn remote_close_tab_clean(src : sfbase::Source, ws : String, key : String) -
 ///|
 /// Open a browser tab on `station` into workspace `ws`'s remote workbench (reusing last seen or creating a new tab).
 pub fn remote_open_station_browser_tab(src : sfbase::Source, ws : String, station : String) -> Unit {
-  let sr = signals::untracked(fn() {
-    src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station))]; collections::ordered_map_from_array(pairs) })).get()
-  })
-  if !sr.is_confirmed_known() {
-    return
+  let sr = signals::untracked(fn() { src.topic("screens", collections::ordered_map_from_array([("station", codec::Json::String(station))])).get() })
+  if sfbase::station_browser_screen(src, station, sr) is Some(screen) {
+    remote_tab_show(src, ws, sfbase::RemoteTab::Screen(sfbase::ScreenAt::{ station, screen, title: "", until_gone: false }))
   }
-  let sval = sr.value
-  let listed = sfbase::confirmed_user_browser_ids(sr)
-  let target = match settings::browser_tab_to_open(station, listed) {
-    Some(id) => id
-    Option::None => {
-      if !(settings::flag(sval, "browser") && settings::flag(sval, "control")) {
-        return
-      }
-      settings::new_browser_tab(src.call, station, listed, failed_said(sf::t("web-pages.screen.openBrowserWhat")))
-    }
-  }
-  remote_tab_show(src, ws, sfbase::RemoteTab::Screen(sfbase::ScreenAt::{ station: station, screen: target, title: "", until_gone: false }))
 }
 
 ///|
@@ -188,10 +174,7 @@ pub fn remote_row_step(src : sfbase::Source, ws : String, delta : Int) -> Unit {
   let asks_t = (src.asks_terminals)()
   let (rows, front) = signals::untracked(fn() {
     let lines = remote_lines(src, ws, asks_t)
-    let confirmed = collections::arr_filter(remote_rows_of(lines), fn(r) {
-      remote_row_confirmed(src, r) && !remote_tab_in_window(remote_row_tab(r))
-    })
-    (confirmed, remote_front_in(src, ws, lines))
+    (collections::arr_filter(remote_rows_of(lines), fn(r) { !remote_tab_in_window(remote_row_tab(r)) }), remote_front_in(src, ws, lines))
   })
   guard !rows.is_empty() else { return }
   let at = match front {
@@ -464,23 +447,30 @@ pub fn remote_page_node(v : view::View, src : sfbase::Source, ws : () -> String,
 }
 
 ///|
-/// The online stations of workspace `ws` a new terminal can be opened on (⌘T's).
-fn remote_terminal_stations(src : sfbase::Source, ws : String) -> Array[(String, String)] {
-  signals::untracked(fn() { collections::arr_filter(remote_online_stations(src, ws), fn(st) { remote_can_term(src, st.0) }) })
+/// ⌘T on `station` in workspace `ws`'s workbench: a new terminal where one can be opened on it (remote_can_term), its
+/// browser where it lets in to none; said why where it has not told yet.
+fn remote_new_tab(src : sfbase::Source, ws : String, station : String) -> Unit {
+  if signals::untracked(fn() { remote_can_term(src, station) }) {
+    return remote_tab_show(src, ws, sfbase::RemoteTab::Terminal(sfbase::TerminalAt::{ station, terminal: "new", watch: false, cwd: "" }))
+  }
+  let terms = signals::untracked(fn() { src.topic("terminals", collections::ordered_map_from_array([("station", codec::Json::String(station))])).get() })
+  if (src.asks_terminals)() && !sfbase::cap_settled(terms) {
+    sfbase::station_wait_said(src, station, terms)
+  } else {
+    remote_open_station_browser_tab(src, ws, station)
+  }
 }
 
 ///|
 /// Station `address`'s heading's ＋ menu (remote_station_head_node's): 新建终端 where a terminal can be opened on it,
-/// 新建浏览器标签页 where its browser can be reached; picked, across the whole screen (`at` Whole) its page, in a side
-/// column a tab of workspace `ws`'s workbench brought to the front, then `on_pick`.
+/// 新建浏览器标签页 where a new tab of its browser can be asked for (its tabs only to look at are rows under it); picked,
+/// across the whole screen (`at` Whole) its page, in a side column a tab of workspace `ws`'s workbench brought to the
+/// front, then `on_pick` where one was.
 fn remote_station_add_menu(src : sfbase::Source, ws : String, at : sf::ListAt, address : String, on_pick : () -> Unit) -> Array[Option[sf::MenuItem]] {
-  let (term, browse) = signals::untracked(fn() { (remote_can_term(src, address), remote_can_browse(src, address)) })
+  let (term, new_tab) = signals::untracked(fn() { (remote_can_term(src, address), remote_can_new_tab(src, address)) })
   let out : Array[Option[sf::MenuItem]] = []
   if term {
     out.push(Some(sf::menu_item_of(sf::t("web-pages.terminal.new"), icon="terminal", fn() {
-      if !signals::untracked(fn() { remote_can_term(src, address) }) {
-        return
-      }
       if at == .Whole {
         sfbase::open_terminal(address, "new", "", "")
       } else {
@@ -489,12 +479,9 @@ fn remote_station_add_menu(src : sfbase::Source, ws : String, at : sf::ListAt, a
       }
     }),))
   }
-  if browse {
+  if new_tab {
     out.push(Some(sf::menu_item_of(sf::t("web-pages.remote.newBrowserTab"), icon="web", fn() {
-      remote_new_browser_view_workbench(src, ws, at, address)
-      if at != .Whole {
-        on_pick()
-      }
+      if remote_new_browser_tab_workbench(src, ws, at, address) && at != .Whole { on_pick() }
     }),))
   }
   out
@@ -502,7 +489,7 @@ fn remote_station_add_menu(src : sfbase::Source, ws : String, at : sf::ListAt, a
 
 ///|
 /// An online station's heading in the remote list (sf's list_heading_node's room and words, `at` where its list stands)
-/// in `parent`: its name (`name`), on one line, and at its end, where a view can be made on it (a terminal, its
+/// in `parent`: its name (`name`), on one line, and at its end, where a view can be made on it (a terminal, a tab of its
 /// browser), its ＋ (remote_station_add_menu from it), named by the station so each station's reads apart. The ＋ stands
 /// on the heading's line, centred on it and reaching over and under it without making it taller (a box of no height in
 /// its middle): its end where the rows' × stands under a mouse (concentric with their corner), where their words end
@@ -525,7 +512,7 @@ fn remote_station_head_node(parent : view::View, src : sfbase::Source, ws : () -
         sf::words_node(n, name, fn() { sf::theme().chat_list.heading_words }, loc="src/sfpages/remote_node.pion@stillfail") |> ignore
       }, loc="src/sfpages/remote_node.pion@stillfail")
       |> ignore
-      line.show(fn() { remote_can_term(src, address) || remote_can_browse(src, address) }, fn(k) {
+      line.show(fn() { remote_can_term(src, address) || remote_can_new_tab(src, address) }, fn(k) {
         k
         .width(.Is(Some(side)), loc="src/sfpages/remote_node.pion@stillfail")
         .height(.Is(Some(0.0)), loc="src/sfpages/remote_node.pion@stillfail")
@@ -673,11 +660,7 @@ pub fn remote_workbench_node(v : view::View, src : sfbase::Source, ws : () -> St
       None => collections::opt_map_or(collections::arr_get(signals::untracked(fn() { remote_online_stations(src, cur_ws) }), 0), "", fn(s) { s.0 })
     }
     guard station != "" else { return false }
-    if collections::arr_any(remote_terminal_stations(src, cur_ws), fn(s) { s.0 == station }) {
-      remote_tab_show(src, cur_ws, sfbase::RemoteTab::Terminal(sfbase::TerminalAt::{ station: station, terminal: "new", watch: false, cwd: "" }))
-    } else {
-      remote_open_station_browser_tab(src, cur_ws, station)
-    }
+    remote_new_tab(src, cur_ws, station)
     true
   })
   // ⌘W: the tab shown closed (one opened only: the first row shown by default has none to close)
@@ -763,59 +746,25 @@ enum RemoteLine {
 }
 
 ///|
-/// Row `r` opened: across the whole screen its own page (a screen's, a terminal's); in a side column a tab of the
-/// workbench beside it, brought to the front. Re-reads live confirmed `terminals`/`screens` at invocation time.
+/// Row `r` opened: across the whole screen its own page (remote_row_open); in a side column a tab of the workbench beside
+/// it, brought to the front.
 fn remote_row_open_workbench(src : sfbase::Source, ws : String, at : sf::ListAt, r : RemoteRow) -> Unit {
-  if r.kind == "terminal" {
-    let tr = signals::untracked(fn() { src.topic("terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(r.station))]; collections::ordered_map_from_array(pairs) })).get() })
-    guard tr.is_confirmed_known() else { return }
-    let live = remote_live_terminal(settings::items(tr.value, "terminals"), r.id)
-    guard live is Some(t) else { return }
-    let live_cwd = settings::text(Some(t), "cwd")
-    let live_watch = !settings::flag(tr.value, "open")
-    match at {
-      sf::ListAt::Whole => sfbase::open_terminal(r.station, r.id, live_cwd, "", watch=live_watch)
-      _ => remote_tab_show(src, ws, sfbase::RemoteTab::Terminal(sfbase::TerminalAt::{ station: r.station, terminal: r.id, watch: live_watch, cwd: live_cwd }))
-    }
-  } else {
-    let sr = signals::untracked(fn() { src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(r.station))]; collections::ordered_map_from_array(pairs) })).get() })
-    guard sr.is_confirmed_known() else { return }
-    let live = remote_live_screen(settings::items(sr.value, "screens"), r.id)
-    guard live is Some(sc) else { return }
-    let live_title = settings::text(Some(sc), "title")
-    match at {
-      sf::ListAt::Whole => sfbase::open_screen(r.station, r.id, Some(live_title))
-      _ => remote_tab_show(src, ws, sfbase::RemoteTab::Screen(sfbase::ScreenAt::{ station: r.station, screen: r.id, title: live_title, until_gone: false }))
-    }
+  match at {
+    sf::ListAt::Whole => remote_row_open(src, r)
+    _ => remote_tab_show(src, ws, remote_row_tab(r))
   }
 }
 
 ///|
-/// A new view of station `address`'s browser: a new tab of its own where it lets this person drive it, else (its tabs
-/// only to look at) the one last seen or its last; across the whole screen (`at` Whole) its page, in a side column a tab
-/// of workspace `ws`'s workbench brought to the front.
-fn remote_new_browser_view_workbench(src : sfbase::Source, ws : String, at : sf::ListAt, address : String) -> Unit {
-  let sr = signals::untracked(fn() { src.topic("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(address))]; collections::ordered_map_from_array(pairs) })).get() })
-  if !sr.is_confirmed_known() {
-    return
-  }
-  let sv = sr.value
-  let listed = sfbase::confirmed_user_browser_ids(sr)
-  let target = if settings::flag(sv, "browser") && settings::flag(sv, "control") {
-    settings::new_browser_tab(src.call, address, listed, failed_said(sf::t("web-pages.screen.openBrowserWhat")))
-  } else {
-    match settings::browser_tab_to_open(address, listed) {
-      Some(id) => id
-      Option::None =>
-
-      collections::arr_last(collections::arr_map(collections::arr_filter(settings::items(sv, "screens"), fn(sc) { settings::text(Some(sc), "kind") == "browser" && !settings::flag(Some(sc), "opening") }), fn(sc) { settings::text(Some(sc), "id") }))
-      .unwrap_or("")
-    }
-  }
-  guard target != "" else { return }
+/// A new tab of station `address`'s browser (sfbase::station_new_tab): across the whole screen (`at` Whole) its page, in a
+/// side column a tab of workspace `ws`'s workbench brought to the front. Whether one was opened; none, said why.
+fn remote_new_browser_tab_workbench(src : sfbase::Source, ws : String, at : sf::ListAt, address : String) -> Bool {
+  let sr = signals::untracked(fn() { src.topic("screens", collections::ordered_map_from_array([("station", codec::Json::String(address))])).get() })
+  guard sfbase::station_new_tab(src, address, sr) is Some(screen) else { return false }
   if at == .Whole {
-    sfbase::open_screen(address, target, Option::None)
+    sfbase::open_screen(address, screen, Option::None)
   } else {
-    remote_tab_show(src, ws, sfbase::RemoteTab::Screen(sfbase::ScreenAt::{ station: address, screen: target, title: "", until_gone: false }))
+    remote_tab_show(src, ws, sfbase::RemoteTab::Screen(sfbase::ScreenAt::{ station: address, screen, title: "", until_gone: false }))
   }
+  true
 }

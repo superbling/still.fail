@@ -1,5 +1,8 @@
 import "base_codec"
+import "host_mesh"
+import "host_plugins"
 import "host_runtime"
+import "host_vault"
 import "js_json"
 import "station_drivers"
 import "station_sys"
@@ -71,8 +74,17 @@ struct WarmAgent {
 // process before left running, its session open on it and its output read on from what was acknowledged, as its
 // snapshot `snap` (Node's, "" for none) and its environment `env` say it. `known`: whether the Claude token it holds is
 // the one `spec` names. `expires`: when the one a Claude Code in a terminal holds runs out.
-fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : String, link : RunnerSocket, first : WarmTurn, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, taken : Bool, snap : String, env : Array[String], known : Bool, retry_open~ : Bool = false, profile_id~ : String = "", vibe_share~ : Option[host_upkeep::ShareHandle] = None, vibe_ws~ : String = "", resume_lost~ : Bool = false, expires~ : Option[Int64] = None) -> Result[WarmAgent,String] {
+fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : String, link : RunnerSocket, first : WarmTurn, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, taken : Bool, snap : String, env : Array[String], known : Bool, retry_open~ : Bool = false, force_fold~ : Bool = false, profile_id~ : String = "", vibe_share~ : Option[host_upkeep::ShareHandle] = None, vibe_ws~ : String = "", resume_lost~ : Bool = false, expires~ : Option[Int64] = None, plugins~ : Option[host_plugins::PluginTools] = None, vault~ : Option[host_vault::VaultDoor] = None) -> Result[WarmAgent,String] {
   let io = link_io(w,link)
+  if spec.runtime is Acp {
+    match generic_runtime_plugin(spec) {
+      Some(plugin_id) => {
+        let ws = plugin_runtime_workspace(Some(w), first.input.data, first.input.ws)
+        return plugin_runtime_agent(w, spec, plugin_id, ws, io, first, stop, leave, taken, profile_id=profile_id, plugins=plugins, vault=vault)
+      }
+      None => ()
+    }
+  }
   match spec.runtime {
     Agy | Devin | Grok | Hermes | Kiro | Fx | Vibe | Acp => {
       let input = first.input
@@ -95,7 +107,11 @@ fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : Stri
       if taken {
         let peers = "STILLFAIL_PEER_HTTP"
         p.take(said,input.resume,input.mcp_url,env_value(env,peers) == spec.env_var(peers).unwrap_or(""),borrowed=borrowed)
-        if spec.runtime is Agy { state.tracker.session_id = p.session; state.sync(clock_now_ms(w)) }
+        if spec.runtime is Agy {
+          state.tracker.session_id = p.session
+          state.sync(clock_now_ms(w))
+          set_agy_fold_tools_input(input, p.warm.agy_fold_tools)
+        }
         if spec.runtime is Acp {
           if p.generic_id == "" || p.session == "" { return Err("ACP runner has no matching session identity") }
           if !(said is Obj(_)) { take_generic_transcript(p.kept,p.generic_id,p.session)? }
@@ -124,7 +140,7 @@ fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : Stri
       Ok(WarmAgent::{ idle: None,
         bg: bg,
         turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit,String] {
-          let result = acp_exchange(Some(w),p,spec,t.prompt,t.input,stop,retry_open=retry_open,fail_kind=fk)
+          let result = acp_exchange(Some(w),p,spec,t.prompt,t.input,stop,retry_open=retry_open,force_fold=force_fold,fail_kind=fk)
           // (one let go as the station stops goes on under the next process: its transcript not cut)
           match result { Err(e) if !host_runtime::cancelled(leave) => { p.warm.devin_usage = None; p.kept.cut_short(host_runtime::cancelled(stop) || host_runtime::cancelled(t.input.stop),e,on_live=acp_emit_live(t.input,AcpRun::of(spec,t.input).secrets)) }; _ => () }
           result
@@ -178,6 +194,7 @@ fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : Stri
 fn claude_agent(w : World, io : AgentIo, token : Option[String], known : Bool, launched_id : String, profile_id~ : String, resume_lost~ : Bool = false, runner~ : String = "", snap~ : String = "", expires~ : Option[Int64] = None, names~ : RunnerNames = RunnerNames::none()) -> WarmAgent {
   let credential = ActiveCredential::{token:token,known:known}
   let scanner = BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES)
+  let reads = ClaudeReads::new(names=snapshot_names(snap))
   let pending_resume_lost : Array[Bool] = [resume_lost]
   let tasks = ClaudeTasks::new(clock=fn() -> Double { clock_now_ms(w).to_double() }, snap=snap)
   WarmAgent::{ idle: Some(ClaudeIdle::{ scanner, tasks, credential, io }),
@@ -208,12 +225,12 @@ fn claude_agent(w : World, io : AgentIo, token : Option[String], known : Bool, l
       } else {
         io.write
       }
-      let result = stream_turn(w,prompt,t.input,credential,launched_id,write_fn,io.read,scanner,io.consumed,fail_kind=fk,tasks=Some(tasks),backgrounds=fn() -> Bool { message_first(w,t.input.data,profile_id) },names=names)
+      let result = stream_turn(w,prompt,t.input,credential,launched_id,write_fn,io.read,scanner,io.consumed,fail_kind=fk,tasks=Some(tasks),backgrounds=fn() -> Bool { message_first(w,t.input.data,profile_id) },names=names,reads=reads)
       if result.is_ok() { tasks.turn.busy = false; tasks.turn.compacting = None }
       result
     },
     leavable: fn() -> Bool { !pending_resume_lost[0] },
-    close: fn(left : Bool) -> String { if left { claude_snapshot(launched_id,runner,tasks.turn,expires) } else { "" } },
+    close: fn(left : Bool) -> String { if left { claude_snapshot(launched_id,runner,tasks.turn,expires,names=reads.names) } else { "" } },
     outlived: None,
     sign_in_expired: None,
     credential_lease: None,
@@ -236,5 +253,5 @@ fn still_open(w : World, kind : station_drivers::RuntimeKind, home : String, ses
 }
 
 fn agy_retryable_open_error(e : String) -> Bool {
-  e == AGY_NO_CATALOG_ERR || e == AGY_NO_EXPERIMENTS_ERR || e == AGY_MCP_STATE_FAILED_ERR
+  e == AGY_NO_CATALOG_ERR || e == AGY_NO_EXPERIMENTS_ERR || e == AGY_MCP_STATE_FAILED_ERR || e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR
 }

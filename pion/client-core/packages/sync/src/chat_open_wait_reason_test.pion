@@ -1,0 +1,154 @@
+// Verifies low-cardinality `waiting_reason` codes recorded for `CoreEvent::Waiting` paths in `answer_chat_topic`
+// (`cc_chat_open_trace.pion`, `cc_chat_open_sync.pion`, `cc_topics_chat.pion`, `cc_chat_station.pion`) and confirms
+// non-waiting and error paths leave no stale reason behind.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+fn cow_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("chat_open_wait_reason_test: " + msg)
+  }
+}
+
+fn cow_wait(core : ClientCore, ev : Option[protocol::CoreEvent], want : String, label : String) -> Unit {
+  cow_must(ev is Some(protocol::CoreEvent::Waiting(_)), label + ": expected Waiting")
+  let got = core.take_chat_wait_reason()
+  cow_must(got == want, label + ": expected reason '" + want + "', got '" + got + "'")
+  cow_must(core.take_chat_wait_reason() == "", label + ": take clears reason")
+}
+
+fn cow_live_core(rt : effect::Runtime, label : String, st : String) -> (ClientCore, sql::Sql) {
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, _k) { () },
+    stream_k: fn(_p, _h, _c, _k) { () },
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(_h, _c, on_open, on_chunk, _k) {
+      on_open([])
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let (core, db, _emitted) = b6c2a_cor_setup_core(rt, label, st, tr, es=Some(es))
+  core.start()
+  b6c2a_cor_pump(rt, 100)
+  (core, db)
+}
+
+test "chat open waiting_reason covers selector, auth, archive, session, and pending gates" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let (core, db) = th_core(rt, sim_db)
+  let host = th_host(core, rt, "")
+
+  // 1. no_selector
+  let no_sel = protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws-h/st1"))] }
+  cow_wait(core, core.answer_chat_topic(1L, no_sel, host), "no_selector", "no_selector")
+
+  // 2. archived_detail (real SQLite: archived session without chat row or threads list)
+  let (_real_sh, real_db) = spki_open_real_db(rt, "acct-cow-arch")
+  let arch_core = ClientCore::new("ws-h", "ws-h/st1", rt, real_db, core_offline_transport(), fn() -> Unit {})
+  arch_core.set_viewer("alice@still.fail", sub="u-alice", role="owner", device_id="dev-1")
+  let ws_json = "{\"id\":\"ws-h\",\"name\":\"Host\",\"rev\":1,\"members\":[],\"stations\":[{\"id\":\"st1\",\"name\":\"Tokyo\",\"online\":true}]}"
+  cow_must(store::upsert_workspace(real_db, "ws-h", ws_json, confirmed=Some(1000L)) is sql::SqlResult::Ok(_), "upsert workspace")
+  cow_must(
+    real_db.exec("INSERT INTO session(station, key, listed, summary) VALUES ('ws-h/st1', 'sess-arch', 0, '{\"archivedAt\":1000}')") is sql::SqlResult::Ok(_),
+    "insert archived session",
+  )
+  let arch_host = th_host(arch_core, rt, "")
+  let arch_topic = protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws-h/st1")), ("session", base_codec::json_str("sess-arch"))] }
+  cow_wait(arch_core, arch_core.answer_chat_topic(2L, arch_topic, arch_host), "archived_detail", "archived_detail")
+
+  // 3. session_uncached (online, usable, detail_reading in flight)
+  let (live, _live_db) = cow_live_core(rt, "cow-gates", "ws/s1")
+  let live_host = th_host(live, rt, "")
+  live.transcripts.detail_reading.set(tk("ws/s1", "sess-new"), (1, 0L))
+  let sess_topic = protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws/s1")), ("session", base_codec::json_str("sess-new"))] }
+  cow_wait(live, live.answer_chat_topic(3L, sess_topic, live_host), "session_uncached", "session_uncached")
+  live.transcripts.detail_reading.remove(tk("ws/s1", "sess-new"))
+
+  // 4. dest_station_unreadable (readable origin moved to revoked/purged destination workspace)
+  let _ = store::put_moved(db, "ws-h/st1", "sess-mv", Some(store::MovedTo::{ station: "ws-dest/st9", thread: Some(9), there: Some(9), at: Some(1000L), came: false }))
+  let _ = core.membership.latch_purge("ws-dest", ["ws-dest/st9"])
+  let moved_topic = protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws-h/st1")), ("session", base_codec::json_str("sess-mv"))] }
+  cow_wait(core, core.answer_chat_topic(4L, moved_topic, host), "dest_station_unreadable", "dest_station_unreadable")
+
+  // 5. chat_unconfirmed and pending_unconfirmed (workspace & stations preconfirmed, chat key not confirmed)
+  let gen = core.auth.workspace_auth_gen("ws-h").to_int64()
+  let _ = core.membership.install_pending_auth_confirm("ws-h", gen, 2L, preconfirm_keys=["workspace:ws-h", "stations:ws-h"])
+  let th_topic = protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws-h/st1")), ("thread", base_codec::json_int(7))] }
+  cow_wait(core, core.answer_chat_topic(5L, th_topic, host), "chat_unconfirmed", "chat_unconfirmed")
+
+  let op = PendingChatOp::{
+    station: "ws-h/st1",
+    client_key: "new:cow-1",
+    title: "Pending",
+    created_at: 1000L,
+    ask: None,
+    place_ask: None,
+    from_station: None,
+    made: None,
+    failed: None,
+    failed_code: None,
+    listed: false,
+    making: false,
+    unsent: false,
+    queue: [],
+    inbox_done: false,
+  }
+  core.local_outbox.queue_pending(op)
+  let pend_topic = protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws-h/st1")), ("session", base_codec::json_str("new:cow-1"))] }
+  cow_wait(core, core.answer_chat_topic(6L, pend_topic, host), "pending_unconfirmed", "pending_unconfirmed")
+
+  // 6. station_unreadable, pending_station, made_pending_gate (workspace revoked)
+  core.membership.revoked.set("ws-h", true)
+  cow_wait(core, core.answer_chat_topic(7L, th_topic, host), "station_unreadable", "station_unreadable")
+  cow_wait(core, core.answer_chat_topic(8L, pend_topic, host), "pending_station", "pending_station")
+  cow_wait(core, core.answer_made_pending_chat_fallback(9L, "ws-h/st1", "sess-made", 7, op, host), "made_pending_gate", "made_pending_gate")
+
+  // 7. Error path after a Waiting clears stale reason
+  core.membership.clear_revoked("ws-h")
+  core.membership.clear_pending_auth_confirm("ws-h")
+  let _ = core.chat_wait_event(99L, "stale")
+  let bad_ev = core.answer_chat_topic(10L, protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str("ws-h/st1")), ("session", base_codec::json_str("new:missing"))] }, host)
+  cow_must(bad_ev is Some(protocol::CoreEvent::Err(_, _)), "error expected")
+  cow_must(core.take_chat_wait_reason() == "", "error path clears stale reason")
+}
+
+test "chat open waiting_reason covers prepare_chat_open_sync branches and non-waiting immediate open" {
+  let rt = effect::Runtime::new()
+  let st = "ws/s1"
+  let (core, db) = cow_live_core(rt, "cow-sync", st)
+  let host = th_host(core, rt, "")
+
+  // 1. cold_fetch (online, no span)
+  cow_wait(core, core.prepare_chat_open_sync(1L, st, 10, true, false, true, shown_online=true), "cold_fetch", "cold_fetch")
+
+  // 2. cold_connecting (offline, shown_online, no span)
+  cow_wait(core, core.prepare_chat_open_sync(2L, st, 11, false, false, true, shown_online=true), "cold_connecting", "cold_connecting")
+
+  // 3. unread_range (unread target 61 -> window [11..110], held entry 1 outside window, online)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(12, 120, 60, 60)])
+  b6c2a_cor_seed_entries(db, st, 12, 1, 1)
+  cow_wait(core, core.prepare_chat_open_sync(3L, st, 12, true, false, true, shown_online=true), "unread_range", "unread_range")
+
+  // 4. unread_connecting (unread target without held entries, offline but shown_online)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(13, 120, 60, 60)])
+  cow_wait(core, core.prepare_chat_open_sync(4L, st, 13, false, false, true, shown_online=true), "unread_connecting", "unread_connecting")
+
+  // 5. visited_jump (has span 1, latest_from=71, >= 1 page behind, online)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(14, 120, 120, 0)])
+  b6c2a_cor_seed_entries(db, st, 14, 1, 1)
+  cow_wait(core, core.prepare_chat_open_sync(5L, st, 14, true, false, true, shown_online=true), "visited_jump", "visited_jump")
+
+  // 6. Immediate non-waiting open leaves waiting_reason empty
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(15, 2, 2, 0)])
+  b6c2a_cor_seed_entries(db, st, 15, 1, 2)
+  let warm_ev = core.answer_chat_topic(6L, protocol::Topic::{ name: "chat", params: [("station", base_codec::json_str(st)), ("thread", base_codec::json_int(15))] }, host)
+  cow_must(warm_ev is Some(protocol::CoreEvent::View(_, _)), "immediate open returns View")
+  cow_must(core.take_chat_wait_reason() == "", "immediate open leaves waiting_reason empty")
+}

@@ -4,6 +4,11 @@
 // a step's size halved to its least as it runs out and doubled again after steps that held; a task after those it runs
 // after; the register made of `maintenance.json` (`maint_gen.pion`).
 
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+
 fn maint_must(ok : Bool, what : String) -> Unit {
   if !ok {
     panic("maint: " + what)
@@ -136,4 +141,56 @@ test "the register is maintenance.json's and its kept counts read back" {
   maint_must(maint_kept_of(Some(maint_kept_json(2, 3))) == (2, 3), "kept read back")
   maint_must(maint_kept_of(Some("not json")) == (0, 0), "unreadable: none")
   maint_must(maint_kept_key("index:x") == "task index:x", "key")
+}
+
+test "maint_trim reclaims free pages without calling wal_checkpoint or clearing dirty writes" {
+  let mut free = 320L
+  let mut vacuums = 0
+  let mut saw_checkpoint = false
+  let sh = shell::Shell::stood_in(
+    effect::Runtime::new(),
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.open" {
+        return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+      }
+      if op == "sql.close" {
+        return shell::AskResult::Ok(base_codec::json_null())
+      }
+      let stmt = match base_codec::json_get(args, "sql") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      if stmt.contains("wal_checkpoint") {
+        saw_checkpoint = true
+        panic("maint_trim must not run wal_checkpoint: " + stmt)
+      }
+      if op == "sql.all" && stmt == "PRAGMA auto_vacuum" {
+        return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_int(2)])]))
+      }
+      if op == "sql.all" && stmt == "PRAGMA freelist_count" {
+        return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_int64(free)])]))
+      }
+      if op == "sql.exec" && stmt == "PRAGMA incremental_vacuum(256)" {
+        vacuums += 1
+        free = if free > 256L { free - 256L } else { 0L }
+        return shell::AskResult::Ok(base_codec::json_null())
+      }
+      if op == "sql.exec" {
+        return shell::AskResult::Ok(base_codec::json_null())
+      }
+      shell::AskResult::Err(shell::ShellError::{ message: "unexpected " + op + ": " + stmt })
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, "acct-maint-trim") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  maint_must(db.exec("UPDATE meta SET value='x'") is sql::SqlResult::Ok(_), "initial dirty write")
+  maint_must(db.wal_dirty_writes() == 1L, "one dirty write before trim")
+  maint_must(maint_trim(db, None, 256) is MaintStepped::More(true), "first step leaves free pages")
+  maint_must(vacuums == 1 && free == 64L && !saw_checkpoint && db.wal_dirty_writes() == 2L, "first step keeps dirty writes and runs no checkpoint")
+  maint_must(maint_trim(db, None, 256) is MaintStepped::More(false), "second step clears remaining free pages")
+  maint_must(vacuums == 2 && free == 0L && !saw_checkpoint && db.wal_dirty_writes() == 3L, "second step keeps dirty writes and runs no checkpoint")
 }

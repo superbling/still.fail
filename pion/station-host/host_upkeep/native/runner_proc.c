@@ -17,6 +17,8 @@ int hu_runner_count(const char *dir, const char *id) { (void)dir; (void)id; retu
 int hu_runner_is(int pid, const char *dir, const char *id) { (void)pid; (void)dir; (void)id; return 0; }
 int hu_runner_held(int pid) { (void)pid; return -1; }
 int hu_group_over(int pgid, int wait_ms) { (void)pgid; (void)wait_ms; return 1; }
+// (nothing is left to reap there: its end is the system's to say)
+int hu_process_over(int pid, int group) { (void)pid; (void)group; return 0; }
 int hu_runner_end(const char *dir, const char *id, int launcher, uint64_t since, int wait_ms) {
     (void)dir; (void)id; (void)launcher; (void)since; (void)wait_ms;
     return -1;
@@ -242,8 +244,11 @@ static int look(int pid, Proc *p) {
     buf[n] = '\0';
     char *open = strchr(buf, '('), *s = strrchr(buf, ')');
     unsigned long long start = 0;
-    if (!open || !s || sscanf(s + 1, " %c %d %d %d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu",
-                     &p->state, &p->ppid, &p->pgid, &p->sid, &start) != 5) return -1;
+    int threads = 0;
+    if (!open || !s || sscanf(s + 1, " %c %d %d %d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %d %*d %llu",
+                     &p->state, &p->ppid, &p->pgid, &p->sid, &threads, &start) != 6) return -1;
+    // (its first thread alone has ended: the others run on)
+    if (p->state == 'Z' && threads > 1) p->state = 'S';
     p->pid = pid;
     p->start = start;
     *s = '\0';
@@ -263,12 +268,13 @@ static int over(const Proc *was) {
     return look(was->pid, &now) != 0 || now.start != was->start || now.state == 'Z' || now.state == 'X';
 }
 
-// This user's processes. NULL: the system does not list them.
-static int *pids_of_user(int *count) {
+// This user's processes (`mine` 0, Linux: everybody's). NULL: the system does not list them.
+static int *pids_listed(int mine, int *count) {
     int cap = 1024, n = 0;
     int *out = malloc((size_t)cap * sizeof *out);
     if (!out) return NULL;
 #ifdef __APPLE__
+    (void)mine;
     for (;;) {
         int got = proc_listpids(PROC_UID_ONLY, (uint32_t)geteuid(), out, cap * (int)sizeof *out);
         if (got <= 0) { free(out); return NULL; }
@@ -287,7 +293,7 @@ static int *pids_of_user(int *count) {
         char *end;
         long pid = strtol(e->d_name, &end, 10);
         struct stat st;
-        if (*end || pid <= 1 || pid > INT_MAX || fstatat(dirfd(d), e->d_name, &st, 0) || st.st_uid != geteuid()) continue;
+        if (*end || pid <= 1 || pid > INT_MAX || (mine && (fstatat(dirfd(d), e->d_name, &st, 0) || st.st_uid != geteuid()))) continue;
         if (n == cap) {
             cap *= 2;
             int *more = realloc(out, (size_t)cap * sizeof *out);
@@ -301,6 +307,8 @@ static int *pids_of_user(int *count) {
     *count = n;
     return out;
 }
+
+static int *pids_of_user(int *count) { return pids_listed(1, count); }
 
 static int same_dir(const char *said, const char *dir, const char *real) {
     char a[PATH_MAX];
@@ -520,24 +528,94 @@ static int all_over(const Proc *ps, int n, int64_t until) {
     return 1;
 }
 
-// Whether no process of this user runs in the group `pgid`, waited for up to `wait_ms`: 1 yes, 0 one does still, -1 not
-// known. (`kill` alone finds those over and not reaped too.)
+static int ended(const Proc *p) { return p->state == 'Z' || p->state == 'X'; }
+
+#ifndef __APPLE__
+// Whether a `/proc` mounted here hides processes from some users (`hidepid`), or that cannot be read. Which of several
+// mounts is the one looked at is not asked.
+static int proc_hides(void) {
+    FILE *f = fopen("/proc/self/mountinfo", "re");
+    if (!f) return 1;
+    char *line = NULL;
+    size_t cap = 0;
+    int hides = 0;
+    while (!hides && getline(&line, &cap, f) > 0) {
+        const char *how = strstr(line, "hidepid=");
+        hides = how && how[8] != '0' && strncmp(how + 8, "off", 3);
+    }
+    if (ferror(f)) hides = 1;
+    free(line);
+    fclose(f);
+    return hides;
+}
+#endif
+
+// The processes that may be in the group `pgid`, whoever's they are. NULL: the system does not list them all.
+static int *pids_near(int pgid, int *count) {
+#ifdef __APPLE__
+    int cap = 256;
+    for (;;) {
+        int *out = malloc((size_t)cap * sizeof *out);
+        if (!out) return NULL;
+        int got = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, out, cap * (int)sizeof *out);
+        if (got > 0 && got / (int)sizeof *out < cap) { *count = got / (int)sizeof *out; return out; }
+        free(out);
+        if (got <= 0) return NULL;
+        cap *= 2;
+    }
+#else
+    (void)pgid;
+    // (it would not say who else is in the group)
+    if (proc_hides()) return NULL;
+    return pids_listed(0, count);
+#endif
+}
+
+// Whether every process of the group `pgid` was seen to be over: 1 yes, 0 one runs, -1 not known (one could not be
+// looked at, or none was seen).
+static int group_ended(int pgid) {
+    Proc p;
+    // (most often its leader runs, and nobody else need be asked)
+    if (!look(pgid, &p) && p.pgid == pgid && !ended(&p)) return 0;
+    int all = 0, seen = 0, is = 1;
+    int *pids = pids_near(pgid, &all);
+    if (!pids) return -1;
+    for (int i = 0; i < all && is > 0; i++) {
+        if (pids[i] <= 1) continue;
+        if (look(pids[i], &p)) {
+            // (gone since it was listed; else it may be of the group)
+            if (kill(pids[i], 0) && errno == ESRCH) continue;
+            is = -1;
+        } else if (p.pgid == pgid) {
+            seen = 1;
+            if (!ended(&p)) is = 0;
+        }
+    }
+    free(pids);
+    return is > 0 && !seen ? -1 : is;
+}
+
+// Whether nothing runs in the group `pgid`, waited for up to `wait_ms`: 1 yes, 0 one does still, -1 not known. (`kill`
+// alone finds those over and not reaped too.)
 int hu_group_over(int pgid, int wait_ms) {
     if (pgid <= 1) return -1;
     int64_t until = now_ms() + (wait_ms > 0 ? wait_ms : 0);
     for (;;) {
         if (kill(-pgid, 0) && errno == ESRCH) return 1;
-        int all = 0, runs = 0;
-        int *pids = pids_of_user(&all);
-        for (int i = 0; pids && i < all && !runs; i++) {
-            Proc p;
-            runs = pids[i] > 1 && !look(pids[i], &p) && p.pgid == pgid && p.state != 'Z' && p.state != 'X';
-        }
-        free(pids);
-        if (pids && !runs) return 1;
-        if (now_ms() >= until) return pids ? 0 : -1;
+        int is = group_ended(pgid);
+        // (asked twice: one that ended as they were looked through may have started another just before)
+        if (is > 0) is = group_ended(pgid);
+        if (is > 0) return 1;
+        if (now_ms() >= until) return is;
         pause_ms(5);
     }
+}
+
+// Whether `pid` (`group`: every process of the group it leads) has ended and only waits for its parent to reap it, which
+// `kill` does not tell from one that runs. 0: it runs, or is not known to have ended.
+int hu_process_over(int pid, int group) {
+    Proc p;
+    return group ? hu_group_over(pid, 0) == 1 : pid > 1 && !look(pid, &p) && ended(&p);
 }
 
 // Ends every runner `id` of `dir` with its agent, and waits until all of them are over; with a `launcher` begun at

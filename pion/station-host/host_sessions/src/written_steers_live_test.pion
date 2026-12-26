@@ -48,11 +48,11 @@ fn wl_held(w : World, tag : String, then : (Stuck, TurnOwner, sql_db::Db, Runner
   station_sys::set_world(w)
   let bin = match rl_runner_bin() { Some(b) => b; None => return () }
   if station_sys::os_name() == "win32" { return () }
-  let (dir, db, first, _) = ws_written(tag)
+  let (dir, db, first, _) = ws_written(w, tag)
   ws_hand_over(dir, db, first)
   let id = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, WS_KEY)
   let s = Stuck::{ bin: bin, data: dir, runners: station_drivers::runners_dir(dir, "/"), id: id, gate: dir + "/gate" }
-  debug_assert(station_sys::mkdir_p(s.runners) && mkfifo(s.gate.as_cstr(), 384) == 0)
+  debug_assert(station_sys::mkdir_p(s.runners) && unsafe { mkfifo(s.gate.as_cstr(), 384) } == 0)
   let link = wl_start(w, s, "old", true, id)
   wl_write(w, link, "unread words")
   // (left, and seen to be: till the runner let go of it, a station is connected to it still)
@@ -79,19 +79,19 @@ fn wl_next(w : World, s : Stuck, db : sql_db::Db, stopping~ : Bool = false) -> T
   scope(w, fn(sc : Scope) { adopt_left_turns(w, sc, engine, db, next, handed, auto_resume_cut_off=true, stop_requested=if stopping { handed } else { Map::new() }, has_snapshot=true) })
   engine.close()
   debug_assert(!next.active.contains(WS_KEY), "not taken up")
-  wl_waits(next, db)
+  wl_waits(w, next, db)
   next
 }
 
-fn wl_waits(next : TurnOwner, db : sql_db::Db) -> Unit {
-  debug_assert(!wl_given(next, db) && !can_give(db, next, WS_KEY), "given to a turn while its process may read it")
+fn wl_waits(w : World, next : TurnOwner, db : sql_db::Db) -> Unit {
+  debug_assert(!wl_given(w, next, db) && !can_give(db, next, WS_KEY), "given to a turn while its process may read it")
   debug_assert(dreg_stamp_of(db, WS_KEY, false, "unread words") == -1L && (station_store::count_pending_in_tx(db, WS_KEY) is Ok(1L)), "shown as waiting")
 }
 
 // Whether a turn begins with the words now.
-fn wl_given(next : TurnOwner, db : sql_db::Db) -> Bool {
+fn wl_given(w : World, next : TurnOwner, db : sql_db::Db) -> Bool {
   let started : Array[String] = []
-  debug_assert(pt_deliver(db, next, WS_KEY, [], started, 2600L).is_ok())
+  debug_assert(pt_deliver(w, db, next, WS_KEY, [], started, 2600L).is_ok())
   started.length() == 1 && started[0].contains("unread words")
 }
 
@@ -106,7 +106,7 @@ fn wl_asked(next : TurnOwner, db : sql_db::Db) -> Array[HeldEndJob] {
 // The same with its answer: whether messages wait for a turn after.
 fn wl_due(next : TurnOwner, db : sql_db::Db) -> Bool {
   let mut any = false
-  for j in wl_asked(next, db) { if written_held_ended(db, next, j.key, j.id, j.end(), fn(why : String) -> Unit { panic(why) }) { any = true } }
+  for j in wl_asked(next, db) { if written_held_ended(db, next, j.key, j.id, j.end(), Map::new(), fn(why : String) -> Unit { panic(why) }) { any = true } }
   any
 }
 
@@ -114,7 +114,7 @@ test "written steers held: given once, as the process that has them is over" (w 
   wl_held(w, "wl-once", fn(s, next, db, _) {
     debug_assert(next.failover.held_runners[WS_KEY].due <= next.mono_ms(), "its end asked at once")
     debug_assert(wl_due(next, db) && s.running() == 0, "ended off the actor")
-    debug_assert(wl_got(s) == "" && wl_given(next, db) && !wl_given(next, db), "given once")
+    debug_assert(wl_got(s) == "" && wl_given(w, next, db) && !wl_given(w, next, db), "given once")
     debug_assert(ws_rows(db) == 0L && next.failover.held_runners.length() == 0, "nothing of it kept")
   })
 }
@@ -126,8 +126,8 @@ test "written steers held: read by the old process meanwhile, they are given onl
     end_left_of(next, WS_KEY)
     every_changed(next)
     debug_assert(s.running() == 1 && next.left.contains(s.id), "its own tries alone end it")
-    wl_waits(next, db)
-    debug_assert(wl_due(next, db) && s.running() == 0 && wl_given(next, db))
+    wl_waits(w, next, db)
+    debug_assert(wl_due(next, db) && s.running() == 0 && wl_given(w, next, db))
   })
 }
 
@@ -135,9 +135,9 @@ test "written steers held: a runner of another id is let be, and the old one is 
   wl_held(w, "wl-other", fn(s, next, db, _) {
     let other = s.id + "-x"
     wl_start(w, s, "new", false, other).leave(w)
-    wl_waits(next, db)
+    wl_waits(w, next, db)
     debug_assert(wl_due(next, db) && s.running() == 0 && s.running_as(other) == 1)
-    debug_assert(wl_given(next, db))
+    debug_assert(wl_given(w, next, db))
     rs_wait("the other ended", fn() -> Bool { end_left_runner_hard(s.runners, other).is_ok() })
   })
 }
@@ -151,7 +151,7 @@ test "written steers held: a process that can be reached again is not taken up" 
       let left = resolve_left_runner_from(next, s.runners, s.id, next.mono_ms(), unheld, fn() -> Bool { true }, fn(_ : String, _ : Int) -> Result[Unit, String] { panic("taken up") })
       debug_assert(stale && left.is_err() && s.running() == 1, "neither taken up nor ended for the next turn's")
     }
-    debug_assert(wl_due(next, db) && s.running() == 0 && wl_given(next, db))
+    debug_assert(wl_due(next, db) && s.running() == 0 && wl_given(w, next, db))
   })
 }
 
@@ -162,14 +162,14 @@ test "written steers held: kept while its process is not seen to be over, by the
       let h = next.failover.held_runners[WS_KEY]
       debug_assert(!h.asked && h.wait == wait && h.due > next.mono_ms(), "asked again later")
     }
-    wl_waits(next, db)
+    wl_waits(w, next, db)
     debug_assert(db.exec("UPDATE turns SET detail=NULL WHERE id='t' AND ended_at IS NOT NULL").is_ok(), "its turn ended some other way")
     let after = wl_next(w, s, db)
     debug_assert(!wl_due(after, db) && s.running() == 1)
-    wl_waits(after, db)
+    wl_waits(w, after, db)
     link.leave(w)
     rs_wait("ended", fn() -> Bool { wl_due(after, db) })
-    debug_assert(s.running() == 0 && wl_given(after, db))
+    debug_assert(s.running() == 0 && wl_given(w, after, db))
   }, connected=true)
 }
 
@@ -183,10 +183,10 @@ test "written steers held: a station connected to it keeps it, its socket's file
     wl_write(w, link, "more words")
     wl_opens(w, s)
     rs_wait("what its station writes is read", fn() -> Bool { wl_got(s) == "old unread words, old more words" })
-    wl_waits(after, db)
+    wl_waits(w, after, db)
     link.leave(w)
     rs_wait("ended", fn() -> Bool { wl_due(after, db) })
-    debug_assert(s.running() == 0 && wl_given(after, db))
+    debug_assert(s.running() == 0 && wl_given(w, after, db))
   }, connected=true)
 }
 
@@ -224,7 +224,7 @@ test "written steers held: with its socket's file there, nothing asked of its ch
     }),
     ("a new message", fn(s, next, db) {
       dreg_insert_incoming(db, WS_KEY, false, 900, "later words", 2500L)
-      debug_assert(!wl_given(next, db) && !next.active.contains(WS_KEY) && !can_give(db, next, WS_KEY), "a turn begun beside it")
+      debug_assert(!wl_given(w, next, db) && !next.active.contains(WS_KEY) && !can_give(db, next, WS_KEY), "a turn begun beside it")
       debug_assert(wl_opens_one(w, s, next, false).is_err() && dreg_stamp_of(db, WS_KEY, false, "later words") == -1L, "it waits too")
     }),
     ("an archive", fn(s, next, db) {
@@ -248,7 +248,7 @@ test "written steers held: with its socket's file there, nothing asked of its ch
       let held = next.failover.held_runners.contains(WS_KEY)
       debug_assert(held == (what != "a stop"), "held till then: " + what)
       rs_wait("ended after " + what, fn() -> Bool { if held { wl_due(next, db) } else { wl_trims(s, next); s.running() == 0 } })
-      debug_assert(s.running() == 0 && !next.left.contains(s.id) && wl_given(next, db) == (held && what != "an archive"), "given once it is over: " + what)
+      debug_assert(s.running() == 0 && !next.left.contains(s.id) && wl_given(w, next, db) == (held && what != "an archive"), "given once it is over: " + what)
     }, connected=true)
   }
 }
@@ -310,7 +310,7 @@ test "written steers held: a chat archived and back at once is given them only o
     let back = fn(owner : TurnOwner) -> Unit {
       debug_assert(owner.failover.held_runners.contains(WS_KEY) && ws_rows(db) == 1L && !wl_due(owner, db) && s.running() == 1, "held while archived")
       debug_assert(station_store::unarchive_session(db, WS_KEY).is_ok())
-      wl_waits(owner, db)
+      wl_waits(w, owner, db)
     }
     debug_assert(archive_chat_at(db, abp_jobs(s.data), next, None, WS_KEY, 3000L).is_ok())
     back(next)
@@ -321,10 +321,10 @@ test "written steers held: a chat archived and back at once is given them only o
     back(after)
     wl_opens(w, s)
     rs_wait("the old one reads", fn() -> Bool { wl_got(s) == "old unread words" })
-    wl_waits(after, db)
+    wl_waits(w, after, db)
     link.leave(w)
     rs_wait("ended", fn() -> Bool { wl_due(after, db) })
-    debug_assert(s.running() == 0 && wl_given(after, db) && !wl_given(after, db) && ws_rows(db) == 0L, "given once")
+    debug_assert(s.running() == 0 && wl_given(w, after, db) && !wl_given(w, after, db) && ws_rows(db) == 0L, "given once")
   }, connected=true)
 }
 
@@ -352,11 +352,11 @@ test "written steers held: another runner begun since under its id is never ende
     let other = wl_start(w, s, "new", false, s.id)
     other.leave(w)
     rs_wait("nobody is connected", fn() -> Bool { host_upkeep::runner_connected(other.pid) == Some(false) })
-    debug_assert(wl_due(next, db) && s.running() == 1 && wl_given(next, db), "the old one is over")
+    debug_assert(wl_due(next, db) && s.running() == 1 && wl_given(w, next, db), "the old one is over")
     wl_trims(s, next)
     debug_assert(s.running() == 1, "nor ended after")
     // (one that no `.json` named as they were held)
-    let job = HeldEndJob::{ key: WS_KEY, id: s.id, who: None, at: h.at, data: s.data, procs: None, box: next.box }
+    let job = HeldEndJob::{ key: WS_KEY, id: s.id, who: None, at: h.at, data: s.data, procs: None, look: None, box: next.box }
     debug_assert(job.end() && s.running() == 1, "begun since, by its own word")
     debug_assert(HeldEndJob::{ ..job, at: h.at + 3600000L }.end() && s.running() == 0, "the held one, its file late")
   })
@@ -366,19 +366,19 @@ test "written steers held: a turn asked to stop before the hand-over loses none 
   wl_held(w, "wl-stopping", fn(s, next, db, _) {
     let row = dreg_turn_row(db, WS_KEY, "t")
     debug_assert(text_column(row, "outcome") == "aborted" && text_column(row, "detail") == "other: stopped", "ended as stopped")
-    debug_assert(wl_due(next, db) && s.running() == 0 && wl_given(next, db) && !wl_given(next, db), "given once")
+    debug_assert(wl_due(next, db) && s.running() == 0 && wl_given(w, next, db) && !wl_given(w, next, db), "given once")
   }, stopping=true)
 }
 
 test "written steers held: no batch takes what a process has, a letter or a choice on a card too" (w : World) {
   station_sys::set_world(w)
-  let (dir, db, _, _) = ws_written("wl-batch", letter=true)
+  let (dir, db, _, _) = ws_written(w, "wl-batch", letter=true)
   let next = wt_test_owner(dir)
   written_hold(next, WS_KEY, "r", None)
   let key = base_codec::json_str(WS_KEY)
   debug_assert(db.run("INSERT INTO card_choices(thread,n,session,viewer,option,at) VALUES(1,1,?1,'lin@example.com','choice',2010)", [key]).is_ok())
   let chosen = fn() -> Int { match choices(db, key, 2200L, held=next.failover.held_runners) { Ok((_, rows)) => rows.length(); Err(e) => panic(e) } }
   debug_assert(chosen() == 1 && db.run("INSERT INTO written_steers(session,turn,kind,thread,n) VALUES(?1,'t',2,1,1)", [key]).is_ok() && chosen() == 0, "the choice")
-  debug_assert(!wl_given(next, db) && written_given(db, next, WS_KEY).is_ok() && wl_given(next, db), "the letter")
+  debug_assert(!wl_given(w, next, db) && written_given(db, next, WS_KEY).is_ok() && wl_given(w, next, db), "the letter")
   ws_close(dir, db)
 }

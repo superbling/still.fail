@@ -73,6 +73,11 @@ pub fn TraceObserver::drain(self : TraceObserver) -> ImmArray[TraceSample] {
   })
 }
 
+enum ReplyChannel {
+  Direct(Channel[Reply])
+  Cancellable(host_runtime::WaitChan[Reply])
+}
+
 // A reply to a request held open: told to the HTTP actor that holds it (its `answers`, waking it), or to a
 // channel its caller waits on (`headed`: with its headers, for an answer that goes on elsewhere). One whose client
 // went away meanwhile is dropped. One given while the `Later` handler still runs on the HTTP actor is kept in
@@ -82,7 +87,7 @@ pub struct Pending {
   answers : Option[host_runtime::Mailbox[Answered]]
   client : Int
   serial : Int64
-  wait : Option[Channel[Reply]]
+  wait : Option[ReplyChannel]
   headed : Option[Channel[Headed]]
   inline : Option[(AtomicInt, Channel[Answered])]
   gone : Option[AtomicInt]
@@ -128,9 +133,15 @@ fn Pending::kept(self : Pending, a : Answered) -> Option[Bool] {
 
 pub struct Answered { client : Int; serial : Int64; reply : Reply; headers : ImmArray[(String, String)] }
 
-pub fn Pending::waiting(ch : Channel[Reply]) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:Some(ch),headed:None,inline:None,gone:None,cancel:None,observe:None,once:None,named:None,behind:None,takes:None} }
+fn Pending::waiting_on(ch : ReplyChannel, gone : Option[AtomicInt]) -> Pending {
+  Pending::{answers:None,client:-1,serial:0L,wait:Some(ch),headed:None,inline:None,gone,cancel:None,observe:None,once:None,named:None,behind:None,takes:None}
+}
 
-pub fn Pending::waiting_with_gone(ch : Channel[Reply], gone : AtomicInt) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:Some(ch),headed:None,inline:None,gone:Some(gone),cancel:None,observe:None,once:None,named:None,behind:None,takes:None} }
+pub fn Pending::waiting(ch : Channel[Reply]) -> Pending { Pending::waiting_on(ReplyChannel::Direct(ch), None) }
+
+pub fn Pending::waiting_with_gone(ch : Channel[Reply], gone : AtomicInt) -> Pending { Pending::waiting_on(ReplyChannel::Direct(ch), Some(gone)) }
+
+pub fn Pending::waiting_cancel(ch : host_runtime::WaitChan[Reply]) -> Pending { Pending::waiting_on(ReplyChannel::Cancellable(ch), None) }
 
 pub fn Pending::headed(ch : Channel[Headed]) -> Pending { Pending::{answers:None,client:-1,serial:0L,wait:None,headed:Some(ch),inline:None,gone:None,cancel:None,observe:None,once:None,named:None,behind:None,takes:None} }
 
@@ -290,7 +301,8 @@ fn Pending::deliver(self : Pending, r : Reply, headers : Array[(String, String)]
   match self.headed { Some(ch) => return ch.send(Headed::{status:r.status,headers:headers.to_imm(),body:r.body}); None => () }
   match (self.answers, self.wait) {
     (Some(box), _) => box.send(Answered::{client:self.client,serial:self.serial,reply:r,headers:headers.to_imm()})
-    (None, Some(ch)) => ch.send(r)
+    (None, Some(Direct(ch))) => ch.send(r)
+    (None, Some(Cancellable(ch))) => ch.send(r)
     _ => false
   }
 }

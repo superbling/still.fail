@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { SCOPE, baseCounts, judge, matchesFilter, parseCliArgs, parseDiffBaseMap, sideFiles, waits } from "../scripts/test-sleeps.ts";
+import { MAIN_SCOPE_SOURCE, META_TRIGGER_SOURCE, PION_UNIT, PION_UNIT_SOURCE, SCOPE, baseCounts, judge, matchesFilter, parseCliArgs, parseDiffBaseMap, sideFiles, waits } from "../scripts/test-sleeps.ts";
 
 test("each way of waiting on the wall is counted, a comment's and a test clock's not", () => {
   assert.equal(waits("await new Promise((r) => setTimeout(r, 50));"), 1);
@@ -18,7 +18,7 @@ test("each way of waiting on the wall is counted, a comment's and a test clock's
 
 test("the tests in scope, and what scripts/side.sh runs left out", () => {
   for (const f of ["station/test/a.test.ts", "cloud/test/a.test.ts", "test/b.test.ts", "e2e/peer.ts", "pion/station-host/tests/e2e/c.test.ts", "pion/station-host/host_connects/tests/src/d.pion", "client/shell/src/tests.rs"]) assert.ok(SCOPE.test(f), f);
-  for (const f of ["station/src/a.ts", "cloud/src/a.ts", "station/side/a.test.ts", "client/shell/src/lib.rs", "pion/station-host/host_main/src/a.pion"]) assert.ok(!SCOPE.test(f), f);
+  for (const f of ["station/assets/a.mjs", "cloud/src/a.ts", "station/side/a.test.ts", "client/shell/src/lib.rs", "pion/station-host/host_main/src/a.pion"]) assert.ok(!SCOPE.test(f), f);
   const side = sideFiles("run e2e/rigs.ts and pion/station-host/tests/steady/*.test.ts", ["e2e/rigs.ts", "e2e/peer.ts", "pion/station-host/tests/steady/load.test.ts", "pion/station-host/tests/e2e/x.test.ts"]);
   assert.deepEqual([...side].sort(), ["e2e/rigs.ts", "pion/station-host/tests/steady/load.test.ts"]);
 });
@@ -226,6 +226,10 @@ test("scripts/check.sh sleeps_main stays aligned with SCOPE including cloud/test
   const checkSh = readFileSync(new URL("../scripts/check.sh", import.meta.url), "utf8");
   const m = checkSh.match(/^sleeps_main='([^']+)'$/m);
   assert.ok(m, "sleeps_main found in scripts/check.sh");
+  assert.equal(m[1], `${MAIN_SCOPE_SOURCE}|${META_TRIGGER_SOURCE}`, "sleeps_main stays strictly identical to test-sleeps.ts exports");
+  const inlineBlock = checkSh.match(/STILLFAIL_TEST_SLEEPS_WITHOUT_PION_UNIT:-}" != 1 \] &&\s+touches '([^']+)' &&/);
+  assert.ok(inlineBlock, "inline pion-unit trigger found in scripts/check.sh");
+  assert.equal(inlineBlock[1], `${PION_UNIT_SOURCE}|${META_TRIGGER_SOURCE}`, "check.sh inline pion-unit trigger stays strictly identical to test-sleeps.ts exports");
   const sleepsMain = new RegExp(m[1]!);
   for (const f of [
     "station/test/a.test.ts",
@@ -234,14 +238,63 @@ test("scripts/check.sh sleeps_main stays aligned with SCOPE including cloud/test
     "e2e/peer.ts",
     "pion/station-host/tests/e2e/c.test.ts",
     "client/shell/src/tests.rs",
+    "client/shell/tests/iroh_transport_contract.rs",
+    "libs/mesh-transport/tests/backup_timing_matrix.rs",
+    "station/native/rescue/tests/direct_dial_security.rs",
   ]) {
     assert.ok(SCOPE.test(f), `SCOPE matches ${f}`);
     assert.ok(sleepsMain.test(f), `sleeps_main matches ${f}`);
   }
-  for (const f of ["station/src/a.ts", "cloud/src/a.ts", "client/shell/src/lib.rs"]) {
+  for (const f of [
+    "pion/app/native/station_own_test.c",
+    "pion/station-host/host_upkeep/native/command_win_test.c",
+    "pion/station-main/packages/station_sys/native/station_sys_test.c",
+  ]) {
+    assert.ok(SCOPE.test(f), `SCOPE matches ${f}`);
+    assert.ok(PION_UNIT.test(f), `PION_UNIT matches ${f}`);
+    assert.ok(!sleepsMain.test(f), `sleeps_main excludes inline unit test ${f}`);
+  }
+  for (const f of [
+    "station/assets/a.mjs",
+    "cloud/src/a.ts",
+    "client/shell/src/lib.rs",
+    "libs/mesh-transport/src/lib.rs",
+    "station/native/rescue/src/lib.rs",
+  ]) {
     assert.ok(!SCOPE.test(f), `SCOPE excludes ${f}`);
     assert.ok(!sleepsMain.test(f), `sleeps_main excludes ${f}`);
   }
+  const cSide = sideFiles(
+    "cc -o out pion/client-core/packages/core_abi/native/core_abi_test.c # pion/app/native/station_own_test.c",
+    ["pion/client-core/packages/core_abi/native/core_abi_test.c", "pion/app/native/station_own_test.c"],
+  );
+  assert.deepEqual([...cSide], ["pion/client-core/packages/core_abi/native/core_abi_test.c"]);
+  // sideFiles requires whole shell argument boundaries (allows quotes, `=`, globs, and leading `../`).
+  const boundedSide = sideFiles(
+    [
+      'cc pion/x_test.cpp nested/pion/x_test.c nested/../pion/x_test.c pion/x_test.c.in',
+      'run "../pion/station-host/tests/peer_multistation_e2e.mjs" FILE=pion/ok_test.c pion/glob/*.test.ts',
+    ].join("\n"),
+    [
+      "pion/x_test.c",
+      "pion/station-host/tests/peer_multistation_e2e.mjs",
+      "pion/ok_test.c",
+      "pion/glob/a.test.ts",
+    ],
+  );
+  assert.deepEqual(
+    [...boundedSide].sort(),
+    ["pion/glob/a.test.ts", "pion/ok_test.c", "pion/station-host/tests/peer_multistation_e2e.mjs"],
+  );
+  // C function definitions are skipped while calls are counted, and Win32 Sleep/SleepEx count as waits.
+  assert.equal(waits("static int until(int (*fn)(void)) { return fn(); }\nint main(void) { return until(ok); }", "pion/app/native/a_test.c"), 1);
+  assert.equal(waits("Sleep(1000);\nSleepEx(100, 0);\nx.Sleep(1);\n// Sleep(5)", "pion/app/native/b_test.c"), 2);
+  // Editing scripts/check.sh alone still runs test/test-sleeps.test.ts, and check.sh disables path quoting.
+  const selfTestMatch = checkSh.match(/if \[ \$tests_ran = 0 \] && touches '([^']+)'; then\s+parsed "the tests' real waits check's own test"/);
+  assert.ok(selfTestMatch, "scripts/check.sh must trigger test/test-sleeps.test.ts");
+  assert.equal(new RegExp(selfTestMatch[1]!).test("scripts/check.sh"), true);
+  assert.match(checkSh, /git -c core\.quotePath=false diff --name-only "\$range"/);
+  assert.match(checkSh, /git -c core\.quotePath=false ls-files/);
   // An unregistered setTimeout/sleep in cloud/test/ is rejected by both allowlist and --base checks.
   const file = "cloud/test/new-wait.test.ts";
   assert.ok(SCOPE.test(file) && sleepsMain.test(file));

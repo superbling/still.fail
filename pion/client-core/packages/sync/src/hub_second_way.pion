@@ -1,13 +1,17 @@
 // A person's message the Hub was asked to carry and gave no answer to for `SECOND_WAY_MS`: asked on the P2P link as
-// well, under the same key, the Hub's own deadline (`HUB_REQ_TIMEOUT_MS`) left as it is. Only of a station known to keep
-// a message's answer with the message (`KEEPS_SENDS_FROM`), so however often it comes it is written once: one that comes
-// while the first is under way waits for it, one after is answered as the first was.
+// well, under the same key, the Hub's own deadline (`HUB_REQ_TIMEOUT_MS`) left as it is. For `HUB_SLOW_MS` after, those
+// to any station of the same socket are asked on both at once, until the Hub answers one in time. Only of a station known
+// to keep a message's answer with the message (`KEEPS_SENDS_FROM`), so however often it comes it is written once: one
+// that comes while the first is under way waits for it, one after is answered as the first was.
 
 import "base_codec"
 import "effect"
 
 /// How long a message waits on the Hub alone.
-pub let SECOND_WAY_MS : Int = 5000
+pub let SECOND_WAY_MS : Int = 3000
+
+/// How long a socket of the Hub's is taken for slow once a message waited that long on it (`SharedHubLink.slow_until`).
+let HUB_SLOW_MS : Int64 = 60000L
 
 /// The first build that keeps a message's answer for as long as its chat, across a crash of the station too.
 let KEEPS_SENDS_FROM : Int = 18397
@@ -50,16 +54,19 @@ struct SecondWay {
   done : effect::Deferred[effect::Exit[HttpReply]]
 }
 
-/// One way ended. The station's answer settles both, but a 5xx: it may not have done it, so that and a failed way wait
-/// for the other while it is under way.
+/// Whether a way ended with the station's answer, a 5xx being none: it may not have done it.
+fn way_answered(ex : effect::Exit[HttpReply]) -> Bool {
+  match ex { effect::Exit::Succeeded(r) => r.status < 500; _ => false }
+}
+
+/// One way ended. The station's answer settles both; a 5xx and a failed way wait for the other while it is under way.
 fn SecondWay::ended(self : SecondWay, ex : effect::Exit[HttpReply], via : Option[Array[(String, String)]]) -> Unit {
   self.under -= 1
   if !self.done.is_done() && (ex is effect::Exit::Succeeded(_) || !(self.kept is effect::Exit::Succeeded(_))) {
     self.kept = ex
     self.via = via
   }
-  let answered = match ex { effect::Exit::Succeeded(r) => r.status < 500; _ => false }
-  if answered || self.under == 0 { let _ = self.done.succeed(self.kept) }
+  if way_answered(ex) || self.under == 0 { let _ = self.done.succeed(self.kept) }
 }
 
 /// Whether the first may go on to the P2P link, let go of by the Hub.
@@ -74,28 +81,49 @@ fn Transport::second_way(self : Transport, method_name : String, path : String, 
   !self.pool.station_sleeping(self.workspace, self.station)
 }
 
+/// Whether the Hub's socket is taken for slow now.
+fn Transport::hub_slow(self : Transport) -> Bool {
+  match self.pool.active_link(self.workspace) {
+    Some(link) => self.pool.sh.rt.now() < link.slow_until
+    None => false
+  }
+}
+
+fn Transport::note_hub_slow(self : Transport, slow : Bool) -> Unit {
+  match self.pool.active_link(self.workspace) {
+    Some(link) => link.slow_until = if slow { self.pool.sh.rt.now() + HUB_SLOW_MS } else { 0L }
+    None => ()
+  }
+}
+
 fn Transport::second_way_k(
   self : Transport, method_name : String, path : String, headers : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit,
 ) -> Unit {
   let rt = self.pool.sh.rt
   let epoch = (self.trust.account_epoch)()
+  let asked_at = rt.now()
+  let both = self.hub_slow()
   let ways = SecondWay::{ under: 1, second: false, left: false, kept: effect::Exit::Interrupted, via: None, done: effect::Deferred::new() }
   let first = rt.fork_quiet_named("send", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
     self.buffered_k(method_name, path, headers, body, 0, fn(ex : effect::Exit[HttpReply]) -> Unit {
       // (what it may be sent under is gone: neither is waited for)
       if ex is effect::Exit::Interrupted { let _ = ways.done.succeed(ex) }
+      // (the Hub's own answer, and in time)
+      if way_answered(ex) && !ways.left && rt.now() - asked_at < SECOND_WAY_MS.to_int64() { self.note_hub_slow(false) }
       ways.ended(ex, None)
       fk(effect::Exit::Succeeded(()))
     }, ways=Some(ways))
   })
   let second = rt.fork_quiet_named("send second way", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    // timer: a deadline for the Hub's answer alone.
-    effect::sleep_k(SECOND_WAY_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+    // timer: a deadline for the Hub's answer alone, none where it is taken for slow.
+    effect::sleep_k(if both { 0 } else { SECOND_WAY_MS }, fn(ex : effect::Exit[Unit]) -> Unit {
       if !(ex is effect::Exit::Succeeded(_)) || ways.left || ways.done.is_done() || !self.trust.still_valid(epoch) ||
       !self.second_way(method_name, path, headers) {
         fk(effect::Exit::Succeeded(()))
         return
       }
+      // (never made longer by one asked on both at once: the Hub has its whole time again every `HUB_SLOW_MS`)
+      if !both { self.note_hub_slow(true) }
       ways.under += 1
       ways.second = true
       let sent = without_wake(self.request_of(method_name, path, headers, body, false).headers_now())

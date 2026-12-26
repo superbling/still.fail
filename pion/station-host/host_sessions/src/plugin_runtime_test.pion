@@ -1,0 +1,297 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_plugins"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_drivers"
+import "station_sys"
+
+let PR_PLUGIN_ID : String = "monoid.example.runtime-acp"
+let PR_WS : String = "ws-pr-e2e"
+
+fn pr_find_file(rel : String) -> String {
+  let cwd = station_sys::getcwd().unwrap_or(".")
+  for up in ["", "/..", "/../..", "/../../..", "/../../../.."] {
+    let path = cwd + up + "/" + rel
+    if station_sys::lstat_raw(path).is_some() { return path }
+  }
+  panic("fixture not found: " + rel)
+}
+
+fn pr_read_bytes(rel : String) -> Bytes {
+  match station_sys::read_file_strict(pr_find_file(rel)) {
+    Ok(b) => b
+    Err(_) => panic("cannot read " + rel)
+  }
+}
+
+fn pr_seed(n : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 { b[i] = ((n * 41 + i * 13) & 0xFF) as Byte }
+  b
+}
+
+fn pr_owner_key(n : Int) -> reg::OwnerKey {
+  let pk = match crypto::ed25519_public_key(pr_seed(n)) { Ok(p) => p; Err(_) => panic("pk") }
+  reg::OwnerKey::{ key_id: "ed25519:" + base_codec::hex_encode(pk), sub: "sub_lin" }
+}
+
+fn pr_install_demo(data : String) -> host_plugins::PluginTools {
+  let manifest = pr_read_bytes("pion/plugin_sdk/examples/runtime_acp_demo/manifest.json").to_string()
+  let wasm = pr_read_bytes("pion/station-host/host_plugins/testdata/runtime_acp_demo.wasm")
+  let policy = reg::SafeModePolicy::Locked([pr_owner_key(1)])
+  let card = match reg::build_approval_request(PR_WS, manifest, wasm) { Ok(c) => c; Err(e) => panic(e) }
+  let sig = match reg::sign_install_ed25519(pr_seed(1), "sub_lin", card) { Ok(s) => s; Err(e) => panic(e) }
+  let e = reg::entry_of_request(card, "sub_member", Some(sig))
+  match reg::verify_install(PR_WS, e, wasm, policy) { Ok(_) => (); Err(err) => panic(err) }
+  match host_plugins::write_blob(data, PR_WS, e.wasm_sha256, wasm) { Ok(_) => (); Err(err) => panic(err) }
+  let r0 = match host_plugins::load_registry(data, PR_WS) { Ok(r) => r; Err(err) => panic(err) }
+  let r1 = match reg::install_entry(r0, e) { Ok(r) => r; Err(err) => panic(err) }
+  let signed = match reg::sign_registry_head(pr_seed(1), "sub_lin", r1) { Ok(r) => r; Err(err) => panic(err) }
+  match host_plugins::save_registry(data, signed) { Ok(_) => (); Err(err) => panic(err) }
+  host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+}
+
+fn pr_fake_acp_script(mode : String) -> String {
+  "#!/bin/sh\nexec node -e '\n" +
+  "const rl = require(\"readline\").createInterface({ input: process.stdin });\n" +
+  "const mode = process.argv[1];\n" +
+  "let turn = 0;\n" +
+  "let promptId = null;\n" +
+  "function send(o) { process.stdout.write(JSON.stringify(o) + \"\\n\"); }\n" +
+  "rl.on(\"line\", (raw) => {\n" +
+  "  if (!raw.trim()) return;\n" +
+  "  const msg = JSON.parse(raw);\n" +
+  "  if (msg.method === \"initialize\") {\n" +
+  "    send({ jsonrpc: \"2.0\", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });\n" +
+  "  } else if (msg.method === \"session/new\") {\n" +
+  "    send({ jsonrpc: \"2.0\", id: msg.id, result: { sessionId: \"fake-acp-1\" } });\n" +
+  "  } else if (msg.method === \"session/prompt\") {\n" +
+  "    turn += 1;\n" +
+  "    promptId = msg.id;\n" +
+  "    if (mode === \"hang\") {\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"agent_message_chunk\", content: { text: \"working\" } } } });\n" +
+  "      return;\n" +
+  "    }\n" +
+  "    if (mode === \"cancel\") {\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"agent_message_chunk\", content: { text: \"waiting-cancel\" } } } });\n" +
+  "      return;\n" +
+  "    }\n" +
+  "    if (turn === 1) {\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"agent_thought_chunk\", content: { text: \"thinking...\" } } } });\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"agent_message_chunk\", content: { text: \"hi tok-secret-123\" } } } });\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"tool_call\", toolCallId: \"tc-1\", title: \"read_file\", rawInput: { path: \"a.txt\" } } } });\n" +
+  "      send({ jsonrpc: \"2.0\", id: \"perm-1\", method: \"session/request_permission\", params: { options: [{ kind: \"allow_once\", optionId: \"opt-1\" }] } });\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"tool_call_update\", toolCallId: \"tc-1\", status: \"completed\", rawOutput: \"Z\".repeat(70000) } } });\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"usage_update\", inputTokens: 11, outputTokens: 22, cachedReadTokens: 3, used: 100, size: 1000 } } });\n" +
+  "      send({ jsonrpc: \"2.0\", id: msg.id, result: { stopReason: \"end_turn\" } });\n" +
+  "    } else {\n" +
+  "      send({ jsonrpc: \"2.0\", method: \"session/update\", params: { update: { sessionUpdate: \"agent_message_chunk\", content: { text: \"second-turn\" } } } });\n" +
+  "      send({ jsonrpc: \"2.0\", id: msg.id, result: { stopReason: \"end_turn\" } });\n" +
+  "    }\n" +
+  "  } else if (msg.method === \"session/cancel\") {\n" +
+  "    if (mode === \"cancel\" && promptId) {\n" +
+  "      const id = promptId; promptId = null;\n" +
+  "      send({ jsonrpc: \"2.0\", id, result: { stopReason: \"cancelled\" } });\n" +
+  "    }\n" +
+  "  }\n" +
+  "});\n' " + mode + "\n"
+}
+
+fn pr_drain_reqs(ch : host_runtime::Mailbox[Request]) -> Array[Request] {
+  let out : Array[Request] = []
+  while true {
+    match ch.receive() {
+      Some(r) => out.push(r)
+      None => break
+    }
+  }
+  out
+}
+
+fn pr_drain_events(ch : host_runtime::Mailbox[host_http::Publication]) -> Array[String] {
+  let out : Array[String] = []
+  while true {
+    match ch.receive() {
+      Some(p) => out.push(p.data)
+      None => break
+    }
+  }
+  out
+}
+
+fn pr_open_session(
+  tools : host_plugins::PluginTools,
+  policy_now : () -> reg::SafeModePolicy,
+  state : PluginRuntimeState,
+  io : AgentIo,
+  stop : host_runtime::CancelToken,
+) -> host_plugins::RuntimeSession {
+  let env = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: host_plugins::Net::{ via: fn(_u) { "" }, resolve: fn(_h, _ms) { Err("disabled") }, send: fn(_a, _ms) { Err("disabled") } },
+    stop,
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  let wire = host_plugins::Wire::{
+    open: fn(_m, _u, _s, _p, _d) { Err(proto::policy_err("disabled", "disabled")) },
+    send: fn(_c, _d, _b) { Err("disabled") },
+    close: fn(_c) { () },
+  }
+  match host_plugins::RuntimeDriver::new(tools).open_session(
+    PR_WS,
+    policy_now,
+    PR_PLUGIN_ID,
+    "pr-chat",
+    state.cwd,
+    "demo-model",
+    wire,
+    env,
+    state.hooks(io.write),
+  ) {
+    Ok(s) => s
+    Err((c, m)) => panic("open_session failed: " + c + ": " + m)
+  }
+}
+
+test "plugin_runtime: real subprocess and real runtime_acp_demo Wasm full turn, blob restoration, redaction, and reuse" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() == "win32" { return }
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let dir = rl_temp_dir("plugin-runtime-e2e")
+  let home = dir + "/p-rt"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "prepare home")
+  let tools = pr_install_demo(dir)
+  let slot_stop = host_runtime::CancelToken::new()
+  let (child, io) = rdl_spawn_script_io(0L, dir, "fake-acp-ok.sh", pr_fake_acp_script("ok"), slot_stop)
+  let (base_in, reqs, evs) = rdl_make_input(home, "p-rt", "t1", "demo-model", "", "", "", false, slot_stop)
+  let in1 = RunnerInput::{ ..base_in, data: dir, ws: PR_WS, key: "chat:pr-1", mid_turn_waits: None }
+  let state = PluginRuntimeState::new("p-rt", home, dir, "digest-1", "", "", in1.credential)
+  let cur_policy = [reg::SafeModePolicy::Locked([pr_owner_key(1)])]
+  let session = pr_open_session(tools, fn() { cur_policy[0] }, state, io, slot_stop)
+
+  match plugin_runtime_exchange(state, session, io, rdl_prompt_json("hello"), in1, slot_stop) {
+    Ok(_) => ()
+    Err(e) => panic("turn 1 failed: " + e)
+  }
+  let r1 = pr_drain_reqs(reqs)
+  let mut saw_runtime_id = false
+  let mut saw_written = false
+  for r in r1 {
+    match r {
+      Request::RuntimeId(_, _, id) => if id.starts_with("acp1:") { saw_runtime_id = true }
+      Request::Written(_, _) => saw_written = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_runtime_id && saw_written, "turn 1 reported RuntimeId and Written")
+  let live1 = pr_drain_events(evs).join("\n")
+  debug_assert(live1.contains("thinking..."), "live thinking_delta emitted")
+  debug_assert(live1.contains("hi [redacted]") && !live1.contains("tok-secret-123"), "credential redacted in live stream")
+  debug_assert(live1.contains("read_file") && live1.contains("ZZZZZZZZZZ"), "tool_call and >64 KiB blob tool_result emitted")
+  let transcript_path = generic_acp_dir(home) + "/" + state.kept.sid + ".jsonl"
+  let transcript = match station_sys::read_file_strict(transcript_path) { Ok(b) => b.to_string(); Err(_) => panic("missing transcript") }
+  debug_assert(transcript.contains("\"type\":\"usage\"") && transcript.contains("\"inputTokens\":11") && transcript.contains("\"status\":\"completed\""), "transcript has usage before completed end")
+  debug_assert(!transcript.contains("tok-secret-123"), "credential redacted in transcript")
+  debug_assert(session.compile_count == 1 && session.init_count == 1, "compiled and initialized once")
+
+  // Second turn reuses the same resident Wasm instance.
+  let (base_in2, reqs2, evs2) = rdl_make_input(home, "p-rt", "t2", "demo-model", "", "", state.generic_id, false, slot_stop)
+  let in2 = RunnerInput::{ ..base_in2, data: dir, ws: PR_WS, key: "chat:pr-1", mid_turn_waits: None }
+  match plugin_runtime_exchange(state, session, io, rdl_prompt_json("again"), in2, slot_stop) {
+    Ok(_) => ()
+    Err(e) => panic("turn 2 failed: " + e)
+  }
+  let live2 = pr_drain_events(evs2).join("\n")
+  debug_assert(live2.contains("second-turn"), "turn 2 live text received")
+  let _ = pr_drain_reqs(reqs2)
+  debug_assert(session.compile_count == 1 && session.init_count == 1, "turn 2 reused single resident instance")
+
+  // Lock revocation mid-run fails closed on next turn and releases memory.
+  cur_policy[0] = reg::SafeModePolicy::Locked([pr_owner_key(2)])
+  let (base_in3, _, _) = rdl_make_input(home, "p-rt", "t3", "demo-model", "", "", state.generic_id, false, slot_stop)
+  let in3 = RunnerInput::{ ..base_in3, data: dir, ws: PR_WS, key: "chat:pr-1", mid_turn_waits: None }
+  match plugin_runtime_exchange(state, session, io, rdl_prompt_json("blocked"), in3, slot_stop) {
+    Err(e) => debug_assert(e.contains("plugin_changed"), "revoked policy rejected turn: " + e)
+    Ok(_) => panic("revoked policy allowed turn")
+  }
+  debug_assert(session.is_closed() && session.memory_released, "memory released on lock revocation")
+  let _ = child.close()
+  host_plugins::set_station_alpha_for_test(None)
+  rl_rm_tree(dir)
+}
+
+test "plugin_runtime: cancel completes cleanly and cancel timeout forces close and release" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() == "win32" { return }
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let dir = rl_temp_dir("plugin-runtime-cancel")
+  let home = dir + "/p-rt"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "prepare home")
+  let tools = pr_install_demo(dir)
+  let policy_now = fn() { reg::SafeModePolicy::Locked([pr_owner_key(1)]) }
+
+  // 1. Normal cancel: child replies cancelled; session finishes cleanly Ok(()) and stays alive.
+  let slot_stop1 = host_runtime::CancelToken::new()
+  let turn_stop1 = host_runtime::CancelToken::new()
+  let (c1, io1) = rdl_spawn_script_io(0L, dir, "fake-acp-cancel.sh", pr_fake_acp_script("cancel"), slot_stop1)
+  let (bi1, _, evs1) = rdl_make_input(home, "p-rt", "tc1", "demo-model", "", "", "", false, turn_stop1)
+  let in1 = RunnerInput::{ ..bi1, data: dir, ws: PR_WS, key: "chat:pr-c1", mid_turn_waits: None }
+  let st1 = PluginRuntimeState::new("p-rt", home, dir, "digest-1", "", "", "")
+  let s1 = pr_open_session(tools, policy_now, st1, io1, slot_stop1)
+  let wrapped1 = AgentIo::{
+    write: io1.write,
+    consumed: io1.consumed,
+    pid: io1.pid,
+    read: fn() -> Result[AgentOutput, String] {
+      let r = (io1.read)()
+      match r {
+        Ok(Out(b)) if b.to_string().contains("waiting-cancel") => host_runtime::cancel(turn_stop1)
+        _ => ()
+      }
+      r
+    },
+  }
+  match plugin_runtime_exchange(st1, s1, wrapped1, rdl_prompt_json("stop me"), in1, slot_stop1, stop_grace_ms=5000L) {
+    Ok(_) => ()
+    Err(e) => panic("normal cancel failed: " + e)
+  }
+  debug_assert(!s1.is_closed() && !s1.memory_released, "normal cancel kept session alive")
+  let _ = pr_drain_events(evs1)
+  let _ = s1.close()
+  let _ = c1.close()
+
+  // 2. Cancel timeout (Opus Rev 3 #4): child ignores session/cancel; forces close + release after 100ms.
+  let slot_stop2 = host_runtime::CancelToken::new()
+  let turn_stop2 = host_runtime::CancelToken::new()
+  let (c2, io2) = rdl_spawn_script_io(0L, dir, "fake-acp-hang.sh", pr_fake_acp_script("hang"), slot_stop2)
+  let (bi2, _, evs2) = rdl_make_input(home, "p-rt", "tc2", "demo-model", "", "", "", false, turn_stop2)
+  let in2 = RunnerInput::{ ..bi2, data: dir, ws: PR_WS, key: "chat:pr-c2", mid_turn_waits: None }
+  let st2 = PluginRuntimeState::new("p-rt", home, dir, "digest-1", "", "", "")
+  let s2 = pr_open_session(tools, policy_now, st2, io2, slot_stop2)
+  let wrapped2 = AgentIo::{
+    write: io2.write,
+    consumed: io2.consumed,
+    pid: io2.pid,
+    read: fn() -> Result[AgentOutput, String] {
+      let r = (io2.read)()
+      match r {
+        Ok(Out(b)) if b.to_string().contains("working") => host_runtime::cancel(turn_stop2)
+        _ => ()
+      }
+      r
+    },
+  }
+  match plugin_runtime_exchange(st2, s2, wrapped2, rdl_prompt_json("hang forever"), in2, slot_stop2, stop_grace_ms=100L) {
+    Err(e) => debug_assert(e == "agent stopped", "cancel timeout error: " + e)
+    Ok(_) => panic("cancel timeout should return Err(agent stopped)")
+  }
+  debug_assert(s2.is_closed() && s2.memory_released, "cancel timeout forced close and memory release")
+  let _ = pr_drain_events(evs2)
+  let _ = c2.close()
+  host_plugins::set_station_alpha_for_test(None)
+  rl_rm_tree(dir)
+}

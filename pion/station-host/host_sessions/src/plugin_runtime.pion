@@ -1,0 +1,794 @@
+import "base_codec"
+import "host_plugins"
+import "host_runtime"
+import "host_vault"
+import "net"
+import "plugin_registry" as reg
+import "station_drivers"
+
+fn plugin_runtime_finish_turn(
+  state : PluginRuntimeState,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  stop_reason : String,
+  asked_stop : Int64,
+) -> Result[Unit, String] {
+  let tid = state.active_turn_id
+  state.flush_open_steps(input)
+  state.write_usage(tid, input.model)
+  stall.on_turn_ended()
+  state.active_turn_id = ""
+  state.turn_ended = None
+  state.events_buf.clear()
+  match stop_reason {
+    "end_turn" => {
+      state.write_end("completed", "")
+      Ok(())
+    }
+    "cancelled" => {
+      if asked_stop >= 0L || host_runtime::cancelled(input.stop) {
+        state.write_end("cancelled", "")
+        Ok(())
+      } else {
+        let msg = state.format_error("agent interrupted the runtime turn")
+        state.write_end("error", msg)
+        Err(msg)
+      }
+    }
+    "refusal" => {
+      let msg = state.format_error("the model refused")
+      state.write_end("error", msg)
+      Err(msg)
+    }
+    _ => {
+      let msg = state.format_error("runtime turn ended with error")
+      state.write_end("error", msg)
+      Err(msg)
+    }
+  }
+}
+
+fn plugin_runtime_start_err(
+  state : PluginRuntimeState,
+  session : host_plugins::RuntimeSession,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  stop : host_runtime::CancelToken,
+  leave : host_runtime::CancelToken,
+  fk : Array[TurnFailKind],
+  tid : String,
+  e : String,
+  now_ms : Int64,
+  wall_ms : Int64,
+  written_ref : Array[Bool],
+) -> Result[Bool, String] {
+  let _ = state.drain_events(input, stall, now_ms, wall_ms)
+  if host_runtime::cancelled(leave) {
+    if written_ref[0] {
+      fk[0] = TurnFailKind::Exited
+      return match plugin_runtime_fail_close(state, session, input, stall, "station_stop", ACP_EXITED) { Err(m) => Err(m); Ok(_) => Err(ACP_EXITED) }
+    }
+    return match plugin_runtime_fail_close(state, session, input, stall, "station_stop", "station stopped") { Err(m) => Err(m); Ok(_) => Err("station stopped") }
+  }
+  if host_runtime::cancelled(stop) {
+    return match plugin_runtime_fail_close(state, session, input, stall, "slot_stop", "agent stopped") { Err(m) => Err(m); Ok(_) => Err("agent stopped") }
+  }
+  if host_runtime::cancelled(input.stop) {
+    let _ = session.cancel(tid, reason="user_stop")
+    let _ = state.drain_events(input, stall, now_ms, wall_ms)
+    if state.turn_ended.is_none() && !session.has_active_stream() {
+      state.turn_ended = Some("cancelled")
+    }
+    return Ok(true)
+  }
+  let msg = state.format_error(e)
+  state.flush_open_steps(input)
+  state.write_end("error", msg)
+  state.active_turn_id = ""
+  Err(msg)
+}
+
+fn plugin_runtime_start_turn(
+  state : PluginRuntimeState,
+  session : host_plugins::RuntimeSession,
+  prompt : String,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  stop : host_runtime::CancelToken,
+  leave : host_runtime::CancelToken,
+  fk : Array[TurnFailKind],
+  now_ms : Int64,
+  wall_ms : Int64,
+  written_ref : Array[Bool],
+) -> Result[Bool, String] {
+  let tid = if input.turn != "" { input.turn } else { fresh_id() }
+  let abort_tok = host_runtime::CancelToken::any(stop, leave)
+  let on_dispatch = fn() {
+    if !written_ref[0] && input.report(Request::Written(input.key, input.turn)) {
+      written_ref[0] = true
+    }
+  }
+  if input.compact {
+    state.active_turn_id = tid
+    match session.compact(turn_id=tid, reason="user_compact", turn_stop=Some(input.stop), abort_stop=Some(abort_tok)) {
+      Ok(_) => {
+        let _ = state.drain_events(input, stall, now_ms, wall_ms)
+        state.emit_phase(input, "requesting")
+        stall.stop.busy = true
+        let _ = stall.arm_stall(now_ms)
+        return Ok(false)
+      }
+      Err(e) => return plugin_runtime_start_err(state, session, input, stall, stop, leave, fk, tid, e, now_ms, wall_ms, written_ref)
+    }
+  }
+  let base_text = plugin_runtime_prompt_text(prompt)
+  let effective_text = if state.resume_lost && base_text != "" {
+    let note = acp_resume_lost_from_disk(input.data, input.key, already_has_long=base_text.contains("This chat is long"))
+    state.resume_lost = false
+    note + "\n\n" + base_text
+  } else {
+    base_text
+  }
+  let h = station_drivers::fx_instructions_hash(input.instructions)
+  let send_text = if state.instructions_due || (h != "" && h != state.instructions_hash) {
+    station_drivers::fx_context(input.instructions, effective_text)
+  } else {
+    effective_text
+  }
+  state.active_turn_id = tid
+  let user_line = base_codec::json_obj([
+    ("type", base_codec::json_str("user")),
+    ("text", base_codec::json_str(state.redact(effective_text))),
+  ])
+  state.kept.keep(base_codec::json_stringify(user_line))
+  match session.turn_start(tid, send_text, turn_stop=Some(input.stop), abort_stop=Some(abort_tok), on_dispatch=Some(on_dispatch)) {
+    Ok(_) => {
+      state.instructions_due = false
+      state.instructions_hash = h
+    }
+    Err(e) => return plugin_runtime_start_err(state, session, input, stall, stop, leave, fk, tid, e, now_ms, wall_ms, written_ref)
+  }
+  if !written_ref[0] {
+    if !input.report(Request::Written(input.key, input.turn)) {
+      return Err("station stopped")
+    }
+    written_ref[0] = true
+  }
+  state.emit_phase(input, "requesting")
+  stall.stop.busy = true
+  let _ = stall.arm_stall(now_ms)
+  Ok(false)
+}
+
+fn plugin_runtime_drain_steers(
+  state : PluginRuntimeState,
+  session : host_plugins::RuntimeSession,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  asked_stop : Int64,
+  now_ms : Int64,
+  wall_ms : Int64,
+) -> Result[Unit, String] {
+  if asked_stop >= 0L || state.active_turn_id == "" { return Ok(()) }
+  while true {
+    match input.inbox.receive() {
+      Some(raw) => {
+        let (seq, raw_steer) = unpack_steer(raw)
+        let text = plugin_runtime_prompt_text(raw_steer)
+        match session.steer(state.active_turn_id, text) {
+          Ok(_) => {
+            state.flush_thinking(input)
+            state.flush_text(input)
+            let user_line = base_codec::json_obj([
+              ("type", base_codec::json_str("user")),
+              ("text", base_codec::json_str(state.redact(text))),
+            ])
+            state.kept.keep(base_codec::json_stringify(user_line))
+            state.drain_events(input, stall, now_ms, wall_ms)?
+            if input.receipt(seq, BatchReceipt::Wrote) {
+              let _ = input.receipt(seq, BatchReceipt::Through)
+            }
+            if state.turn_ended.is_some() { break }
+          }
+          Err(_) => {
+            let _ = input.receipt(seq, BatchReceipt::Rejected)
+          }
+        }
+      }
+      None => break
+    }
+  }
+  Ok(())
+}
+
+fn plugin_runtime_fail_close(
+  state : PluginRuntimeState,
+  session : host_plugins::RuntimeSession,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  reason : String,
+  msg : String,
+) -> Result[Unit, String] {
+  let _ = session.close(reason=reason)
+  session.release()
+  state.flush_open_steps(input)
+  stall.on_turn_ended()
+  let tid = state.active_turn_id
+  if tid != "" {
+    state.write_usage(tid, input.model)
+    let status = if reason == "user_stop" || reason == "cancel_timeout" || reason == "cancel_failed" || reason == "slot_stop" {
+      "cancelled"
+    } else {
+      "error"
+    }
+    state.write_end(status, msg)
+    state.active_turn_id = ""
+  }
+  Err(state.redact(msg))
+}
+
+fn plugin_runtime_exit_err(state : PluginRuntimeState, fk : Array[TurnFailKind]) -> (String, String) {
+  match state.last_error {
+    Some(_) => ("session_closed", state.format_error(ACP_EXITED))
+    None => {
+      fk[0] = TurnFailKind::Exited
+      match state.process_exit_error {
+        Some(detail) if detail != "" => ("process_exited", ACP_EXITED + " (" + detail + ")")
+        _ => ("process_exited", ACP_EXITED)
+      }
+    }
+  }
+}
+
+fn plugin_runtime_noop_io() -> AgentIo {
+  AgentIo::{
+    read: fn() -> Result[AgentOutput, String] { Ok(Idle) },
+    write: fn(_line : String) -> Result[Unit, String] { Err("no subprocess stdin for http_sse transport") },
+    consumed: fn(_bytes : Int64) -> Unit { () },
+    pid: 0,
+  }
+}
+
+fn plugin_runtime_format_open_error(state : PluginRuntimeState, code : String, msg : String) -> String {
+  let safe_code = if code != "" { code } else { "error" }
+  state.redact("runtime plugin (" + safe_code + "): " + msg)
+}
+
+fn plugin_runtime_exchange(
+  state : PluginRuntimeState,
+  session : host_plugins::RuntimeSession,
+  io : AgentIo,
+  prompt : String,
+  input : RunnerInput,
+  stop : host_runtime::CancelToken,
+  stop_grace_ms~ : Int64 = STOP_GRACE_MS,
+  leave~ : host_runtime::CancelToken = host_runtime::CancelToken::new(),
+  fk~ : Array[TurnFailKind] = [TurnFailKind::Other],
+  stall_ms~ : Int64 = station_drivers::ACP_STALL_MS,
+  clock~ : () -> Int64 = host_plugins::wall_clock,
+  http_mode~ : Bool = false,
+  w~ : Option[World] = None,
+  http_iters~ : Option[Array[Int]] = None,
+) -> Result[Unit, String] {
+  state.add_redact(input.credential)
+  state.reset_turn_buffers()
+  let stall = station_drivers::AcpTurnGuard::with_stall_ms(station_drivers::RuntimeKind::Acp, stall_ms)
+  let asked_stop_ref : Array[Int64] = [-1L]
+  let turn_started_ref : Array[Bool] = [false]
+  let written_ref : Array[Bool] = [false]
+  let mut eof = false
+  let mut started_check_err = ""
+  let now_ms = fn() -> Int64 { clock_monotonic_us() / 1000L }
+  let open_deadline = now_ms() + stall_ms
+  let check_abort = fn() -> Option[Result[Unit, String]] {
+    // A turn whose own end came in this very step is finished, never handed over.
+    if state.turn_ended == Some("end_turn") { return None }
+    if host_runtime::cancelled(leave) {
+      if written_ref[0] {
+        fk[0] = TurnFailKind::Exited
+        return Some(plugin_runtime_fail_close(state, session, input, stall, "station_stop", ACP_EXITED))
+      }
+      return Some(plugin_runtime_fail_close(state, session, input, stall, "station_stop", "station stopped"))
+    }
+    if host_runtime::cancelled(stop) {
+      return Some(plugin_runtime_fail_close(state, session, input, stall, "slot_stop", "agent stopped"))
+    }
+    None
+  }
+  let settle = fn(before_finish : () -> Unit) -> Result[Bool, String] {
+    state.drain_events(input, stall, now_ms(), clock())?
+    match check_abort() {
+      Some(Err(e)) => return Err(e)
+      Some(Ok(_)) => return Ok(true)
+      None => ()
+    }
+    if !state.ready && state.last_error.is_some() {
+      plugin_runtime_fail_close(state, session, input, stall, "open_failed", state.format_error("runtime failed to open"))?
+      return Ok(true)
+    }
+    if state.ready && !turn_started_ref[0] {
+      match plugin_runtime_start_turn(state, session, prompt, input, stall, stop, leave, fk, now_ms(), clock(), written_ref) {
+        Ok(already_cancelled) => {
+          turn_started_ref[0] = true
+          if already_cancelled && asked_stop_ref[0] < 0L {
+            asked_stop_ref[0] = now_ms()
+            stall.on_turn_ended()
+          }
+        }
+        Err(e) => return Err(e)
+      }
+      state.drain_events(input, stall, now_ms(), clock())?
+      match check_abort() {
+        Some(Err(e)) => return Err(e)
+        Some(Ok(_)) => return Ok(true)
+        None => ()
+      }
+    }
+    match state.turn_ended {
+      Some(reason) => {
+        before_finish()
+        plugin_runtime_finish_turn(state, input, stall, reason, asked_stop_ref[0])?
+        Ok(true)
+      }
+      None => Ok(false)
+    }
+  }
+
+  // Drain any synchronous events emitted during `open_session`.
+  state.drain_events(input, stall, now_ms(), clock())?
+  if !state.ready && state.last_error.is_some() {
+    return plugin_runtime_fail_close(state, session, input, stall, "open_failed", state.format_error("runtime failed to open"))
+  }
+  let init_due = session.next_due()
+  if init_due >= 0L && clock() >= init_due {
+    let fire_res = session.fire_due()
+    state.drain_events(input, stall, now_ms(), clock())?
+    match fire_res {
+      Err(e) if session.is_closed() => return plugin_runtime_fail_close(state, session, input, stall, "timer_failed", state.format_error(e))
+      _ => ()
+    }
+  }
+  match settle(fn() { () }) {
+    Ok(true) => return Ok(())
+    Err(e) => return Err(e)
+    Ok(false) => ()
+  }
+
+  while true {
+    if http_mode {
+      match http_iters { Some(c) => c[0] = c[0] + 1; None => () }
+    }
+    match check_abort() {
+      Some(r) => return r
+      None => ()
+    }
+    if host_runtime::cancelled(input.stop) && asked_stop_ref[0] < 0L {
+      if !turn_started_ref[0] || state.active_turn_id == "" {
+        return plugin_runtime_fail_close(state, session, input, stall, "user_stop", "agent stopped")
+      }
+      asked_stop_ref[0] = now_ms()
+      stall.on_turn_ended()
+      match session.cancel(state.active_turn_id, reason="user_stop") {
+        Ok(_) =>
+        match settle(fn() { () }) {
+          Ok(true) => return Ok(())
+          Err(e) => return Err(e)
+          Ok(false) => ()
+        }
+        Err(_) => return plugin_runtime_fail_close(state, session, input, stall, "cancel_failed", "agent stopped")
+      }
+    }
+    if asked_stop_ref[0] >= 0L && now_ms() - asked_stop_ref[0] >= stop_grace_ms {
+      return plugin_runtime_fail_close(state, session, input, stall, "cancel_timeout", "agent stopped")
+    }
+    if http_mode && !state.ready && now_ms() >= open_deadline {
+      return plugin_runtime_fail_close(state, session, input, stall, "open_timeout", state.format_error("runtime session did not become ready"))
+    }
+    if asked_stop_ref[0] < 0L && turn_started_ref[0] {
+      match stall.tick(now_ms()) {
+        Some(why) => {
+          fk[0] = TurnFailKind::Silent
+          return plugin_runtime_fail_close(state, session, input, stall, "stalled", acp_stalled(stall, why))
+        }
+        None => ()
+      }
+    }
+    if turn_started_ref[0] {
+      plugin_runtime_drain_steers(state, session, input, stall, asked_stop_ref[0], now_ms(), clock())?
+      match settle(fn() { () }) {
+        Ok(true) => return Ok(())
+        Err(e) => return Err(e)
+        Ok(false) => ()
+      }
+    }
+    // In-turn timer scope (P2-24): timers set by a runtime plugin are only polled and fired while an active turn is
+    // running in this exchange loop; open/idle phases do not retain cross-turn timers, and closing clears them.
+    let due = session.next_due()
+    if due >= 0L && clock() >= due {
+      let fire_res = session.fire_due()
+      match settle(fn() { () }) {
+        Ok(true) => return Ok(())
+        Err(e) => return Err(e)
+        Ok(false) => ()
+      }
+      match fire_res {
+        Err(e) if session.is_closed() => return plugin_runtime_fail_close(state, session, input, stall, "timer_failed", state.format_error(e))
+        _ => ()
+      }
+    }
+    if session.is_closed() {
+      match settle(fn() { () }) {
+        Ok(true) => return Ok(())
+        Err(e) => return Err(e)
+        Ok(false) => ()
+      }
+      let fallback = if started_check_err != "" { started_check_err } else { "runtime session closed" }
+      return plugin_runtime_fail_close(state, session, input, stall, "session_closed", state.format_error(fallback))
+    }
+
+    if http_mode {
+      let active_stream = session.has_active_stream()
+      let mut wait_ms : Int64 = if active_stream && session.has_cap("steer") { 200L } else { 60000L }
+      let cap_wait = fn(cur : Int64, rem : Int64) -> Int64 {
+        if rem < cur { rem } else { cur }
+      }
+      if !state.ready {
+        wait_ms = cap_wait(wait_ms, open_deadline - now_ms())
+      }
+      if asked_stop_ref[0] >= 0L {
+        wait_ms = cap_wait(wait_ms, stop_grace_ms - (now_ms() - asked_stop_ref[0]))
+      } else if turn_started_ref[0] {
+        match stall.stall_deadline_at {
+          Some(dl) => wait_ms = cap_wait(wait_ms, dl - now_ms())
+          None => ()
+        }
+      }
+      let next_t = session.next_due()
+      if next_t >= 0L {
+        wait_ms = cap_wait(wait_ms, next_t - clock())
+      }
+      if !active_stream {
+        if wait_ms > 0L {
+          let wait_tok = if asked_stop_ref[0] >= 0L {
+            host_runtime::CancelToken::any(leave, stop)
+          } else {
+            host_runtime::CancelToken::any(leave, host_runtime::CancelToken::any(stop, input.stop))
+          }
+          let mut waited = false
+          if turn_started_ref[0] && asked_stop_ref[0] < 0L && input.inbox.fd >= 0 {
+            match w {
+              Some(world) => {
+                let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(world, wait_tok)
+                match opened {
+                  Ok(r) => {
+                    if r.add(world, input.inbox.fd, 1, net::EV_READ) {
+                      let _ = r.wait(world, wait_ms.to_int())
+                      waited = true
+                    }
+                    r.close(world)
+                  }
+                  Err(_) => ()
+                }
+              }
+              None => ()
+            }
+          }
+          if !waited {
+            let _ = wait_tok.wait_ms(wait_ms)
+          }
+        }
+        continue
+      }
+      if wait_ms <= 0L {
+        continue
+      }
+      match session.poll_stream(wait_ms.to_int()) {
+        Ok(active) => {
+          if active {
+            let _ = stall.arm_stall(now_ms())
+          }
+          match settle(fn() { () }) {
+            Ok(true) => return Ok(())
+            Err(e) => return Err(e)
+            Ok(false) => ()
+          }
+          continue
+        }
+        Err(e) => {
+          match settle(fn() { () }) {
+            Ok(true) => return Ok(())
+            Err(se) => return Err(se)
+            Ok(false) => ()
+          }
+          if asked_stop_ref[0] >= 0L || host_runtime::cancelled(input.stop) {
+            return plugin_runtime_fail_close(state, session, input, stall, "user_stop", "agent stopped")
+          }
+          return plugin_runtime_fail_close(state, session, input, stall, "stream_error", state.format_error(e))
+        }
+      }
+    }
+
+    let lines : Array[ScannedLine] = if state.pending_lines.length() > 0 {
+      let saved = state.pending_lines.copy()
+      state.pending_lines.clear()
+      saved
+    } else {
+      if eof {
+        let (reason, msg) = plugin_runtime_exit_err(state, fk)
+        return plugin_runtime_fail_close(state, session, input, stall, reason, msg)
+      }
+      match (io.read)() {
+        Ok(Out(bytes)) => {
+          let (parsed, _) = state.scanner.push(bytes)
+          parsed
+        }
+        Ok(ErrorStream(_)) => continue
+        Ok(Idle) => continue
+        Ok(Closed) => {
+          eof = true
+          continue
+        }
+        Ok(Exited(why)) => {
+          state.process_exit_error = Some(state.redact(why.trim()))
+          eof = true
+          continue
+        }
+        Err(e) => {
+          match check_abort() {
+            Some(r) => return r
+            None => ()
+          }
+          if asked_stop_ref[0] >= 0L || host_runtime::cancelled(input.stop) {
+            return plugin_runtime_fail_close(state, session, input, stall, "user_stop", "agent stopped")
+          }
+          return plugin_runtime_fail_close(state, session, input, stall, "io_error", state.format_error(e))
+        }
+      }
+    }
+
+    let mut acked = 0L
+    let mut idx = 0
+    while idx < lines.length() {
+      if !state.ready {
+        let line = lines[idx]
+        acked = acked + line.wire_bytes()
+        idx = idx + 1
+        match line {
+          Whole(b) => {
+            let r = session.feed_lines([b.to_string()])
+            match r {
+              Err(e) if session.is_closed() => {
+                state.drain_events(input, stall, now_ms(), clock())?
+                if acked > 0L { (io.consumed)(acked) }
+                return plugin_runtime_fail_close(state, session, input, stall, "open_failed", state.format_error(e))
+              }
+              _ => ()
+            }
+            let acked_done = [false]
+            let save_and_ack = fn() -> Unit {
+              if !acked_done[0] {
+                acked_done[0] = true
+                for k in idx..<lines.length() { state.pending_lines.push(lines[k]) }
+                if acked > 0L { (io.consumed)(acked) }
+              }
+            }
+            match settle(save_and_ack) {
+              Ok(true) => return Ok(())
+              Err(e) => {
+                if !acked_done[0] && acked > 0L { (io.consumed)(acked) }
+                return Err(e)
+              }
+              Ok(false) => ()
+            }
+          }
+          Skipped(_, _, _) => {
+            state.last_error = Some(("line_too_large", "runtime line exceeds " + host_plugins::MAX_RUNTIME_RAW_LINE_BYTES.to_string() + " bytes"))
+          }
+        }
+        continue
+      }
+
+      // Active turn: feed consecutive Whole lines in one batch for micro-batching.
+      let batch : Array[String] = []
+      while idx < lines.length() {
+        match lines[idx] {
+          Whole(b) => {
+            batch.push(b.to_string())
+            acked = acked + lines[idx].wire_bytes()
+            idx = idx + 1
+          }
+          Skipped(_, _, _) => break
+        }
+      }
+      if batch.length() > 0 {
+        let r = session.feed_lines(batch)
+        let acked_done = [false]
+        let save_and_ack = fn() -> Unit {
+          if !acked_done[0] {
+            acked_done[0] = true
+            for k in idx..<lines.length() { state.pending_lines.push(lines[k]) }
+            if acked > 0L { (io.consumed)(acked) }
+          }
+        }
+        match r {
+          Err(e) => started_check_err = e
+          Ok(_) => ()
+        }
+        match settle(save_and_ack) {
+          Ok(true) => return Ok(())
+          Err(e) => {
+            if !acked_done[0] && acked > 0L { (io.consumed)(acked) }
+            return Err(e)
+          }
+          Ok(false) => ()
+        }
+        match r {
+          Err(e) if session.is_closed() => {
+            save_and_ack()
+            return plugin_runtime_fail_close(state, session, input, stall, "session_closed", state.format_error(e))
+          }
+          _ => ()
+        }
+      }
+      if idx < lines.length() {
+        match lines[idx] {
+          Skipped(_, _, _) => {
+            acked = acked + lines[idx].wire_bytes()
+            idx = idx + 1
+            state.last_error = Some(("line_too_large", "runtime line exceeds " + host_plugins::MAX_RUNTIME_RAW_LINE_BYTES.to_string() + " bytes"))
+          }
+          Whole(_) => ()
+        }
+      }
+    }
+    if acked > 0L { (io.consumed)(acked) }
+  }
+  Err("agent stopped")
+}
+
+fn plugin_runtime_open_agent(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  plugin_id : String,
+  transport : String,
+  ws : String,
+  io : AgentIo,
+  first : WarmTurn,
+  stop : host_runtime::CancelToken,
+  leave : host_runtime::CancelToken,
+  taken : Bool,
+  profile_id~ : String = "",
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+) -> Result[WarmAgent, String] {
+  if taken {
+    return Err("plugin runtime runner cannot be adopted across handover")
+  }
+  let tools = match plugins {
+    Some(t) => t
+    None => return Err("plugin runtime requires PluginTools")
+  }
+  let input = first.input
+  let mcp_servers = plugin_runtime_build_mcp(spec, input)?
+  let generic_spec = generic_launch_spec_digest(spec)
+  let resumed_raw = if input.resume != "" && profile_id != "" {
+    generic_raw_id(input.resume, profile_id, input.profile_home, spec=generic_spec)?
+  } else {
+    ""
+  }
+  let state = PluginRuntimeState::new(
+    profile_id,
+    input.profile_home,
+    spec.cwd,
+    generic_spec,
+    resumed_raw,
+    input.resume,
+    input.credential,
+  )
+  let driver = host_plugins::RuntimeDriver::new(tools)
+  let policy_now = fn() -> reg::SafeModePolicy {
+    match tools.policy(w, ws) {
+      Some(p) => p
+      None => reg::SafeModePolicy::Locked([])
+    }
+  }
+  if driver.fingerprint(ws, plugin_id, policy=Some((policy_now)())) != "" && !driver.has_transport(ws, plugin_id, transport, policy=Some((policy_now)())) {
+    return Err(plugin_runtime_format_open_error(state, "unsupported_transport", "plugin `" + plugin_id + "` does not declare `" + transport + "`"))
+  }
+  let hard_stop = host_runtime::CancelToken::new()
+  let wake = host_runtime::subscribe(hard_stop)
+  let net = match host_plugins::system_net(wake, plugin_way_out) {
+    Ok(n) => n
+    Err(e) => host_plugins::Net::{ via: fn(_u) { "" }, resolve: fn(_h, _ms) { Err(e) }, send: fn(_a, _ms) { Err(e) } }
+  }
+  let secret = fn(key : String, host : String) {
+    tools.connect_secret(w, ws, plugin_id, key, host, fn(item, h) { connect_vault(w, vault, ws, item, h) }, net, hard_stop, fn(words) { io_eprintln(w, "plugins: " + words) })
+  }
+  let wire = host_plugins::station_wire(wake, plugin_way_out, secret, host_plugins::wall_clock, fn(_conn : Int64, _h : Int64, _first : String) -> Unit { () })
+  let env = host_plugins::CallEnv::{
+    secret: fn(_p, k, h) { secret(k, h) },
+    net,
+    stop: host_runtime::CancelToken::any(stop, leave),
+    now_ms: clock_now_ms(w),
+    clock: host_plugins::wall_clock,
+  }
+  let session = match driver.open_session(
+    ws,
+    policy_now,
+    plugin_id,
+    input.key,
+    spec.cwd,
+    input.model,
+    wire,
+    env,
+    state.hooks(io.write),
+    resume_id=resumed_raw,
+    mcp_servers=mcp_servers,
+    plugin_config=generic_runtime_plugin_config(spec),
+    transport=Some(transport),
+    hard_stop=Some(hard_stop),
+    via=Some(plugin_way_out),
+  ) {
+    Ok(s) => s
+    Err((code, msg)) => {
+      host_runtime::cancel(hard_stop)
+      if wake >= 0 { host_runtime::unsubscribe(w, hard_stop, wake) }
+      return Err(plugin_runtime_format_open_error(state, code, msg))
+    }
+  }
+  let http_mode = transport == "http_sse"
+  let unsubscribed : Array[Bool] = [false]
+  Ok(WarmAgent::{
+    idle: None,
+    bg: None,
+    turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit, String] {
+      plugin_runtime_exchange(state, session, io, t.prompt, t.input, stop, leave=leave, fk=fk, http_mode=http_mode, w=Some(w))
+    },
+    leavable: fn() -> Bool { false },
+    close: fn(_left : Bool) -> String {
+      let _ = session.close(reason="session_end")
+      session.release()
+      host_runtime::cancel(hard_stop)
+      if !unsubscribed[0] && wake >= 0 {
+        unsubscribed[0] = true
+        host_runtime::unsubscribe(w, hard_stop, wake)
+      }
+      ""
+    },
+    outlived: None,
+    sign_in_expired: None,
+    credential_lease: None,
+  })
+}
+
+fn plugin_runtime_agent(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  plugin_id : String,
+  ws : String,
+  io : AgentIo,
+  first : WarmTurn,
+  stop : host_runtime::CancelToken,
+  leave : host_runtime::CancelToken,
+  taken : Bool,
+  profile_id~ : String = "",
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+) -> Result[WarmAgent, String] {
+  plugin_runtime_open_agent(w, spec, plugin_id, "stdio", ws, io, first, stop, leave, taken, profile_id=profile_id, plugins=plugins, vault=vault)
+}
+
+fn plugin_runtime_http_agent(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  plugin_id : String,
+  ws : String,
+  first : WarmTurn,
+  stop : host_runtime::CancelToken,
+  leave : host_runtime::CancelToken,
+  profile_id~ : String = "",
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+) -> Result[WarmAgent, String] {
+  plugin_runtime_open_agent(w, spec, plugin_id, "http_sse", ws, plugin_runtime_noop_io(), first, stop, leave, false, profile_id=profile_id, plugins=plugins, vault=vault)
+}

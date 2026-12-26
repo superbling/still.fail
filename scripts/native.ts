@@ -1,4 +1,4 @@
-// The native parts the TypeScript station and clients use, prebuilt: each one
+// The native parts the station and clients use, prebuilt: each one
 // is named by a key, the hash of all that goes into it (its sources, as git has them, not its tests, and every vendored
 // crate it uses; its Cargo.lock; the Rust toolchain; the target; how it is built), and found, in this order, in
 //   1. the cache on this machine, which every worktree shares: ~/Library/Caches/stillfail-native (macOS),
@@ -688,7 +688,7 @@ const PARTS: Record<string, Part> = {
     targets: STATION_BINS,
     env: "STILLFAIL_MESH_NATIVE",
   },
-  // The TypeScript station's launcher (§2) and an agent's runner (§1).
+  // The station's launcher (§2) and an agent's runner (§1).
   // On Windows with stillfail-station-w.exe beside it: the launcher as the logon task runs it, with no window.
   launcher: {
     files: (t) => (WIN(t) ? ["stillfail-station.exe", "stillfail-station-w.exe"] : ["stillfail-station"]),
@@ -942,11 +942,11 @@ const PARTS: Record<string, Part> = {
     apart: true,
     targets: ["linux-x64", "linux-arm64", "win32-x64", "win32-arm64"],
     inputs: SHELL_INPUTS,
-    recipe: (t) => ({ cargo: shellStation(t) }),
+    recipe: (t) => ({ cargo: shellStation(t), c: STATION_SQLITE }),
     build(t, out) {
       const target = targetDir(join(ROOT, "client/target"), "shell-station");
       rustTarget(TRIPLE(t));
-      run("cargo-zigbuild", shellStation(t), { cwd: join(ROOT, "client"), env: rustEnv({ CARGO_TARGET_DIR: target }) });
+      run("cargo-zigbuild", shellStation(t), { cwd: join(ROOT, "client"), env: rustEnv({ CARGO_TARGET_DIR: target, ...STATION_SQLITE }) });
       copyFileSync(join(target, TRIPLE(t), CLIENT_PROFILE, "libstillfail_shell.a"), join(out, "libstillfail_shell.a"));
     },
   },
@@ -991,12 +991,12 @@ const PARTS: Record<string, Part> = {
     targets: ["darwin-arm64"],
     publish: ["darwin-arm64"],
     inputs: SHELL_INPUTS,
-    recipe: (t) => ({ cargo: shellAppleStation(t), min: APPLE_MIN[t], c: appleCOldest(t) }),
+    recipe: (t) => ({ cargo: shellAppleStation(t), min: APPLE_MIN[t], c: { ...appleCOldest(t), ...STATION_SQLITE } }),
     build(t, out) {
       const triple = APPLE_TRIPLES[t]!;
       const target = targetDir(join(ROOT, "client/target"), "shell-apple-station");
       rustTarget(triple);
-      const env = rustEnv({ CARGO_TARGET_DIR: target, ...appleCOldest(t) });
+      const env = rustEnv({ CARGO_TARGET_DIR: target, ...appleCOldest(t), ...STATION_SQLITE });
       run("cargo", ["clean", "--profile", CLIENT_PROFILE, "-p", "stillfail-shell", "--target", triple], { cwd: join(ROOT, "client"), env });
       const done = spawnSync("cargo", shellAppleStation(t), { cwd: join(ROOT, "client"), env, encoding: "utf8", stdio: ["ignore", "inherit", "pipe"] });
       process.stderr.write(done.stderr ?? "");
@@ -1126,9 +1126,9 @@ const PARTS: Record<string, Part> = {
       rmSync(tgz);
     },
   },
-  // still.fail's own relay (libs/mesh-transport's mesh-relay), for the side runs' tests of it
-  // (station/side/mesh-relay-daemon.test.ts, cloud/side/mesh-relay.test.ts): built where it runs, published nowhere
-  // (`publish: []`, so no CI job builds or fetches it for a release).
+  // still.fail's own relay (libs/mesh-transport's mesh-relay), for the side run's test of it
+  // (cloud/side/mesh-relay.test.ts): built where it runs, published nowhere (`publish: []`, so no CI job builds or
+  // fetches it for a release).
   "mesh-relay": {
     files: () => ["mesh-relay"],
     targets: ["darwin-arm64", "linux-x64", "linux-arm64"],
@@ -1253,8 +1253,9 @@ function warmApple(specArg: string, reportFile: string) {
   const spec = appleCacheSpec(specArg);
   const target = targetDir(join(ROOT, "client/target"), spec.slot);
   rustTarget(spec.triple);
-  const env = rustEnv({ CARGO_TARGET_DIR: target, ...appleCOldest(spec.target) });
-  const baseArgs = spec.part === "shell-apple-station" ? shellAppleStation(spec.target) : shellApple(spec.target);
+  const station = spec.part === "shell-apple-station";
+  const env = rustEnv({ CARGO_TARGET_DIR: target, ...appleCOldest(spec.target), ...(station ? STATION_SQLITE : {}) });
+  const baseArgs = station ? shellAppleStation(spec.target) : shellApple(spec.target);
   const dashDash = baseArgs.indexOf("--");
   const cargoArgs = dashDash >= 0
     ? [...baseArgs.slice(0, dashDash), "--message-format=json-render-diagnostics", ...baseArgs.slice(dashDash)]
@@ -1289,6 +1290,12 @@ const shellStation = (t: Target) => [
   "rustc", "--locked", "--profile", CLIENT_PROFILE, "-p", "stillfail-shell", "--features", "station", "--lib", "--crate-type", "staticlib",
   "--target", WIN(t) ? TRIPLE(t) : `${TRIPLE(t)}.2.28`,
 ];
+/// The stations' SQLite with a page cache for each connection. libsqlite3-sys turns on SQLITE_ENABLE_MEMORY_MANAGEMENT, which
+/// makes them one cache under one mutex of the process: a station has about 40 connections open, each page any of them looked
+/// at waited for whoever held it, and one that let its own pages go (sql_db `Db::rest`, `Db::release_memory`) let all go. What
+/// the option is for (`sqlite3_release_memory`, a heap limit) nothing here uses. What each is set to keep is the same either
+/// way (its `cache_size`), and a station short of memory asks every one for it (`Db::release_all_memory`).
+const STATION_SQLITE = { LIBSQLITE3_FLAGS: "-USQLITE_ENABLE_MEMORY_MANAGEMENT" };
 const SHELL_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384";
 const shellCommand = () => [
   "rustc", "--locked", "-p", "stillfail-shell", "--lib", "--crate-type", "cdylib", "--target", "aarch64-linux-android", "--profile", CLIENT_PROFILE,
@@ -1700,7 +1707,7 @@ function trimCache(limit: number) {
     let total = entries.reduce((n, e) => n + e.bytes, 0);
     // Keep the most recently used copy of each (part, target) slot until all evictable superseded versions are gone:
     // otherwise a burst of station-pion/reader versions evicts a slot's sole cached copy (e.g. local-only `mesh-relay`,
-    // used every 4 h by `side-mac`, which takes 4-6 min to rebuild from scratch).
+    // used by the side run alone, which takes 4-6 min to rebuild from scratch).
     const newestBySlot = new Map<string, { dir: string; used: number }>();
     for (const e of entries) {
       const prev = newestBySlot.get(e.slot);

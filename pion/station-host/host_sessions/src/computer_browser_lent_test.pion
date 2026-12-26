@@ -1,0 +1,95 @@
+// A browser session lent out of its slot (`computer_views.pion`): whatever happens while it is out, it comes back or is
+// closed, once, and its slot is never left lent. A listener here plays the tab's frame port: that its end of the socket
+// reads to the close is how a closed session is told from one that leaked.
+
+import "base_codec"
+import "host_connects"
+import "host_native"
+import "host_runtime"
+
+let LENT_SCREEN : String = "browser:fv_0123456789abcdef01234567"
+
+/// A session on `listener`'s port, and the tab's end of its socket.
+fn lent_open(w : World, listener : Int64, port : Int) -> (host_connects::BrowserAgentSession, Int64) {
+  let browser = match host_connects::BrowserAgentSession::on_frame_port(w, port, "chat:1", "fv_0123456789abcdef01234567", "Page", "https://example.com/", host_runtime::CancelToken::new()) {
+    Ok(b) => b
+    Err(e) => panic("open: " + e)
+  }
+  match host_native::sock_accept(listener, -1, 5000) {
+    Ok(h) => (browser, h)
+    Err(e) => panic("accept: " + e)
+  }
+}
+
+/// The tab's end read to its close; the test fails where the session's end is still open.
+fn lent_closed(tab : Int64) -> Unit {
+  while true {
+    match host_native::sock_read(tab, -1, 5000) {
+      Ok(chunk) => if chunk.length() == 0 { break }
+      Err(_) => panic("the session's socket was left open")
+    }
+  }
+  host_native::sock_close(tab)
+}
+
+fn lent_listen() -> (Int64, Int) {
+  match host_native::sock_listen_local() {
+    Ok(l) => l
+    Err(e) => panic("listen: " + e)
+  }
+}
+
+fn lent_view(cv : ComputerViews, now_ms : Int64) -> Unit {
+  assert(cv.acquire("chat:1", LENT_SCREEN, "Chat 1", now_ms).is_some(), "the chat has a view")
+}
+
+test "a browser session whose chat is archived while it is lent is closed as it comes back, never put in the slot again" (w : World) {
+  let (listener, port) = lent_listen()
+  let cv = ComputerViews::new(Some(host_connects::ScreenViews::new()))
+  lent_view(cv, 1000L)
+  let (browser, tab) = lent_open(w, listener, port)
+  assert(cv.attach_browser_in_use("chat:1", LENT_SCREEN, browser), "attached")
+  cv.checkin_browser("chat:1", LENT_SCREEN, browser, 1000L)
+  let lent = match cv.checkout_browser("chat:1", LENT_SCREEN, 2000L) {
+    Some(b) => b
+    None => panic("a session that came back is lent again")
+  }
+  assert(cv.checkout_browser("chat:1", LENT_SCREEN, 2000L).is_none(), "one at a time")
+
+  assert(cv.close_session("chat:1") == 1, "archived")
+  assert(!lent.alive(), "whoever has it is told to stop")
+
+  // The chat is open again before the session comes back: the new view's slot is not the old session's.
+  lent_view(cv, 3000L)
+  cv.checkin_browser("chat:1", LENT_SCREEN, lent, 3000L)
+  lent_closed(tab)
+  assert(cv.checkout_browser("chat:1", LENT_SCREEN, 3000L).is_none(), "never lent again")
+  host_native::sock_listen_close(listener)
+}
+
+test "a browser session whose borrower failed is closed, and its screen takes a new one" (w : World) {
+  let (listener, port) = lent_listen()
+  let cv = ComputerViews::new(Some(host_connects::ScreenViews::new()))
+  lent_view(cv, 1000L)
+  let (browser, tab) = lent_open(w, listener, port)
+  assert(cv.attach_browser_in_use("chat:1", LENT_SCREEN, browser), "attached")
+
+  // The tab answers what no session can read, so the picture fails half way.
+  let bad = "{\"frame\":{\"bytes\":-1}}\n"
+  assert(host_native::sock_write(tab, bad.to_bytes(), -1, 5000).is_ok(), "answered")
+  assert(browser.picture(w).is_err(), "the picture failed")
+  assert(!browser.reusable(), "not to be lent again")
+  cv.checkin_browser("chat:1", LENT_SCREEN, browser, 2000L, drop=!browser.reusable())
+  lent_closed(tab)
+  assert(cv.checkout_browser("chat:1", LENT_SCREEN, 2000L).is_none(), "not lent again")
+
+  lent_view(cv, 3000L)
+  let (next, next_tab) = lent_open(w, listener, port)
+  assert(cv.attach_browser_in_use("chat:1", LENT_SCREEN, next), "the screen is free for a new session")
+  cv.checkin_browser("chat:1", LENT_SCREEN, next, 3000L)
+  assert(cv.checkout_browser("chat:1", LENT_SCREEN, 4000L).is_some(), "which is lent as any other")
+  let _ = cv.close_session("chat:1")
+  cv.checkin_browser("chat:1", LENT_SCREEN, next, 4000L)
+  lent_closed(next_tab)
+  host_native::sock_listen_close(listener)
+}

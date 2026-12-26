@@ -1,0 +1,66 @@
+import "base_codec"
+import "station_sys"
+
+fn au_dir(name : String) -> String {
+  let dir = station_sys::tmpdir() + "/stillfail-auto-update-" + name + "-" + random_hex(8)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  dir
+}
+
+fn au_text(data : String) -> Option[String] {
+  match station_sys::read_file_strict(data + "/config.json") { Ok(b) => Some(b.to_string().trim()); Err(_) => None }
+}
+
+// config.json `text` (none: no file) as `settle_auto_update` leaves it, and whether it says it wrote.
+fn au_settled(w : World, text : Option[String], env_mode : String) -> (Bool, Option[String]) {
+  station_sys::set_world(w)
+  let data = au_dir("settled")
+  match text { Some(t) => debug_assert(station_sys::write_file_atomic(data + "/config.json", t.to_bytes()), "write config"); None => () }
+  let wrote = match settle_auto_update(w, data, env_mode) { Ok(b) => b; Err(e) => panic(e) }
+  let after = au_text(data)
+  let _ = remove_tree_under_root(station_sys::tmpdir(), data)
+  (wrote, after)
+}
+
+fn au_kept(w : World, text : String, env_mode : String, why : String) -> Unit {
+  let (wrote, after) = au_settled(w, Some(text), env_mode)
+  debug_assert(!wrote && after == Some(text), why + ": " + after.unwrap_or("no file"))
+}
+
+test "auto update default: a serverless station that says nothing updates itself, the rest of its config kept" (w : World) {
+  debug_assert(au_settled(w, Some("{\"updateChannel\":\"beta\",\"profiles\":[]}"), "serverless") == (true, Some("{\"updateChannel\":\"beta\",\"profiles\":[],\"autoUpdate\":true}")), "serverless by its environment")
+  debug_assert(au_settled(w, Some("{\"hub\":{\"mode\":\"serverless\"}}"), "") == (true, Some("{\"hub\":{\"mode\":\"serverless\"},\"autoUpdate\":true}")), "serverless by its config")
+  debug_assert(au_settled(w, None, "serverless") == (true, Some("{\"autoUpdate\":true}")), "no config.json yet: made")
+}
+
+test "auto update default: settled once, and what a person set after stays" (w : World) {
+  station_sys::set_world(w)
+  let data = au_dir("once")
+  debug_assert(settle_auto_update(w, data, "serverless") == Ok(true), "written")
+  let written = au_text(data)
+  debug_assert(settle_auto_update(w, data, "serverless") == Ok(false) && au_text(data) == written, "not again")
+  debug_assert(update_config(w, data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] { base_codec::json_obj_set(fs, "autoUpdate", base_codec::json_bool(false)); Ok(true) }) is Ok(_), "turned off")
+  debug_assert(settle_auto_update(w, data, "serverless") == Ok(false) && au_text(data) == Some("{\"autoUpdate\":false}"), "off stays off")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), data)
+}
+
+test "auto update default: a choice, a hold or a wait is left as it is" (w : World) {
+  au_kept(w, "{\"autoUpdate\":true}", "serverless", "on")
+  au_kept(w, "{\"autoUpdate\":false}", "serverless", "off")
+  au_kept(w, "{\"autoUpdateAfter\":\"0.1.9801\"}", "serverless", "held after going back")
+  au_kept(w, "{\"autoUpdateWhen\":{\"wait\":[{\"kind\":\"pr\",\"value\":7}],\"restoreAuto\":false}}", "serverless", "waiting")
+}
+
+test "auto update default: a resident station is left as it is" (w : World) {
+  au_kept(w, "{\"updateChannel\":\"stable\"}", "", "resident by default")
+  au_kept(w, "{\"hub\":{\"mode\":\"resident\"}}", "serverless", "the config's mode stands over the environment's")
+  debug_assert(au_settled(w, None, "") == (false, None), "no config.json made")
+}
+
+test "auto update default: a config.json that cannot be read is said, never written over" (w : World) {
+  station_sys::set_world(w)
+  let data = au_dir("bad")
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", "{\"autoUp".to_bytes()), "write config")
+  debug_assert(settle_auto_update(w, data, "serverless") is Err(_) && au_text(data) == Some("{\"autoUp"), "left")
+  let _ = remove_tree_under_root(station_sys::tmpdir(), data)
+}

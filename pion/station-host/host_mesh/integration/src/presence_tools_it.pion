@@ -16,15 +16,15 @@ fn pt_ok(resp : base_codec::Json) -> base_codec::Json {
   base_codec::json_get(resp, "result").unwrap_or(base_codec::json_null())
 }
 
-fn pt_call(tools : host_mesh::PresenceTools, w : World, op : String, fields : Array[(String, base_codec::Json)]) -> base_codec::Json {
-  match tools.dispatch_process_op(w, op, base_codec::json_obj(fields)) {
+fn pt_call(tools : host_mesh::PresenceTools, w : World, op : String, fields : Array[(String, base_codec::Json)], proc_scope : Option[Scope] = None) -> base_codec::Json {
+  match tools.dispatch_process_op(w, op, base_codec::json_obj(fields), proc_scope=proc_scope) {
     Some(r) => r
     None => { debug_assert(false, op + " is a process tool"); base_codec::json_null() }
   }
 }
 
-fn pt_start(tools : host_mesh::PresenceTools, w : World, command : String) -> String {
-  let r = pt_ok(pt_call(tools, w, "process.start", [("command", base_codec::json_str(command))]))
+fn pt_start(s : Scope, tools : host_mesh::PresenceTools, w : World, command : String) -> String {
+  let r = pt_ok(pt_call(tools, w, "process.start", [("command", base_codec::json_str(command))], proc_scope=Some(s)))
   match base_codec::json_get(r, "process_id") { Some(Str(id)) => id; _ => { debug_assert(false, "process id"); "" } }
 }
 
@@ -68,9 +68,9 @@ fn pt_wait_said(tools : host_mesh::PresenceTools, w : World, id : String, word :
 pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
   let began = clock_monotonic_us() / 1000L
   scope(w, fn(s : Scope) -> Unit {
-    let tools = host_mesh::PresenceTools::new(tmp_dir, proc_scope=Some(s))
+    let tools = host_mesh::PresenceTools::new(tmp_dir)
     // 1. `cat` echoing 1 MiB, far past both pipes' buffers: written while it is read, never all before.
-    let cat = pt_start(tools, w, "cat")
+    let cat = pt_start(s, tools, w, "cat")
     pt_write_mib(tools, w, cat, true)
     let (echoed, code) = pt_wait_exit(tools, w, cat, 10000L)
     debug_assert(echoed == MIB && code == 0, "cat echoed all 1 MiB and exited 0: " + echoed.to_string() + " " + code.to_string())
@@ -78,7 +78,7 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
 
     // 2. ADV-G: a child ignoring TERM that reads none of the 1 MiB on its stdin, stopped: KILL after 200 ms.
     // (its TERM ignored before it is stopped: it says so once its trap is set)
-    let stubborn = pt_start(tools, w, "trap '' TERM; echo ignoring; exec sleep 600")
+    let stubborn = pt_start(s, tools, w, "trap '' TERM; echo ignoring; exec sleep 600")
     pt_wait_said(tools, w, stubborn, "ignoring", 5000L)
     pt_write_mib(tools, w, stubborn, false)
     let asked = clock_monotonic_us() / 1000L
@@ -90,7 +90,7 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
     io_println(w, "    [ok] TERM ignored with 1 MiB unread on stdin: KILL after " + took.to_string() + " ms")
 
     // 3. A grandchild in a session of its own keeps the pipe and reads nothing; the child itself has exited.
-    let held = pt_start(tools, w, "exec 3<&0; perl -MPOSIX -e 'POSIX::setsid(); sleep 5' <&3 3<&- & sleep 0.5; exit 0")
+    let held = pt_start(s, tools, w, "exec 3<&0; perl -MPOSIX -e 'POSIX::setsid(); sleep 5' <&3 3<&- & sleep 0.5; exit 0")
     pt_write_mib(tools, w, held, false)
     let (_, gone) = pt_wait_exit(tools, w, held, 3000L)
     debug_assert(gone == 0, "the child exited 0: " + gone.to_string())
@@ -113,14 +113,14 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
     )
     let cloud = station_cloud::CloudStore::open(async_data, host_native::cloud_files(w))
     let inbox = host_mesh::PlaneInbox::new()
-    let local_tools = host_mesh::PresenceTools::new(async_data, proc_scope=Some(s), home=async_home)
+    let local_tools = host_mesh::PresenceTools::new(async_data, home=async_home)
     let exec_req = base_codec::json_obj([
       ("op", base_codec::json_str("exec")),
       ("id", base_codec::json_str("c-exec")),
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("command", base_codec::json_str("echo off-actor-ok"))])),
     ])
-    let imm = local_tools.handle_async(w, cloud, exec_req, "c-exec", 1L, inbox, true, "st-it")
+    let imm = local_tools.handle_async(w, cloud, exec_req, "c-exec", 1L, inbox, true, "st-it", proc_scope=Some(s))
     debug_assert(imm.is_none(), "exec runs off-actor via handle_async")
     match inbox.input.recv_timeout(5000L) {
       Ok(Some(ToolResult(cid, gen, resp_json))) => {
@@ -140,7 +140,7 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("command", base_codec::json_str("true"))])),
     ])
-    let pstart_imm = local_tools.handle_async(w, cloud, pstart_req, "c-pstart", 1L, inbox, true, "st-it")
+    let pstart_imm = local_tools.handle_async(w, cloud, pstart_req, "c-pstart", 1L, inbox, true, "st-it", proc_scope=Some(s))
     debug_assert(pstart_imm.is_none(), "process.start runs off-actor via handle_async")
     match inbox.input.recv_timeout(5000L) {
       Ok(Some(ToolProcessStarted(cid, gen, tok, err_s))) => {
@@ -152,9 +152,9 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
 
     // 4c. P1 #3: concurrent process.start slot reservation when only 1 slot remains (31 occupied -> 1st reserves, 2nd rejected with zero side effects)
     let cap_inbox = host_mesh::PlaneInbox::new()
-    let cap_tools = host_mesh::PresenceTools::new(async_data, proc_scope=Some(s), home=async_home)
+    let cap_tools = host_mesh::PresenceTools::new(async_data, home=async_home)
     for _ in 0..<31 {
-      let _ = pt_start(cap_tools, w, "sleep 60")
+      let _ = pt_start(s, cap_tools, w, "sleep 60")
     }
     let side_marker = async_home + "/should-not-exist.txt"
     let r1 = base_codec::json_obj([
@@ -169,8 +169,8 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("command", base_codec::json_str("touch " + side_marker + "; sleep 60"))])),
     ])
-    debug_assert(cap_tools.handle_async(w, cloud, r1, "c-cap-1", 1L, cap_inbox, true, "st-it").is_none(), "slot 32 reserved asynchronously")
-    let r2_imm = cap_tools.handle_async(w, cloud, r2, "c-cap-2", 1L, cap_inbox, true, "st-it")
+    debug_assert(cap_tools.handle_async(w, cloud, r1, "c-cap-1", 1L, cap_inbox, true, "st-it", proc_scope=Some(s)).is_none(), "slot 32 reserved asynchronously")
+    let r2_imm = cap_tools.handle_async(w, cloud, r2, "c-cap-2", 1L, cap_inbox, true, "st-it", proc_scope=Some(s))
     match r2_imm {
       Some(err_resp) => {
         debug_assert(base_codec::json_get(err_resp, "ok") is Some(Bool(false)), "2nd concurrent start rejected")
@@ -186,14 +186,14 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
 
     // 4d. P1 #1: stop_all racing with in-flight process.start / closed inbox kills long-running child so scope joins promptly
     let race_inbox = host_mesh::PlaneInbox::new()
-    let race_tools = host_mesh::PresenceTools::new(async_data, proc_scope=Some(s), home=async_home)
+    let race_tools = host_mesh::PresenceTools::new(async_data, home=async_home)
     let race_req = base_codec::json_obj([
       ("op", base_codec::json_str("process.start")),
       ("id", base_codec::json_str("c-race")),
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("command", base_codec::json_str("exec sleep 600"))])),
     ])
-    debug_assert(race_tools.handle_async(w, cloud, race_req, "c-race", 1L, race_inbox, true, "st-it").is_none(), "race start launched")
+    debug_assert(race_tools.handle_async(w, cloud, race_req, "c-race", 1L, race_inbox, true, "st-it", proc_scope=Some(s)).is_none(), "race start launched")
     race_inbox.input.close()
     race_tools.stop_all(w)
     io_println(w, "    [ok] stop_all + closed inbox kills in-flight process.start cleanly")
@@ -230,7 +230,7 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("prompt", base_codec::json_str("fix it")), ("title", base_codec::json_str("Fix"))])),
     ])
-    debug_assert(local_tools.handle_async(w, cloud, start_req, "c-start", 1L, admin_inbox, true, "st-it").is_none(), "session.start runs off-actor")
+    debug_assert(local_tools.handle_async(w, cloud, start_req, "c-start", 1L, admin_inbox, true, "st-it", proc_scope=Some(s)).is_none(), "session.start runs off-actor")
     let (_, start_json) = match session_results.recv_timeout(5000L) { Ok(Some(v)) => v; _ => { debug_assert(false, "session.start result"); ("", "") } }
     let started = pt_ok(match base_codec::json_parse(start_json) { Ok(v) => v; Err(_) => base_codec::json_null() })
     debug_assert(station_common::json_str_field(started, "session") == Some("chat:c-1") && station_common::json_str_field(started, "thread") == Some("7"), "session.start result")
@@ -240,7 +240,7 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("thread", base_codec::json_str("7")), ("text", base_codec::json_str("more")), ("requester_email", base_codec::json_str("b@x"))])),
     ])
-    debug_assert(local_tools.handle_async(w, cloud, say_req, "c-say", 1L, admin_inbox, true, "st-it").is_none(), "session.say runs off-actor")
+    debug_assert(local_tools.handle_async(w, cloud, say_req, "c-say", 1L, admin_inbox, true, "st-it", proc_scope=Some(s)).is_none(), "session.say runs off-actor")
     let (_, say_json) = match session_results.recv_timeout(5000L) { Ok(Some(v)) => v; _ => { debug_assert(false, "session.say result"); ("", "") } }
     let _ = pt_ok(match base_codec::json_parse(say_json) { Ok(v) => v; Err(_) => base_codec::json_null() })
     let say_404 = base_codec::json_obj([
@@ -249,7 +249,7 @@ pub fn test_presence_tools(w : World, tmp_dir : String) -> Unit {
       ("context", base_codec::json_obj([("workspace", base_codec::json_str("ws-it")), ("user_email", base_codec::json_str("a@x"))])),
       ("args", base_codec::json_obj([("thread", base_codec::json_str("999")), ("text", base_codec::json_str("x"))])),
     ])
-    debug_assert(local_tools.handle_async(w, cloud, say_404, "c-say-404", 1L, admin_inbox, true, "st-it").is_none(), "session.say 404 runs off-actor")
+    debug_assert(local_tools.handle_async(w, cloud, say_404, "c-say-404", 1L, admin_inbox, true, "st-it", proc_scope=Some(s)).is_none(), "session.say 404 runs off-actor")
     let (_, say_404_json) = match session_results.recv_timeout(5000L) { Ok(Some(v)) => v; _ => { debug_assert(false, "session.say 404 result"); ("", "") } }
     let err_404 = match base_codec::json_parse(say_404_json) { Ok(v) => v; Err(_) => base_codec::json_null() }
     debug_assert(base_codec::json_get(err_404, "ok") is Some(Bool(false)), "session.say 404 returns ok=false")

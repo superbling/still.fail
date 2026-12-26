@@ -211,7 +211,7 @@ enum RigBridgeWork {
 }
 
 fn spawn_rig_bridge_work(s : Scope, plane : host_mesh::PlaneInbox, permits : Channel[Unit], ws : String, rig_id : String, work : RigBridgeWork) -> Unit {
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("rig_bridge_work", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "rig_bridge_work", fn(s : Scope) -> Unit {
     match move work {
       RigBridgeWork::Heal(dev, owner) => {
         match plane.rig_add_recovery_payload(ws, rig_id, owner) {
@@ -279,16 +279,16 @@ fn spawn_rig_host_bridge(
   let rev_sink = host_mesh::RigRevokeSink::new()
   if plane.set_rig_revoke_sink(rev_sink) {
     let dev_rev = devices.clone()
-    spawn(s, fn() -> Unit { host_mesh::owner_thread("rig_cloud_revokes", fn() -> Unit { carry_rig_cloud_revokes(move dev_rev, rev_sink) }) })
+    spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "rig_cloud_revokes", fn(_s : Scope) -> Unit { carry_rig_cloud_revokes(move dev_rev, rev_sink) }) })
   } else {
     rev_sink.close()
   }
   let dev_bring = devices.clone()
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("rig_unsent", fn() -> Unit { carry_rig_notes(move dev_bring, plane) }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "rig_unsent", fn(_s : Scope) -> Unit { carry_rig_notes(move dev_bring, plane) }) })
   let roster_latch = host_mesh::RosterLatch::new()
   if plane.watch_rosters_latch(roster_latch) {
     let dev_roster = devices.clone()
-    spawn(s, fn() -> Unit { host_mesh::owner_thread("rig_outbox_roster", fn() -> Unit {
+    spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "rig_outbox_roster", fn(_s : Scope) -> Unit {
       let dev = move dev_roster
       while roster_latch.wait() {
         dev.kick_all_rig_outbox_peers()
@@ -298,7 +298,7 @@ fn spawn_rig_host_bridge(
   let permits : Channel[Unit] = Channel::new(MEET_CONCURRENCY)
   for _i in 0..<MEET_CONCURRENCY { let _ = permits.send(()) }
   let dev_heal = devices.clone()
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("rig_bridge", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "rig_bridge", fn(s : Scope) -> Unit {
     let dev = move dev_heal
     while true {
       match ch.recv() {
@@ -365,7 +365,8 @@ fn register_rig_agents_routes(
 
 fn serve_rig(
   w : World,
-  loose : LooseParts,
+  loose : Scope,
+  loose_told : LooseTold,
   data : String,
   dir : String,
   ver : String,
@@ -407,7 +408,7 @@ fn serve_rig(
   scope(w, fn(owners : Scope) -> Unit {
     start_stuck_part(w, owners, loose)
     let mut read_indexes_bg : Option[host_sessions::ReadIndexBuilder] = None
-    let dev_cfg = host_devices::DevicesConfig::{ db_path: data + "/stillfail.db", home_workspace: home_ws, self_pid: getpid() }
+    let dev_cfg = host_devices::DevicesConfig::{ db_path: data + "/stillfail.db", home_workspace: home_ws, self_pid: unsafe { getpid() } }
     match host_devices::DevicesService::start(w, owners, dev_cfg, host_runtime::CancelToken::new()) {
       Err(e) => { host_upkeep::station_log_error(w, "devices", "devices service failed", [("error", base_codec::json_str(e))]); failed.store(1) }
       Ok(devices) => {
@@ -422,7 +423,7 @@ fn serve_rig(
         let rig_bridge_ch = spawn_rig_host_bridge(w, owners, data, ver, plane, devices)
         let rig_rpc_devices = devices.clone()
         let mcp_port = shown_port(tcp_local_port(w, mcp), control.shown_mcp)
-        spawn(owners, fn() -> Unit { host_mesh::owner_thread("rig_remoting", fn() -> Unit {
+        spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "rig_remoting", fn(owners : Scope) -> Unit {
           match host_sessions::run_rig_remoting(w, data, mcp_port, move rig_rpc_devices, plane, remoting_ready, shell_stop, job_notices, updates=Some(updates)) {
             Err(e) => { host_upkeep::station_log_error(w, "rig", "rig remoting failed", [("error", base_codec::json_str(e))]); failed.store(1); host_runtime::cancel(token) }
             Ok(_) => ()
@@ -430,7 +431,7 @@ fn serve_rig(
         }) })
         if remoting_ready.recv() == Some(true) {
           let rig_resources = host_upkeep::ProcessWatchHandle::start(w, owners, data, token)
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("resources_oom", fn() -> Unit {
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "resources_oom", fn(owners : Scope) -> Unit {
             while true {
               match rig_resources.next_oom_notice() {
                 Some((Some(jid), _, text)) if jid != "" => {
@@ -441,7 +442,7 @@ fn serve_rig(
               }
             }
           }) })
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("resources_stop_job", fn() -> Unit {
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "resources_stop_job", fn(owners : Scope) -> Unit {
             while true {
               match rig_resources.next_stop_job() {
                 Some(jid) => {
@@ -451,7 +452,7 @@ fn serve_rig(
               }
             }
           }) })
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("resources_pressure", fn() -> Unit {
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "resources_pressure", fn(owners : Scope) -> Unit {
             while true {
               match rig_resources.next_pressure() {
                 Some(p) => {
@@ -463,7 +464,7 @@ fn serve_rig(
           }) })
           // (rig/main.ts `Upkeep`: its logs, runners, jobs' and remote tasks' upkeep, its files; no sessions)
           let rig_patrol = fn(s : Scope, worker : host_upkeep::PatrolWorker) -> Unit {
-            spawn(s, fn() -> Unit { host_mesh::owner_thread(worker.thread_name(), fn() -> Unit {
+            spawn(s, fn() -> Unit { host_mesh::owner_thread(s, worker.thread_name(), fn(s : Scope) -> Unit {
               (move worker).run(host_upkeep::Patrol::{
                 sessions: None,
                 jobs: fn() -> Unit { host_sessions::ask_job_upkeep(job_notices) },
@@ -473,27 +474,27 @@ fn serve_rig(
             }) })
           }
           host_upkeep::start_patrol(w, owners, data, data + "/stillfail.db", Mutex::new(0), token, rig_patrol)
-          let bg = host_sessions::ReadIndexBuilder::start_with_gate(w, loose.parts, data + "/stillfail.db", token, false)
+          let bg = host_sessions::ReadIndexBuilder::start_with_gate(w, loose, data + "/stillfail.db", token, false)
           read_indexes_bg = Some(bg)
           let duplex_queue : host_mesh::DuplexQueue[host_mesh::MemberDuplexOpen] = host_mesh::DuplexQueue::new(64, 32)
           let _ = plane.member_duplex(duplex_queue)
           let duplex_devices = devices.clone()
           let rig_sync_devices = devices.clone()
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("member_duplex", fn() -> Unit { run_rig_duplex_dispatcher(w, data, assets, station_id, move duplex_devices, duplex_queue) }) })
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("rig_cloud_sync", fn() -> Unit { run_rig_cloud_sync_watcher(w, data, move rig_sync_devices, plane, token, yield_on_became_whole=true) }) })
-          let rig_release_said = start_updates(w, owners, loose.parts, data, app, updates, plane, token, host_upkeep::MachineLogins::new(), station_only=true)
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "member_duplex", fn(owners : Scope) -> Unit { run_rig_duplex_dispatcher(w, data, assets, station_id, move duplex_devices, duplex_queue) }) })
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "rig_cloud_sync", fn(owners : Scope) -> Unit { run_rig_cloud_sync_watcher(w, data, move rig_sync_devices, plane, token, yield_on_became_whole=true) }) })
+          let rig_release_said = start_updates(w, owners, loose, data, app, updates, plane, token, host_upkeep::MachineLogins::new(), station_only=true)
           let sw_watch_devices = devices.clone()
           let _ = plane.set_host_network(host_sessions::rig_network_view(w, data))
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("rig_software", fn() -> Unit { run_rig_software_watcher(w, data, updates, plane, move sw_watch_devices) }) })
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "rig_software", fn(owners : Scope) -> Unit { run_rig_software_watcher(w, data, updates, plane, move sw_watch_devices) }) })
           control.updates = Some(updates)
           // (the machine sampled as a station's is, rig/main.ts `remote.setLoad`: what `describe`, `rig.describe`,
           // `rig.hello` and `rig.changed` say of how busy it is; none before this, `first sample pending`)
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("host_load", fn() -> Unit { host_sessions::run_host_load(w, data, plane, token) }) })
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "host_load", fn(owners : Scope) -> Unit { host_sessions::run_host_load(w, data, plane, token) }) })
           let rig_status_events = boxes[2]
           let rig_status_roster = host_mesh::RosterLatch::new()
           let rig_net_devices = devices.clone()
           if plane.watch_rosters_latch(rig_status_roster) {
-            spawn(owners, fn() -> Unit { host_mesh::owner_thread("rig_roster", fn() -> Unit {
+            spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "rig_roster", fn(owners : Scope) -> Unit {
               let net_devs = move rig_net_devices
               while rig_status_roster.wait() {
                 if plane.set_host_network(host_sessions::rig_network_view(w, data)) {
@@ -507,7 +508,7 @@ fn serve_rig(
             }) })
           }
           let _ = plane.own_ports(own_ports(w, mcp, api, control))
-          spawn(owners, fn() -> Unit { host_mesh::owner_thread("presence", fn() -> Unit { host_mesh::run_presence(w, data, ver, host_native::cloud_files(w), move key, plane, app=app) }) })
+          spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "presence", fn(owners : Scope) -> Unit { host_mesh::run_presence(w, data, ver, host_native::cloud_files(w), move key, plane, app=app) }) })
           let local_admin = env_get(w, "STILLFAIL_LOCAL_ADMIN") == Some("1")
           scope(w, fn(s : Scope) -> Unit {
             // (the local status's door, the last, only where its socket was had)
@@ -539,7 +540,7 @@ fn serve_rig(
               control.starting(w, "doors")
               host_sessions::set_legacy_edits_handover_ready(true)
               bg.release_handover()
-              host_upkeep::station_log_info(w, "rig", "station ready", [("pid", base_codec::json_int(getpid()))])
+              host_upkeep::station_log_info(w, "rig", "station ready", [("pid", base_codec::json_int(unsafe { getpid() }))])
               match supervise(w, data, dir, ver, mcp, api, control, signals, watch, token, boxes[1], plane=Some(plane)) {
                 Err(e) => { host_upkeep::station_log_error(w, "rig", "rig supervise failed", [("error", base_codec::json_str(e))]); failed.store(1) }
                 Ok(_) => ()
@@ -576,7 +577,7 @@ fn serve_rig(
     host_runtime::cancel(shell_stop)
     host_sessions::wake()
     // (each of those a stop may leave was told above, or by `token`: loose.pion)
-    loose.told()
+    loose_told.told()
   })
   match dev_handle { Some(d) => d.release(w); None => () }
   for b in boxes { b.release(w) }

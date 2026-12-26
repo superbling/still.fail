@@ -910,6 +910,8 @@ export interface PrefsView {
 	staleBuild?: boolean;
 	/** The card of a workspace switched to monoid let go of on this still.fail device (the `lock` topic's `monoidHint`). */
 	monoidHintDismissed?: boolean;
+	/** What a workspace's Monoid Garden asks at the top of its lists, put away on this device: `files:<workspace>:<when it was connected>`, `suggest:<account>`. Putting one away turns nothing on. */
+	gardenAsksClosed?: Record<string, boolean>;
 	/** Whether the 2026 Christmas recap onboarding overlay has been seen on this device. */
 	christmasRecapSeen?: boolean;
 	/** The biggest snowball rolled off the winter snow on this device, in points across; none: none yet. */

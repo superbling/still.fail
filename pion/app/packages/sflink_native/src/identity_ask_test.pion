@@ -1,11 +1,12 @@
 // The person's identity as monoid.link asks it of the app: who counts as signed in, what a refusal is told as, and the
-// app's own signing in going on to monoid.link's.
+// old runtime stopping when the account changes.
 
 import "codec"
 import "collections"
 import "fs"
 import "link_runtime"
 import "link_ui"
+import "settings"
 import "sf"
 import "sf_assets_native"
 import "sfapp"
@@ -35,9 +36,7 @@ fn ida_said(res : link_ui::MonoidIdentityTokenResult) -> String {
 
 /// How many wait for an answer, and the last one's number.
 fn ida_waiting() -> (Int, Int) {
-  let mut said = (0, 0)
-  sl_state.with_lock(fn(st : SflinkState) -> Unit { said = (st.auth_book.entries.to_array().length(), st.auth_book.next_req_id - 1) })
-  said
+  (sl_auth_book.entries.to_array().length(), sl_auth_book.next_req_id - 1)
 }
 
 fn ida_frame() -> sfbase::MonoidLinkFrame {
@@ -50,7 +49,7 @@ test "each code an identity is refused with is told as what it is, and one not k
   sl_state.with_lock(fn(st : SflinkState) -> Unit { st.coord = st.coord.enable() })
   sflink_account_changed("sub-lin", "Lin", "Lin")
   let told : Array[String] = []
-  let host = make_embedded_host(None)
+  let host = make_embedded_host()
   let ask = fn() { (host.request_monoid_identity_token)("nonce-1", fn(res) { told.push(ida_said(res)) }) }
   let taken = fn() { handle_auth_post("{\"req_id\":\{ida_waiting().1},\"nonce\":\"nonce-1\"}", None) }
   ask()
@@ -121,13 +120,49 @@ test "each code an identity is refused with is told as what it is, and one not k
   sl_ui_src.v = None
 }
 
-test "signing in to the app from monoid.link's page signs in to monoid.link with no other press" (w : World) {
+/// A previous installation's local account and chat list. No messages,
+/// keys, active account file or station are needed to offer previous chats.
+fn ida_chats(w : World, sub : String) -> String {
+  let home = sflink_data_dir()
+  let dir = link_runtime::account_dir_for_service_native(home, link_ui::OFFICIAL_SERVICE_ID, "u-lin")
+  let auth = settings::obj([
+    ("monoid_sub", settings::str(sub)),
+    ("user_id", settings::str("u-lin")),
+    ("service_id", settings::str(link_ui::OFFICIAL_SERVICE_ID)),
+    ("server", settings::str(link_ui::DEFAULT_SERVER_URL)),
+  ])
+  ida_must(sub != "" && link_runtime::ensure_private_dir(w, dir) is Ok(_), "test account")
+  ida_must(link_runtime::write_secret_file_0600(w, dir + "/auth.json", auth.stringify().to_bytes()) is Ok(_), "account binding")
+  ida_must(!previous_chats(w, home, sub), "no list yet")
+  ida_must(link_runtime::write_secret_file_0600(w, dir + "/channels_index.json", "{\"channels\":[\"chat-a\"]}".to_bytes()) is Ok(_), "chat list")
+  ida_must(previous_chats(w, home, sub) && !previous_chats(w, home, "another") && !previous_chats(w, home, ""), "only this account")
+  dir
+}
+
+fn ida_clean(w : World, dir : String) -> Unit {
+  let home = sflink_data_dir()
+  let _ = fs::remove_file(w, dir + "/channels_index.json")
+  let _ = fs::remove_file(w, dir + "/auth.json")
+  let _ = fs::remove_dir(w, dir)
+  let _ = fs::remove_dir(w, home + "/accounts/" + link_runtime::service_dir_name_native(link_ui::OFFICIAL_SERVICE_ID))
+  let _ = fs::remove_dir(w, home + "/accounts")
+  let _ = fs::remove_file(w, home + "/browser_visit")
+  let _ = fs::remove_dir(w, home)
+}
+
+fn ida_current() -> String {
+  let mut sub = ""
+  sl_state.with_lock(fn(st : SflinkState) -> Unit { sub = st.account.0 })
+  sub
+}
+
+test "monoid.link: a browser visit never starts the runtime, switching accounts cancels even a queued launch" (w : World) {
   sf_assets_native::install_native_assets()
   sfapp_assets_native::register_all()
   sfapp::new_run()
   let dir = "/tmp/sflink-identity-" + clock_now_ms(w).to_string()
   let c_dir = dir + "\u{0}"
-  pion_sflink_set_data_dir(str_data_ptr(c_dir))
+  unsafe { pion_sflink_set_data_dir(str_data_ptr(c_dir)) }
   sl_fixture_snap.v = None
   install(w)
   // (the launch the page asks for is taken here, as phone_page_test.pion takes it)
@@ -156,52 +191,42 @@ test "signing in to the app from monoid.link's page signs in to monoid.link with
   }
   let t = ui::Tester::new(fn(c) { sfapp::view(c, src) }, tree=sfapp::app_tree(src), w=1280.0, h=820.0, platform=0, loc="src/sflink_native/identity_ask_test.pion@stillfail")
   sfbase::monoid_link_feature.set(true)
-  sfbase::open_page(.Place("monoid-link"))
+  let before = spp_runtime()
+  sfbase::monoid_link_visit()
+  t.run_for(ui::move_most_ms)
+  ida_must(t.opened() == ["https://monoid.link"] && spp_runtime() == before && sfbase::monoid_link_previous() is None, "no chats, only the browser")
+  let home = sflink_data_dir()
+  let dir_lin = ida_chats(w, "sub-lin")
+  rows.set(ida_json("[" + own + ",{\"sub\":\"sub-lin\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"picture\":\"\"}]"))
+  t.run_for(ui::move_most_ms)
+  guard sfbase::monoid_link_previous() is Some(previous) else { panic("missing previous chats") }
+  sfbase::monoid_link_visit()
+  t.run_for(ui::move_most_ms)
+  ida_must(t.opened() == ["https://monoid.link", "https://monoid.link"] && spp_runtime() == before, "with chats, still just the browser")
+  ida_must(!first_browser_visit(w, home) && fs::read_file(w, home + "/browser_visit") is Ok(b) && b.to_string() == "1", "one device marker, no account or link")
+  ida_must(begun.v == 0 && asked.is_empty() && ida_waiting().0 == 0, "no sign-in")
+  previous()
   t.run_for(ui::move_most_ms)
   let mut pending : Option[SflinkPendingLaunch] = None
+  sl_state.with_lock(fn(st : SflinkState) -> Unit { pending = st.pending })
+  guard pending is Some(launch) else { panic("previous chats ask for a runtime") }
+  let old = make_embedded_host(owner=launch.owner)
+  ida_must((old.monoid_account_sub)() == "sub-lin", "owned by Lin")
+  rows.set(ida_json("[" + own + ",{\"sub\":\"sub-ming\",\"email\":\"ming@example.com\",\"name\":\"Ming\",\"picture\":\"\"}]"))
+  t.run_for(ui::move_most_ms)
+  previous()
+  t.run_for(ui::move_most_ms)
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
-    pending = st.pending
-    st.pending = None
+    ida_must(st.account.0 == "sub-ming" && st.pending is None && !st.coord.can_start(launch.gen), "no old launch")
+    st.worker_running = false
   })
-  let launch = match pending { Some(l) => l, None => panic("opening the page asks for a runtime") }
-  scope(w, fn(s : Scope) -> Unit {
-    let (worker, handle) = link_runtime::start_link_plugin_runtime(w, s, launch.host, launch.root_home_dir, "http://127.0.0.1:9", "", default_server_url="http://127.0.0.1:9")
-    sl_state.with_lock(fn(st : SflinkState) -> Unit {
-      let (next, ok) = st.coord.commit_started(launch.gen)
-      st.coord = next
-      ida_must(ok, "the runtime is taken")
-      st.live = Some(SflinkLive::{ gen: launch.gen, worker, handle, stop_ch: Channel::new(1) })
-    })
-    handle_ready_post("{\"gen\":\{launch.gen}}", None)
-    t.run_for(ui::move_most_ms)
-    ida_must(ida_waiting().0 == 0 && handle.current_host_sub() == "", "this device's own space is no account to sign in with")
-    // 去登录 Monoid: the app's own signing in, as the page's host gives it
-    let host = hosted_in(make_embedded_host(None), src, ida_frame())
-    ida_must(begun.v == 0, "not by itself")
-    (host.on_request_monoid_login)()
-    ida_must(begun.v == 1, "the app's own signing in begins")
-    // it comes to its end: the account beside the space
-    rows.set(ida_json("[" + own + ",{\"sub\":\"sub-lin\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"picture\":\"\"}]"))
-    t.run_for(ui::move_most_ms)
-    let (waiting, last) = ida_waiting()
-    ida_must(handle.current_host_sub() == "sub-lin" && waiting == 1, "monoid.link asks who it is by itself: \{waiting}")
-    handle_auth_post("{\"req_id\":\{last},\"nonce\":\"nonce-1\"}", None)
-    ida_must(asked.length() == 1 && asked[0].contains("\"account\":\"sub-lin\""), "as the account signed in: " + asked.join(""))
-    // refused, the page is given with what, which it says under the reason, until one comes
-    let code = fn() -> String { match host.sign_in_code { Some(now) => signals::untracked(now); None => panic("the page is given no code") } }
-    ida_must(code() == "", "no code while none is refused")
-    (answers[0])(Err(ida_json("{\"code\":\"rate_limited\"}")))
-    ida_must(code() == "core/rate_limited", "the code: " + code())
-    (host.request_monoid_identity_token)("nonce-2", fn(_) { () })
-    handle_auth_post(identity_ask_body(ida_waiting().1, "nonce-2", false), None)
-    (answers[1])(Ok(ida_json("{\"identity_token\":\"id-1\"}")))
-    ida_must(code() == "", "gone as one comes: " + code())
-    shutdown()
-    handle.shutdown()
-  })
-  sl_state.with_lock(fn(st : SflinkState) -> Unit { st.worker_running = false })
+  ida_must((old.monoid_account_sub)() == "" && sfbase::monoid_link_previous() is None && asked.is_empty() && sflink_active_runtimes() == 0, "no sign-in under the new account")
+  ida_must(sfbase::app.nav.top() != .Place("monoid-link") && t.windows_beside().is_empty() && spp_runtime().1 == before.1 + 1, "old action cannot reopen")
+  shutdown()
   t.dispose()
-  pion_sflink_set_data_dir(str_data_ptr("\u{0}"))
+  sflink_account_changed("", "", "")
+  ida_clean(w, dir_lin)
+  unsafe { pion_sflink_set_data_dir(str_data_ptr("\u{0}")) }
   let _ = fs::remove_dir(w, dir)
   sfbase::account_principal_sig.set(principal)
   sfbase::monoid_link_clear_hooks()

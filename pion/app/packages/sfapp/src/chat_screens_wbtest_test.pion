@@ -1,6 +1,11 @@
+import "codec"
 import "collections"
 import "settings"
+import "sf"
 import "sfbase"
+import "sfdesk"
+import "sffixture"
+import "signals"
 import "ui"
 
 // A chat's way to the screens of the station it runs on (sfbase/chat_screens.mbt): a button in its bar on the wide
@@ -105,5 +110,112 @@ test "an agent's card says an agent drives one of the screens, and its row opens
   match sfbase::app.nav.top() {
     sfbase::Page::Screen(at) => { if !(at.screen == "browser:T1") { panic("assert_eq failed at chat_screens_wbtest.mbt:95") } }
     _ => { panic("abort: fail at chat_screens_wbtest.mbt:96: not its screen") }
+  }
+}
+
+///|
+/// What ws1/st1 says of its screens: `known` and `confirmed` as given, its browser there for the person to open
+/// (`control`), its display and the tabs `tabs` on it; with `note`, that it is too old to say.
+fn browser_says(known : Bool, confirmed : Bool, control : Bool, tabs : Array[String], note? : String) -> Option[codec::Json] {
+  let yes = fn(b : Bool) { if b { codec::Json::True } else { codec::Json::False } }
+  let row = fn(id : String, kind : String, title : String) {
+    settings::obj([("id", settings::str(id)), ("kind", settings::str(kind)), ("title", settings::str(title)), ("userTab", yes(kind == "browser")), ("line", settings::str("")), ("link", settings::str(""))])
+  }
+  let rows : Array[codec::Json] = if known { [row("desktop", "desktop", "Willow 的桌面")] } else { [] }
+  for id in tabs { rows.push(row(id, "browser", "收件箱 - Proton Mail")) }
+  Some(settings::obj([
+    ("screens", codec::Json::Array(rows)),
+    ("known", yes(known)),
+    ("confirmed", yes(confirmed)),
+    ("browser", yes(known)),
+    ("control", yes(control)),
+    ("outdated", yes(note is Some(_))),
+    ("note", settings::str(note.unwrap_or(""))),
+  ]))
+}
+
+///|
+/// A Mac's window over a chat that runs on ws1/st1 (chat-remote), that station saying of its screens what `said` holds
+/// (none: the core may not read them), its calls kept in `calls`; its 打开浏览器 pressed, in the menu of the panel's ＋
+/// (`panel`) or in ⌘K.
+fn browser_pressed(calls : Array[Made], said : signals::Signal[Option[codec::Json]], panel : Bool) -> ui::Tester {
+  new_run()
+  let base = sffixture::fixture("chat-remote")
+  let src : sfbase::Source = sfbase::Source::{ ..base, topic_read: fn(name, params) {
+    guard name == "screens" else { return (base.topic_read)(name, params) }
+    let v = said.get()
+    sfbase::Topic::{ value: v, error: if v is None { Some(settings::obj([("code", settings::str("access_revoked"))])) } else { Option::None }, version: 1 }
+  }, call: fn(name, params, done) {
+    calls.push(Made::{ name: name, params: params, bytes: Option::None, done: done })
+    if name == "screen.openBrowser" { done(Ok(codec::Json::Null)) } else { (base.call)(name, params, done) }
+  } }
+  open_fixture_over("chat-remote", src)
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=1280.0, h=800.0, platform=0, loc="src/sfapp/chat_screens_wbtest_test.pion:browser")
+  t.run_for(first_page_ms + ui::move_most_ms)
+  sfbase::toast_later("")
+  if panel {
+    let (x, y, w, h) = t.get(.Button, label=sf::t("web-pages.chat.openPanel")).rect
+    t.right_click(x + w / 2.0, y + h / 2.0)
+    t.run_for(ui::move_most_ms)
+    side_tap_rightmost(t, sf::t("web-pages.screen.openBrowserRow"))
+  } else {
+    let ws = sfbase::Workspace::{ id: "ws1", name: "WS1", emoji: "", icon: "", email: "lin@example.com" }
+    collections::opt_unwrap(ui::view_tree()).event(t.time(), fn() {
+      for o in sfdesk::switcher_offered(src, ws, true) {
+        if o.id == "chat.browser" { (o.run)() }
+      }
+    })
+  }
+  t.run_for(1000.0)
+  t
+}
+
+///|
+/// What came of it: each tab of the station's browser shown beside the chat (browser_says' `browser:u_mail`, or a new
+/// one), each new one asked of the station, what was said.
+fn browser_came(calls : Array[Made]) -> String {
+  let out : Array[String] = []
+  for m in calls {
+    let tab = settings::text(Some(m.params), "tab")
+    if m.name == "chat.tabs.open" {
+      out.push(if tab == "screen:[\"ws1/st1\",\"browser:u_mail\"]" { "its tab" } else if tab.starts_with("screen:[\"ws1/st1\",\"browser:u_") { "a new tab" } else { tab })
+    }
+    if m.name == "screen.openBrowser" { out.push("one asked of " + settings::text(Some(m.params), "station")) }
+  }
+  if sfbase::toast_words() != "" { out.push(sfbase::toast_words()) }
+  out.join("; ")
+}
+
+///|
+test "大屏: a chat's 打开浏览器, in its panel's ＋ and in ⌘K, opens the tab its station lists at once, as it last said too; a new tab is asked for once the station answered with none, never before" {
+  let mail = ["browser:u_mail"]
+  let wait = "正在连接 Willow，稍等片刻再点"
+  let who = "你没有 Willow 的远程权限，请联系工作区管理员"
+  let old = "此 station 需要更新才能远程查看屏幕"
+  let unheard = browser_says(false, false, true, [])
+  for panel in [true, false] {
+    let at = if panel { "＋" } else { "⌘K" }
+    // (what the station says as it is pressed, what comes of it within 1 s; what it says then, what comes of that)
+    for x in [
+      ("listed as it last said", browser_says(true, false, true, mail), "its tab", Option::None, ""),
+      ("listed as it last said, told after the press", unheard, "", Some(browser_says(true, false, true, mail)), "its tab"),
+      ("answered, one listed", unheard, "", Some(browser_says(true, true, true, mail)), "its tab"),
+      ("answered, none", unheard, "", Some(browser_says(true, true, true, [])), "one asked of ws1/st1; a new tab"),
+      ("no answer in 5 s", unheard, "", Some(unheard), wait),
+      ("refused", unheard, "", Some(Option::None), who),
+      ("only to look at", unheard, "", Some(browser_says(true, true, false, [])), who),
+      ("too old", unheard, "", Some(browser_says(true, true, true, [], note=old)), old),
+    ] {
+      let (name, first, came, then, last) = x
+      let calls : Array[Made] = []
+      let said = signals::signal(first)
+      let t = browser_pressed(calls, said, panel)
+      if browser_came(calls) != came { panic(at + ", " + name + ", pressed: " + browser_came(calls)) }
+      if then is Some(v) {
+        said.set(v)
+        t.run_for((if name == "no answer in 5 s" { 5000.0 } else { 0.0 }) + ui::move_most_ms)
+        if browser_came(calls) != last { panic(at + ", " + name + ": " + browser_came(calls)) }
+      }
+    }
   }
 }

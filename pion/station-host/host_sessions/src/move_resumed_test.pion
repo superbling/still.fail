@@ -1,7 +1,9 @@
 import "base_codec"
+import "host_mesh"
+import "station_sys"
 
 test "an account's return resumes each chat once, by its key" {
-  let got = resumed_named(["chat:a"], ["chat:b", "chat:a", "chat:c", "chat:b"])
+  let got = resumed_named(["chat:a", "chat:a"], ["chat:b", "chat:a", "chat:c", "chat:b"])
   let want = ["chats chat:a", "chats chat:b", "chats chat:c"]
   if got.length() != want.length() { panic("resumed " + got.length().to_string() + " chats, want " + want.length().to_string()) }
   for i in 0..<want.length() {
@@ -10,4 +12,30 @@ test "an account's return resumes each chat once, by its key" {
       _ => panic("resumed[" + i.to_string() + "] is not " + want[i])
     }
   }
+}
+
+test "back_answer omits empty resumed and round-trips resumed chat keys" {
+  let empty = back_answer("")
+  if base_codec::json_get(empty, "resumed").is_some() { panic("empty resumed must be omitted") }
+  let ans = back_answer("note", resumed=["chat:kimi"])
+  let got = strs_of(prop(ans, "resumed"))
+  if got.length() != 1 || got[0] != "chat:kimi" || field(ans, "note") != "note" { panic("unexpected back_answer: " + base_codec::json_stringify(ans)) }
+}
+
+test "record_back_arrived captures local account move.arrived chat IDs once and drains cleanly" (w : World) {
+  station_sys::set_world(w)
+  let h = ch_test_move_handle()
+  let ikey = acct_back_inflight_key("ws1", "st-alpha", "own:kimi-2@st-alpha")
+  h.state.with_lock(fn(m) { m.set(ikey, "[]") })
+  let req_json = "{\"method\":\"move.arrived\",\"workspace\":\"ws1\",\"item\":{\"module\":\"accounts\",\"id\":\"own:kimi-2@st-alpha\"}}"
+  let req = host_mesh::PeerRequest::local("ws1", "st-alpha", req_json, host_mesh::PlaneInbox::new())
+  let ans = base_codec::json_obj([("ok", base_codec::json_bool(true)), ("resumed", base_codec::json_arr([base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str("chat:kimi"))])]))])
+  h.record_back_arrived(req, ans)
+  h.record_back_arrived(req, ans)
+  let other_req = host_mesh::PeerRequest::local("ws2", "st-alpha", req_json, host_mesh::PlaneInbox::new())
+  let other_ans = base_codec::json_obj([("ok", base_codec::json_bool(true)), ("resumed", base_codec::json_arr([base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str("chat:other-ws"))])]))])
+  h.record_back_arrived(other_req, other_ans)
+  let got = h.take_back_arrived(ikey)
+  if got.length() != 1 || got[0] != "chat:kimi" { panic("expected [chat:kimi], got: " + got.join(",")) }
+  if h.take_back_arrived(ikey).length() != 0 { panic("inflight entry must be drained") }
 }

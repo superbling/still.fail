@@ -1,9 +1,9 @@
 // Every file a deployed part is built from deploys it: for cloud's Workers (the api, the web's, the admin's, the
-// preview host's with the annotate bundle it carries), the station and the scripts the betas are signed and given their
-// deltas by, the files their bundles take in (esbuild's metafile, npm's packages aside: package.json and the lockfiles
-// say those), each asked of scripts/plan.sh on its own; for the native parts and the TUI, what scripts/native.ts and
-// their manifests say they are made of. A file the plan does not name for a part that is built from it is a change that part
-// never gets (rules/js deployed nothing until 2026-11-05: #3935's and #3983's rules reached no station, cloud or app).
+// preview host's with the annotate bundle it carries) and the scripts the betas are signed and given their deltas by, the
+// files their bundles take in (esbuild's metafile, npm's packages aside: package.json and the lockfiles say those), each
+// asked of scripts/plan.sh on its own; for the native parts (the station's among them) and the TUI, what
+// scripts/native.ts and their manifests say they are made of. A file the plan does not name for a part that is built from
+// it is a change that part never gets (rules/js deployed nothing until 2026-11-05: #3935's and #3983's rules reached no station, cloud or app).
 //   node scripts/plan-covers.ts
 import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -20,15 +20,9 @@ const esbuild = createRequire(resolve(root, "station/package.json"))("esbuild") 
 
 type Part = { name: string; entries: string[]; keys: string[]; alias?: Record<string, string>; conditions?: string[] };
 
-// The station's bundles, as its build makes them (station/package.json `build`): none since the release is the MoonBit
-// station (scripts/station-bundle.sh), whose build is the reader's (scripts/native.ts), not esbuild's.
-const stationEntries = (JSON.parse(readFileSync(resolve(root, "station/package.json"), "utf8")).scripts.build as string)
-  .split(" ").filter((w) => /^src\/.*\.ts$/.test(w)).map((w) => `station/${w}`);
-
 const parts: Part[] = [
   // cloud's worker (cloud/wrangler.jsonc `main`)
   { name: "cloud's api", entries: ["cloud/src/index.ts"], keys: ["api"] },
-  { name: "the station", entries: stationEntries, keys: ["station"] },
   // cloud's static Workers (cloud/wrangler.web-beta.jsonc, wrangler.admin.jsonc, wrangler.preview.jsonc `main`), each
   // checked by deploy.py --dry-run (pipeline.yml's bundle)
   { name: "the web's Worker", entries: ["cloud/src/web.ts"], keys: ["web-beta", "bundle"] },
@@ -44,8 +38,6 @@ const parts: Part[] = [
 ];
 
 async function inputs(p: Part): Promise<string[]> {
-  // (a part bundled from nothing takes in no file: esbuild is not asked)
-  if (p.entries.length === 0) return [];
   const r = await esbuild.build({
     entryPoints: p.entries.map((e) => resolve(root, e)),
     bundle: true,
@@ -395,7 +387,7 @@ for (const line of rulesOut.trim().split("\n")) {
   if (files.has(file!)) missed.push(`${file}: a part is built from it, so it is no rule file alone: name it otherwise`);
   else if (does.length) missed.push(`${file}: the agents' rules deploy nothing, but a change to it alone does ${does.join(", ")}`);
 }
-console.log(`plan-covers: ${files.size} files ${[...parts.filter((p) => p.entries.length > 0), ...stationParts, irohWasmPart, tuiPart].map((p) => p.name).join(", ")} are built from`);
+console.log(`plan-covers: ${files.size} files ${[...parts, ...stationParts, irohWasmPart, tuiPart].map((p) => p.name).join(", ")} are built from`);
 if (missed.length) {
   console.error(missed.join("\n") + "\n(say so in scripts/plan.sh)");
   process.exit(1);

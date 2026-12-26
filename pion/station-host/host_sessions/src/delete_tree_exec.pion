@@ -73,12 +73,8 @@ fn handle_cascade_commit_shared(
   if req.claimed.fetch_add(1) != 0 { return }
   let job = req.job
   // Only the sessions actor commits replies, steps a cascade and drains it at shutdown.
-  // It needs the same progress record after each reply. Release the registry before database work.
-  let mut state : Option[CascadeDeleteState] = None
-  owner.rooms.cascades.with_lock(fn(map) {
-    state = map.get(job.op_id)
-  })
-  let res : Result[Unit, String] = match state {
+  // It needs the same progress record after each reply.
+  let res : Result[Unit, String] = match owner.cascades.get(job.op_id) {
     None => Err("cascade gone")
     Some(st) => {
       let key = job.key
@@ -190,9 +186,7 @@ fn cascade_delete_step_at(
   waits : Option[WaitPool] = None,
   remoting : Option[Remoting] = None,
 ) -> Unit {
-  let mut active : Option[CascadeDeleteState] = None
-  owner.rooms.cascades.with_lock(fn(map) { active = map.get(op_id) })
-  let state = match active {
+  let state = match owner.cascades.get(op_id) {
     Some(s) => s
     None => return
   }
@@ -202,9 +196,7 @@ fn cascade_delete_step_at(
   // If DB work is already done and we are retrying `pool.submit` for FS cleanup:
   if state.fs_pending {
     if host_runtime::cancelled(owner.stop) {
-      owner.rooms.cascades.with_lock(fn(m2) {
-        let _ = m2.remove(op_id)
-      })
+      let _ = owner.cascades.remove(op_id)
       owner.rooms.clear_cascade_closing(state.closing_keys)
       state.waiter.answer(said(503, "station is stopping"))
       return
@@ -295,9 +287,7 @@ fn cascade_delete_step_at(
       owner.rooms.schedule_cascade_step(op_id)
       return
     }
-    owner.rooms.cascades.with_lock(fn(m2) {
-      let _ = m2.remove(op_id)
-    })
+    let _ = owner.cascades.remove(op_id)
     owner.rooms.clear_cascade_closing(state.closing_keys)
     state.waiter.answer(said(503, "station is stopping"))
     return
@@ -310,9 +300,7 @@ fn cascade_delete_step_at(
         owner.rooms.schedule_cascade_step(op_id)
         return
       }
-      owner.rooms.cascades.with_lock(fn(m2) {
-        let _ = m2.remove(op_id)
-      })
+      let _ = owner.cascades.remove(op_id)
       owner.rooms.clear_cascade_closing(state.closing_keys)
       state.waiter.answer(said(503, "station is stopping"))
       return
@@ -375,9 +363,7 @@ fn cascade_delete_step_at(
   let body = cascade_reply_json(state.deleted, state.skipped, state.root_kept)
 
   if state.cleanups.length() == 0 {
-    owner.rooms.cascades.with_lock(fn(m2) {
-      let _ = m2.remove(op_id)
-    })
+    let _ = owner.cascades.remove(op_id)
     owner.rooms.clear_cascade_closing(state.closing_keys)
     state.waiter.answer(reply(200, body))
     return
@@ -408,9 +394,7 @@ fn cascade_delete_step_at(
           let _ = host_upkeep::remove_tree_under_root(real_data, p)
         }
       }
-      owner.rooms.cascades.with_lock(fn(m2) {
-        let _ = m2.remove(op_id)
-      })
+      let _ = owner.cascades.remove(op_id)
       owner.rooms.clear_cascade_closing(state.closing_keys)
       state.waiter.answer(reply(200, body))
     }
@@ -418,12 +402,8 @@ fn cascade_delete_step_at(
 }
 
 fn finish_cascade_delete_done(owner : TurnOwner, op_id : Int64, rep : host_http::Reply) -> Unit {
-  let mut state : Option[CascadeDeleteState] = None
-  owner.rooms.cascades.with_lock(fn(map) {
-    state = map.get(op_id)
-    let _ = map.remove(op_id)
-  })
-  if let Some(s) = state {
+  if let Some(s) = owner.cascades.get(op_id) {
+    let _ = owner.cascades.remove(op_id)
     owner.rooms.clear_cascade_closing(s.closing_keys)
     s.waiter.answer(rep)
   }

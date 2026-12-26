@@ -182,7 +182,7 @@ fn take_tar_waiter(owner : TurnOwner, id : Int64) -> Option[TarInflight] {
   entry
 }
 
-fn take_tar_lock_waiter(owner : TurnOwner, id : Int64) -> Option[(Result[station_sys::FlockHandle, String]) -> Unit] {
+fn take_tar_lock_waiter(owner : TurnOwner, id : Int64) -> Option[(Option[Scope], Result[station_sys::FlockHandle, String]) -> Unit] {
   let cb = owner.tar_lock_waiters.get(id)
   if cb.is_some() { let _ = owner.tar_lock_waiters.remove(id) }
   cb
@@ -195,7 +195,7 @@ fn drain_tar_waiters_stopping(owner : TurnOwner) -> Unit {
   let lock_keys = owner.tar_lock_waiters.keys()
   for lid in lock_keys {
     match take_tar_lock_waiter(owner, lid) {
-      Some(cb) => cb(Err("station stopping"))
+      Some(cb) => cb(None, Err("station stopping"))
       None => ()
     }
   }
@@ -205,7 +205,7 @@ fn drain_tar_waiters_stopping(owner : TurnOwner) -> Unit {
       Some(entry) => match entry.reply {
         Some(on_done) => {
           entry.reply = None
-          on_done(Err("station stopping"))
+          on_done(None, Err("station stopping"))
         }
         None => ()
       }
@@ -226,13 +226,13 @@ fn settle_tar_waiters(owner : TurnOwner, next : (Int64) -> Option[host_shim::Hos
     let left = deadline_ms - now()
     if left <= 0L { break }
     match next(left) {
-      Some(ShellDone(d)) => match take_tar_waiter(owner, d.id) { Some(e) => (e.on_shell_done)(d, e.reply); None => () }
+      Some(ShellDone(d)) => match take_tar_waiter(owner, d.id) { Some(e) => (e.on_shell_done)(None, d, e.reply); None => () }
       _ => ()
     }
   }
   for id in owner.tar_waiters.keys() {
     match take_tar_waiter(owner, id) {
-      Some(e) => (e.on_shell_done)(host_shim::ShellDone::{ id: id, error: "station stopping", json: "", bytes: None }, e.reply)
+      Some(e) => (e.on_shell_done)(None, host_shim::ShellDone::{ id: id, error: "station stopping", json: "", bytes: None }, e.reply)
       None => ()
     }
   }
@@ -243,8 +243,8 @@ fn settle_tar_waiters(owner : TurnOwner, next : (Int64) -> Option[host_shim::Hos
 fn tar_inflight(room : String, out_name : String, lock_h : station_sys::FlockHandle, file_name : String, offset : Int64, on_done : (Result[String, String]) -> Unit) -> TarInflight {
   let out_path = room + "/" + out_name
   TarInflight::{
-    reply: Some(on_done),
-    on_shell_done: fn(d : host_shim::ShellDone, reply_opt : Option[(Result[String, String]) -> Unit]) -> Unit {
+    reply: Some(fn(_ : Option[Scope], r : Result[String, String]) -> Unit { on_done(r) }),
+    on_shell_done: fn(on : Option[Scope], d : host_shim::ShellDone, reply_opt : Option[(Option[Scope], Result[String, String]) -> Unit]) -> Unit {
       match reply_opt {
         Some(cb) => {
           let res = if d.error != "" {
@@ -265,7 +265,7 @@ fn tar_inflight(room : String, out_name : String, lock_h : station_sys::FlockHan
           }
           let _ = station_sys::unlink(out_path)
           let _ = lock_h.unlock()
-          cb(res)
+          cb(on, res)
         }
         None => {
           let _ = station_sys::unlink(out_path)
@@ -335,7 +335,7 @@ fn read_archived_member_async(
   }
   let req_id = owner.next_tar_id
   owner.next_tar_id = req_id + 1L
-  owner.tar_lock_waiters.set(req_id, fn(res : Result[station_sys::FlockHandle, String]) -> Unit {
+  owner.tar_lock_waiters.set(req_id, fn(_ : Option[Scope], res : Result[station_sys::FlockHandle, String]) -> Unit {
     match res {
       Ok(fh) => start_tar_file_with_lock(owner, fh, room, rel, file_name, offset, on_done)
       Err(e) => on_done(Err(e))
@@ -343,7 +343,7 @@ fn read_archived_member_async(
   })
   let stop = owner.stop
   let box = owner.box
-  spawn(s, fn() -> Unit { host_upkeep::sessions_thread("comma_tar_lock", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "comma_tar_lock", fn(s : Scope) -> Unit {
     let deadline = clock_now_ms(w) + 30000L
     let mut result : Result[station_sys::FlockHandle, String] = Err("station stopping")
     while !host_runtime::cancelled(stop) {

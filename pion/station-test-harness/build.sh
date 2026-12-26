@@ -151,7 +151,7 @@ if [ "$target" = "linux-x64" ] || [ "$target" = "win32-x64" ]; then
 fi
 
 "${cc[@]}" -std=c11 -O2 "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" \
-  -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
+  -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
 "${cc[@]}" -std=c11 -O2 "${cc_extra[@]}" -Wall -Wextra -Werror \
   -DSTH_TARGET_NAME="\"$target\"" \
   -DSTH_PION_SHA="\"$PION_SHA\"" \

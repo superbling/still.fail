@@ -1,5 +1,6 @@
 import "codec"
 import "collections"
+import "core"
 import "dmath"
 import "settings"
 import "sf"
@@ -479,4 +480,83 @@ test "account.referral out-of-order stale response cannot roll back newer progre
   (pending[0])(referral_answer("free", Some(1.0), 1.0, false))
   t.frame()
   if !(t.find("2 / 3") is Some(_)) { panic("stale out-of-order referral response rolled back 2 / 3") }
+}
+
+///|
+fn check_account_change(action : String) -> Unit {
+  for leaves in [false, true] {
+    let sent : Array[String] = []
+    let client = core::Client::new(fn(msg) { sent.push(msg) })
+    let _ = client.receive("{\"id\":0,\"auth\":{\"conn\":1,\"global\":1,\"aggregate\":1,\"scopes\":{\"ws1\":1,\"ws2\":1}}}")
+    let accounts = client.subscribe("accounts")
+    let answer = fn(rows : String) {
+      let _ = client.receive("{\"id\":" + accounts.id.to_string() + ",\"value\":" + rows + ",\"conn\":1,\"authGen\":1}")
+    }
+    let both = "[{\"sub\":\"u1\",\"email\":\"lin@example.com\"},{\"sub\":\"u2\",\"email\":\"lin@work.example\"}]"
+    let other = "[{\"sub\":\"u2\",\"email\":\"lin@work.example\"}]"
+    if sent.length() != 1 { panic("expected one accounts subscription") }
+    let first = sent[0]
+    sent.clear()
+    answer(both)
+    let pending : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+    let t = setting_tester(.Me, 390.0, platform=2, over=fn(s) {
+      sfbase::Source::{ ..s, topic_read: fn(name, params) {
+        if name == "accounts" {
+          sfbase::Topic::{ value: accounts.value, error: accounts.error, version: accounts.version }
+        } else {
+          (s.topic_read)(name, params)
+        }
+      }, call: fn(name, params, done) {
+        if name == action {
+          if settings::text(Some(params), "account") != "u1" { panic("wrong account") }
+          pending.push(done)
+        } else {
+          (s.call)(name, params, done)
+        }
+      } }
+    })
+    let original = sfbase::mask_global.v
+    sfbase::mask_global.v = fn() { client.mask_scope(.Global) }
+    if t.find("lin@work.example").is_none() { panic("missing the second account") }
+    if action == "auth.deleteAccount" {
+      t.scroll_to_end()
+      t.run_for(ui::move_most_ms)
+      t.tap_text(sf::t("android-settings.me.delete"))
+      t.run_for(ui::move_most_ms)
+      t.click(.Button, label=sf::t("web-pages.settings.account.deleteAction"))
+    } else {
+      // The first sign-out button belongs to the account in view.
+      let exits = t.all(.Button, label=sf::t("android-settings.me.signOut"))
+      let (x, y, w, h) = exits[0].rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+      t.run_for(ui::move_most_ms)
+      t.tap_text(sf::t("web-pages.settings.account.signOutAction"))
+    }
+    t.frame()
+    sfbase::mask_global.v = original
+    if pending.length() != 1 || accounts.value.is_some() { panic("accounts visible before the answer") }
+    if leaves {
+      // A mounted account left. Its workspace and the aggregate changed, the global generation did not.
+      let _ = client.receive("{\"id\":0,\"auth\":{\"conn\":1,\"global\":1,\"aggregate\":2,\"scopes\":{\"ws1\":2,\"ws2\":1}}}")
+      answer(other)
+      if accounts.value.is_some() { panic("accounts visible before the reply") }
+    }
+    if !sent.is_empty() { panic("asked for accounts before the reply") }
+    (pending[0])(if leaves { Ok(codec::Json::Null) } else { Err(settings::obj([("code", settings::str("offline"))])) })
+    if sent.length() != 1 || sent[0] != first { panic("no fresh accounts read") }
+    if accounts.value.is_some() { panic("old accounts visible before the fresh reply") }
+    let rows = if leaves { other } else { both }
+    answer(rows)
+    guard accounts.value is Some(value) && value.stringify() == rows else { panic("accounts still masked") }
+  }
+}
+
+///|
+test "signing out one account asks for the accounts again when the global generation stays the same" {
+  check_account_change("auth.signOut")
+}
+
+///|
+test "deleting one account asks for the accounts again after success or failure" {
+  check_account_change("auth.deleteAccount")
 }

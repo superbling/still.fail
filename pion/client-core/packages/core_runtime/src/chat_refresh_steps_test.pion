@@ -1,0 +1,230 @@
+// Sub-stage telemetry for `refresh:chat` (`topics.pion`, `dispatch.pion`, `drain.pion`): `chat:make` (around
+// `evaluate_runtime_topic`) and `chat:emit` (around `emit_runtime_chat_view_timed`) are noted as non-overlapping parts
+// inside a single `refresh:chat` parent step, so `core.held`'s `steps_top` (`CoreSteps::turn_top`) reports them
+// separately without subtracting them from outer steps like `message`.
+
+import "base_codec"
+import "core_bus"
+import "store"
+import "wire"
+
+fn cs_steps_reset(steps : CoreSteps) -> Unit {
+  steps.turn_begin()
+  steps.count = 0
+  steps.next = 0
+}
+
+fn cs_assert_enclosed(
+  steps : CoreSteps,
+  child_kind : String,
+  child_name : String,
+  parent_kind : String,
+  parent_name : String,
+) -> Int {
+  let mut found = 0
+  for i in 0..<steps.count {
+    if steps.kinds[i] == child_kind && steps.names[i] == child_name {
+      found += 1
+      let cs = steps.starts[i]
+      let ce = steps.ends[i]
+      let mut enclosed = false
+      for j in 0..<steps.count {
+        if j != i && steps.kinds[j] == parent_kind && steps.names[j] == parent_name &&
+        steps.starts[j] <= cs && ce <= steps.ends[j] {
+          enclosed = true
+          break
+        }
+      }
+      cs_must(
+        enclosed,
+        step_label(child_kind, child_name) + " [" + cs.to_string() + "," + ce.to_string() + "] not enclosed in " + step_label(parent_kind, parent_name),
+      )
+    }
+  }
+  cs_must(found > 0, "expected ring entry for " + step_label(child_kind, child_name))
+  found
+}
+
+test "chat steps: refresh:chat attributes chat:make and chat:emit apart from refresh:chat in turn_top" {
+  let h = Harness::new()
+  let (sess, station) = rtch_session(h)
+  let _ = core_bus::enable(typed=true)
+  set_current_session(Some(sess))
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  let _ = unsafe { pion_core_runtime_on_wake() }
+  rtch_subscribe(h, sess, station, 40)
+  guard sess.runtime_subs.get(40L) is Some(sub) else { panic("chat refresh steps: no subscription") }
+  cs_must(sub.last_view is Some(core_bus::TypedView::Chat(_)), "subscribed as typed chat view")
+
+  h.canned.set(store::sql_thread_one(), [base_codec::json_arr([
+    base_codec::json_int(7), base_codec::json_int(4), base_codec::json_int(1), base_codec::json_int(2),
+    base_codec::json_int(1), base_codec::json_int(1), base_codec::json_str("chat"), base_codec::json_null(),
+    base_codec::json_str("{\"id\":7,\"title\":\"Chat 7\",\"session\":\"k1\",\"read\":3,\"last\":4}"),
+  ])])
+  h.canned.set(store::sql_window_at(), [
+    base_codec::json_arr([base_codec::json_int(4), base_codec::json_str("{\"thread\":7,\"n\":4,\"kind\":\"message\",\"ts\":\"4\",\"authorKind\":\"agent\",\"author\":\"k1\",\"text\":\"msg4\",\"at\":1000}")]),
+  ])
+  sess.core.chat_entry_changed(station, 7, 4)
+
+  let steps = sess.telemetry.steps
+  cs_steps_reset(steps)
+  unsafe { pion_rt_test_set_mono_us(20_000L) }
+  unsafe { pion_rt_test_set_mono_step(1_000L) }
+  refresh_later(sess, "chat")
+  let _ = run_frame_refreshes(sess)
+  unsafe { pion_rt_test_set_mono_step(0L) }
+  unsafe { pion_rt_test_set_mono_us(0L) }
+
+  let make_us = cs_step_us(steps, "chat", "make")
+  let emit_us = cs_step_us(steps, "chat", "emit")
+  let refresh_us = cs_step_us(steps, "refresh", "chat")
+  match sub.last_view {
+    Some(core_bus::TypedView::Chat(v)) => {
+      let ms = v.messages.items
+      let last_txt = if ms.length() > 0 { ms[ms.length() - 1].text } else { "<empty>" }
+      cs_must(ms.length() == 4 && ms[3].text == "msg4", "typed chat refreshed to msg4, got len=" + ms.length().to_string() + " last=" + last_txt)
+    }
+    _ => panic("chat refresh steps: lost typed chat view")
+  }
+
+  cs_must(make_us > 0L, "recorded chat:make, got " + make_us.to_string())
+  cs_must(emit_us > 0L, "recorded chat:emit, got " + emit_us.to_string())
+  cs_must(refresh_us > 0L, "recorded refresh:chat own time, got " + refresh_us.to_string())
+  let _ = cs_assert_enclosed(steps, "chat", "make", "refresh", "chat")
+  let _ = cs_assert_enclosed(steps, "chat", "emit", "refresh", "chat")
+  match steps.turn_top(100_000L, HELD_STEPS_MOST) {
+    base_codec::Json::Arr(items) => {
+      let mut saw_make = false
+      let mut saw_emit = false
+      let mut saw_refresh = false
+      for it in items {
+        match base_codec::json_get(it, "step") {
+          Some(base_codec::Json::Str("chat:make")) => saw_make = true
+          Some(base_codec::Json::Str("chat:emit")) => saw_emit = true
+          Some(base_codec::Json::Str("refresh:chat")) => saw_refresh = true
+          _ => ()
+        }
+      }
+      cs_must(saw_make && saw_emit && saw_refresh, "turn_top includes chat:make, chat:emit and refresh:chat: " + base_codec::json_stringify(base_codec::Json::Arr(items)))
+    }
+    _ => panic("chat refresh steps: turn_top returned non-array")
+  }
+
+  core_bus::disable()
+  stop_runtime_session(sess)
+}
+
+test "chat steps: deferred_only unseen_focus_val resume records chat:emit inside refresh:chat without chat:make" {
+  let (h, sqlite, sess, st, _) = fhp_visit("switch")
+  fhp_live(h, sess, st)
+  pf_send(fhp_hide())
+  guard sess.runtime_subs.get(66L) is Some(sub) else { panic("chat refresh steps: missing sub 66") }
+  cs_must(sub.unseen_change && sub.unseen_focus_val.is_some(), "expected pending unseen_focus_val while hidden")
+
+  // Toggle visibility directly and run the deferred refresh so `topics.pion`'s
+  // `deferred_only && unseen_focus_val` shortcut runs (without `focus_refresh_targets` intercepting it).
+  sess.core.attend_visible = true
+  let steps = sess.telemetry.steps
+  cs_steps_reset(steps)
+  unsafe { pion_rt_test_set_mono_us(20_000L) }
+  unsafe { pion_rt_test_set_mono_step(1_000L) }
+  refresh_later(sess, "chat", deferred_only=true)
+  let _ = run_frame_refreshes(sess)
+  unsafe { pion_rt_test_set_mono_step(0L) }
+  unsafe { pion_rt_test_set_mono_us(0L) }
+
+  cs_must(!sub.unseen_change && sub.unseen_focus_val.is_none(), "pending unseen_focus_val flushed on resume")
+  let make_us = cs_step_us(steps, "chat", "make")
+  let emit_us = cs_step_us(steps, "chat", "emit")
+  let refresh_us = cs_step_us(steps, "refresh", "chat")
+  cs_must(make_us == -1L, "deferred_only resume must not record chat:make, got " + make_us.to_string())
+  cs_must(emit_us > 0L, "deferred_only resume recorded chat:emit, got " + emit_us.to_string())
+  cs_must(refresh_us > 0L, "deferred_only resume recorded refresh:chat, got " + refresh_us.to_string())
+  let _ = cs_assert_enclosed(steps, "chat", "emit", "refresh", "chat")
+
+  stop_runtime_session(sess)
+  set_current_session(None)
+  sqlite.dispose()
+}
+
+test "chat steps: fast chat.send records chat:emit inside refresh:chat without chat:make" {
+  let (sess, sqlite, _) = w196_scene(entry_mine=false)
+  w196_open_standard_subs(sess)
+  sqlite.ran.clear()
+
+  let steps = sess.telemetry.steps
+  cs_steps_reset(steps)
+  unsafe { pion_rt_test_set_mono_us(20_000L) }
+  unsafe { pion_rt_test_set_mono_step(1_000L) }
+  pf_send(w196_send_call(201, "ck-fast-steps", "hello timed"))
+  unsafe { pion_rt_test_set_mono_step(0L) }
+  unsafe { pion_rt_test_set_mono_us(0L) }
+
+  cs_must(w196_has_chat_opened_sql(sqlite.ran) == 0, "fast chat.send ran 0 full chat SQL")
+  let make_us = cs_step_us(steps, "chat", "make")
+  let emit_us = cs_step_us(steps, "chat", "emit")
+  let refresh_us = cs_step_us(steps, "refresh", "chat")
+  cs_must(make_us == -1L, "fast chat.send must not record chat:make, got " + make_us.to_string())
+  cs_must(emit_us > 0L, "fast chat.send recorded chat:emit, got " + emit_us.to_string())
+  cs_must(refresh_us > 0L, "fast chat.send recorded refresh:chat, got " + refresh_us.to_string())
+  let _ = cs_assert_enclosed(steps, "chat", "emit", "refresh", "chat")
+
+  w196_cleanup(sess)
+}
+
+test "chat steps: ahead->shown wraps chat:make and chat:emit inside refresh:chat so message is not mischarged" {
+  let r = cha_rig(ChaCase::{ name: "steps", held: 20, last: 20, read: 20, place: 0, rows: 0 })
+  r.sub(71, true)
+  r.last[0] = 21
+  let _ = r.events().apply_sse_batch([wire::Event::{ id: Some("abc.1"), name: "thread", data: "{\"id\":7,\"entries\":[" + cha_entry(21) + "]}" }])
+  r.pass(1000)
+
+  let steps = r.sess.telemetry.steps
+  cs_steps_reset(steps)
+  unsafe { pion_rt_test_set_mono_us(20_000L) }
+  unsafe { pion_rt_test_set_mono_step(1_000L) }
+  send(r.h, r.sess, "{\"id\":71,\"shown\":true}")
+  unsafe { pion_rt_test_set_mono_step(0L) }
+  unsafe { pion_rt_test_set_mono_us(0L) }
+
+  let make_us = cs_step_us(steps, "chat", "make")
+  let emit_us = cs_step_us(steps, "chat", "emit")
+  let refresh_us = cs_step_us(steps, "refresh", "chat")
+  let msg_us = cs_step_us(steps, "message", "")
+  cs_must(make_us > 0L, "ahead->shown recorded chat:make, got " + make_us.to_string())
+  cs_must(emit_us > 0L, "ahead->shown recorded chat:emit, got " + emit_us.to_string())
+  cs_must(refresh_us > 0L, "ahead->shown recorded refresh:chat, got " + refresh_us.to_string())
+  cs_must(msg_us > 0L, "ahead->shown recorded message, got " + msg_us.to_string())
+
+  let _ = cs_assert_enclosed(steps, "chat", "make", "refresh", "chat")
+  let _ = cs_assert_enclosed(steps, "chat", "emit", "refresh", "chat")
+  let _ = cs_assert_enclosed(steps, "refresh", "chat", "message", "")
+
+  // Verify `message`'s own time subtracts only direct children (never `chat:make` or `chat:emit`).
+  let mut msg_idx = -1
+  for i in 0..<steps.count {
+    if steps.kinds[i] == "message" && steps.names[i] == "" {
+      msg_idx = i
+    }
+  }
+  cs_must(msg_idx >= 0, "expected ring entry for message")
+  let mut direct_us = 0L
+  for j in 0..<steps.count {
+    if j == msg_idx || !steps.holds(msg_idx, j) { continue }
+    let mut has_closer = false
+    for k in 0..<steps.count {
+      if k != j && k != msg_idx && steps.holds(msg_idx, k) && steps.holds(k, j) {
+        has_closer = true
+        break
+      }
+    }
+    if !has_closer {
+      cs_must(steps.kinds[j] != "chat", "message direct child must not be chat:" + steps.names[j])
+      direct_us += steps.ends[j] - steps.starts[j]
+    }
+  }
+  let expected_msg = (steps.ends[msg_idx] - steps.starts[msg_idx]) - direct_us
+  cs_must(msg_us == expected_msg, "message own time=" + msg_us.to_string() + " expected=" + expected_msg.to_string())
+
+  r.stop()
+}

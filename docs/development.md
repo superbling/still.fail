@@ -3,12 +3,12 @@
 > Machine names in examples and measurements are anonymized; they are not requirements for the reader’s environment.
 
 
-The commands below run from the repository root unless noted. The station, the client core and the Cloudflare Workers are TypeScript (Node.js); the app on every platform, the web's included, is pure Pion on Invar (`pion/app/`, its components `pion/ui/`); a few native parts are Rust, prebuilt. Start with cloud tests if you do not need to build a client.
+The commands below run from the repository root unless noted. The station (`pion/station-host/`), the client core (`pion/client-core/`) and the app on every platform, the web's included (`pion/app/` on Invar, its components `pion/ui/`), are pure Pion; the Cloudflare Workers are TypeScript, and so are the scripts and most tests (Node.js); a few native parts are Rust, prebuilt. Start with cloud tests if you do not need to build a client.
 
 ## Prerequisites
 
 - Git, Python 3, Node.js 24 or later, and pnpm 10.33.0 (every `package.json` names it in `packageManager`).
-- Rust is optional for everyday work: the native parts the TypeScript station and clients use are prebuilt (`scripts/native.ts`). To change one of them you need rustup (the parts are built with the toolchain pinned in `scripts/native.ts`, which rustup installs on first use), plus, per part: the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` matching `wasm-bindgen` in `client/Cargo.lock` (currently 0.2.129) and LLVM's `clang`/`llvm-ar` with WebAssembly support for the browser's iroh; the NDK below for Android's shell and engine; zig and cargo-zigbuild for the Linux station parts from a Mac. libghostty-vt (`ghostty-vt`, the terminal's) needs nothing installed: its build fetches the zig its release asks for; CI never builds it, so a change to its version is prebuilt by hand on a Mac and published before the change is pushed (`node scripts/native.ts prebuild --release ghostty-vt:<target>…`, each of its targets).
+- Rust is optional for everyday work: the native parts the station and clients use are prebuilt (`scripts/native.ts`). To change one of them you need rustup (the parts are built with the toolchain pinned in `scripts/native.ts`, which rustup installs on first use), plus, per part: the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` matching `wasm-bindgen` in `client/Cargo.lock` (currently 0.2.129) and LLVM's `clang`/`llvm-ar` with WebAssembly support for the browser's iroh; the NDK below for Android's shell and engine; zig and cargo-zigbuild for the Linux station parts from a Mac. libghostty-vt (`ghostty-vt`, the terminal's) needs nothing installed: its build fetches the zig its release asks for; CI never builds it, so a change to its version is prebuilt by hand on a Mac and published before the change is pushed (`node scripts/native.ts prebuild --release ghostty-vt:<target>…`, each of its targets).
 - Android additionally needs JDK 17 and the Android SDK (NDK 28.2.13676358 to build its shell or engine, or to strip them when packing); the apps (`pion/app/`), the web app included, need Pion's compiler at `pion/app/TOOLCHAIN` and their platform's toolchain, as [its rules](../pion/app/AGENTS.md) say.
 
 ```sh
@@ -50,12 +50,12 @@ Where a seed decides what a simulated run leaves open (jitter, how writes are cu
 What cannot be made the same every run (real processes and signals, the native addon and iroh-relay over real sockets,
 networks made up at random) is the side run's: `sh scripts/side.sh` (each package's `side/`; Rust's
 `#[ignore = "side: …"]`; the locks and a rig end to end, `scripts/e2e-local.sh locks-all` and
-`rigs-all`; a station's things moved to another and back with faults, `move-all`, by hand only: it takes longer than a
-CI job may), every four hours on main in CI (`.github/workflows/side.yml`, each part on a runner of its own; run it by hand with `gh workflow run side`),
-blocking nothing. A side failure goes to an agent, which reproduces it as a test CI runs, failing the same way every
+`rigs-all`; a station's things moved to another and back with faults, `move-all`: CI runs the parts of it that fit a
+job, `E2E_MOVE_ONLY`, the rest by hand, as they take hours), every four hours on main in CI (`.github/workflows/side.yml`, each
+part on a runner of its own; run it by hand with `gh workflow run side --ref <branch>`), blocking nothing. A side failure goes to an agent, which reproduces it as a test CI runs, failing the same way every
 time, and fixes it; one it cannot reproduce is let be. Never a retry, a longer deadline or a looser bound to make a
-test pass. A failed locks or rigs leaves its logs (the cloud's, the relay's, each station's apart), each device's record
-of what its links did and the stations' locks as the run's artifact `side-<part>-<run>-<attempt>`, kept 3 days
+test pass. A failed locks, rigs or move leaves its logs (the cloud's, the relay's, each station's apart), each device's record
+of what its links did, what its agents were handed and answered, and the stations' locks as the run's artifact `side-<part>-<run>-<attempt>`, kept 3 days
 (`gh run download <run>`; `scripts/e2e-local.sh`, `kept`, says what is in it); in the job's log a device's lines begin
 with its name (`E| …`).
 
@@ -111,19 +111,30 @@ The enrollment token is temporary; do not commit it. Keep `STILLFAIL_DATA` set t
 
 The mock login routes are for loopback development only. Restarting the local cloud recreates its test identities and workspace, so enroll a fresh test station again. The station's old local admin URL is a redirect, not a standalone UI.
 
-## A station on Windows from a checkout
+## The station on Windows
 
-The station runs natively on Windows x64 from a checkout. It needs Git for Windows: jobs and device commands run under its `sh`, as Claude Code's own commands do there. From PowerShell (Git Bash's `tar` takes `C:` for a host, so `scripts/native.ts` runs from PowerShell):
+The station runs natively on Windows, x64 and arm64. It needs Git for Windows: jobs and device commands run under its `sh`, as Claude Code's own commands do there. Its program is cross-built on a Mac or Linux:
+
+```sh
+bash pion/station-host/scripts/build.sh win32-x64 /tmp/stillfail-station-pion.exe
+```
+
+On the Windows machine, from PowerShell (Git Bash's `tar` takes `C:` for a host, so `scripts/native.ts` runs from PowerShell):
 
 ```powershell
 corepack pnpm install --frozen-lockfile --ignore-scripts
 cd station; corepack pnpm install --frozen-lockfile --ignore-scripts
-$env:STILLFAIL_MESH_NATIVE = node ..\scripts\native.ts file mesh   # win32-x64 is prebuilt for the desktop app
 $env:STILLFAIL_RUNNER = node ..\scripts\native.ts file runner       # win32-x64 is prebuilt from pion/runner
-node src\main.ts run --app $PWD --data $env:TEMP\stillfail-test
+$station = "$env:TEMP\stillfail-station-pion.exe"                  # where you put the program built above
+node ..\pion\station-host\tests\windows_lifecycle.mjs $station
+node ..\pion\station-host\tests\windows_turns.mjs $station $env:STILLFAIL_RUNNER
+node --test test\runner-windows.test.ts                           # the station's tests that run there
+
+$env:STILLFAIL_RUNNER_TEST_BIN = $env:STILLFAIL_RUNNER             # the runner's black-box tests
+cargo test --manifest-path ..\pion\runner\tests\blackbox\Cargo.toml --locked --test windows
 ```
 
-`STILLFAIL_RUNNER_TEST_BIN=$env:STILLFAIL_RUNNER cargo test --manifest-path ..\pion\runner\tests\blackbox\Cargo.toml --locked --test windows` runs the runner's Windows black-box tests; `node --test test\runner-windows.test.ts test\jobs.test.ts test\device-tools.test.ts test\remote.test.ts` the station's that run there. Most other station tests still assume Unix (fifos, `/tmp`, `sh` scripts as commands).
+Most other station tests still assume Unix (fifos, `/tmp`, `sh` scripts as commands).
 
 ## Local desktop packages
 

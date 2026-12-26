@@ -1,0 +1,59 @@
+import "station_sys"
+
+// What a message goes on without: a part of feishu-threads.json that could not be kept is said in the log once.
+
+test "a failure is said once in ten minutes, another at once, and old ones are let go" {
+  let said : Map[String, Int64] = Map::new()
+  debug_assert(unkept_due(said, "a", 1000L), "first")
+  debug_assert(!unkept_due(said, "a", 1000L + UNKEPT_AGAIN_MS - 1L), "the same within ten minutes")
+  debug_assert(unkept_due(said, "b", 2000L), "another")
+  debug_assert(unkept_due(said, "a", 1000L + UNKEPT_AGAIN_MS), "the same ten minutes after it was said")
+  debug_assert(unkept_due(said, "c", 5000000L) && said.length() == 1, "only what was said lately is held: " + said.length().to_string())
+}
+
+test "a failure is written to the log as one line, once, and what was kept is not" {
+  let wrote : Array[String] = []
+  let out = fn(line : String) { wrote.push(line) }
+  let failed : Result[Unit, String] = Err("/srv/data/feishu-threads.json not written")
+  debug_assert(feishu_threads_say_unkept("/srv/data", "unkept-line", "a step", failed, out=out), "said")
+  debug_assert(!feishu_threads_say_unkept("/srv/data", "unkept-line", "a step", failed, out=out), "not again")
+  debug_assert(!feishu_threads_say_unkept("/srv/data", "unkept-line", "a step", Ok(()), out=out), "kept")
+  debug_assert(wrote == ["feishu: cannot keep a step of unkept-line: feishu-threads.json not written\n"], wrote.join("|"))
+}
+
+// The lines said of connect `connect`.
+fn unkept_lines(connect : String) -> Array[String] {
+  let out : Array[String] = []
+  UNKEPT_SAID.with_lock(fn(said) { for k in said.keys() { if k.contains(" of " + connect + ": ") { out.push(k) } } })
+  out
+}
+
+test "each step of an inbound Feishu message that is not kept is said, naming neither message nor chat, and routes as before" (w : World) {
+  station_sys::set_world(w)
+  let data = make_temp_dir("feishu_unkept")
+  let path = data + "/feishu-threads.json"
+  let write = fn(text : String) { debug_assert(unsafe { hc_write_raw(path.as_cstr(), text.as_cstr(), text.length()) } == 0, "seed") }
+
+  write("{corrupt oc_secret")
+  let topic = fn(id : String) -> String { feishu_inbound_thread_ts(data, id, "oc_1", "om_1", "omt_1", "om_root", false, true, false, false, true, false) }
+  debug_assert(topic("unkept-topic") == "omt_1" && topic("unkept-topic") == "omt_1", "a topic group's message")
+  debug_assert(unkept_lines("unkept-topic") == ["feishu: cannot keep a topic's root message of unkept-topic: corrupt JSON in feishu-threads.json"], "topic")
+  debug_assert(feishu_inbound_thread_ts(data, "unkept-thread", "oc_1", "om_1", "", "", false, false, true, false, true, false) == "om_1", "a thread's message")
+  debug_assert(unkept_lines("unkept-thread") == ["feishu: cannot keep a thread's root message of unkept-thread: corrupt JSON in feishu-threads.json"], "thread")
+  debug_assert(feishu_inbound_thread_ts(data, "unkept-first", "oc_1", "om_1", "", "", false, false, false, false, true, false) == "om_1", "a flat chat's first message")
+  debug_assert(unkept_lines("unkept-first") == ["feishu: cannot keep a chat's first conversation of unkept-first: corrupt JSON in feishu-threads.json"], "first")
+
+  // (a chat with a conversation is read before the new one is written: the file reads, and cannot be replaced)
+  write("{}")
+  debug_assert(feishu_threads_begin(data, "unkept-new", "oc_1", "om_0").is_ok(), "a conversation")
+  debug_assert(station_sys::chmod(data, 320), "chmod 0500")
+  let next = feishu_inbound_thread_ts(data, "unkept-new", "oc_1", "om_1", "", "", false, false, false, false, true, true)
+  let _ = station_sys::chmod(data, 448)
+  debug_assert(next == "om_1", "a flat chat's new conversation")
+  debug_assert(feishu_threads_current(data, "unkept-new", "oc_1") == Some("om_0"), "not kept")
+  debug_assert(unkept_lines("unkept-new") == ["feishu: cannot keep a chat's new conversation of unkept-new: feishu-threads.json not written"], "new")
+
+  // Kept again: nothing said.
+  debug_assert(feishu_inbound_thread_ts(data, "unkept-none", "oc_1", "om_1", "", "", false, false, false, false, true, false) == "om_1", "kept")
+  debug_assert(unkept_lines("unkept-none").length() == 0, "nothing said of what was kept")
+}

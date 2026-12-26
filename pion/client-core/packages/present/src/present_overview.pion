@@ -40,74 +40,81 @@ fn po_grant_words(id : String, part : String, lang : String) -> String {
 }
 
 /// `permissionsShown`: the overview's `permissions` as the page shows it; none when the station said none.
-fn po_permissions(v : base_codec::Json, station : String, c : PresentClock) -> Option[base_codec::Json] {
+fn po_permissions_shown(v : base_codec::Json, station : String, c : PresentClock) -> Option[core_bus::TypedStationPermissions] {
   let grants_in = match cj_get(v, "grants") {
-    Some(base_codec::Json::Arr(gs)) => if cj_is_obj(v) { gs } else { return None }
+    Some(base_codec::Json::Arr(gs)) if cj_is_obj(v) => gs
     _ => return None
   }
   let asking = pp_strs(cj_at(v, "asking"))
   let screen = cj_true(v, "screen")
-  let grants : Array[base_codec::Json] = []
+  let app = cj_string(v, "localNetworkName").unwrap_or(i18n::product_of(c.origin).name)
+  let grants : Array[core_bus::TypedStationGrant] = []
   let missing : Array[String] = []
-  for i in 0..<grants_in.length() {
-    let g = grants_in[i]
+  for g in grants_in {
     let id = match cj_string(g, "grant") {
-      Some(x) => if ch_has(PO_GRANTS, x) { x } else { continue }
-      None => continue
+      Some(x) if ch_has(PO_GRANTS, x) => x
+      _ => continue
     }
     let granted = cj_string(g, "state") == Some("granted")
     let up = !granted && ch_has(asking, id)
-    let off = id == "localNetwork" && !granted
-    let app = match cj_string(v, "localNetworkName") {
-      Some(a) => a
-      None => i18n::product_of(c.origin).name
-    }
-    let line = if off {
+    let line = if id == "localNetwork" && !granted {
       i18n::tr(c.lang, "core-views.permissions.localNetwork.off", args=[("app", app)])
     } else if up {
       if screen { i18n::tr(c.lang, "core-views.permissions.askingHere") } else { i18n::tr(c.lang, "core-views.permissions.askingThere") }
     } else {
       po_grant_words(id, "line", c.lang)
     }
-    if !granted {
-      missing.push(id)
-    }
-    grants.push(base_codec::json_obj([
-      ("id", base_codec::json_str(id)),
-      ("name", base_codec::json_str(po_grant_words(id, "name", c.lang))),
-      ("line", base_codec::json_str(line)),
-      ("granted", base_codec::json_bool(granted)),
-      ("asking", base_codec::json_bool(up)),
-    ]))
+    if !granted { missing.push(id) }
+    grants.push(core_bus::TypedStationGrant::{ id, name: po_grant_words(id, "name", c.lang), line, granted, asking: up })
   }
-  let out : Array[(String, base_codec::Json)] = [("grants", base_codec::json_arr(grants))]
-  if missing.length() > 0 {
+  let note = if missing.length() > 0 {
     let feats : Array[String] = []
-    for i in 0..<missing.length() {
-      feats.push(po_grant_words(missing[i], "feature", c.lang))
-    }
+    for id in missing { feats.push(po_grant_words(id, "feature", c.lang)) }
     let features = pt_join(feats, i18n::tr(c.lang, "core-views.screen.and"))
-    out.push(("note", base_codec::json_str(i18n::tr(c.lang, "core-views.permissions.unavailable", args=[("features", features)]))))
-  }
-  if screen {
+    Some(i18n::tr(c.lang, "core-views.permissions.unavailable", args=[("features", features)]))
+  } else { None }
+  let screen_path = if screen {
     let at = station.index_of("/")
     let path = if at > 0 && at + 1 < station.length() && station.slice(at + 1, station.length()).index_of("/") < 0 {
       "/w/" + encode_uri_component(station.slice(0, at)) + "/s/" + encode_uri_component(station.slice(at + 1, station.length())) + "/screen/desktop"
-    } else {
-      ""
-    }
-    out.push(("screen", base_codec::json_str(path)))
+    } else { "" }
+    Some(path)
+  } else { None }
+  Some(core_bus::TypedStationPermissions::{ grants: core_bus::Rows::of(grants), note, screen: screen_path, can_request: cj_true(v, "request") })
+}
+
+fn po_permissions_json(p : core_bus::TypedStationPermissions) -> base_codec::Json {
+  let grants : Array[base_codec::Json] = Array::with_capacity(p.grants.items.length())
+  for g in p.grants.items {
+    grants.push(base_codec::json_obj([
+      ("id", base_codec::json_str(g.id)),
+      ("name", base_codec::json_str(g.name)),
+      ("line", base_codec::json_str(g.line)),
+      ("granted", base_codec::json_bool(g.granted)),
+      ("asking", base_codec::json_bool(g.asking)),
+    ]))
   }
-  out.push(("canRequest", base_codec::json_bool(cj_true(v, "request"))))
-  Some(base_codec::json_obj(out))
+  let out : Array[(String, base_codec::Json)] = [("grants", base_codec::json_arr(grants))]
+  match p.note { Some(n) => out.push(("note", base_codec::json_str(n))); None => () }
+  match p.screen { Some(s) => out.push(("screen", base_codec::json_str(s))); None => () }
+  out.push(("canRequest", base_codec::json_bool(p.can_request)))
+  base_codec::json_obj(out)
+}
+
+fn po_service_json(on : Bool, busy : Bool, line : String, failed : Option[String], can_change : Bool) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = [
+    ("on", base_codec::json_bool(on)),
+    ("busy", base_codec::json_bool(busy)),
+    ("line", base_codec::json_str(line)),
+  ]
+  match failed { Some(f) => out.push(("failed", base_codec::json_str(f))); None => () }
+  out.push(("canChange", base_codec::json_bool(can_change)))
+  base_codec::json_obj(out)
 }
 
 /// `elevationShown`: the overview's `elevation` as the page shows it; none when the station said none.
-fn po_elevation(v : base_codec::Json, lang : String) -> Option[base_codec::Json] {
-  let on = match cj_bool(v, "on") {
-    Some(b) => b
-    None => return None
-  }
+fn po_elevation_shown(v : base_codec::Json, lang : String) -> Option[core_bus::TypedStationElevation] {
+  let on = match cj_bool(v, "on") { Some(b) => b; None => return None }
   let step = cj_string(v, "step")
   let elevated = cj_true(v, "elevated")
   let can_elevate = cj_true(v, "canElevate")
@@ -116,39 +123,26 @@ fn po_elevation(v : base_codec::Json, lang : String) -> Option[base_codec::Json]
     Some("applying") => i18n::tr(lang, "core-views.elevation.applying")
     Some("restarting") => i18n::tr(lang, "core-views.elevation.restarting")
     _ =>
-    if !can_elevate {
-      i18n::tr(lang, "core-views.elevation.notAdmin")
-    } else if on && !elevated {
-      i18n::tr(lang, "core-views.elevation.notYet")
-    } else if !on && elevated {
-      i18n::tr(lang, "core-views.elevation.elevatedApart")
-    } else {
-      i18n::tr(lang, "core-views.elevation.line")
-    }
+    if !can_elevate { i18n::tr(lang, "core-views.elevation.notAdmin") }
+    else if on && !elevated { i18n::tr(lang, "core-views.elevation.notYet") }
+    else if !on && elevated { i18n::tr(lang, "core-views.elevation.elevatedApart") }
+    else { i18n::tr(lang, "core-views.elevation.line") }
   }
-  let failure = match (step, cj_string(v, "failed")) {
-    (None, Some(f)) => if f == "declined" || f == "unanswered" || f == "notStarted" || f == "error" { Some(f) } else { None }
+  let failed = match (step, cj_string(v, "failed")) {
+    (None, Some(f)) if f == "declined" || f == "unanswered" || f == "notStarted" || f == "error" =>
+    match (f, cj_text(v, "message")) {
+      ("error", Some(m)) => Some(i18n::tr(lang, "core-views.elevation.failed.errorWhy", args=[("why", m)]))
+      _ => Some(po_elevation_failed(f, lang))
+    }
     _ => None
   }
-  let failed = match failure {
-    None => None
-    Some(f) =>
-    match cj_text(v, "message") {
-      Some(m) => if f == "error" { Some(i18n::tr(lang, "core-views.elevation.failed.errorWhy", args=[("why", m)])) } else { Some(po_elevation_failed(f, lang)) }
-      None => Some(po_elevation_failed(f, lang))
-    }
-  }
-  let out : Array[(String, base_codec::Json)] = [
-    ("on", base_codec::json_bool(match (step, cj_bool(v, "want")) { (Some(_), Some(w)) => w; _ => on })),
-    ("busy", base_codec::json_bool(step.is_some())),
-    ("line", base_codec::json_str(line)),
-  ]
-  match failed {
-    Some(f) => out.push(("failed", base_codec::json_str(f)))
-    None => ()
-  }
-  out.push(("canChange", base_codec::json_bool(cj_true(v, "manage") && can_elevate && step.is_none())))
-  Some(base_codec::json_obj(out))
+  Some(core_bus::TypedStationElevation::{
+    on: match (step, cj_bool(v, "want")) { (Some(_), Some(w)) => w; _ => on },
+    busy: step.is_some(),
+    line,
+    failed,
+    can_change: cj_true(v, "manage") && can_elevate && step.is_none(),
+  })
 }
 
 fn po_elevation_failed(f : String, lang : String) -> String {
@@ -161,11 +155,8 @@ fn po_elevation_failed(f : String, lang : String) -> String {
 }
 
 /// `screenServiceShown`: the overview's `screenService` as the page shows it; none when the station said none.
-fn po_screen_service(v : base_codec::Json, lang : String) -> Option[base_codec::Json] {
-  let on = match cj_bool(v, "on") {
-    Some(b) => b
-    None => return None
-  }
+fn po_screen_service_shown(v : base_codec::Json, lang : String) -> Option[core_bus::TypedStationScreenService] {
+  let on = match cj_bool(v, "on") { Some(b) => b; None => return None }
   let step = cj_string(v, "step")
   let running = cj_true(v, "running")
   let available = !cj_false(v, "available")
@@ -174,39 +165,26 @@ fn po_screen_service(v : base_codec::Json, lang : String) -> Option[base_codec::
     Some("asking") => i18n::tr(lang, "core-views.screenService.asking")
     Some("applying") => i18n::tr(lang, "core-views.screenService.applying")
     _ =>
-    if !available {
-      i18n::tr(lang, "core-views.screenService.notAvailable")
-    } else if !can_change_host {
-      i18n::tr(lang, "core-views.screenService.notAdmin")
-    } else if on && !running {
-      i18n::tr(lang, "core-views.screenService.notRunning")
-    } else {
-      i18n::tr(lang, "core-views.screenService.line")
-    }
+    if !available { i18n::tr(lang, "core-views.screenService.notAvailable") }
+    else if !can_change_host { i18n::tr(lang, "core-views.screenService.notAdmin") }
+    else if on && !running { i18n::tr(lang, "core-views.screenService.notRunning") }
+    else { i18n::tr(lang, "core-views.screenService.line") }
   }
-  let failure = match (step, cj_string(v, "failed")) {
-    (None, Some(f)) => if f == "declined" || f == "unanswered" || f == "error" { Some(f) } else { None }
+  let failed = match (step, cj_string(v, "failed")) {
+    (None, Some(f)) if f == "declined" || f == "unanswered" || f == "error" =>
+    match (f, cj_text(v, "message")) {
+      ("error", Some(m)) => Some(i18n::tr(lang, "core-views.screenService.failed.errorWhy", args=[("why", m)]))
+      _ => Some(po_screen_failed(f, lang))
+    }
     _ => None
   }
-  let failed = match failure {
-    None => None
-    Some(f) =>
-    match cj_text(v, "message") {
-      Some(m) => if f == "error" { Some(i18n::tr(lang, "core-views.screenService.failed.errorWhy", args=[("why", m)])) } else { Some(po_screen_failed(f, lang)) }
-      None => Some(po_screen_failed(f, lang))
-    }
-  }
-  let out : Array[(String, base_codec::Json)] = [
-    ("on", base_codec::json_bool(match (step, cj_bool(v, "want")) { (Some(_), Some(w)) => w; _ => on })),
-    ("busy", base_codec::json_bool(step.is_some())),
-    ("line", base_codec::json_str(line)),
-  ]
-  match failed {
-    Some(f) => out.push(("failed", base_codec::json_str(f)))
-    None => ()
-  }
-  out.push(("canChange", base_codec::json_bool(cj_true(v, "manage") && can_change_host && step.is_none())))
-  Some(base_codec::json_obj(out))
+  Some(core_bus::TypedStationScreenService::{
+    on: match (step, cj_bool(v, "want")) { (Some(_), Some(w)) => w; _ => on },
+    busy: step.is_some(),
+    line,
+    failed,
+    can_change: cj_true(v, "manage") && can_change_host && step.is_none(),
+  })
 }
 
 fn po_screen_failed(f : String, lang : String) -> String {
@@ -269,7 +247,7 @@ fn po_mode_hint(mode : String, lang : String) -> String {
 
 fn po_finite_num(view : base_codec::Json, key : String) -> Option[Double] {
   match cj_num(view, key) {
-    Some(n) if n - n == 0.0 => Some(n)
+    Some(n) if n - n == 0.0 => Some(if n == 0.0 { 0.0 } else { n })
     _ => None
   }
 }

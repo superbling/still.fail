@@ -17,6 +17,12 @@ let WIN_LEAVING_US : Int64 = 2000000L
 /// the clipboard and the microphone watched, the bit rate, the bounds.
 let WIN_ASKED_AGAIN : Array[Int] = [5, 11, 7, 8]
 
+struct WinWatchReq {
+  over : host_runtime::Mailbox[Unit]
+  tree : host_runtime::ChildTree
+  unwatched : Channel[Unit]
+}
+
 struct WinChild {
   child : proc::Child
   tree : host_runtime::ChildTree
@@ -28,18 +34,36 @@ struct WinProcess {
   args : Array[String]
   ask : String
   stop : host_runtime::CancelToken
+  watches : Channel[WinWatchReq]
   mut now : Option[WinChild]
   mut said_all : Bool
   asked : Map[Int, String]
   mut restarts : Array[Int64]
 }
 
-fn WinProcess::new(args : Array[String], ask : String, stop : host_runtime::CancelToken) -> WinProcess {
-  WinProcess::{ args, ask, stop, now: None, said_all: false, asked: Map::new(), restarts: [] }
+fn WinProcess::new(args : Array[String], ask : String, stop : host_runtime::CancelToken, watches : Channel[WinWatchReq]) -> WinProcess {
+  WinProcess::{ args, ask, stop, watches, now: None, said_all: false, asked: Map::new(), restarts: [] }
+}
+
+fn start_win_watch_loop(w : World, s : Scope, stop : host_runtime::CancelToken, watches : Channel[WinWatchReq]) -> Unit {
+  spawn(s, fn() -> Unit {
+    while let Some(req) = watches.recv() {
+      spawn(s, fn() -> Unit {
+        let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+        if let Ok(wait) = opened {
+          if wait.add(w, req.over.fd, 0, net::EV_READ) { let _ = wait.wait(w, -1) }
+          wait.close(w)
+        }
+        // Kill the child process tree immediately on shutdown/cancel so any blocked stdin write fails out promptly.
+        if host_runtime::cancelled(stop) { req.tree.kill() }
+        let _ = req.unwatched.send(())
+      })
+    }
+  })
 }
 
 /// Starts a process and asks it the view.
-fn WinProcess::begin(self : WinProcess, w : World, s : Scope) -> Result[Unit, String] {
+fn WinProcess::begin(self : WinProcess, w : World) -> Result[Unit, String] {
   let opened : Result[host_runtime::Mailbox[Unit], String] = host_runtime::Mailbox::new(1)
   let over = opened?
   let child = match proc::child_spawn(w, self.args, proc::spawn_options()) {
@@ -48,17 +72,9 @@ fn WinProcess::begin(self : WinProcess, w : World, s : Scope) -> Result[Unit, St
   }
   let tree = host_runtime::child_tree(child)
   let unwatched : Channel[Unit] = Channel::new(1)
-  let stop = self.stop
-  spawn(s, fn() -> Unit {
-    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
-    if let Ok(wait) = opened {
-      if wait.add(w, over.fd, 0, net::EV_READ) { let _ = wait.wait(w, -1) }
-      wait.close(w)
-    }
-    // Kill the child process tree immediately on shutdown/cancel so any blocked stdin write fails out promptly.
-    if host_runtime::cancelled(stop) { tree.kill() }
+  if !self.watches.send(WinWatchReq::{ over, tree, unwatched }) {
     let _ = unwatched.send(())
-  })
+  }
   self.now = Some(WinChild::{ child, tree, over, unwatched })
   self.said_all = false
   self.write(w, self.ask)
@@ -118,7 +134,7 @@ fn WinProcess::end(self : WinProcess, w : World) -> Unit {
 }
 
 /// The process ended without being asked: another in its place, asked what the last one was.
-fn WinProcess::again(self : WinProcess, w : World, s : Scope) -> Result[Unit, String] {
+fn WinProcess::again(self : WinProcess, w : World) -> Result[Unit, String] {
   if host_runtime::cancelled(self.stop) { return Err("station stopping") }
   let now = clock_monotonic_us()
   let recent : Array[Int64] = []
@@ -130,7 +146,7 @@ fn WinProcess::again(self : WinProcess, w : World, s : Scope) -> Result[Unit, St
     return Err(HELPER_CLOSED)
   }
   self.end(w)
-  if let Err(e) = self.begin(w, s) {
+  if let Err(e) = self.begin(w) {
     host_upkeep::station_log_warn(w, "screens", "stillfail-screen did not start again", [("error", base_codec::json_str(e))])
     return Err(HELPER_CLOSED)
   }

@@ -13,7 +13,7 @@ import "view"
 // field's editing (剪切, 复制, 粘贴, 全选, each as it can be done now), elsewhere the words picked (复制); a line between
 // them; nothing where there is none of these (the page's ground). A message of a chat's list right clicked offers its
 // words, link and turn's picture at the end (sfbase's share_offered, the same actions its ⋯ offers).
-// The library's menu (@sf.menu_node) at the pointer, a node of the window's tree over the wide frame
+// The library's menu (@sf.menu_node) at the pointer or beside the message's bubble, over the wide frame
 // (context_menu_node). A field right clicked is told it by the window's tree (@ui.on_field_menu), and its editing
 // chosen is done at once (@ui.field_edit_now).
 
@@ -130,9 +130,8 @@ fn context_asked(x : Double, y : Double, words : String, link? : String, image? 
   context.share_key = ""
   context.share_excerpt = if utf16::trim(words, chars=" \n\t") != "" { sfpages::excerpt_share_for_picked() } else { Option::None }
   // (a message's turn offered by another right click, elsewhere, is not this one's)
-  match signals::untracked(fn() { sfbase::share_offered.get() }) {
-    Some((ox, oy, _, _, _, _)) if ox != x || oy != y => sfbase::share_offered.set(Option::None)
-    _ => ()
+  if sfbase::share_offered.untracked() is Some(o) && (o.x != x || o.y != y) {
+    sfbase::share_offered.set(Option::None)
   }
   context_open_at(x, y)
 }
@@ -151,9 +150,8 @@ fn context_field_at(id : Int, x : Double, y : Double, can : Int) -> Unit {
   context.share_key = ""
   context.share_excerpt = Option::None
   // (a message's turn offered elsewhere is not this one's)
-  match signals::untracked(fn() { sfbase::share_offered.get() }) {
-    Some((ox, oy, _, _, _, _)) if ox != x || oy != y => sfbase::share_offered.set(Option::None)
-    _ => ()
+  if sfbase::share_offered.untracked() is Some(o) && (o.x != x || o.y != y) {
+    sfbase::share_offered.set(Option::None)
   }
   context_open_at(x, y)
 }
@@ -162,7 +160,8 @@ fn context_field_at(id : Int, x : Double, y : Double, can : Int) -> Unit {
 /// A message right clicked at (x, y): its turn offered (`go`, its link and words; `key` its row's) with what else that
 /// right click opened the menu for (its link, its picture, the words picked: context_opened_at), or alone; not over a
 /// field right clicked there, nor again for the same message.
-fn context_share_at(x : Double, y : Double, go : () -> Unit, link : String, words : String, key : String) -> Unit {
+fn context_share_at(offer : sfbase::ShareOffer) -> Unit {
+  let (x, y, key) = (offer.x, offer.y, offer.key)
   let here = context_opened_at(x, y)
   if (here && context.field != 0) || (here && context.share is Some(_) && context.share_key == key) {
     return
@@ -177,9 +176,9 @@ fn context_share_at(x : Double, y : Double, go : () -> Unit, link : String, word
   } else if context.share_excerpt is Option::None && utf16::trim(context.words, chars=" \n\t") != "" {
     context.share_excerpt = sfpages::excerpt_share_for_picked()
   }
-  context.share = Some(go)
-  context.share_link = link
-  context.share_words = words
+  context.share = Some(offer.go)
+  context.share_link = offer.link
+  context.share_words = offer.words
   context.share_key = key
   context_open_at(x, y)
 }
@@ -227,7 +226,7 @@ pub fn context_node(v : view::View) -> Unit {
 
 ///|
 /// The menu, in node `v` (the window's root, over shells and modals): each opening of it a menu of the library's at
-/// the pointer (@sf.menu_node: Escape, back and a press beside it close it, a right click beside it closing it and
+/// the pointer or beside the bubble (@sf.menu_node: Escape, back and a press beside it close it, a right click beside it closing it and
 /// going on to what is under it), what it holds as context says now (a link's items, an image's, a field's editing,
 /// the words', a message's), kept as it was as it closes, while it goes; chosen, it closes, then what was chosen is
 /// done. Any field of this window right clicked (a field of the tree's or an old view's) tells it at once
@@ -239,16 +238,9 @@ pub fn context_menu_node(v : view::View) -> Unit {
   // (a field of this window right clicked, tree or old view: its editing menu at once, in every shell and modal)
   ui::on_field_menu(v, fn(id, x, y, can) { context_field_at(id, x, y, can) })
   // (told as it is offered, another at another place too, the one before not let go)
-  v.reacts(fn() {
-    match sfbase::share_offered.get() {
-      Option::Some((x, y, _, link, words, key)) => Some((x, y, link, words, key))
-      Option::None => None
-    }
-  }, fn(now) {
-    match (now, sfbase::share_offered.untracked()) {
-      (Some(_), Some((x, y, go, link, words, key))) if ui::current_window_id() == wid =>
-      context_share_at(x, y, go, link, words, key)
-      _ => ()
+  v.reacts(fn() { sfbase::share_offered.get() }, fn(now) {
+    if now is Some(offer) && ui::current_window_id() == wid {
+      context_share_at(offer)
     }
   })
   // (its slots made only once a menu opens or an image is copied in this window: zero nodes at rest on every screen)
@@ -262,6 +254,52 @@ pub fn context_menu_node(v : view::View) -> Unit {
 }
 
 ///|
+/// Snapshot placement once per opening so an outgoing menu stays put as the next one takes over.
+fn context_menu_anchor(v : view::View) -> ((Double, Double, Double, Double), view::Side, view::Along, Double) {
+  let point = ((context.x, context.y, 0.0, 0.0), view::Side::Bottom, view::Along::Start, 0.0)
+  guard sfbase::share_offered.untracked() is Some(o) && o.bubble is Some(bubble) else { return point }
+  guard o.x == context.x && o.y == context.y && o.key == context.share_key else { return point }
+  guard context.field == 0 && context.link == "" && context.image == "" && !context_is_selection() else { return point }
+  // The click can land on a quote, a file or a margin. Keep the bubble and the pointer clear.
+  let (bx, by, bw, bh) = bubble.rect
+  let (x, y) = (sf::dmin(bx, o.x), sf::dmin(bubble.content_top, o.y))
+  let (w, h) = (sf::dmax(bx + bw, o.x) - x, sf::dmax(by + bh, o.y) - y)
+  let (vw, vh) = v.window()
+  let (top, right, bottom, left) = v.clear()
+  let gap = sf::floating_surface_gap
+  let inset = sf::floating_viewport_pad + gap
+  let rows = context_items().length().to_double()
+  let min_h = 2.0 * sf::panel_pad + rows * sf::theme().rows.pick + (rows - 1.0) * sf::menu_rows_apart
+
+  // Keep the menu within one menu height of the click, even for a bubble spanning the window.
+  // Along a wide bubble, follow the pointer up to its right edge.
+  let half = context_menu_w / 2.0
+  let cx = sf::dmin(o.x, x + w - half)
+  let above = y - top >= inset + min_h && o.y - y + gap <= min_h
+  let below = vh - bottom - y - h >= inset + min_h && y + h - o.y + gap <= min_h
+  if above && (bubble.followed || !below) {
+    ((cx, y, 0.0, h), .Top, .Middle, gap)
+  } else if (bubble.followed || !below) && x - left >= inset + context_menu_w && o.x - x + gap <= min_h {
+    // A quote or file can be wider than the bubble. Start beside the text when there is room below it.
+    if bubble.content_top < by && by - o.y <= min_h && vh - bottom - by >= sf::floating_viewport_pad + min_h {
+      // When the click is above, align to the bubble to avoid showing only part of the time.
+      let side_x = if o.y + gap > by { x } else if o.x + gap + context_menu_w >= bx { bx } else { o.x + half }
+      ((side_x, sf::dmax(by, o.y - min_h / 2.0), x + w - side_x, 0.0), .Left, .Start, gap)
+    } else {
+      ((x, sf::dmin(y + h, o.y + min_h / 2.0), w, 0.0), .Left, .End, gap)
+    }
+  } else if below {
+    ((cx, y, 0.0, h), .Bottom, .Middle, gap)
+  } else if vw - right - x - w >= inset + context_menu_w && x + w - o.x + gap <= min_h {
+    ((x, o.y, w, 0.0), .Right, .Middle, gap)
+  } else {
+    // No nearby edge has room. Protect the line under the pointer and let the menu flip.
+    let line = sf::theme().rows.pick
+    ((o.x, o.y - line / 2.0, 0.0, line), .Bottom, .Start, gap)
+  }
+}
+
+///|
 /// The context menu's each-slot and image-copy slot in `v` for window `wid`, mounted on first use (context_menu_node).
 fn context_menu_slots(v : view::View, wid : Int) -> Unit {
   v.each(fn() { if context.window == wid { context_menus.v.get() } else { [] } }, fn(n) { n }, fn(cell, k) {
@@ -269,7 +307,7 @@ fn context_menu_slots(v : view::View, wid : Int) -> Unit {
     let stack = collections::ordered_map_get_mapkey(context_menu_stacks, n).unwrap_or(0)
     // (over the window, at its claimed stack order so it rises above open sheets/dialogs/viewers)
     cell.over(.Is(true), loc="src/sfdesk/context_menu.pion@stillfail").stacked(.Is(stack), loc="src/sfdesk/context_menu.pion@stillfail") |> ignore
-    let (x, y) = (context.x, context.y)
+    let (anchor, side, along, gap) = signals::untracked(fn() { context_menu_anchor(v) })
     let open = fn() { context_now.v.get() == n && context.window == wid }
     let kept : signals::Ref[Option[Array[Option[sf::MenuItem]]]] = signals::ref_new(Option::None)
     let live = fn() {
@@ -292,7 +330,7 @@ fn context_menu_slots(v : view::View, wid : Int) -> Unit {
         hold()
       }
     })
-    sf::menu_node(cell, open, fn(layer) { sf::fixed_anchor(layer, (x, y, 0.0, 0.0), loc="src/sfdesk/context_menu.pion@stillfail") }, content, "", .Start, 0.0, false, false, fn(item) {
+    sf::menu_node(cell, open, fn(layer) { sf::fixed_anchor(layer, anchor, loc="src/sfdesk/context_menu.pion@stillfail") }, content, "", along, gap, false, false, fn(item) {
       hold()
       context_closed()
       (item.select)()
@@ -301,7 +339,7 @@ fn context_menu_slots(v : view::View, wid : Int) -> Unit {
       if signals::untracked(open) {
         context_closed()
       }
-    }, gone=fn() { context_menus_gone.set(n, true) }, min_w=context_menu_w)
+    }, gone=fn() { context_menus_gone.set(n, true) }, min_w=context_menu_w, side=side)
   }, loc="src/sfdesk/context_menu.pion@stillfail")
   // (复制图片: the image's pixels read, then onto the clipboard as a picture)
   v.show(at_once=true, fn() { context_copying.v.get() != "" && context.window == wid }, fn(p) {
@@ -429,7 +467,7 @@ fn context_items() -> Array[Option[sf::MenuItem]] {
 }
 
 ///|
-/// The message the menu is open for told (sfbase's message_menu): its row lit while a whole-message menu is open
+/// The message the menu is open for told (sfbase's message_menu): its row or bubble lit while a whole-message menu is open
 /// (not while a focused text-selection menu is open), none once it is gone.
 fn context_lit() -> Unit {
   sfpages::context_menu_window.set(if context.open { Some(context.window) } else { Option::None })

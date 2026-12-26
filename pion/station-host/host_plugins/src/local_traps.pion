@@ -20,12 +20,24 @@ let LOCAL_TRAPS : Mutex[Map[String, LocalKept]] = Mutex::new(Map::new())
 let LOCAL_REV : AtomicInt = AtomicInt::new(0)
 
 /// One plugin's module's state as its runs here left it, whether the disk has not heard of it yet, and the number of
-/// its last change.
+/// its last change. Never changed once made, so what is taken from under the lock is no one's to change.
 pub struct LocalKept {
-  pub plugin : reg::LocalPlugin
+  id : String
+  traps : ImmArray[Int64]
+  quarantined : Option[reg::Quarantine]
+  wasm_sha256 : String
   pub sha : String
   pub dirty : Bool
   pub rev : Int
+}
+
+fn kept_of(p : reg::LocalPlugin, sha : String, dirty : Bool, rev : Int) -> LocalKept {
+  LocalKept::{ id: p.id, traps: p.traps.to_imm(), quarantined: p.quarantined, wasm_sha256: p.wasm_sha256, sha, dirty, rev }
+}
+
+/// The state it keeps, in an array of its own.
+fn LocalKept::plugin(self : LocalKept) -> reg::LocalPlugin {
+  reg::LocalPlugin::{ id: self.id, traps: self.traps.to_array(), quarantined: self.quarantined, wasm_sha256: self.wasm_sha256 }
 }
 
 fn kept_key(data : String, ws : String, id : String, sha : String) -> String {
@@ -74,20 +86,21 @@ pub fn ran_here(data : String, ws : String, id : String, sha : String, why : Str
       }
       Err(_) => fresh(id, sha)
     }
-    Some(LocalKept::{ plugin: p, sha, dirty: false, rev: 0 })
+    Some(kept_of(p, sha, false, 0))
   }
   let (changed, quarantined) = LOCAL_TRAPS.with_lock(fn(m) {
     let base = match (m.get(key), seed) {
       (Some(k), _) => k
       (None, Some(k)) => k
-      (None, None) => LocalKept::{ plugin: fresh(id, sha), sha, dirty: false, rev: 0 }
+      (None, None) => kept_of(fresh(id, sha), sha, false, 0)
     }
     // (runs ending on several threads come in any order: `reg::record_trap` judges the window from the latest of them)
-    let next = step(ws, base.plugin, sha, why, ok, at_ms)
-    let changed = !same_local(next, base.plugin)
+    let was = base.plugin()
+    let next = step(ws, was, sha, why, ok, at_ms)
+    let changed = !same_local(next, was)
     let rev = if changed { LOCAL_REV.fetch_add(1) + 1 } else { base.rev }
-    m.set(key, LocalKept::{ plugin: next, sha, dirty: base.dirty || changed, rev })
-    (changed, base.plugin.quarantined.is_none() && next.quarantined.is_some())
+    m.set(key, kept_of(next, sha, base.dirty || changed, rev))
+    (changed, base.quarantined.is_none() && next.quarantined.is_some())
   })
   // (one quarantined just now: whatever runs it hears at once, a connect's driver too)
   if quarantined {
@@ -100,7 +113,7 @@ pub fn ran_here(data : String, ws : String, id : String, sha : String, why : Str
 pub fn is_quarantined_here(data : String, ws : String, id : String, sha : String) -> Bool {
   let out = LOCAL_TRAPS.with_lock(fn(m) {
     let out = match m.get(kept_key(data, ws, id, sha)) {
-      Some(k) => k.plugin.quarantined.is_some()
+      Some(k) => k.quarantined.is_some()
       None => false
     }
     out
@@ -110,16 +123,22 @@ pub fn is_quarantined_here(data : String, ws : String, id : String, sha : String
 
 /// `st` (`ws`'s state on the disk) with what runs here kept of each plugin over it, for the modules `r` has installed.
 pub fn local_over(data : String, st : reg::LocalState, r : reg::PluginRegistry) -> reg::LocalState {
-  let mut out = st
-  LOCAL_TRAPS.with_lock(fn(m) { out = over_held(m, data, st, r) })
-  out
+  let held : Map[String, LocalKept] = Map::new()
+  LOCAL_TRAPS.with_lock(fn(m) {
+    for e in r.entries {
+      let key = kept_key(data, st.workspace, e.id, e.wasm_sha256)
+      if let Some(k) = m.get(key) { held.set(key, k) }
+    }
+  })
+  over_held(held, data, st, r)
 }
 
+// `local_over` with what is kept (`m`) taken from under its lock already.
 fn over_held(m : Map[String, LocalKept], data : String, st : reg::LocalState, r : reg::PluginRegistry) -> reg::LocalState {
   let mut out = st
   for e in r.entries {
     match m.get(kept_key(data, st.workspace, e.id, e.wasm_sha256)) {
-      Some(k) => out = with_local(out, reg::LocalPlugin::{ ..k.plugin, traps: k.plugin.traps.copy() })
+      Some(k) => out = with_local(out, k.plugin())
       None => {
         // (what the disk keeps of another module of the plugin is not the installed one's)
         let p = reg::local_of(out, e.id)
@@ -193,6 +212,7 @@ pub fn flush_traps(data : String, ws : String) -> Bool {
   let prefix = data + "\n" + ws + "\n"
   let mut st = st0
   let taken : Array[(String, Int)] = []
+  let changed : Array[LocalKept] = []
   LOCAL_TRAPS.with_lock(fn(m) {
     for key in m.keys() {
       if !key.starts_with(prefix) {
@@ -201,13 +221,14 @@ pub fn flush_traps(data : String, ws : String) -> Bool {
       // (a module no longer installed is never written, whatever ran since it was let go)
       match m.get(key) {
         Some(k) if k.dirty && installed_key(r, prefix, key) => {
-          st = with_local(st, k.plugin)
+          changed.push(k)
           taken.push((key, k.rev))
         }
         _ => ()
       }
     }
   })
+  for k in changed { st = with_local(st, k.plugin()) }
   if reg::local_json(st) != reg::local_json(st0) && save_local(data, st) is Err(_) {
     return false
   }
@@ -231,25 +252,27 @@ pub fn lift_quarantine(data : String, ws : String, id : String) -> Result[Unit, 
   let disk = load_local(data, ws)?
   let prefix = data + "\n" + ws + "\n"
   let taken : Array[(String, Int)] = []
-  let mut snapshot = disk
+  let held : Map[String, LocalKept] = Map::new()
   LOCAL_TRAPS.with_lock(fn(m) {
-    snapshot = over_held(m, data, disk, r)
     for key in m.keys() {
       if key.starts_with(prefix) && installed_key(r, prefix, key) {
         match m.get(key) {
-          Some(k) => taken.push((key, k.rev))
+          Some(k) => {
+            held.set(key, k)
+            taken.push((key, k.rev))
+          }
           None => ()
         }
       }
     }
   })
-  let lifted = reg::clear_quarantine(snapshot, id)?
+  let lifted = reg::clear_quarantine(over_held(held, data, disk, r), id)?
   save_local(data, reg::prune_local(lifted, r))?
   LOCAL_TRAPS.with_lock(fn(m2) {
     for t in taken {
       match m2.get(t.0) {
         Some(k) if k.rev == t.1 =>
-        m2.set(t.0, LocalKept::{ ..k, plugin: if k.plugin.id == id { reg::local_of(lifted, id) } else { k.plugin }, dirty: false })
+        m2.set(t.0, if k.id == id { kept_of(reg::local_of(lifted, id), k.sha, false, k.rev) } else { LocalKept::{ ..k, dirty: false } })
         _ => ()
       }
     }

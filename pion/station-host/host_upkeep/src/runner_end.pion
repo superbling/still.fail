@@ -15,6 +15,7 @@ extern "C" fn hu_runner_count(dir : Ptr, id : Ptr) -> Int
 extern "C" fn hu_runner_is(pid : Int, dir : Ptr, id : Ptr) -> Int
 extern "C" fn hu_runner_held(pid : Int) -> Int
 extern "C" fn hu_group_over(pgid : Int, wait_ms : Int) -> Int
+extern "C" fn hu_process_over(pid : Int, group : Int) -> Int
 extern "C" fn hu_proc_start(pid : Int) -> UInt64
 extern "C" fn hu_runner_end(dir : Ptr, id : Ptr, launcher : Int, since : UInt64, wait_ms : Int) -> Int
 
@@ -60,7 +61,7 @@ pub fn runner_end_seen(dir : String, id : String) -> Bool { !runner_unended(dir,
 
 /// How many processes run as the runner `id` of `dir`. None: not known.
 pub fn runner_processes(dir : String, id : String) -> Option[Int] {
-  let n = hu_runner_count(dir.as_cstr(), id.as_cstr())
+  let n = unsafe { hu_runner_count(dir.as_cstr(), id.as_cstr()) }
   if n < 0 { None } else { Some(n) }
 }
 
@@ -71,7 +72,7 @@ fn end_runner_processes(dir : String, id : String, launcher~ : Option[(Int, UInt
   // (one asked before is looked at again, not waited for again: its next look comes by itself)
   let wait = if runner_unended(dir, id) { 0 } else { RUNNER_END_WAIT_MS }
   let (pid, since) = launcher.unwrap_or((0, 0UL))
-  let rc = hu_runner_end(dir.as_cstr(), id.as_cstr(), pid, since, wait)
+  let rc = unsafe { hu_runner_end(dir.as_cstr(), id.as_cstr(), pid, since, wait) }
   if rc >= 0 {
     RUNNERS_UNENDED.with_lock(fn(m) -> Unit { let _ = m.remove(key) })
     return Ok(())
@@ -107,7 +108,7 @@ fn runner_left_files(dir : String, id : String) -> Bool {
 pub fn end_orphan_agent(dir : String, id : String) -> Result[Bool, String] {
   if station_sys::os_name() != "win32" { return Ok(false) }
   let (runner, agent, started_at) = match named_agent(dir, id) { Some(v) => v; None => return Ok(false) }
-  match hu_orphan_end(agent, runner, started_at, RUNNER_END_WAIT_MS) {
+  match (unsafe { hu_orphan_end(agent, runner, started_at, RUNNER_END_WAIT_MS) }) {
     0 => Ok(false)
     1 => Ok(true)
     -1 => Err("process " + agent.to_string() + " may be the agent that runner " + id + " left running, and that cannot be told: it was not ended")
@@ -119,7 +120,7 @@ pub fn end_orphan_agent(dir : String, id : String) -> Result[Bool, String] {
 /// is). Looks at that one process alone.
 pub fn may_have_orphan(dir : String, id : String) -> Bool {
   match named_agent(dir, id) {
-    Some((_, agent, _)) => !station_sys::proc_kill_is_esrch(station_sys::proc_kill(agent, station_sys::SIG_PROBE, false))
+    Some((_, agent, _)) => !process_over(agent)
     None => false
   }
 }
@@ -161,12 +162,12 @@ pub fn end_unready_runner(w : World, child : proc::Child, dir : String, id : Str
   // (`child` is not waited for yet: its pid is its own, over or not)
   let pid = proc::child_pid(child)
   if station_sys::os_name() == "win32" {
-    let since = hu_proc_start(pid)
+    let since = unsafe { hu_proc_start(pid) }
     let _ = proc::child_kill_tree(w, child)
     let _ = proc::child_wait(w, child)
     return end_left_starter(dir, id, since.to_int64())
   }
-  let launcher = Some((pid, hu_proc_start(pid)))
+  let launcher = Some((pid, unsafe { hu_proc_start(pid) }))
   let ended = end_runner_processes(dir, id, launcher~)
   // (what the runner was to be started by: a scope's systemd-run, still at it)
   let _ = proc::child_kill_tree(w, child)
@@ -188,7 +189,7 @@ pub fn end_left_starter(dir : String, id : String, since : Int64) -> Result[Unit
   let (runner, _, started_at) = match named_agent(dir, id) { Some(v) => v; None => return Ok(()) }
   if since <= 0L { return Err("cannot tell whether runner " + id + " is from this start: it was not ended") }
   if started_at < since { return Ok(()) }
-  match hu_runner_stop(runner, started_at, RUNNER_END_WAIT_MS) {
+  match (unsafe { hu_runner_stop(runner, started_at, RUNNER_END_WAIT_MS) }) {
     0 | 1 => ()
     -2 => return Err("runner " + id + " was ended and has not exited yet")
     _ => return Err("runner " + id + " did not get ready and could not be ended")
@@ -242,30 +243,40 @@ pub fn runner_unnamed(dir : String, id : String) -> Bool {
 
 /// Whether process `pid` was started as the runner `id` of `dir`. None: not known.
 pub fn is_runner_process(dir : String, id : String, pid : Int) -> Option[Bool] {
-  match hu_runner_is(pid, dir.as_cstr(), id.as_cstr()) { 1 => Some(true); 0 => Some(false); _ => None }
+  match (unsafe { hu_runner_is(pid, dir.as_cstr(), id.as_cstr()) }) { 1 => Some(true); 0 => Some(false); _ => None }
 }
 
 /// Whether a station is connected to the runner `pid`. None: not known (Windows never says).
-pub fn runner_connected(pid : Int) -> Option[Bool] { match hu_runner_held(pid) { 1 => Some(true); 0 => Some(false); _ => None } }
+pub fn runner_connected(pid : Int) -> Option[Bool] { match (unsafe { hu_runner_held(pid) }) { 1 => Some(true); 0 => Some(false); _ => None } }
 
 /// Whether nothing runs any more in the agent's process group `pgid`, waited for up to `wait_ms`. One that is over and not
 /// reaped yet does not run. (Windows has no such group: true.)
-pub fn runner_group_over(pgid : Int, wait_ms : Int) -> Bool { hu_group_over(pgid, wait_ms) == 1 }
+pub fn runner_group_over(pgid : Int, wait_ms : Int) -> Bool { unsafe { hu_group_over(pgid, wait_ms) } == 1 }
+
+/// Whether process `pid` is over (`group`: every process of the group it leads): there is none, or it has ended and only
+/// waits for its parent to reap it, which a probe by signal takes for one that runs. A runner a station before started is
+/// no child of this one, and in a container whose first process reaps nobody it waits so for good. One that cannot be
+/// looked at is not over. (Windows: there is none.)
+pub fn process_over(pid : Int, group~ : Bool = false) -> Bool {
+  let gone = fn() -> Bool { station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, group)) }
+  // (asked again: one reaped while it was looked at could not be looked at)
+  gone() || unsafe { hu_process_over(pid, if group { 1 } else { 0 }) } == 1 || gone()
+}
 
 /// Windows: whether a process that is no runner has `pid` now, by its program: Windows may give a pid out again at once, so
 /// when that process began does not tell. False where its program cannot be read, and elsewhere.
-pub fn runner_pid_taken(pid : Int) -> Bool { hu_runner_pid_taken(pid) == 1 }
+pub fn runner_pid_taken(pid : Int) -> Bool { unsafe { hu_runner_pid_taken(pid) } == 1 }
 
 /// Tells the runner that ran as `pid` and said it began at `started_at` (ms) to end, and does not wait for it. On Windows
 /// it is held, and seen to be that runner, before it is ended: what has its pid since is let be.
 pub fn kill_named_runner(pid : Int, started_at : Int64) -> Unit {
-  if station_sys::os_name() == "win32" { let _ = hu_runner_stop(pid, started_at, 0) }
+  if station_sys::os_name() == "win32" { let _ = unsafe { hu_runner_stop(pid, started_at, 0) } }
   else { let _ = station_sys::proc_kill(pid, station_sys::SIG_KILL, false) }
 }
 
 /// Whether the runner `id` of `dir` that ran as `pid` is over: no process has that pid, or another one does.
 pub fn runner_pid_over(dir : String, id : String, pid : Int) -> Bool {
-  station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, false)) || runner_pid_taken(pid) ||
+  process_over(pid) || runner_pid_taken(pid) ||
   (station_sys::os_name() != "win32" && is_runner_process(dir, id, pid) == Some(false))
 }
 

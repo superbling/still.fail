@@ -1,0 +1,489 @@
+import "base_codec"
+import "host_plugins"
+import "live_wire"
+import "locate"
+import "js_json"
+import "parse_claude"
+import "plugin_proto" as proto
+import "station_drivers"
+
+let PLUGIN_TOOL_OUTPUT_MAX_CHARS : Int = 20000
+
+struct PluginRuntimeCall {
+  name : String
+  args_json : base_codec::Json
+  started_at : Int64
+  step_id : String
+}
+
+struct PluginRuntimeState {
+  profile_id : String
+  cwd : String
+  generic_spec : String
+  resumed_raw : String
+  resumed_id : String
+  scanner : BoundedLineScanner
+  pending_lines : Array[ScannedLine]
+  kept : KeptTranscript
+  redact_tokens : Array[String]
+  events_buf : Array[proto::Json]
+  mut ready : Bool
+  mut resume_lost : Bool
+  mut instructions_due : Bool
+  mut instructions_hash : String
+  mut generic_id : String
+  mut runtime_session_id : String
+  mut active_turn_id : String
+  mut turn_ended : Option[String]
+  mut last_error : Option[(String, String)]
+  mut process_exit_error : Option[String]
+  mut said_seq : Int
+  mut open_text_id : String
+  mut open_think_id : String
+  mut phase : String
+  text_buf : StringBuilder
+  think_buf : StringBuilder
+  open_calls : Map[String, PluginRuntimeCall]
+  mut has_usage : Bool
+  mut in_tokens : Int64
+  mut out_tokens : Int64
+  mut cache_read_tokens : Int64
+  mut cache_write_tokens : Int64
+  mut ctx_used : Int
+  mut ctx_size : Int
+}
+
+fn PluginRuntimeState::new(
+  profile_id : String,
+  profile_home : String,
+  cwd : String,
+  generic_spec : String,
+  resumed_raw : String,
+  resumed_id : String,
+  credential : String,
+) -> PluginRuntimeState {
+  let redact : Array[String] = []
+  if credential != "" { redact.push(credential) }
+  PluginRuntimeState::{
+    profile_id,
+    cwd,
+    generic_spec,
+    resumed_raw,
+    resumed_id,
+    scanner: BoundedLineScanner::new(host_plugins::MAX_RUNTIME_RAW_LINE_BYTES),
+    pending_lines: [],
+    kept: KeptTranscript::new(profile_home, "acp"),
+    redact_tokens: redact,
+    events_buf: [],
+    ready: false,
+    resume_lost: false,
+    instructions_due: true,
+    instructions_hash: "",
+    generic_id: "",
+    runtime_session_id: "",
+    active_turn_id: "",
+    turn_ended: None,
+    last_error: None,
+    process_exit_error: None,
+    said_seq: 0,
+    open_text_id: "",
+    open_think_id: "",
+    phase: "",
+    text_buf: StringBuilder::new(),
+    think_buf: StringBuilder::new(),
+    open_calls: Map::new(),
+    has_usage: false,
+    in_tokens: 0L,
+    out_tokens: 0L,
+    cache_read_tokens: 0L,
+    cache_write_tokens: 0L,
+    ctx_used: 0,
+    ctx_size: 0,
+  }
+}
+
+fn PluginRuntimeState::hooks(self : PluginRuntimeState, io_write : (String) -> Result[Unit, String]) -> host_plugins::RuntimeHooks {
+  host_plugins::RuntimeHooks::{
+    io_write,
+    emit: fn(ev : proto::Json) -> Unit { self.events_buf.push(ev) },
+  }
+}
+
+fn PluginRuntimeState::add_redact(self : PluginRuntimeState, tok : String) -> Unit {
+  if tok != "" && !self.redact_tokens.contains(tok) {
+    self.redact_tokens.push(tok)
+  }
+}
+
+fn PluginRuntimeState::redact(self : PluginRuntimeState, s : String) -> String {
+  bridge_redact_str(s, self.redact_tokens)
+}
+
+fn redact_json_value(v : base_codec::Json, tokens : Array[String]) -> base_codec::Json {
+  if tokens.length() == 0 { return v }
+  match v {
+    Str(s) => base_codec::json_str(bridge_redact_str(s, tokens))
+    Arr(xs) => {
+      let out : Array[base_codec::Json] = []
+      for x in xs { out.push(redact_json_value(x, tokens)) }
+      base_codec::json_arr(out)
+    }
+    Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs { out.push((kv.0, redact_json_value(kv.1, tokens))) }
+      base_codec::json_obj(out)
+    }
+    other => other
+  }
+}
+
+fn PluginRuntimeState::parse_tool_args(self : PluginRuntimeState, raw : Option[proto::Json]) -> base_codec::Json {
+  let parsed = match raw {
+    Some(proto::Json::Null) | None => base_codec::json_obj([])
+    Some(proto::Json::Str(s)) =>
+    match base_codec::json_parse(s) {
+      Ok(j) => j
+      Err(_) => base_codec::json_str(s)
+    }
+    Some(other) =>
+    match base_codec::json_parse(proto::json_text(other)) {
+      Ok(j) => j
+      Err(_) => base_codec::json_str(proto::json_text(other))
+    }
+  }
+  redact_json_value(parsed, self.redact_tokens)
+}
+
+fn PluginRuntimeState::emit_phase(self : PluginRuntimeState, input : RunnerInput, next : String) -> Unit {
+  if self.phase == next { return }
+  self.phase = next
+  let ev = live_wire::obj([("kind", live_wire::jstr("phase")), ("phase", live_wire::jstr(next))])
+  bridge_emit_live(input, js_json::stringify(ev), self.redact_tokens)
+}
+
+fn PluginRuntimeState::flush_text(self : PluginRuntimeState, input : RunnerInput) -> Unit {
+  if self.open_text_id != "" {
+    let sid = self.open_text_id
+    self.open_text_id = ""
+    bridge_emit_live(input, js_json::stringify(live_wire::end_event_u16(js_json::utf16_units(sid))), self.redact_tokens)
+  }
+  let text = self.text_buf.to_string()
+  if text != "" {
+    self.text_buf.reset()
+    let line = base_codec::json_obj([
+      ("type", base_codec::json_str("assistant")),
+      ("text", base_codec::json_str(self.redact(text))),
+    ])
+    self.kept.keep(base_codec::json_stringify(line))
+  }
+}
+
+fn PluginRuntimeState::flush_thinking(self : PluginRuntimeState, input : RunnerInput) -> Unit {
+  if self.open_think_id != "" {
+    let sid = self.open_think_id
+    self.open_think_id = ""
+    bridge_emit_live(input, js_json::stringify(live_wire::end_event_u16(js_json::utf16_units(sid))), self.redact_tokens)
+  }
+  let text = self.think_buf.to_string()
+  if text != "" {
+    self.think_buf.reset()
+    let line = base_codec::json_obj([
+      ("type", base_codec::json_str("thinking")),
+      ("text", base_codec::json_str(self.redact(text))),
+    ])
+    self.kept.keep(base_codec::json_stringify(line))
+  }
+}
+
+fn PluginRuntimeState::flush_open_steps(self : PluginRuntimeState, input : RunnerInput) -> Unit {
+  self.flush_thinking(input)
+  self.flush_text(input)
+  let ids = self.open_calls.keys()
+  for cid in ids {
+    match self.open_calls.get(cid) {
+      Some(call) => {
+        bridge_emit_live(input, js_json::stringify(live_wire::end_event_u16(js_json::utf16_units(call.step_id))), self.redact_tokens)
+      }
+      None => ()
+    }
+  }
+  self.open_calls.clear()
+}
+
+fn PluginRuntimeState::write_usage(self : PluginRuntimeState, turn_id : String, model : String) -> Unit {
+  if !self.has_usage { return }
+  let usage = base_codec::json_obj([
+    ("inputTokens", base_codec::json_num(self.in_tokens.to_double())),
+    ("cacheReadTokens", base_codec::json_num(self.cache_read_tokens.to_double())),
+    ("cacheWriteTokens", base_codec::json_num(self.cache_write_tokens.to_double())),
+    ("outputTokens", base_codec::json_num(self.out_tokens.to_double())),
+  ])
+  self.kept.usage_of("prompt:" + turn_id, usage, model, self.ctx_used, self.ctx_size)
+}
+
+fn PluginRuntimeState::write_end(self : PluginRuntimeState, status : String, err_msg : String) -> Unit {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("type", base_codec::json_str("end")),
+    ("status", base_codec::json_str(status)),
+  ]
+  if status == "error" {
+    let msg = if err_msg.trim() == "" { "runtime error" } else { self.redact(err_msg.trim()) }
+    fs.push(("error", base_codec::json_obj([("message", base_codec::json_str(msg))])))
+  }
+  self.kept.keep(base_codec::json_stringify(base_codec::json_obj(fs)))
+}
+
+fn PluginRuntimeState::reset_turn_buffers(self : PluginRuntimeState) -> Unit {
+  // Keep synchronous events emitted during `open_session` (e.g. `session.ready`) until the session is ready;
+  // between completed turns, clear any stale buffered events.
+  if self.ready {
+    self.events_buf.clear()
+  }
+  self.turn_ended = None
+  self.last_error = None
+  self.process_exit_error = None
+  self.open_text_id = ""
+  self.open_think_id = ""
+  self.phase = ""
+  self.text_buf.reset()
+  self.think_buf.reset()
+  self.open_calls.clear()
+  self.has_usage = false
+  self.in_tokens = 0L
+  self.out_tokens = 0L
+  self.cache_read_tokens = 0L
+  self.cache_write_tokens = 0L
+  self.ctx_used = 0
+  self.ctx_size = 0
+}
+
+fn PluginRuntimeState::open_transcript(self : PluginRuntimeState, input : RunnerInput, raw_sid : String) -> Result[Unit, String] {
+  self.runtime_session_id = raw_sid
+  if self.resumed_raw != "" && self.resumed_id != "" && raw_sid == self.resumed_raw {
+    take_generic_transcript(self.kept, self.resumed_id, raw_sid)?
+    self.generic_id = self.resumed_id
+  } else {
+    if self.resumed_raw != "" || self.resumed_id != "" {
+      self.resume_lost = true
+    }
+    let id = match locate::encode_acp_session_id(fresh_id(), self.profile_id, raw_sid) {
+      Some(v) => v
+      None => return Err("invalid ACP session identity")
+    }
+    start_generic_transcript(self.kept, input.data, id, self.cwd, raw_sid, self.generic_spec)?
+    self.generic_id = id
+  }
+  self.ready = true
+  if !input.report(Request::RuntimeId(input.key, input.turn, self.generic_id)) {
+    return Err("station stopped")
+  }
+  Ok(())
+}
+
+fn PluginRuntimeState::handle_event(
+  self : PluginRuntimeState,
+  ev : proto::Json,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  now_ms : Int64,
+  wall_ms : Int64,
+) -> Result[Unit, String] {
+  let typ = proto::jstr_or(ev, "type", "")
+  if typ == "session.ready" {
+    let raw_sid = proto::jstr_or(ev, "runtimeSessionId", "")
+    if raw_sid == "" {
+      return Err("runtime session.ready missing runtimeSessionId")
+    }
+    if !self.ready {
+      self.open_transcript(input, raw_sid)?
+    }
+    return Ok(())
+  }
+  if typ == "text_delta" {
+    let delta = proto::jstr_or(ev, "text", "")
+    if delta == "" { return Ok(()) }
+    self.flush_thinking(input)
+    self.emit_phase(input, "responding")
+    if self.open_text_id == "" {
+      self.said_seq = self.said_seq + 1
+      self.open_text_id = "said:" + self.said_seq.to_string() + "/text"
+      let start = live_wire::start_u16(js_json::utf16_units(self.open_text_id), "text", None, None)
+      bridge_emit_live(input, js_json::stringify(start), self.redact_tokens)
+    }
+    self.text_buf.write_string(delta)
+    let d = live_wire::delta_u16(js_json::utf16_units(self.open_text_id), "text", js_json::utf16_units(delta))
+    bridge_emit_live(input, js_json::stringify(d), self.redact_tokens)
+    let _ = stall.arm_stall(now_ms)
+    return Ok(())
+  }
+  if typ == "thinking_delta" {
+    let delta = proto::jstr_or(ev, "text", "")
+    if delta == "" { return Ok(()) }
+    self.flush_text(input)
+    self.emit_phase(input, "responding")
+    if self.open_think_id == "" {
+      self.said_seq = self.said_seq + 1
+      self.open_think_id = "said:" + self.said_seq.to_string() + "/thinking"
+      let start = live_wire::start_u16(js_json::utf16_units(self.open_think_id), "thinking", None, None)
+      bridge_emit_live(input, js_json::stringify(start), self.redact_tokens)
+    }
+    self.think_buf.write_string(delta)
+    let d = live_wire::delta_u16(js_json::utf16_units(self.open_think_id), "text", js_json::utf16_units(delta))
+    bridge_emit_live(input, js_json::stringify(d), self.redact_tokens)
+    let _ = stall.arm_stall(now_ms)
+    return Ok(())
+  }
+  if typ == "tool_call" {
+    self.flush_thinking(input)
+    self.flush_text(input)
+    let call_id = proto::jstr_or(ev, "callId", "")
+    let name = self.redact(proto::jstr_or(ev, "name", ""))
+    let step_id = "call:" + call_id
+    let args_json = self.parse_tool_args(proto::jget(ev, "input"))
+    let live_in = match proto::jget(ev, "input") {
+      Some(proto::Json::Null) | None => ""
+      Some(_) => head_chars(base_codec::json_stringify(args_json), live_wire::INPUT_MOST)
+    }
+    self.open_calls.set(call_id, PluginRuntimeCall::{ name, args_json, started_at: wall_ms, step_id })
+    stall.on_tool_call_start(step_id)
+    let _ = stall.arm_stall(now_ms)
+    self.emit_phase(input, "working")
+    let start = live_wire::start_u16(
+      js_json::utf16_units(step_id),
+      "tool",
+      if name == "" { None } else { Some(js_json::utf16_units(name)) },
+      if live_in == "" { None } else { Some(js_json::utf16_units(live_in)) },
+    )
+    bridge_emit_live(input, js_json::stringify(start), self.redact_tokens)
+    return Ok(())
+  }
+  if typ == "tool_result" {
+    let call_id = proto::jstr_or(ev, "callId", "")
+    let step_id = "call:" + call_id
+    let prior = self.open_calls.get(call_id)
+    let _ = self.open_calls.remove(call_id)
+    stall.on_tool_call_end(step_id)
+    let _ = stall.arm_stall(now_ms)
+    let ev_name = proto::jstr_or(ev, "name", "")
+    let name = match prior {
+      Some(c) if ev_name == "" => c.name
+      _ => self.redact(ev_name)
+    }
+    let raw_status = proto::jstr_or(ev, "status", "completed")
+    let is_err = raw_status == "failed" || raw_status == "error"
+    let kept_status = if is_err { "error" } else { self.redact(raw_status) }
+    let output_raw = self.redact(proto::jstr_or(ev, "output", ""))
+    let output_kept = head_chars(output_raw, PLUGIN_TOOL_OUTPUT_MAX_CHARS)
+    let (started_at, args_json) = match prior {
+      Some(c) => (c.started_at, c.args_json)
+      None => (wall_ms, base_codec::json_obj([]))
+    }
+    let tool_fields : Array[(String, base_codec::Json)] = [
+      ("type", base_codec::json_str("tool")),
+      ("id", base_codec::json_str(self.redact(call_id))),
+      ("name", base_codec::json_str(name)),
+      ("status", base_codec::json_str(kept_status)),
+      ("startedAt", base_codec::json_num(started_at.to_double())),
+      ("args", args_json),
+      ("result", base_codec::json_str(output_kept)),
+    ]
+    self.kept.keep(base_codec::json_stringify(base_codec::json_obj(tool_fields)))
+    if output_kept != "" {
+      let d = live_wire::delta_u16(js_json::utf16_units(step_id), "output", js_json::utf16_units(output_kept))
+      bridge_emit_live(input, js_json::stringify(d), self.redact_tokens)
+    }
+    bridge_emit_live(input, js_json::stringify(live_wire::end_event_u16(js_json::utf16_units(step_id))), self.redact_tokens)
+    if self.open_calls.length() == 0 {
+      self.emit_phase(input, "requesting")
+    }
+    if is_err && live_wire::station_tool(name) && parse_claude::unreachable(output_raw) {
+      let _ = input.report(Request::ToolsLost(input.key, input.turn, head_chars(output_raw, 500)))
+    }
+    return Ok(())
+  }
+  if typ == "permission_request" {
+    let _ = stall.arm_stall(now_ms)
+    return Ok(())
+  }
+  if typ == "usage" {
+    self.has_usage = true
+    match proto::jint(ev, "inputTokens") { Some(n) if n >= 0L => self.in_tokens = n; _ => () }
+    match proto::jint(ev, "outputTokens") { Some(n) if n >= 0L => self.out_tokens = n; _ => () }
+    match proto::jint(ev, "cachedReadTokens") { Some(n) if n >= 0L => self.cache_read_tokens = n; _ => () }
+    match proto::jint(ev, "cachedWriteTokens") { Some(n) if n >= 0L => self.cache_write_tokens = n; _ => () }
+    match proto::jint(ev, "used") { Some(n) if n >= 0L => self.ctx_used = n.to_int(); _ => () }
+    match proto::jint(ev, "size") { Some(n) if n >= 0L => self.ctx_size = n.to_int(); _ => () }
+    let _ = stall.arm_stall(now_ms)
+    return Ok(())
+  }
+  if typ == "error" {
+    let code = self.redact(proto::jstr_or(ev, "code", "error"))
+    let msg = self.redact(proto::jstr_or(ev, "message", "runtime error"))
+    self.last_error = Some((code, msg))
+    return Ok(())
+  }
+  if typ == "turn.ended" {
+    let ev_tid = proto::jstr_or(ev, "turnId", "")
+    if self.active_turn_id != "" && ev_tid == self.active_turn_id {
+      self.turn_ended = Some(proto::jstr_or(ev, "stopReason", "error"))
+    }
+    return Ok(())
+  }
+  Ok(())
+}
+
+fn PluginRuntimeState::drain_events(
+  self : PluginRuntimeState,
+  input : RunnerInput,
+  stall : station_drivers::AcpTurnGuard,
+  now_ms : Int64,
+  wall_ms : Int64,
+) -> Result[Unit, String] {
+  if self.events_buf.length() == 0 { return Ok(()) }
+  let batch = self.events_buf.copy()
+  self.events_buf.clear()
+  for i in 0..<batch.length() {
+    let ev = batch[i]
+    if self.turn_ended.is_some() {
+      let typ = proto::jstr_or(ev, "type", "")
+      if typ == "error" || typ == "usage" {
+        // Preserve same-batch trailing error/usage instead of silently dropping them after turn.ended.
+        self.handle_event(ev, input, stall, now_ms, wall_ms)?
+      }
+      // Drop any other trailing events in the same batch after turn.ended so they cannot leak into the next turn.
+      continue
+    }
+    self.handle_event(ev, input, stall, now_ms, wall_ms)?
+  }
+  Ok(())
+}
+
+fn PluginRuntimeState::format_error(self : PluginRuntimeState, fallback : String) -> String {
+  match self.last_error {
+    Some((code, msg)) => {
+      let safe_code = if code != "" { code } else { "error" }
+      head_chars(self.redact("runtime plugin (" + safe_code + "): " + msg), 1000)
+    }
+    None => head_chars(self.redact(fallback), 1000)
+  }
+}
+
+fn plugin_runtime_prompt_text(raw : String) -> String {
+  match bridge_prompt_text(raw) {
+    Ok(t) => t
+    Err(_) => raw
+  }
+}
+
+fn plugin_runtime_build_mcp(spec : station_drivers::DriverLaunchSpec, input : RunnerInput) -> Result[Option[proto::Json], String] {
+  if input.mcp_url == "" { return Ok(None) }
+  if !station_drivers::is_local_mcp_url(input.mcp_url) {
+    return Err("ACP requires a local MCP URL")
+  }
+  let raw = spec.mcp_config_json.unwrap_or("")
+  if raw == "" { return Ok(Some(proto::Json::Arr([]))) }
+  match proto::parse_json(raw) {
+    Ok(j) => Ok(Some(j))
+    Err(_) => Err("invalid ACP MCP configuration")
+  }
+}

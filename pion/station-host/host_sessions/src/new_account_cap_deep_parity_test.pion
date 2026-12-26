@@ -302,9 +302,9 @@ fn nac_fake_running(prof : String, key : String, tid : Int64) -> Running {
   }
 }
 
-fn nac_run_deliver(db : sql_db::Db, owner : TurnOwner, now_ms : Int64, prompts~ : Array[String] = []) -> Array[String] {
+fn nac_run_deliver(w : World, db : sql_db::Db, owner : TurnOwner, now_ms : Int64, prompts~ : Array[String] = []) -> Array[String] {
   let started : Array[String] = []
-  let res = deliver_pending_with(
+  let res = deliver_pending_with_bare(w,
     db,
     owner,
     None,
@@ -362,13 +362,13 @@ test "parity(new-account-cap): real TurnOwner deliver_pending_with FIFO queue, s
   }
 
   // 1) Top-level deliver_pending_with at 2/2: none start, none spill to billed-per-use `api`, all 3 queued with 1 notice each.
-  let started0 = nac_run_deliver(db, owner, 2000L)
+  let started0 = nac_run_deliver(w, db, owner, 2000L)
   debug_assert(started0.length() == 0, "at 2/2 no session may start or spill to billed-per-use api")
   debug_assert(owner.failover.cap_queue.is_queued("s3") && owner.failover.cap_queue.is_queued("s4") && owner.failover.cap_queue.is_queued("s5"), "s3/s4/s5 queued on TurnOwner")
   let prof_s3 = ma_row(db, "SELECT profile FROM sessions WHERE key='s3'")
   debug_assert(text_column(prof_s3, "profile") == "cc", "s3 stayed on cc (never spilled to billed api)")
   // Re-kick while still 2/2 must NOT emit duplicate notices.
-  let started0_dup = nac_run_deliver(db, owner, 2050L)
+  let started0_dup = nac_run_deliver(w, db, owner, 2050L)
   debug_assert(started0_dup.length() == 0, "re-kick at 2/2 still holds")
   let n3 = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=3 AND author_kind='station'", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
   let n4 = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=4 AND author_kind='station'", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
@@ -382,7 +382,7 @@ test "parity(new-account-cap): real TurnOwner deliver_pending_with FIFO queue, s
 
   // 2) Slot release (s1 finishes -> 1/2 active): deliver_pending_with calls cap_order_batches -> wakes ONLY FIFO head s3!
   owner.active.remove("s1")
-  let started1 = nac_run_deliver(db, owner, 2100L)
+  let started1 = nac_run_deliver(w, db, owner, 2100L)
   debug_assert(started1.length() == 1 && started1[0] == "s3", "FIFO drain wakes ONLY s3")
   debug_assert(!owner.failover.cap_queue.is_queued("s3") && owner.failover.cap_queue.is_queued("s4") && owner.failover.cap_queue.is_queued("s5"), "s4 and s5 stay queued")
   let n4_after = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=4 AND author_kind='station'", []) { Ok(Some(r)) => int_column(r, "c"); _ => 0L }
@@ -390,7 +390,7 @@ test "parity(new-account-cap): real TurnOwner deliver_pending_with FIFO queue, s
 
   // 3) Manual jump-the-queue via retryFailed (`owner.failover.cap_queue.force_jump("s4")`) while 2/2 active: s4 starts!
   owner.failover.cap_queue.force_jump("s4")
-  let started2 = nac_run_deliver(db, owner, 2200L)
+  let started2 = nac_run_deliver(w, db, owner, 2200L)
   debug_assert(started2.length() == 1 && started2[0] == "s4", "retryFailed force_jump starts s4 while capped")
   debug_assert(owner.failover.cap_queue.is_queued("s5"), "s5 still queued")
   // 3b) Started past the cap by a person, s4 is let on "cc" for good (Node `Store.capAdmitted`): its next message, with
@@ -400,20 +400,20 @@ test "parity(new-account-cap): real TurnOwner deliver_pending_with FIFO queue, s
   owner.active.remove("s4")
   debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(4,3,'message','1044.3','person','lin@example.com','again',2205)", []).is_ok(), "s4 next entry")
   debug_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(4,3,'s4')", []).is_ok(), "s4 next deliv")
-  let started_again = nac_run_deliver(db, owner, 2210L)
+  let started_again = nac_run_deliver(w, db, owner, 2210L)
   debug_assert(started_again.length() == 1 && started_again[0] == "s4", "admitted s4 starts its next turn while capped")
   debug_assert(!owner.failover.cap_queue.is_queued("s4") && owner.failover.cap_queue.is_queued("s5"), "s4 not queued again, s5 still is")
 
   // 4) Second station notice or agent message on queued s5 MUST NOT jump the cap queue (`new-account-cap.test.ts:355`).
   debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(5,3,'message','1055.3','station','station','system ping',2220),(5,4,'message','1055.4','agent','other','peer note',2230)", []).is_ok(), "s5 non-person entries")
   debug_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(5,3,'s5'),(5,4,'s5')", []).is_ok(), "s5 non-person deliv")
-  let started_no_jump = nac_run_deliver(db, owner, 2240L)
+  let started_no_jump = nac_run_deliver(w, db, owner, 2240L)
   debug_assert(started_no_jump.length() == 0 && owner.failover.cap_queue.is_queued("s5"), "station notice / agent letter must NOT jump s5 past cap")
 
   // 5) Direct user reply (`author_kind='person'`) on queued s5 advances `cap_latest_person_msg` -> auto-jumps s5!
   debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(5,5,'message','1055.5','person','lin@example.com','run now',2250)", []).is_ok(), "s5 direct reply")
   debug_assert(db.run("INSERT INTO deliveries(thread,n,session) VALUES(5,5,'s5')", []).is_ok(), "s5 direct reply deliv")
-  let started3 = nac_run_deliver(db, owner, 2300L)
+  let started3 = nac_run_deliver(w, db, owner, 2300L)
   debug_assert(started3.length() == 1 && started3[0] == "s5", "direct person reply auto-jumps s5 past cap")
   debug_assert(owner.failover.cap_queue.len() == 0, "cap_queue empty after all drained")
 

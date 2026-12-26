@@ -9,6 +9,23 @@ import "station_store"
 
 let archive_busy : Mutex[Map[String,Map[String,Bool]]] = Mutex::new(Map::new())
 let DCU_RETRY_PREWRITE : String = "__dcu_retry_prewrite__"
+let DCU_YIELD_BUSY : String = "__dcu_yield_busy__"
+
+struct ArchiveMarkStats {
+  mut receipts_ms : Int64
+  mut rewrite_ms : Int64
+  mut legacy_ms : Int64
+}
+
+fn ArchiveMarkStats::new() -> ArchiveMarkStats {
+  ArchiveMarkStats::{ receipts_ms: 0L, rewrite_ms: 0L, legacy_ms: 0L }
+}
+
+fn ArchiveMarkStats::detail(self : ArchiveMarkStats) -> String {
+  "receipts_ms=" + self.receipts_ms.to_string() +
+  " rewrite_ms=" + self.rewrite_ms.to_string() +
+  " legacy_ms=" + self.legacy_ms.to_string()
+}
 
 fn archive_matches(t : station_replica::NormalizedS3Target,id : String,binding : String) -> Bool {
   if binding == "" { id == t.id } else { binding == delete_target_scope(t) }
@@ -134,14 +151,20 @@ fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[s
       let unpublished_pages : Array[String] = []
       let mut commit_uncertain = false
       let mut del_mark_ms = 0L
+      let mut del_skip_reason = "none"
+      let del_mark_stats = ArchiveMarkStats::new()
       let mut del_cat : Option[Catalog] = None
       let lock_res = with_catalog_write_lock(t,first.ws,origin,stopping,fn() -> Result[Unit,String] {
         let cat = self.catalog(db,t,first.ws,origin)?
         del_cat = Some(cat)
         let contended = dcu_catalog_changed(t,first.ws,origin,mod_seq0,warm.cat,cat)
-        if attempt < 2 && ((contended && warm.prewrite_aborted) || catalog_stale_prewritten_count(cat, warm.prewritten) >= CATALOG_STALE_PREWRITE_RETRY_MIN) {
+        let stale_pw = catalog_stale_prewritten_count(cat, warm.prewritten) >= CATALOG_STALE_PREWRITE_RETRY_MIN
+        if (contended && warm.prewrite_aborted) || stale_pw {
+          del_skip_reason = if stale_pw { "prewrite_stale" } else { "prewrite_aborted" }
           cat.release_caches()
-          return Err(DCU_RETRY_PREWRITE)
+          if attempt < 2 { return Err(DCU_RETRY_PREWRITE) }
+          del_skip_reason = del_skip_reason + "_exhausted"
+          return Err(catalog_busy)
         }
         cat.loaded_limit = DCU_LOADED_LIMIT
         cat.opened_limit = CATALOG_WARM_OPENED_LIMIT
@@ -152,7 +175,7 @@ fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[s
         }
         if let Some(sp) = warm.snap {
           cat.seed_unchanged_leaves(sp)
-          cat.seed_packs(sp)
+          cat.seed_packs(sp, prioritize=true)
           sp.release_caches()
         }
         let run = fn() -> Result[Unit,String] {
@@ -171,10 +194,14 @@ fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[s
           if ready.length()==0 { return Err(failed.get(first.id).unwrap_or(catalog_bad)) }
           let t_mark0 = clock_monotonic_us() / 1000L
           let swept = catalog_sweep_seq(t,first.ws,origin) != sweep_seq0
-          let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, cat.client.catalog_time(), swept=swept)
+          let pw_now = cat.client.catalog_time()
+          let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, pw_now, swept=swept)
+          let valid_pw_root = catalog_filter_prewritten_root(cat, warm.prewritten_root, pw_now, swept=swept)
+          let now_override = if valid_pw_root.is_some() && warm.warmup_at >= 0L { Some(warm.warmup_at) } else { None }
           cat.unpublished = Some([])
           let res = self.mark_archives(db,cat,ready,texts=texts,defer_shared=defer_shared,cached_heads=warm.cached_heads,
-            prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) })
+            prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) },defer_delete=true,mark_stats=Some(del_mark_stats),
+            prewritten_root=valid_pw_root,now_override=now_override)
           if res.is_err() {
             if cat.unpublished.is_none() {
               commit_uncertain = true
@@ -191,9 +218,25 @@ fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[s
         cat.release_caches()
         run
       },try_only=try_only,on_wait=self.cfg.yield_asks,op="delete_batch",slow_detail=fn() -> String {
-        let tail = match del_cat { Some(c) => " " + c.commit_detail(); None => "" }
-        "mark_ms=" + del_mark_ms.to_string() + " prelist=none compact_ms=0" + tail
+        let (mark_excl, tail) = match del_cat {
+          Some(c) => (if del_mark_ms > c.last_stats.commit_ms { del_mark_ms - c.last_stats.commit_ms } else { 0L }, " " + c.commit_detail())
+          None => (del_mark_ms, "")
+        }
+        // In delete_batch, mark_ms wraps mark_archives (including cat.commit); mark_excl_commit_ms excludes commit_ms.
+        "attempt=" + attempt.to_string() + " skip_reason=" + del_skip_reason +
+        " mark_ms=" + del_mark_ms.to_string() + " mark_excl_commit_ms=" + mark_excl.to_string() +
+        " " + del_mark_stats.detail() + " prelist=none compact_ms=0" + tail
       })
+      let flush_res = match del_cat {
+        Some(c) => match c.flush_deferred_delete() {
+          Ok(()) => Ok(())
+          Err(e) => {
+            if !self.is_stopping() { (self.cfg.log_warn)("Archive deletion old pages not deleted: " + e) }
+            Err(e)
+          }
+        }
+        None => Ok(())
+      }
       if let Some(wc) = warm.cat { wc.release_caches() }
       if let Some(sp) = warm.snap { sp.release_caches() }
       let cleanup_paths = match lock_res {
@@ -210,12 +253,13 @@ fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[s
       dcu_delete_paths_best_effort(self, db, t, first.ws, origin, cleanup_cat, cleanup_paths)
       if lock_res == Err(DCU_RETRY_PREWRITE) { continue }
       lock_res?
+      flush_res?
       // The deletion holds once its tombstones are committed. What it leaves dead in bundles shared with archives that
       // stay is marked pending (`Catalog::pending_work`, `compact_needed_locally`) and compacted once due by the archive
       // thread's next round (`compact_due`): never under a second hold of the catalog from here.
       return Ok(())
     }
-    return Err(catalog_bad)
+    return Err(catalog_busy)
   }
   Err("Archive target unavailable")
 }
@@ -261,17 +305,25 @@ fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force :
         let unpublished_pages : Array[String] = []
         let mut commit_uncertain = false
         let mut locked_cat : Option[Catalog] = None
+        let mut swept_ok = false
         let mut cmp_mark_ms = 0L
         let mut cmp_compact_ms = 0L
         let mut cmp_contended = false
+        let mut cmp_pending = false
+        let mut cmp_skip_reason = "none"
+        let cmp_mark_stats = ArchiveMarkStats::new()
         let result = with_catalog_write_lock(t,pair.0,pair.1,fn() { self.is_stopping() },fn() -> Result[Unit,String] {
           cmp_contended = catalog_mod_seq(t, pair.0, pair.1) != mod_seq0
           let cat = self.catalog(db,t,pair.0,pair.1)?
           locked_cat = Some(cat)
           cmp_contended = dcu_catalog_changed(t, pair.0, pair.1, mod_seq0, warm.cat, cat)
-          if attempt < 3 && ((cmp_contended && warm.prewrite_aborted) || catalog_stale_prewritten_count(cat, warm.prewritten) >= CATALOG_STALE_PREWRITE_RETRY_MIN) {
+          let stale_pw = catalog_stale_prewritten_count(cat, warm.prewritten) >= CATALOG_STALE_PREWRITE_RETRY_MIN
+          if (cmp_contended && warm.prewrite_aborted) || stale_pw {
+            cmp_skip_reason = if stale_pw { "prewrite_stale" } else { "prewrite_aborted" }
             cat.release_caches()
-            return Err(DCU_RETRY_PREWRITE)
+            if attempt < 3 { return Err(DCU_RETRY_PREWRITE) }
+            cmp_skip_reason = cmp_skip_reason + "_exhausted"
+            return Err(DCU_YIELD_BUSY)
           }
           cat.loaded_limit = DCU_LOADED_LIMIT
           cat.opened_limit = CATALOG_WARM_OPENED_LIMIT
@@ -282,21 +334,25 @@ fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force :
           }
           if let Some(sp) = warm.snap {
             cat.seed_unchanged_leaves(sp)
-            cat.seed_packs(sp)
+            cat.seed_packs(sp, prioritize=true)
             sp.release_caches()
           }
           let run = fn() -> Result[Unit,String] {
-            if cat.root_rows.contains("v:pending") {
-              let domain = delete_target_scope(t)+"\n"+cat.base
-              if attempted.contains(domain) { return Ok(()) }
-              attempted.set(domain,true)
-            }
+            let pending = cat.root_rows.contains("v:pending")
+            cmp_pending = pending
+            let domain = delete_target_scope(t)+"\n"+cat.base
+            if pending && attempted.contains(domain) { return Ok(()) }
             let swept = catalog_sweep_seq(t, pair.0, pair.1) != sweep_seq0
             let sweep = !force && sweep_due(db,cat,now)?
-            let pending = cat.root_rows.contains("v:pending")
             let due_dirty = cat.due_dirty_keys(now,force)?
             let compact_due = due_dirty.length() > 0
-            if !sweep && !pending && !compact_due { return Ok(()) }
+            if !sweep && !pending && !compact_due {
+              if let Some(st) = cat.state {
+                let unconf = catalog_unconfirmed_previous(cat.client.target, cat.ws, cat.origin, st.pin.hash, cat.previous)
+                if unconf.length() > 0 { cat.arm_deferred_delete(st, unconf, cat.base_pending_work()) }
+              }
+              return Ok(())
+            }
             let mut has_unwarmed_dirty = false
             for k in due_dirty {
               if !warm.warmed_due_dirty.contains(k) {
@@ -304,31 +360,60 @@ fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force :
                 break
               }
             }
-            let unwarmed_work = !pending && (
+            let unwarmed_work = (!pending && (
               warm.snap.is_none() ||
-              (sweep && warm.prelisted.is_none()) ||
-              has_unwarmed_dirty
-            )
-            if attempt < 3 && cmp_contended && unwarmed_work {
+              (sweep && warm.prelisted.is_none())
+            )) || has_unwarmed_dirty
+            if cmp_contended && unwarmed_work {
+              cmp_skip_reason = if has_unwarmed_dirty { "unwarmed_dirty" } else { "unwarmed_work" }
               cat.release_caches()
-              return Err(DCU_RETRY_PREWRITE)
+              if attempt < 3 { return Err(DCU_RETRY_PREWRITE) }
+              cmp_skip_reason = cmp_skip_reason + "_exhausted"
+              return Err(DCU_YIELD_BUSY)
+            }
+            if dcu_staged_has_changed_due(cat, warm.staged, now, force)? {
+              cmp_skip_reason = "staged_changed"
+              cat.release_caches()
+              if attempt < 3 { return Err(DCU_RETRY_PREWRITE) }
+              cmp_skip_reason = "staged_changed_exhausted"
+              return Err(DCU_YIELD_BUSY)
             }
             let t_mark0 = clock_monotonic_us() / 1000L
-            self.mark_archives(db,cat,[],sweep_at=if sweep { Some(now) } else { None },
-              cached_heads=warm.cached_heads,prelisted=warm.prelisted)?
+            let mark_res = self.mark_archives(db,cat,[],sweep_at=if sweep { Some(now) } else { None },
+              cached_heads=warm.cached_heads,prelisted=warm.prelisted,mark_stats=Some(cmp_mark_stats))
             cmp_mark_ms = clock_monotonic_us() / 1000L - t_mark0
+            mark_res?
             if self.is_stopping() { return Err("Backup cleanup stopped") }
-            dcu_apply_staged_compacts(cat,warm.staged,adopted_uploads)?
+            let skipped_changed : Array[String] = []
+            dcu_apply_staged_compacts(cat,warm.staged,adopted_uploads,skipped_changed=Some(skipped_changed))?
+            for sk in skipped_changed {
+              if let Some(sv) = cat.get(sk)? {
+                if catalog_dirty_row_due(sv, now, force)? {
+                  cmp_skip_reason = "staged_changed_post_mark"
+                  cat.release_caches()
+                  if attempt < 3 { return Err(DCU_RETRY_PREWRITE) }
+                  cmp_skip_reason = "staged_changed_post_mark_exhausted"
+                  return Err(DCU_YIELD_BUSY)
+                }
+              }
+            }
+            if pending { attempted.set(domain,true) }
             cat.unpublished = Some([])
             let finish = fn() -> Result[Unit,String] {
               let t_cmp0 = clock_monotonic_us() / 1000L
-              cat.compact_bundles(now,force)?
+              let cmp_res = cat.compact_bundles(now,force)
               cmp_compact_ms = clock_monotonic_us() / 1000L - t_cmp0
+              cmp_res?
               if cat.changed() {
-                let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, cat.client.catalog_time(), swept=swept)
-                cat.commit([],now,prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) })?
+                let pw_now = cat.client.catalog_time()
+                let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, pw_now, swept=swept)
+                let valid_pw_root = catalog_filter_prewritten_root(cat, warm.prewritten_root, pw_now, swept=swept)
+                cat.commit([],now,prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) },defer_delete=true,prewritten_root=valid_pw_root)?
+              } else if let Some(st) = cat.state {
+                let unconf = catalog_unconfirmed_previous(cat.client.target, cat.ws, cat.origin, st.pin.hash, cat.previous)
+                if unconf.length() > 0 { cat.arm_deferred_delete(st, unconf, cat.base_pending_work()) }
               }
-              if sweep { record_sweep(db,cat,now)? }
+              if sweep { swept_ok = true }
               Ok(())
             }()
             if finish.is_err() {
@@ -348,8 +433,21 @@ fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force :
         },try_only=!force,on_wait=self.cfg.yield_asks,op="compact",slow_detail=fn() -> String {
           let prelist = match locked_cat { Some(c) => c.last_stats.prelist; None => "none" }
           let tail = match locked_cat { Some(c) => " " + c.commit_detail(); None => "" }
-          "contended=" + cmp_contended.to_string() + " mark_ms=" + cmp_mark_ms.to_string() + " prelist=" + prelist + " compact_ms=" + cmp_compact_ms.to_string() + tail
+          "contended=" + cmp_contended.to_string() + " attempt=" + attempt.to_string() +
+          " pending=" + cmp_pending.to_string() + " skip_reason=" + cmp_skip_reason +
+          " mark_ms=" + cmp_mark_ms.to_string() + " " + cmp_mark_stats.detail() +
+          " prelist=" + prelist + " compact_ms=" + cmp_compact_ms.to_string() + tail
         })
+        let flush_res = match locked_cat {
+          Some(c) => match c.flush_deferred_delete() {
+            Ok(()) => Ok(())
+            Err(e) => {
+              if !self.is_stopping() { (self.cfg.log_warn)("Backup cleanup old pages not deleted: " + e) }
+              Err(e)
+            }
+          }
+          None => Ok(())
+        }
         if let Some(wc) = warm.cat { wc.release_caches() }
         if let Some(sp) = warm.snap { sp.release_caches() }
         let cleanup_paths = match result {
@@ -365,7 +463,23 @@ fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force :
         let cleanup_cat = match locked_cat { Some(c) => Some(c); None => warm.cat }
         dcu_delete_paths_best_effort(self, db, t, pair.0, pair.1, cleanup_cat, cleanup_paths)
         if result == Err(DCU_RETRY_PREWRITE) { continue }
-        match result { Err(e) => failure=Some(e); Ok(_) => () }
+        if result == Err(DCU_YIELD_BUSY) {
+          if force { failure = Some(catalog_busy) }
+          break
+        }
+        match result {
+          Err(e) => failure = Some(e)
+          Ok(_) => match flush_res {
+            Err(e) => failure = Some(e)
+            Ok(()) => if swept_ok {
+              if let Some(c) = locked_cat {
+                if !c.deferred_superseded {
+                  if let Err(e) = record_sweep(db, c, now) { failure = Some(e) }
+                }
+              }
+            }
+          }
+        }
         break
       }
     }
@@ -402,12 +516,17 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
   cached_heads : Option[Map[String,LiveHead]] = None,prelisted : Option[SweepPrelist] = None,
   prewrite_only : Bool = false,
   prewritten : Option[Map[String, PrewrittenLeaf]] = None,
-  on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {}) -> Result[Unit,String] {
+  on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {},
+  defer_delete : Bool = false,
+  mark_stats : Option[ArchiveMarkStats] = None,
+  prewritten_root : Option[PrewrittenRoot] = None,
+  now_override : Option[Int64] = None) -> Result[Unit,String] {
   let t = cat.client.target
   let roots = match sweep_at {
     Some(at) => cat.sweep(at,cached_heads=cached_heads,prelisted=prelisted)?
     None => live_roots(cat.client,cat.ws,cat.origin,cat,cached_heads=cached_heads)?
   }
+  let t_rec0 = clock_monotonic_us() / 1000L
   let receipts : Map[String,station_store::CloudReceipt] = Map::new()
   let binding = delete_target_scope(t)
   let ids = catalog_sql(db.all("SELECT DISTINCT target_id FROM cloud_archives WHERE target_scope=?1 OR (target_scope='' AND target_id=?2)",
@@ -431,13 +550,15 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
       cursor=last
     }
   }
+  if let Some(ms) = mark_stats { ms.receipts_ms += clock_monotonic_us() / 1000L - t_rec0 }
   let events : Array[station_replica::S3Tombstone] = []
   let by_tag : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
   let by_name : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
   let by_id : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
   let legacy : Map[String,Bool] = Map::new()
   let changed : Array[(station_replica::CloudManifest,String,station_store::CloudReceipt)] = []
-  let mut at = (self.cfg.now)()
+  let now_cur = (self.cfg.now)()
+  let mut at = match now_override { Some(v) if v >= 0L && v <= now_cur => v; _ => now_cur }
   for job in items {
     if job.created_at<at { at=job.created_at }
     if job.session_key!="" {
@@ -524,7 +645,10 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
       } else if prewrite_only {
         return Err(archive_prewrite_skip)
       } else {
-        self.rewrite(db,cat,m,jobs,resolved,path,local_anchor)?
+        let t_rw0 = clock_monotonic_us() / 1000L
+        let rw_res = self.rewrite(db,cat,m,jobs,resolved,path,local_anchor)
+        if let Some(ms) = mark_stats { ms.rewrite_ms += clock_monotonic_us() / 1000L - t_rw0 }
+        rw_res?
       }
       if receipt.is_some() && next.is_none() { return Err(catalog_bad) }
       if original {
@@ -564,7 +688,12 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
       return Err(catalog_bad)
     }
   }
-  if items.length()==0 { return self.finish_legacy(db,cat,roots,receipts,legacy,true) }
+  if items.length()==0 {
+    let t_leg0 = clock_monotonic_us() / 1000L
+    let leg_res = self.finish_legacy(db,cat,roots,receipts,legacy,true)
+    if let Some(ms) = mark_stats { ms.legacy_ms += clock_monotonic_us() / 1000L - t_leg0 }
+    return leg_res
+  }
   for job in items {
     if job.manifest_key!="" && job.manifest_key!="a:"+job.archive_id && cat.get("x:"+job.archive_id)? is None { return Err(catalog_bad) }
     for k in job.candidates.unwrap_or([]) {
@@ -572,7 +701,10 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
       legacy.set(k,true)
     }
   }
-  self.finish_legacy(db,cat,roots,receipts,legacy,false,defer_shared=defer_shared)?
+  let t_leg1 = clock_monotonic_us() / 1000L
+  let leg1_res = self.finish_legacy(db,cat,roots,receipts,legacy,false,defer_shared=defer_shared)
+  if let Some(ms) = mark_stats { ms.legacy_ms += clock_monotonic_us() / 1000L - t_leg1 }
+  leg1_res?
   if prewrite_only { return Ok(()) }
   let receipted = fn() -> Result[Unit,String] {
     for pair in changed {
@@ -599,5 +731,5 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
       self.during("publish",step)?
       self.during("receipts",receipted)
     })
-  },prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten)
+  },prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete,prewritten_root=prewritten_root)
 }

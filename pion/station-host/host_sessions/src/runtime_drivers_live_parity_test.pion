@@ -15,7 +15,8 @@ import "station_sys"
 
 // Shared per-ev_id router so parallel `pionc test` threads never drop each other's `host_shim::wait` events.
 enum RdlEv {
-  Data(AgentOutput)
+  OutData(ImmBytes)
+  ErrData(ImmBytes)
   OutEof
   ErrEof
 }
@@ -38,8 +39,7 @@ fn rdl_push_ev(id : Int64, out : RdlEv) -> Unit {
     match m.get(id) {
       Some(q) => q.push(out)
       None => {
-        let q : Array[RdlEv] = [out]
-        m.set(id, q)
+        m.set(id, [out])
       }
     }
   })
@@ -101,7 +101,8 @@ fn rdl_spawn_script_io(
     read: fn() -> Result[AgentOutput, String] {
       while true {
         match rdl_pop_ev(ev_id) {
-          Some(RdlEv::Data(ev)) => return Ok(ev)
+          Some(RdlEv::OutData(b)) => return Ok(Out(b.to_bytes()))
+          Some(RdlEv::ErrData(b)) => return Ok(ErrorStream(b.to_bytes()))
           Some(RdlEv::OutEof) => {
             out_eof = true
             if err_eof { return Ok(Closed) }
@@ -119,14 +120,15 @@ fn rdl_spawn_script_io(
       match host_shim::wait(25L) {
         Some(host_shim::HostEvent::Sys(id, payload)) => {
           let decoded = match station_sys::decode_sys_event(payload) {
-            Some(station_sys::SysEvent::ProcStdout(b)) => Some(RdlEv::Data(Out(b)))
-            Some(station_sys::SysEvent::ProcStderr(b)) => Some(RdlEv::Data(ErrorStream(b)))
+            Some(station_sys::SysEvent::ProcStdout(b)) => Some(RdlEv::OutData(b.to_imm()))
+            Some(station_sys::SysEvent::ProcStderr(b)) => Some(RdlEv::ErrData(b.to_imm()))
             Some(station_sys::SysEvent::ProcStdoutEof) => Some(RdlEv::OutEof)
             Some(station_sys::SysEvent::ProcStderrEof) => Some(RdlEv::ErrEof)
             _ => None
           }
           match decoded {
-            Some(RdlEv::Data(ev)) if id == ev_id => Ok(ev)
+            Some(RdlEv::OutData(b)) if id == ev_id => Ok(Out(b.to_bytes()))
+            Some(RdlEv::ErrData(b)) if id == ev_id => Ok(ErrorStream(b.to_bytes()))
             Some(RdlEv::OutEof) if id == ev_id => {
               out_eof = true
               if err_eof { Ok(Closed) } else { waited(stop) }
@@ -560,8 +562,8 @@ fn rdl_spawn_child_io(
   let drain_local = fn() -> Unit {
     while true {
       match rdl_pop_ev(ev_id) {
-        Some(RdlEv::Data(AgentOutput::Out(b))) => out_q.push(b)
-        Some(RdlEv::Data(AgentOutput::ErrorStream(b))) => err_q.push(b)
+        Some(RdlEv::OutData(b)) => out_q.push(b.to_bytes())
+        Some(RdlEv::ErrData(b)) => err_q.push(b.to_bytes())
         Some(RdlEv::OutEof) => out_eof = true
         Some(RdlEv::ErrEof) => err_eof = true
         _ => break
@@ -572,8 +574,8 @@ fn rdl_spawn_child_io(
     match host_shim::wait(wait_ms.to_int64()) {
       Some(host_shim::HostEvent::Sys(id, payload)) => {
         let decoded = match station_sys::decode_sys_event(payload) {
-          Some(station_sys::SysEvent::ProcStdout(b)) => Some(RdlEv::Data(AgentOutput::Out(b)))
-          Some(station_sys::SysEvent::ProcStderr(b)) => Some(RdlEv::Data(AgentOutput::ErrorStream(b)))
+          Some(station_sys::SysEvent::ProcStdout(b)) => Some(RdlEv::OutData(b.to_imm()))
+          Some(station_sys::SysEvent::ProcStderr(b)) => Some(RdlEv::ErrData(b.to_imm()))
           Some(station_sys::SysEvent::ProcStdoutEof) => Some(RdlEv::OutEof)
           Some(station_sys::SysEvent::ProcStderrEof) => Some(RdlEv::ErrEof)
           _ => None

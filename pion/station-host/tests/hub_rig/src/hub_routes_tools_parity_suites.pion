@@ -495,7 +495,7 @@ fn suite_hub_tools_cards_notice_auth_live(w : World) -> Unit {
     let sl_ok = match sl_ready.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }
     rig_assert(sl_ok, "loopback slack server ready")
     let prev_sl_api = env_get(w, "STILLFAIL_SLACK_API")
-    let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), sl_base.as_cstr(), 1)
+    let _ = unsafe { setenv("STILLFAIL_SLACK_API".as_cstr(), sl_base.as_cstr(), 1) }
 
     let sdata = station_sys::tmpdir() + "/sf-hub-rig-slack-" + station_sys::random_hex(6).unwrap_or("0") + "-" + HUB_RIG_SEQ.fetch_add(1).to_string()
     let _ = station_sys::mkdir_p(sdata + "/homes/cc")
@@ -548,7 +548,7 @@ fn suite_hub_tools_cards_notice_auth_live(w : World) -> Unit {
         ])),
       ])).to_bytes(),
     )
-    let wc_res = host_connects::with_connects(w, sdata, "", fn(hc : host_connects::ConnectsHandle) -> Unit {
+    let wc_res = with_connects_in(w, s, sdata, fn(s : Scope, hc : host_connects::ConnectsHandle) -> Unit {
       let srig = HubTestRig::start_in_dir(w, s, sdata, connects=Some(move hc))
       let (skey, stid) = srig.open_chat(runtime="claude", title="slack-live")
       rig_assert(srig.send_message(stid, "check slack").status == 200, "slack-live send")
@@ -590,8 +590,28 @@ fn suite_hub_tools_cards_notice_auth_live(w : World) -> Unit {
     })
     rig_assert(wc_res.is_ok(), "with_connects slack live ok")
     let _ = (station_jobs::sys_fs().remove_dir_all)(sdata)
-    match prev_sl_api { Some(v) => { let _ = setenv("STILLFAIL_SLACK_API".as_cstr(), v.as_cstr(), 1) }; None => { let _ = unsetenv("STILLFAIL_SLACK_API".as_cstr()) } }
+    match prev_sl_api { Some(v) => { let _ = unsafe { setenv("STILLFAIL_SLACK_API".as_cstr(), v.as_cstr(), 1) } }; None => { let _ = unsafe { unsetenv("STILLFAIL_SLACK_API".as_cstr()) } } }
     host_runtime::cancel(sl_stop)
     let _ = tcp_close(w, sl_listener)
   })
+}
+
+/// `host_connects::with_connects` for a body that starts threads of its own in the caller's scope `s`, which its closure
+/// cannot hold: the connects run on a thread in `s`, and `run` here, given `s`. They stop once `run` returns.
+fn with_connects_in(w : World, s : Scope, data : String, run : (Scope, host_connects::ConnectsHandle) -> Unit) -> Result[Unit, String] {
+  let opened : Channel[host_connects::ConnectsHandle] = Channel::new(1)
+  let over : Channel[Bool] = Channel::new(1)
+  let ended : Channel[Result[Unit, String]] = Channel::new(1)
+  spawn(s, fn() -> Unit {
+    let ran = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+      let _ = opened.send(move h)
+      let _ = over.recv()
+    })
+    // (they never opened: nobody waits for them)
+    opened.close()
+    let _ = ended.send(ran)
+  })
+  if let Some(h) = opened.recv() { run(s, move h) }
+  over.close()
+  ended.recv().unwrap_or(Err("the connects' thread ended untold"))
 }

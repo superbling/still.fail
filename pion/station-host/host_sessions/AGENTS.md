@@ -50,13 +50,12 @@
   There the chat waits in its account's queue, where a person may let it start (`cap_queue.pion`). The summary counts
   an account's sessions with those about to start and those queued for it, and says the queue as `queuedSessions`.
   Why: a station turned away as full left chats refused while a person could have let them in.
-- A connect plugin's external user (`plugin:<id>:<uid>`) is no member, whatever the uid looks like: a chat one began
-  or that is in such a connect's thread gets no person, Git identity, workspace memory or skills, and is shown and
-  allowed only its own threads' tools (`PLUGIN_EXTERNAL_TOOLS`, an allow list: never a deny list), refused both where
-  tools are listed and called and where each is served (`plugin_external.pion`). Its agent is launched with no shell or
-  file tool and no permission skipped (station_drivers `no_local_tools`, the MCP tools allowed named), on Claude Code
-  alone: every other runtime is refused, never started with a shell. Connect plugins run
-  from `plugin_connects.pion` once the connect directory was fenced, never config.json's `connects`, held by the
+- A plugin sender (`plugin:<id>:<uid>`) names no member. External chats get no personal or workspace context, skills
+  or Git identity. Enforce `PLUGIN_EXTERNAL_TOOLS` both at MCP and at each tool, and `no_local_tools` (Claude Code
+  or MAR). Only a locked workspace with current owner approval can trust a channel (`connect.workspace`). Its
+  `@workspace` thread never shares history with external or claimed threads. Check the grant locally on every
+  station and stop revoked chats as for claims. Keep model binds in `pluginBinds[workspace][connect_id]`.
+  Connect plugins run from `plugin_connects.pion` once the connect directory was fenced, never config.json's `connects`, held by the
   station whose claim the directory keeps; one let go is drained before another starts, and all before a hand-over's
   turns are settled. One no station claimed yet is claimed only by the leader of the full stations that answered they
   could run it (`plugin_connect_leader`), and started only once a fence begun after the claim was written went through

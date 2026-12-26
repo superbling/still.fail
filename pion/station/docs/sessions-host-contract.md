@@ -2,7 +2,7 @@
 
 > Status: **Frozen** (Wave 1 · Track W2-B0)  
 > Machine-readable whitelist: `station/test/sessions-host-ops.json`  
-> Automated bidirectional coverage gate: `station/test/mb-reader-asked-coverage.test.ts` (paired with `station/test/mb-reader-contracts.test.ts`)
+> Automated bidirectional coverage gate: `station/test/mb-reader-asked-coverage.test.ts` holds the `--sessions` worker's sources to the whitelist, both ways. It reads no host: what the Pion hosts handle is held by their own tests. The Node host named here (`station/src/`) and the checks of its handlers went with the Node station (`git show 25e05e6735:<path>`, tag `station-node-src-final`).
 
 This document freezes the complete wire protocol, reflection-channel whitelists, mixed binary framing, and 7 architectural invariants between a station host (Node `station/src/` or Pion `pion/station-main/packages/station_sessions_host`) and the `--sessions` worker (`stillfail-pion --sessions 1 --data <dir> --sep <sep>`, assembled in `pion/station/packages/reader_sessions/`).
 
@@ -180,9 +180,9 @@ All `agent.*` RPCs pass `[handle, ...rest]`. Host resolves `handle` in the actor
     2. **`adopted-runners.db` retirement (W3-A2 final contract)**: In `W3-A2`, host-side `adopted-runners.db` creation and reads (`adoptedOutput`) are **retired**. During one-time upgrade from legacy `whole-handover.json`, active turns are cut off via `cutOffByRestart` and once all legacy runners have exited (`alive_legacy_runners == 0`), `<data>/run/adopted-runners.db`, `-wal`, and `-shm` are best-effort unlinked (and `whole-handover.json` is unlinked once `takeUp` commits). Steady-state Pion stations never create or read `adopted-runners.db`.
     3. **Steady-state `Node ↔ Pion` handover**: Once on `<data>/run/handover.json`, both Node and Pion hosts execute the same `freeze → snapshot → detach → adopt` lifecycle through `stillfail-pion --sessions` and exchange a unified `handover.json` schema (including per-runtime driver snapshots such as Codex's shared-host `CodexSnapshot` `{ runtime: "codex", threadId, profile, busy, turnId, live, host: { runner, signature, nextId, ready, key } }` and single-process `{ runtime, id, runner, turn, live }` snapshots).
 
-### Invariant 3 — In-Process Hosting in `stillfail-station-pion` & CLI Mode for Node
+### Invariant 3 — In-Process Hosting in `stillfail-station-pion` & the CLI Mode Node Had
 - **Pion station (`stillfail-station-pion`)**: embeds `reader_sessions::SessionsApp` directly in-process via `InProcessSessionsTransport` (`HostTransport.on_direct_frame` + `SessionsApp::heard_json` / `told_agent_json`), removing the child process, OS pipes, `WireSink`, and `SaidParser` line framing while retaining the JSON-RPC message envelopes for compatibility with the live Node `--sessions` CLI.
-- **Node station (`station/src/`)**: continues to spawn the sibling `stillfail-pion --sessions 1 --data <dir> --sep <sep>` CLI entrypoint over stdio (`HostTransport::live()` with `on_direct_frame: None`) during cutover, resolved via `STILLFAIL_PION_READER` > sibling > `_build` with `--version` `modes:sessions` probe.
+- **Node station (`station/src/`, deleted)**: spawned the sibling `stillfail-pion --sessions 1 --data <dir> --sep <sep>` CLI entrypoint over stdio (`HostTransport::live()` with `on_direct_frame: None`) during cutover, resolved via `STILLFAIL_PION_READER` > sibling > `_build` with `--version` `modes:sessions` probe.
 - **Handshake**: both modes emit `{"ready":true}` as the initial frame (without `active`/`seen`).
 - **Direct in-process contract differences**:
   1. Agents `lines` frames emitted via `say_agent_frame` keep `"bytes"` on `head` alongside the separate `body: Option[Bytes]` (unlike `SaidParser`, which stripped `"bytes"` on the stdio path); `AgentsHost::on_frame` reads `at` and `body` directly and ignores `"bytes"`.

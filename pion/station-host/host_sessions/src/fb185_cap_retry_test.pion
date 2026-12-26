@@ -22,11 +22,11 @@ test "fb185: fresh borrowed queued session spills to local account once it opens
   // Both borrowed cc (remote refused) and local cc2 (active) are full -> queues on cc.
   owner.active.set("other", nac_fake_running("cc2", "other", 2L))
   cap_answer(owner, "cc", "{\"ok\":false,\"capped\":true}", 90L)
-  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "fresh borrowed chat queued while both full")
+  debug_assert(nac_run_deliver(w, db, owner, 100L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "fresh borrowed chat queued while both full")
   debug_assert(owner.failover.handoff_in_flight.length() == 0, "no cross-station handoff")
   // Local cc2 opens up while borrowed cc is still capped -> fresh chat spills to cc2.
   let _ = owner.active.remove("other")
-  let started = nac_run_deliver(db, owner, 110L)
+  let started = nac_run_deliver(w, db, owner, 110L)
   debug_assert(started.length() == 1 && owner.active["chat"].profile == "cc2", "spilled from queued borrowed cc to free local cc2")
   debug_assert(!owner.failover.cap_queue.is_queued("chat") && !owner.borrow.slot_held.contains("chat"), "queue and borrowed slot cleared")
   debug_assert(owner.failover.handoff_in_flight.length() == 0, "still no cross-station handoff")
@@ -39,29 +39,29 @@ test "fb185: unavailable switch remembers intent across wakes and restart, auto-
   {
     let (store, owner) = cap_example()
     let db = store.db
-    debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued on cc")
+    debug_assert(nac_run_deliver(w, db, owner, 100L).length() == 0, "queued on cc")
     owner.active.set("other", nac_fake_running("cc2", "other", 2L))
     debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "click switch")
-    debug_assert(nac_run_deliver(db, owner, 110L).length() == 0, "cc2 full")
+    debug_assert(nac_run_deliver(w, db, owner, 110L).length() == 0, "cc2 full")
     let paused = match owner.failover.cap_queue.get("chat") { Some(i) => i; None => panic("missing queued info") }
     debug_assert(!paused.offered && paused.newest == "100.2" && paused.switch_wanted == Some((1L, 2L)), "downgraded offered, updated newest, retained switch_wanted")
     debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%accountCapChoiceUnavailable%'"), "c") == 1L, "exactly one unavailable notice")
     // Repeated wakes while cc2 is still full must stay silent.
     for now in [115L, 120L, 125L] {
-      debug_assert(nac_run_deliver(db, owner, now).length() == 0, "still waiting")
+      debug_assert(nac_run_deliver(w, db, owner, now).length() == 0, "still waiting")
     }
     debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%accountCapChoiceUnavailable%'"), "c") == 1L, "no duplicate unavailable notices on silent retries")
     // Restart station: restored pause preserves switch_wanted and offered=false.
     let after = wt_test_owner(owner.data)
     after.active.set("busy", nac_fake_running("cc", "busy", 1L))
     after.active.set("other", nac_fake_running("cc2", "other", 2L))
-    debug_assert(nac_run_deliver(db, after, 130L).length() == 0, "restored while still full")
+    debug_assert(nac_run_deliver(w, db, after, 130L).length() == 0, "restored while still full")
     let restored = match after.failover.cap_queue.get("chat") { Some(i) => i; None => panic("missing restored info") }
     debug_assert(!restored.offered && restored.switch_wanted == Some((1L, 2L)), "restart preserved switch_wanted and offered=false")
     debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%accountCapChoiceUnavailable%'"), "c") == 1L, "no duplicate after restart")
     // Now cc2 frees up -> auto-switch!
     let _ = after.active.remove("other")
-    debug_assert(nac_run_deliver(db, after, 140L).length() == 1 && after.active["chat"].profile == "cc2", "auto-switched to cc2 on open")
+    debug_assert(nac_run_deliver(w, db, after, 140L).length() == 1 && after.active["chat"].profile == "cc2", "auto-switched to cc2 on open")
     debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%runAccountChanged%'"), "c") == 1L, "switch notice posted once")
     debug_assert(after.failover.handoff_in_flight.length() == 0, "no cross-station handoff")
     cap_close(store, owner)
@@ -70,12 +70,12 @@ test "fb185: unavailable switch remembers intent across wakes and restart, auto-
   {
     let (store, owner) = cap_example()
     let db = store.db
-    debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued on cc")
+    debug_assert(nac_run_deliver(w, db, owner, 100L).length() == 0, "queued on cc")
     owner.active.set("other", nac_fake_running("cc2", "other", 2L))
     debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "click switch")
-    debug_assert(nac_run_deliver(db, owner, 110L).length() == 0, "cc2 full")
+    debug_assert(nac_run_deliver(w, db, owner, 110L).length() == 0, "cc2 full")
     let _ = owner.active.remove("busy")
-    debug_assert(nac_run_deliver(db, owner, 120L).length() == 1 && owner.active["chat"].profile == "cc", "original cc opened first -> stays on cc")
+    debug_assert(nac_run_deliver(w, db, owner, 120L).length() == 1 && owner.active["chat"].profile == "cc", "original cc opened first -> stays on cc")
     debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%runAccountChanged%'"), "c") == 0L, "no switch notice when original opened")
     cap_close(store, owner)
   }
@@ -85,16 +85,16 @@ test "fb185: direct reply after unavailable switch jumps queue on original accou
   station_sys::set_world(w)
   let (store, owner) = cap_example()
   let db = store.db
-  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued on cc")
+  debug_assert(nac_run_deliver(w, db, owner, 100L).length() == 0, "queued on cc")
   owner.active.set("other", nac_fake_running("cc2", "other", 2L))
   debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "click switch")
-  debug_assert(nac_run_deliver(db, owner, 110L).length() == 0, "cc2 full -> unavailable")
+  debug_assert(nac_run_deliver(w, db, owner, 110L).length() == 0, "cc2 full -> unavailable")
   // Without a new reply, another deliver does NOT jump the queue.
-  debug_assert(nac_run_deliver(db, owner, 115L).length() == 0 && cap_admitted(db, "chat") == "", "old message does not jump")
+  debug_assert(nac_run_deliver(w, db, owner, 115L).length() == 0 && cap_admitted(db, "chat") == "", "old message does not jump")
   // User sends a new direct reply ("继续") -> must jump queue and admit on original cc.
   debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,4,'message','100.4','person','lin@example.com','继续',120); INSERT INTO deliveries(thread,n,session) VALUES(1,4,'chat');").is_ok(), "insert direct reply")
   let prompts : Array[String] = []
-  let started = nac_run_deliver(db, owner, 125L, prompts=prompts)
+  let started = nac_run_deliver(w, db, owner, 125L, prompts=prompts)
   debug_assert(started.length() == 1 && owner.active["chat"].profile == "cc" && cap_admitted(db, "chat") == "cc", "direct reply jumped queue on original cc")
   debug_assert(prompts.length() == 1 && prompts[0].contains("continue") && prompts[0].contains("继续"), "both original and reply delivered together")
   debug_assert(!owner.failover.cap_queue.is_queued("chat"), "removed from queue")
@@ -106,13 +106,13 @@ test "fb185: returning chat without switch click stays on original account when 
   let (store, owner) = cap_example()
   let db = store.db
   owner.active.set("other", nac_fake_running("cc2", "other", 2L))
-  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued on cc while both full")
+  debug_assert(nac_run_deliver(w, db, owner, 100L).length() == 0, "queued on cc while both full")
   // cc2 frees up, but user never clicked Switch -> must NOT auto-switch.
   let _ = owner.active.remove("other")
-  debug_assert(nac_run_deliver(db, owner, 110L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "returning chat without switch intent stays on cc")
+  debug_assert(nac_run_deliver(w, db, owner, 110L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "returning chat without switch intent stays on cc")
   debug_assert(text_column(cap_row(db), "profile") == "cc", "profile unchanged")
   // Once cc frees up, resumes on cc.
   let _ = owner.active.remove("busy")
-  debug_assert(nac_run_deliver(db, owner, 120L).length() == 1 && owner.active["chat"].profile == "cc", "resumed on original cc")
+  debug_assert(nac_run_deliver(w, db, owner, 120L).length() == 1 && owner.active["chat"].profile == "cc", "resumed on original cc")
   cap_close(store, owner)
 }

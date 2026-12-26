@@ -12,19 +12,23 @@ import "sql_db"
 /// The files in `chunks/` by name: each one's size and when it was last written or asked for, oldest first.
 struct ChunkCache {
   sizes : Map[String, (Double, Int)]
-  // Each name with the turn it was written or asked for at, oldest first; one whose turn is no longer its own in
-  // `sizes` (asked for again since, or gone) is passed over.
+  // True global access order `(name, turn)` oldest first; never rewritten when soft trim skips pinned chunks.
   order : Array[(String, Int)]
   mut head : Int
+  // Unpinned entries `(turn, name)` in a min-heap by `turn` plus live turn map (deduplicates pin/unpin cycles).
+  unpinned_heap : Array[(Int, String)]
+  unpinned_turns : Map[String, Int]
   mut turn : Int
   mut bytes : Double
+  mut soft_trim_steps : Int
+  mut compact_unpinned_count : Int
 }
 
 fn ChunkCache::new() -> ChunkCache {
-  ChunkCache::{ sizes: Map::new(), order: [], head: 0, turn: 0, bytes: 0.0 }
+  ChunkCache::{ sizes: Map::new(), order: [], head: 0, unpinned_heap: [], unpinned_turns: Map::new(), turn: 0, bytes: 0.0, soft_trim_steps: 0, compact_unpinned_count: 0 }
 }
 
-fn ChunkCache::put(self : ChunkCache, name : String, size : Double) -> Unit {
+fn ChunkCache::put(self : ChunkCache, name : String, size : Double, pinned : Bool = false) -> Unit {
   match self.sizes.get(name) {
     Some((was, _)) => self.bytes = self.bytes - was
     None => ()
@@ -32,10 +36,31 @@ fn ChunkCache::put(self : ChunkCache, name : String, size : Double) -> Unit {
   self.turn = self.turn + 1
   self.sizes.set(name, (size, self.turn))
   self.order.push((name, self.turn))
+  if !pinned {
+    self.unpinned_turns.set(name, self.turn)
+    unpinned_heap_push(self.unpinned_heap, (self.turn, name))
+  } else {
+    let _ = self.unpinned_turns.remove(name)
+  }
   self.bytes = self.bytes + size
-  // (names asked for again and again under the budget pile up passed-over turns: let go of once they are most)
   if self.order.length() > 1024 && self.order.length() > self.sizes.length() * 4 {
     self.compact()
+  } else if self.unpinned_heap.length() > 1024 && self.unpinned_heap.length() > self.sizes.length() * 4 {
+    self.compact_unpinned()
+  }
+}
+
+/// Records that `name` transitioned from pinned to unpinned without altering its global `turn` or duplicating entries.
+fn ChunkCache::note_unpinned(self : ChunkCache, name : String) -> Unit {
+  let cur_turn = match self.sizes.get(name) {
+    Some((_, t)) => t
+    None => return
+  }
+  if self.unpinned_turns.get(name) == Some(cur_turn) { return }
+  self.unpinned_turns.set(name, cur_turn)
+  unpinned_heap_push(self.unpinned_heap, (cur_turn, name))
+  if self.unpinned_heap.length() > 1024 && self.unpinned_heap.length() > self.sizes.length() * 4 {
+    self.compact_unpinned()
   }
 }
 
@@ -54,6 +79,62 @@ fn ChunkCache::compact(self : ChunkCache) -> Unit {
     self.order.push(rest[i])
   }
   self.head = 0
+  self.compact_unpinned()
+}
+
+/// Rebuilds `unpinned_heap` directly from `unpinned_turns` (0 duplicates, length <= `sizes.length()`).
+fn ChunkCache::compact_unpinned(self : ChunkCache) -> Unit {
+  self.compact_unpinned_count = self.compact_unpinned_count + 1
+  let live : Array[(Int, String)] = []
+  let stale : Array[String] = []
+  for name in self.unpinned_turns.keys() {
+    let turn = self.unpinned_turns[name]
+    match self.sizes.get(name) {
+      Some((_, t)) if t == turn => live.push((turn, name))
+      _ => stale.push(name)
+    }
+  }
+  for i in 0..<stale.length() {
+    let _ = self.unpinned_turns.remove(stale[i])
+  }
+  self.unpinned_heap.clear()
+  for i in 0..<live.length() {
+    self.unpinned_heap.push(live[i])
+  }
+  let mut i = self.unpinned_heap.length() / 2
+  while i > 0 {
+    i = i - 1
+    unpinned_heap_sift_down(self.unpinned_heap, i)
+  }
+}
+
+/// Restores skipped `(name, turn)` entries at the front of `order` without advancing their `turn`s.
+fn prepend_order_entries(order : Array[(String, Int)], head : Int, items : Array[(String, Int)]) -> Int {
+  if items.length() == 0 {
+    return head
+  }
+  if head >= items.length() {
+    let mut h = head
+    let mut k = items.length()
+    while k > 0 {
+      k = k - 1
+      h = h - 1
+      order[h] = items[k]
+    }
+    return h
+  }
+  let merged : Array[(String, Int)] = []
+  for i in 0..<items.length() {
+    merged.push(items[i])
+  }
+  for i in head..<order.length() {
+    merged.push(order[i])
+  }
+  order.clear()
+  for i in 0..<merged.length() {
+    order.push(merged[i])
+  }
+  0
 }
 
 fn ChunkCache::forget(self : ChunkCache, name : String) -> Unit {
@@ -61,8 +142,9 @@ fn ChunkCache::forget(self : ChunkCache, name : String) -> Unit {
     Some((was, _)) => {
       self.bytes = self.bytes - was
       let _ = self.sizes.remove(name)
+      let _ = self.unpinned_turns.remove(name)
     }
-    None => ()
+    None => { let _ = self.unpinned_turns.remove(name) }
   }
 }
 
@@ -115,7 +197,7 @@ fn Exporter::chunk_cache_list(self : Exporter, names : Array[String]) -> (ChunkC
   sort_strings_utf16(keys)
   for i in 0..<keys.length() {
     match named.get(keys[i]) {
-      Some((name, size)) => cache.put(name, size)
+      Some((name, size)) => cache.put(name, size, pinned=self.pinned_counts.contains(name))
       None => ()
     }
   }
@@ -142,7 +224,7 @@ fn Exporter::chunk_cache_now(self : Exporter) -> Option[ChunkCache] {
 fn Exporter::chunk_cached(self : Exporter, h : String, size : Double, keep : Array[String]) -> Unit {
   match self.chunk_cache_now() {
     Some(cache) => {
-      cache.put(h, size)
+      cache.put(h, size, pinned=self.pinned_counts.contains(h))
       self.chunk_cache_trim(keep)
     }
     None => ()
@@ -154,7 +236,7 @@ fn Exporter::chunk_used(self : Exporter, h : String) -> Unit {
   match self.chunk_cache {
     Some(cache) =>
     match cache.sizes.get(h) {
-      Some((size, _)) => cache.put(h, size)
+      Some((size, _)) => cache.put(h, size, pinned=self.pinned_counts.contains(h))
       None => ()
     }
     None => ()
@@ -169,48 +251,97 @@ fn Exporter::chunk_gone(self : Exporter, h : String) -> Unit {
   }
 }
 
-/// The oldest files of `chunks/` removed while those there are more than the budget, but those in `keep`; one that
-/// cannot be removed stays counted, as the newest.
-fn Exporter::chunk_cache_trim(self : Exporter, keep : Array[String]) -> Unit {
-  let cache = match self.chunk_cache {
-    Some(c) => c
-    None => return
-  }
-  if cache.bytes <= self.chunk_cache_bytes {
-    return
+/// Two-phase trim shared by `Exporter::chunk_cache_trim` and pure unit tests:
+/// 1. Soft pass (`bytes > soft_limit`): pops min-turn entries from `unpinned_heap` (deduped via `unpinned_turns`),
+///    never scanning pinned items in `order` and preserving true oldest-first order across unpin cycles.
+/// 2. Hard pass (`bytes > hard_limit`): pops from `order` in true global oldest-first order (preserving
+///    `keep`/unremovable items at their original relative positions and turns).
+/// Returns how many hard evictions occurred.
+fn chunk_cache_trim_with(
+  cache : ChunkCache,
+  soft_limit : Double,
+  hard_limit : Double,
+  keep : Array[String],
+  is_pinned : (String) -> Bool,
+  remove_fn : (String) -> Bool,
+) -> Int {
+  if cache.bytes <= soft_limit {
+    return 0
   }
   let kept : Map[String, Bool] = Map::new()
   for i in 0..<keep.length() {
     kept.set(keep[i], true)
   }
-  let dir = self.files.join([self.replica, "chunks"])
-  let again : Array[String] = []
-  let end = cache.order.length()
-  while cache.bytes > self.chunk_cache_bytes && cache.head < end {
-    let (name, turn) = cache.order[cache.head]
-    cache.head = cache.head + 1
+  let again_unpinned : Array[(Int, String)] = []
+  while cache.bytes > soft_limit {
+    let (turn, name) = match unpinned_heap_pop(cache.unpinned_heap) {
+      Some(x) => x
+      None => break
+    }
+    cache.soft_trim_steps = cache.soft_trim_steps + 1
+    if cache.unpinned_turns.get(name) != Some(turn) {
+      continue
+    }
     match cache.sizes.get(name) {
-      Some((_, t)) =>
-      if t == turn {
-        if kept.contains(name) || !self.removed(self.files.join([dir, name])) {
-          again.push(name)
+      Some((_, t)) if t == turn => {
+        if is_pinned(name) {
+          let _ = cache.unpinned_turns.remove(name)
+        } else if kept.contains(name) || !remove_fn(name) {
+          again_unpinned.push((turn, name))
         } else {
           cache.forget(name)
         }
       }
-      None => ()
+      _ => { let _ = cache.unpinned_turns.remove(name) }
     }
   }
-  for i in 0..<again.length() {
-    match cache.sizes.get(again[i]) {
-      Some((size, _)) => cache.put(again[i], size)
-      None => ()
-    }
+  for i in 0..<again_unpinned.length() {
+    unpinned_heap_push(cache.unpinned_heap, again_unpinned[i])
   }
-  // (what was passed over let go of once it is most of the list)
+  let mut hard_evicts = 0
+  if cache.bytes > hard_limit {
+    let again_global : Array[(String, Int)] = []
+    let global_end = cache.order.length()
+    while cache.bytes > hard_limit && cache.head < global_end {
+      let (name, turn) = cache.order[cache.head]
+      cache.head = cache.head + 1
+      match cache.sizes.get(name) {
+        Some((_, t)) if t == turn => {
+          if kept.contains(name) || !remove_fn(name) {
+            again_global.push((name, turn))
+          } else {
+            cache.forget(name)
+            hard_evicts = hard_evicts + 1
+          }
+        }
+        _ => ()
+      }
+    }
+    cache.head = prepend_order_entries(cache.order, cache.head, again_global)
+  }
   if cache.head > 1024 && cache.head * 2 > cache.order.length() {
     cache.compact()
+  } else if cache.unpinned_heap.length() > 1024 && cache.unpinned_heap.length() > cache.sizes.length() * 4 {
+    cache.compact_unpinned()
   }
+  hard_evicts
+}
+
+fn Exporter::chunk_cache_trim(self : Exporter, keep : Array[String]) -> Unit {
+  let cache = match self.chunk_cache {
+    Some(c) => c
+    None => return
+  }
+  let dir = self.files.join([self.replica, "chunks"])
+  let hard = chunk_cache_trim_with(
+    cache,
+    self.chunk_cache_bytes,
+    self.chunk_cache_hard_bytes,
+    keep,
+    fn(name : String) -> Bool { self.pinned_counts.contains(name) },
+    fn(name : String) -> Bool { self.removed(self.files.join([dir, name])) },
+  )
+  self.chunk_cache_hard_evicts = self.chunk_cache_hard_evicts + hard
 }
 
 /// A chunk `ch` of the transcript at `path`: its plain bytes from `offset`, `length` of them. Each chunk a row put in
@@ -298,13 +429,19 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
   // reading every row into `chunk_origins`: an attachment gone from disk is asked for so after each restart)
   if self.chunk_origins.is_none() && retired.length() == 0 {
     match self.refs {
-      Some(refs) => if !refs.total.contains(h) { return Ok(false) }
+      Some(refs) => if !refs.total.contains(h) {
+        self.record_sources_miss(h, "no_ref", "none")
+        return Ok(false)
+      }
       None => ()
     }
   }
   let origins = match self.chunk_origins_now() {
     Ok(m) => m
-    Err(e) => return Err(e)
+    Err(e) => {
+      self.record_sources_miss(h, "db_err", "none")
+      return Err(e)
+    }
   }
   let kept : Array[(String, Int64, Int)] = []
   match origins.get(h) {
@@ -319,16 +456,33 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
   // name it, and only a chunk of a transcript is one)
   if kept.length() == 0 && retired.length() == 0 {
     if !self.chunk_origins_capped.contains(h) {
+      self.record_sources_miss(h, "origin_missing", "none")
       return Ok(false)
     }
     match self.state.all("SELECT 1 AS n FROM transcript_chunks WHERE chunk_hash = ? LIMIT 1", [base_codec::json_str(h)]) {
-      Ok(rows) => if rows.length() == 0 { return Ok(false) }
-      Err(e) => return Err(e.message)
+      Ok(rows) => if rows.length() == 0 {
+        self.record_sources_miss(h, "no_ref", "none")
+        return Ok(false)
+      }
+      Err(e) => {
+        self.record_sources_miss(h, "db_err", "none")
+        return Err(e.message)
+      }
     }
   }
   let real_data = self.files.real(self.data_dir)
   let tried : Map[String, Bool] = Map::new()
   let dead : Map[String, Bool] = Map::new()
+  let stale_paths : Map[String, Bool] = Map::new()
+  let mut best_reason = "origin_missing"
+  let mut best_ext = "none"
+  let note_miss = fn(reason : String, path : String) -> Unit {
+    let ext = chunk_ext_class(path)
+    if chunk_miss_rank(reason) > chunk_miss_rank(best_reason) || (best_ext == "none" && ext != "none") {
+      best_reason = reason
+      best_ext = ext
+    }
+  }
   let attempt = fn(at : (String, Int64, Int)) -> Result[Int, String] {
     let (path, offset, length) = at
     let key = path + "\n" + offset.to_string()
@@ -337,19 +491,49 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
     }
     tried.set(key, true)
     match self.chunk_from(h, path, offset, length, real_data, keep) {
-      Ok(0) => {
+      Ok((1, _)) => Ok(1)
+      Ok((2, reason)) => {
+        best_reason = reason
+        best_ext = chunk_ext_class(path)
+        Ok(2)
+      }
+      Ok((3, reason)) => {
         dead.set(key, true)
+        best_reason = reason
+        best_ext = chunk_ext_class(path)
         Ok(0)
       }
-      other => other
+      Ok((0, reason)) => {
+        dead.set(key, true)
+        if is_stale_source_reason(reason) {
+          stale_paths.set(path, true)
+        }
+        note_miss(reason, path)
+        Ok(0)
+      }
+      Ok((_, reason)) => {
+        note_miss(reason, path)
+        Ok(0)
+      }
+      Err((reason, msg)) => {
+        best_reason = reason
+        best_ext = chunk_ext_class(path)
+        Err(msg)
+      }
     }
   }
   for i in 0..<kept.length() {
     match attempt(kept[i]) {
       Ok(1) => return Ok(true)
-      Ok(2) => return Ok(false)
+      Ok(2) => {
+        self.record_sources_miss(h, best_reason, best_ext)
+        return Ok(false)
+      }
       Ok(_) => ()
-      Err(e) => return Err(e)
+      Err(e) => {
+        self.record_sources_miss(h, best_reason, best_ext)
+        return Err(e)
+      }
     }
   }
   // (those kept that failed let go of: a row naming it found below takes their place)
@@ -375,12 +559,28 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
   for i in 0..<retired.length() {
     match attempt(retired[i]) {
       Ok(1) => return Ok(true)
-      Ok(2) => return Ok(false)
+      Ok(2) => {
+        self.record_sources_miss(h, best_reason, best_ext)
+        return Ok(false)
+      }
       Ok(_) => ()
-      Err(e) => return Err(e)
+      Err(e) => {
+        self.record_sources_miss(h, best_reason, best_ext)
+        return Err(e)
+      }
     }
   }
   if !capped {
+    if stale_paths.length() > 0 {
+      match self.chunk_source_stale(h, stale_paths) {
+        Ok(_) => ()
+        Err(e) => {
+          self.record_sources_miss(h, "db_err", best_ext)
+          return Err(e)
+        }
+      }
+    }
+    self.record_sources_miss(h, best_reason, best_ext)
     return Ok(false)
   }
   match self.chunk_rows_naming(h) {
@@ -391,14 +591,33 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
             origins.set(h, [found[i]])
             return Ok(true)
           }
-          Ok(2) => return Ok(false)
+          Ok(2) => {
+            self.record_sources_miss(h, best_reason, best_ext)
+            return Ok(false)
+          }
           Ok(_) => ()
-          Err(e) => return Err(e)
+          Err(e) => {
+            self.record_sources_miss(h, best_reason, best_ext)
+            return Err(e)
+          }
         }
       }
     }
-    Err(e) => return Err(e)
+    Err(e) => {
+      self.record_sources_miss(h, "db_err", "none")
+      return Err(e)
+    }
   }
+  if stale_paths.length() > 0 {
+    match self.chunk_source_stale(h, stale_paths) {
+      Ok(_) => ()
+      Err(e) => {
+        self.record_sources_miss(h, "db_err", best_ext)
+        return Err(e)
+      }
+    }
+  }
+  self.record_sources_miss(h, best_reason, best_ext)
   Ok(false)
 }
 
@@ -429,69 +648,97 @@ fn Exporter::chunk_rows_naming(self : Exporter, h : String) -> Result[Array[(Str
   Ok(out)
 }
 
-/// `h` made again from `length` plain bytes of `path` from `offset`: 1 when it was (written to `chunks/`), 0 when they
-/// are not `h`'s, 2 when they are what `h` was made of yet store to other bytes now (let go of, `chunk_drifted`).
+/// `h` made again from `length` plain bytes of `path` from `offset`: `(1, "")` when it was (written to `chunks/`),
+/// `(0, reason)` when they are not `h`'s, `(2, "zstd_drifted")` when a non-raw chunk's plain bytes store to other bytes
+/// now (`chunk_drifted`), `(3, "zstd_drifted")` when a raw `.zst` origin drifted (dirtying only `.zst` rows and keeping
+/// `transcript_chunks` so other sources naming `h` can still remake it).
 fn Exporter::chunk_from(self : Exporter, h : String, path : String, offset : Int64, length : Int, real_data : Option[String],
-  keep : Array[String]) -> Result[Int, String] {
-  if length <= 0 || !self.files.is_transcript_path(self.data_dir, path) || !self.plain_file_in_data(path, real_data) {
-    return Ok(0)
+  keep : Array[String]) -> Result[(Int, String), (String, String)] {
+  if length <= 0 {
+    return Ok((0, "invalid_len"))
+  }
+  if !self.files.is_transcript_path(self.data_dir, path) {
+    return Ok((0, "path_disallowed"))
+  }
+  let file_size = match self.plain_file_in_data_size(path, real_data) {
+    Ok(sz) => sz
+    Err(reason) => return Ok((0, reason))
+  }
+  if offset + length.to_int64() > file_size {
+    return Ok((0, "size_changed"))
   }
   let plain = match self.read_chunk(path, offset, length) {
-    Some(p) => if p.length() == length { p } else { return Ok(0) }
-    None => return Ok(0)
+    Some(p) => if p.length() == length { p } else { return Ok((0, "size_changed")) }
+    None => return Ok((0, "read_err"))
   }
   let raw = path.ends_with(".zst")
   let stored = match self.stored_chunk(plain, raw) {
     Ok(b) => b
-    Err(e) => return Err(e)
+    Err(e) => return Err(("compress_err", e))
   }
-  if host_shim::sha256_hex(stored) != h {
-    if raw {
-      return Ok(0)
-    }
-    match self.chunk_drifted(h, host_shim::sha256_hex(plain)) {
-      Ok(true) => return Ok(2)
-      Ok(false) => return Ok(0)
-      Err(e) => return Err(e)
+  let stored_hash = host_shim::sha256_hex(stored)
+  if stored_hash != h {
+    let plain_hash = if raw { stored_hash } else { host_shim::sha256_hex(plain) }
+    match self.chunk_drifted(h, plain_hash, raw) {
+      Ok(true) => return Ok((if raw { 3 } else { 2 }, "zstd_drifted"))
+      Ok(false) => return Ok((0, "hash_changed"))
+      Err(e) => return Err(("db_err", e))
     }
   }
   let chunk_path = self.files.join([self.replica, "chunks", h])
   match self.files.client.write_atomic(chunk_path, stored, mode=420, sync=false, mkdir=true, sep=self.files.sep) {
     Ok(()) => ()
-    Err(e) => return Err(e.message)
+    Err(e) => return Err(("write_err", e.message))
   }
   self.chunk_cached(h, stored.length().to_double(), keep)
-  Ok(1)
+  Ok((1, ""))
 }
 
-/// Whether `path` is a regular file (no link) whose real path is under the data directory's (`real_data`).
-fn Exporter::plain_file_in_data(self : Exporter, path : String, real_data : Option[String]) -> Bool {
-  match self.files.lstat_result(path) {
-    Ok(Some((kind, _, _, _))) => if kind != "file" { return false }
-    _ => return false
+/// Checks `path` is a regular file (no link) under `real_data`, returning its byte size or a non-PII reason code.
+fn Exporter::plain_file_in_data_size(self : Exporter, path : String, real_data : Option[String]) -> Result[Int64, String] {
+  if self.lstat_faulted(path) {
+    return Err("read_err")
+  }
+  let size = match self.files.lstat_result(path) {
+    Ok(Some((kind, sz, _, _))) => {
+      if kind != "file" {
+        return Err("origin_not_file")
+      }
+      sz.to_int64()
+    }
+    Ok(None) => return Err("origin_missing")
+    Err(_) => return Err("read_err")
   }
   match (real_data, self.files.real(path)) {
-    (Some(root), Some(real)) => real != root && self.files.inside(real, root)
-    _ => false
+    (Some(root), Some(real)) => {
+      if real != root && self.files.inside(real, root) {
+        Ok(size)
+      } else {
+        Err("path_disallowed")
+      }
+    }
+    _ => Err("path_disallowed")
   }
 }
 
 /// `h` is what `plain_hash` was stored as, yet those very plain bytes store to other bytes now: `h` can never be made
-/// again. Its row goes, and every row of `transcript_files` naming it (any path, any workspace) is marked changed (its
-/// `mtime` one no file has) in the same transaction, its chunks and size kept: heads made meanwhile still say the
-/// transcript whole, one gone is let go of as ever, and the next sweep packs each again under what its bytes store to
-/// now. A sweep under way is swept again once over, so none ends with the transcript left as it was. Whether that was so.
-fn Exporter::chunk_drifted(self : Exporter, h : String, plain_hash : String) -> Result[Bool, String] {
+/// again from that encoding. When `raw_zst` is true, only `.zst` rows naming `h` are marked changed and the
+/// `(plain_hash, h)` row stays in `transcript_chunks` so intermediate heads and non-`.zst` rows sharing `h` keep its
+/// `comp_size` until whole GC drops it once unreferenced. When `raw_zst` is false, the row goes and every row of
+/// `transcript_files` naming `h` is marked changed in the same transaction, its chunks and size kept. When any row is
+/// marked changed, `sealed_tr_runs` and `meta['full_transcripts_at']` are cleared so subsequent sweeps repack it.
+fn Exporter::chunk_drifted(self : Exporter, h : String, plain_hash : String, raw_zst : Bool) -> Result[Bool, String] {
   let dropped = self.state.tx_err(
-    fn(st : sql_db::Db) -> Result[Bool, String] {
+    fn(st : sql_db::Db) -> Result[(Bool, Bool, Bool), String] {
       match st.all("SELECT 1 AS n FROM transcript_chunks WHERE plain_hash = ? AND chunk_hash = ?", [base_codec::json_str(plain_hash), base_codec::json_str(h)]) {
-        Ok(rows) => if rows.length() == 0 { return Ok(false) }
+        Ok(rows) => if rows.length() == 0 { return Ok((false, false, false)) }
         Err(e) => return Err(e.message)
       }
       let naming : Array[(String, String)] = []
       match st.each_row("SELECT ws, path, chunks_json FROM transcript_files WHERE instr(chunks_json, ?) > 0", [base_codec::json_str(h)], fn(c : sql_db::RowCursor) -> Unit {
-        if chunks_of_json(c.str(2)).contains(h) {
-          naming.push((c.str(0), c.str(1)))
+        let path = c.str(1)
+        if (!raw_zst || path.ends_with(".zst")) && chunks_of_json(c.str(2)).contains(h) {
+          naming.push((c.str(0), path))
         }
       }) {
         Ok(()) => ()
@@ -503,26 +750,244 @@ fn Exporter::chunk_drifted(self : Exporter, h : String, plain_hash : String) -> 
           Err(e) => return Err(e.message)
         }
       }
-      match st.run("DELETE FROM transcript_chunks WHERE plain_hash = ? AND chunk_hash = ?", [base_codec::json_str(plain_hash), base_codec::json_str(h)]) {
+      let cleared_sealed = naming.length() > 0
+      if cleared_sealed {
+        match st.exec("DELETE FROM sealed_tr_runs;") {
+          Ok(()) => ()
+          Err(e) => return Err(e.message)
+        }
+        match st.run("DELETE FROM meta WHERE k = 'full_transcripts_at'", []) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      if raw_zst {
+        // Keep `(plain_hash, h)` so intermediate heads and non-`.zst` rows sharing `h` keep `comp_size` until GC.
+        Ok((true, cleared_sealed, cleared_sealed))
+      } else {
+        match st.run("DELETE FROM transcript_chunks WHERE plain_hash = ? AND chunk_hash = ?", [base_codec::json_str(plain_hash), base_codec::json_str(h)]) {
+          Ok(_) => Ok((true, cleared_sealed, true))
+          Err(e) => Err(e.message)
+        }
+      }
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  )
+  match dropped {
+    Ok((true, cleared_sealed, resweep)) => {
+      if resweep {
+        // (what a sweep cut short knew of the rows is read again)
+        self.sweep_ws_cache = None
+        self.tr_sessions_resume = None
+        if cleared_sealed {
+          self.sealed_tr_runs = Map::new()
+          self.sealed_tr_loaded = false
+        }
+        if self.in_transcript_sweep() {
+          self.transcript_resweep = true
+        }
+        self.transcripts_pending = true
+      }
+      Ok(true)
+    }
+    Ok((false, _, _)) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+fn is_stale_source_reason(reason : String) -> Bool {
+  reason == "hash_changed" || reason == "size_changed" || reason == "origin_missing"
+}
+
+/// Marks current `transcript_files` rows whose `path` is in `stale_paths` and still names `h` dirty after all origins
+/// failed, decoupling invalidation from diagnostic `best_reason` ranking. Also dirties the paired main database row
+/// when a dirty `path` ends with `"-wal"` and the paired `"-wal"` row when a dirty `path` is a SQLite database
+/// (`.db`, `.sqlite`, `.sqlite3`), since checkpoint write-back and WAL reuse may keep sizes and mtimes unchanged.
+/// Pre-checks read-only first so already-repacked chunks or non-stale rows take zero write lock, keeps
+/// `transcript_chunks` untouched for intermediate heads and shared chunks until whole GC, and clears `sealed_tr_runs`
+/// and `meta['full_transcripts_at']` in the same transaction.
+fn Exporter::chunk_source_stale(self : Exporter, h : String, stale_paths : Map[String, Bool]) -> Result[Bool, String] {
+  if stale_paths.length() == 0 {
+    return Ok(false)
+  }
+  let mut has_candidate = false
+  match self.state.each_row(
+    "SELECT path, chunks_json FROM transcript_files WHERE instr(chunks_json, ?) > 0",
+    [base_codec::json_str(h)],
+    fn(c : sql_db::RowCursor) -> Unit {
+      if !has_candidate && stale_paths.contains(c.str(0)) && chunks_of_json(c.str(1)).contains(h) {
+        has_candidate = true
+      }
+    },
+  ) {
+    Ok(()) => ()
+    Err(e) => return Err(e.message)
+  }
+  if !has_candidate {
+    return Ok(false)
+  }
+  let dirtied = self.state.tx_err(
+    fn(st : sql_db::Db) -> Result[Bool, String] {
+      let naming : Array[(String, String)] = []
+      let seen : Map[String, Bool] = Map::new()
+      let add_target = fn(ws : String, path : String) -> Unit {
+        let key = ws + "\n" + path
+        if !seen.contains(key) {
+          seen.set(key, true)
+          naming.push((ws, path))
+        }
+      }
+      match st.each_row(
+        "SELECT ws, path, chunks_json FROM transcript_files WHERE instr(chunks_json, ?) > 0",
+        [base_codec::json_str(h)],
+        fn(c : sql_db::RowCursor) -> Unit {
+          let ws = c.str(0)
+          let path = c.str(1)
+          if stale_paths.contains(path) && chunks_of_json(c.str(2)).contains(h) {
+            add_target(ws, path)
+            if path.length() > 4 && path.ends_with("-wal") {
+              add_target(ws, path.slice(0, path.length() - 4))
+            } else if path.ends_with(".db") || path.ends_with(".sqlite") || path.ends_with(".sqlite3") {
+              add_target(ws, path + "-wal")
+            }
+          }
+        },
+      ) {
+        Ok(()) => ()
+        Err(e) => return Err(e.message)
+      }
+      if naming.length() == 0 {
+        return Ok(false)
+      }
+      for i in 0..<naming.length() {
+        match st.run(
+          "UPDATE transcript_files SET mtime = CASE WHEN mtime = -1 THEN -2 ELSE -1 END WHERE ws = ? AND path = ?",
+          [base_codec::json_str(naming[i].0), base_codec::json_str(naming[i].1)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      match st.exec("DELETE FROM sealed_tr_runs;") {
+        Ok(()) => ()
+        Err(e) => return Err(e.message)
+      }
+      match st.run("DELETE FROM meta WHERE k = 'full_transcripts_at'", []) {
         Ok(_) => Ok(true)
         Err(e) => Err(e.message)
       }
     },
     fn(e : sql_db::SqlError) -> String { e.message },
   )
-  match dropped {
+  match dirtied {
     Ok(true) => {
-      // (what a sweep cut short knew of the rows is read again)
       self.sweep_ws_cache = None
       self.tr_sessions_resume = None
+      self.sealed_tr_runs = Map::new()
+      self.sealed_tr_loaded = false
       if self.in_transcript_sweep() {
         self.transcript_resweep = true
       }
       self.transcripts_pending = true
       Ok(true)
     }
-    other => other
+    Ok(false) => Ok(false)
+    Err(e) => Err(e)
   }
+}
+
+fn zst_row_hits_stale(path : String, chunks_json : String, stale : Map[String, Bool]) -> Bool {
+  if !path.ends_with(".zst") {
+    return false
+  }
+  let chs = chunks_of_json(chunks_json)
+  for i in 0..<chs.length() {
+    if stale.contains(chs[i]) {
+      return true
+    }
+  }
+  false
+}
+
+/// One-time idempotent startup migration for legacy `.zst` rows packed before `pack_chunks` switched `.zst` files to
+/// raw storage (`cache_key = "raw:" + plain_hash`, `chunk_hash = plain_hash`). Marks every `.zst` row referencing a
+/// non-raw chunk with `plain_hash != chunk_hash` dirty so the first sweep repacks it with zero zstd compression,
+/// leaving old `transcript_chunks` rows intact for intermediate heads until whole GC drops them.
+fn migrate_zst_raw_chunks(state : sql_db::Db) -> Result[Bool, String] {
+  match state.all("SELECT v FROM meta WHERE k = 'zst_raw_repack_v1'", []) {
+    Ok(rows) => if rows.length() > 0 && field_text(rows[0], "v") == "1" {
+      return Ok(false)
+    }
+    Err(e) => return Err(e.message)
+  }
+  state.tx_err(
+    fn(st : sql_db::Db) -> Result[Bool, String] {
+      match st.all("SELECT v FROM meta WHERE k = 'zst_raw_repack_v1'", []) {
+        Ok(rows) => if rows.length() > 0 && field_text(rows[0], "v") == "1" {
+          return Ok(false)
+        }
+        Err(e) => return Err(e.message)
+      }
+      let has_zst = match st.all("SELECT 1 AS n FROM transcript_files WHERE path LIKE '%.zst' LIMIT 1", []) {
+        Ok(rows) => rows.length() > 0
+        Err(e) => return Err(e.message)
+      }
+      let dirty : Array[(String, String)] = []
+      if has_zst {
+        let stale : Map[String, Bool] = Map::new()
+        match st.each_row(
+          "SELECT chunk_hash FROM transcript_chunks WHERE plain_hash != chunk_hash AND plain_hash NOT LIKE 'raw:%'",
+          [],
+          fn(c : sql_db::RowCursor) -> Unit {
+            stale.set(c.str(0), true)
+          },
+        ) {
+          Ok(()) => ()
+          Err(e) => return Err(e.message)
+        }
+        if stale.length() > 0 {
+          match st.each_row(
+            "SELECT ws, path, chunks_json FROM transcript_files WHERE path LIKE '%.zst'",
+            [],
+            fn(c : sql_db::RowCursor) -> Unit {
+              let ws = c.str(0)
+              let path = c.str(1)
+              if zst_row_hits_stale(path, c.str(2), stale) {
+                dirty.push((ws, path))
+              }
+            },
+          ) {
+            Ok(()) => ()
+            Err(e) => return Err(e.message)
+          }
+        }
+      }
+      for i in 0..<dirty.length() {
+        match st.run(
+          "UPDATE transcript_files SET mtime = CASE WHEN mtime = -1 THEN -2 ELSE -1 END WHERE ws = ? AND path = ?",
+          [base_codec::json_str(dirty[i].0), base_codec::json_str(dirty[i].1)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      if dirty.length() > 0 {
+        match st.exec("DELETE FROM sealed_tr_runs;") {
+          Ok(()) => ()
+          Err(e) => return Err(e.message)
+        }
+        match st.run("DELETE FROM meta WHERE k = 'full_transcripts_at'", []) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      match st.run("INSERT OR REPLACE INTO meta (k, v) VALUES ('zst_raw_repack_v1', '1')", []) {
+        Ok(_) => Ok(dirty.length() > 0)
+        Err(e) => Err(e.message)
+      }
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  )
 }
 
 /// How many places to make one chunk from are kept (`chunk_origin`).

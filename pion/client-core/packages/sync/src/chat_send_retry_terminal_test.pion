@@ -1,0 +1,141 @@
+// Regression: `chat.send` 4xx (non-400) and 5xx replies keep the message in local outbox as
+// `state == "failed"` with original `clientKey` and `text`, and `chat.retry` re-sends using
+// the exact same `clientKey` until 2xx converges it out of the outbox.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+struct RetryCaptures {
+  seen : Array[String]
+  bodies : Array[String]
+  headers : Array[Array[(String, String)]]
+  held : Array[(effect::Exit[HttpReply]) -> Unit]
+  mut next : Int
+}
+
+fn RetryCaptures::new() -> RetryCaptures {
+  RetryCaptures::{ seen: [], bodies: [], headers: [], held: [], next: 0 }
+}
+
+fn RetryCaptures::transport(self : RetryCaptures) -> StationTransport {
+  StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      self.seen.push(m + " " + p)
+      self.headers.push(h)
+      self.bodies.push(bytes_to_str(b))
+      self.held.push(k)
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+fn RetryCaptures::answer(self : RetryCaptures, status : Int, body : String) -> Unit {
+  let k = self.held[self.next]
+  self.next += 1
+  k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: [], body: body.to_bytes() }))
+}
+
+fn srt_must(ok : Bool, msg : String) -> Unit {
+  if !ok {
+    panic("chat_send_retry_terminal: " + msg)
+  }
+}
+
+fn srt_header(headers : Array[(String, String)], want : String) -> Option[String] {
+  header_said(headers, want)
+}
+
+fn srt_core(rt : effect::Runtime, cap : RetryCaptures) -> (ClientCore, String) {
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "acct-send-retry") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let station = OPS_WS + "/st1"
+  let core = ClientCore::new(OPS_WS, station, rt, db, cap.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let me = match parse_cloud_me_strict(shape_parse("{\"sub\":\"u-alice\",\"email\":\"lin@example.com\",\"workspaces\":[{\"id\":\"" + OPS_WS + "\",\"name\":\"Main\",\"role\":\"owner\",\"created_at\":1,\"stations\":1,\"members\":1}]}")) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let ws = match parse_cloud_workspace_strict(shape_parse("{\"id\":\"" + OPS_WS + "\",\"name\":\"Main\",\"role\":\"owner\",\"stations\":[{\"id\":\"st1\",\"name\":\"s1\",\"online\":true}]}"), OPS_WS) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  srt_must(core.commit_cloud_me(me, req_seq=core.membership.next_cloud_seq()) is Ok(true), "commit me")
+  srt_must(core.commit_cloud_workspace(ws, req_seq=core.membership.next_cloud_seq()) is Ok(true), "commit ws")
+  core.set_online(true)
+  (core, station)
+}
+
+fn srt_call(core : ClientCore, id : Int, call : String, params : String) -> String {
+  match core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"" + call + "\",\"params\":" + params + "}") {
+    Some((txt, _)) => txt
+    None => panic(call + " did not reply synchronously")
+  }
+}
+
+test "chat.send 4xx and 5xx keep failed entry with same clientKey and chat.retry converges on 2xx" {
+  let cases : Array[(Int, String, String, String)] = [
+    (403, "{\"code\":\"forbidden\",\"error\":\"denied\"}", "ck-403", "hello 403"),
+    (429, "{\"code\":\"rate_limited\",\"error\":\"slow down\"}", "ck-429", "hello 429"),
+    (500, "{\"code\":\"internal\",\"error\":\"boom\"}", "ck-500", "hello 500"),
+    (503, "{\"code\":\"unavailable\",\"error\":\"restarting\"}", "ck-503", "hello 503"),
+  ]
+  for case_ in cases {
+    let (status, err_body, key, text) = case_
+    let rt = effect::Runtime::new()
+    let cap = RetryCaptures::new()
+    let (core, st) = srt_core(rt, cap)
+    let send_reply = srt_call(core, 1, "chat.send", "{\"station\":\"" + st + "\",\"thread\":7,\"text\":\"" + text + "\",\"clientKey\":\"" + key + "\"}")
+    srt_must(send_reply.contains("\"queued\":true") && send_reply.contains("\"" + key + "\""), "status " + status.to_string() + " queued: " + send_reply)
+    let _ = rt.run_ready()
+    srt_must(cap.seen == ["POST /threads/7/messages"], "status " + status.to_string() + " sent once")
+    let body1 = shape_parse(cap.bodies[0])
+    srt_must(j_opt_str(body1, "clientKey") == Some(key) || j_opt_str(body1, "idem") == Some(key), "first body carries clientKey: " + cap.bodies[0])
+    let h1 = srt_header(cap.headers[0], "idempotency-key")
+    srt_must(h1 == Some(key), "first header idempotency-key matches")
+    // Station returns 4xx / 5xx: outbox must retain entry as failed, not unreached, not final_failed.
+    cap.answer(status, err_body)
+    let _ = rt.run_ready()
+    let failed = match core.local_outbox.outbox_entry(st, 7, key) {
+      Some(m) => m
+      None => panic("status " + status.to_string() + " lost outbox message")
+    }
+    srt_must(failed.state == "failed", "status " + status.to_string() + " state failed, got " + failed.state)
+    srt_must(!failed.final_failed, "status " + status.to_string() + " must be retryable")
+    srt_must(!failed.unreached, "status " + status.to_string() + " station answered so unreached=false")
+    srt_must(failed.client_key == key, "status " + status.to_string() + " preserved clientKey")
+    srt_must(failed.text == text, "status " + status.to_string() + " preserved text")
+    srt_must(j_bool(failed.raw_json, "refused"), "status " + status.to_string() + " marked refused")
+    // Verify SQLite kept row preserves clientKey, text, and failed state.
+    let rows = match store::list_outbox_for_station(core.db, st) {
+      sql::SqlResult::Ok(rs) => rs
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+    srt_must(rows.length() == 1 && rows[0].json.contains("\"state\":\"failed\"") && rows[0].json.contains("\"clientKey\":\"" + key + "\"") && rows[0].json.contains("\"text\":\"" + text + "\""), "status " + status.to_string() + " persisted failed row")
+    // User retries: must reuse the exact same clientKey and converge on 2xx.
+    let retry_reply = srt_call(core, 2, "chat.retry", "{\"station\":\"" + st + "\",\"thread\":7,\"id\":\"" + key + "\"}")
+    srt_must(retry_reply.contains("\"ok\":null"), "status " + status.to_string() + " retry ok: " + retry_reply)
+    let _ = rt.run_ready()
+    srt_must(cap.seen == ["POST /threads/7/messages", "POST /threads/7/messages"], "status " + status.to_string() + " retried POST")
+    let body2 = shape_parse(cap.bodies[1])
+    srt_must(j_opt_str(body2, "clientKey") == Some(key) || j_opt_str(body2, "idem") == Some(key), "retry body reuses clientKey: " + cap.bodies[1])
+    srt_must(j_opt_str(body2, "text") == Some(text), "retry body preserves text")
+    let h2 = srt_header(cap.headers[1], "idempotency-key")
+    srt_must(h2 == Some(key), "retry header idempotency-key matches")
+    // 2xx converges: message is acknowledged and removed (or marked done waiting for echo) without remaining failed.
+    cap.answer(200, "{\"ok\":true,\"n\":12}")
+    let _ = rt.run_ready()
+    match core.local_outbox.outbox_entry(st, 7, key) {
+      Some(m) => srt_must(m.state != "failed" && m.seq == Some(12), "status " + status.to_string() + " acked state=" + m.state + " seq=" + m.seq.unwrap_or(-1).to_string())
+      None => ()
+    }
+    core.stop()
+  }
+}

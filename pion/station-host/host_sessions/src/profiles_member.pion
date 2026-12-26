@@ -312,7 +312,8 @@ fn ProfileDoor::submit(self : ProfileDoor, work : ProfileWork, ask : Option[host
   if self.tokens.suppress_bg_io && ask.is_none() { return true }
   if self.agy_work(work) { return self.submit_agy(work,ask) }
   let token = match ask { Some(a) => { self.next = self.next + 1L; self.asks.set(self.next,a); self.next }; None => 0L }
-  if self.pool.submit(Profile(ProfileJob::{work:work,data:self.data,stop:self.stop,box:self.box,share:self.share,ask:token})) { return true }
+  let ws = match ask { Some(a) => a.viewer.workspace; None => "" }
+  if self.pool.submit(Profile(ProfileJob::{work:work,data:self.data,stop:self.stop,box:self.box,share:self.share,ask:token,ws:ws})) { return true }
   let _ = self.asks.remove(token)
   false
 }
@@ -789,6 +790,8 @@ fn ProfileDoor::apply_interactive_login_finished_with(
   match settled_opt {
     Some((pid, notify_share)) => {
       let _ = self.tokens.bump_login_generation(pid)
+      let _ = self.tokens.borrowed.auth_revoked.remove(pid)
+      let _ = self.tokens.borrowed.turn_auth_revoked.remove(pid)
       self.login_cooldown.clear(pid)
       let _ = self.kimi_backoff.remove(pid)
       if notify_share { notify_share_fn(pid) }
@@ -982,7 +985,10 @@ fn ProfileDoor::after_sign_in(self : ProfileDoor, w : World, id : String, db~ : 
 fn ProfileDoor::after_sign_in_for(self : ProfileDoor, id : String, profile : Option[base_codec::Json], db~ : Option[sql_db::Db] = None, owner~ : Option[TurnOwner] = None) -> Unit {
   // A machine snapshot can change with the plan alone. Only a new local login replaces a refusal.
   match profile {
-    Some(p) if !(prop(p, "machine") is Bool(true)) && !is_borrowed(p) => { let _ = self.tokens.borrowed.auth_revoked.remove(id) }
+    Some(p) if !(prop(p, "machine") is Bool(true)) && !is_borrowed(p) => {
+      let _ = self.tokens.borrowed.auth_revoked.remove(id)
+      let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
+    }
     _ => ()
   }
   let login_gen = self.tokens.bump_login_generation(id)
@@ -1099,6 +1105,7 @@ fn ProfileDoor::on_checked_transition(
   cloud : Option[base_codec::Json],
   words : host_upkeep::Words,
   at : Int64,
+  background~ : Bool = false,
 ) -> Result[Bool, String] {
   if next_state == "login" && prev_state != "login" {
     match (profile, cloud) {
@@ -1107,7 +1114,9 @@ fn ProfileDoor::on_checked_transition(
       _ => ()
     }
   } else if next_state == "ok" && prev_state != "ok" {
-    self.login_cooldown.clear(id)
+    if !background {
+      self.login_cooldown.clear(id)
+    }
     match profile {
       Some(p) if !is_borrowed(p) => match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::LoginUpdated(id)) }; None => () }
       _ => ()
@@ -1275,7 +1284,7 @@ fn ProfileDoor::done_result(self : ProfileDoor, w : World, db : sql_db::Db, owne
       match owner.failover.cloud_notifier.complete_wire_batch(ws_key) {
         Some(next) => {
           let one : Array[(Option[String], String)] = [next]
-          if !self.pool.submit(Profile(ProfileJob::{ work: ProfileWork::PushCloudBatches(ws_key, one.take_imm()), data: self.data, stop: self.stop, box: self.box, share: self.share, ask: 0L })) {
+          if !self.pool.submit(Profile(ProfileJob::{ work: ProfileWork::PushCloudBatches(ws_key, one.take_imm()), data: self.data, stop: self.stop, box: self.box, share: self.share, ask: 0L, ws: "" })) {
             owner.failover.cloud_notifier.requeue_front_wire_batch(ws_key, next, owner.wall_ms(w))
           }
         }
@@ -1347,7 +1356,7 @@ fn ProfileDoor::done_result(self : ProfileDoor, w : World, db : sql_db::Db, owne
       let borrowed = match prof_opt { Some(p) => is_borrowed(p); None => false }
       let cloud_opt = match disk_json(w,self.data + "/mesh/cloud.json") { Ok(c) => Some(c); Err(_) => None }
       let words = host_upkeep::config_lang(w,self.data)
-      let (check0, skip_keep, skip_notify) = self.apply_checked_fb44(db,id,text,quota_text,borrowed,ticket,prev_check,raw_check,prof_opt,cloud_opt,words,clock_now_ms(w))
+      let (check0, skip_keep, skip_notify) = self.apply_checked_fb44(db,id,text,quota_text,borrowed,ticket,prev_check,raw_check,prof_opt,cloud_opt,words,clock_now_ms(w),background~)
       let check = machine_login_plan(w, machine_logins, prof_opt, stamp_check_models_plan(check0, prev_check, match plan_at_start { Some(plan) => Some(base_codec::json_obj([("plan",base_codec::json_str(plan))])); None => prev_quota }, prof_opt=prof_opt, fresh_models=fresh_models))
       let next_state = field(check,"state")
       if !borrowed && !skip_keep { self.tokens.note_check_result(id, check, dispatched_at) }
@@ -1368,7 +1377,7 @@ fn ProfileDoor::done_result(self : ProfileDoor, w : World, db : sql_db::Db, owne
         }
         None => ()
       }
-      if !skip_notify { match self.on_checked_transition(id,prev_state,prev_quota.is_some(),next_state,prof_opt,cloud_opt,words,clock_now_ms(w)) { Ok(_) => (); Err(e) => io_eprintln(w,e) } }
+      if !skip_notify { match self.on_checked_transition(id,prev_state,prev_quota.is_some(),next_state,prof_opt,cloud_opt,words,clock_now_ms(w),background~) { Ok(_) => (); Err(e) => io_eprintln(w,e) } }
       if next_state == "ok" {
         if profile_restricted != "" && !borrowed {
           let _ = self.block_local_restricted(Some(w), db, id, profile_restricted, clock_now_ms(w))

@@ -1,6 +1,7 @@
 // The `workspaceMarks` topic and what tells its memo that its sources moved.
 
 import "base_codec"
+import "present"
 import "protocol"
 import "sql"
 import "views"
@@ -19,13 +20,40 @@ fn ClientCore::evaluate_workspace_marks_topic(self : ClientCore, id : Int64, top
   }
 }
 
+/// Marks drop failures before the inbox overlay sees them. Keep the device's legacy mirror intact, but leave out
+/// any failure this viewer explicitly restored. The shown state gives the canonical key priority over the bare one.
+fn ClientCore::marks_prefs_after_undo(self : ClientCore, prefs : Option[base_codec::Json]) -> Option[base_codec::Json] {
+  guard prefs is Some(doc) else { return prefs }
+  guard base_codec::json_get(doc, "failsGone") is Some(base_codec::Json::Obj(by_ws)) else { return prefs }
+  let mut changed : Array[(String, base_codec::Json)] = []
+  for i, entry in by_ws {
+    let (ws, gone) = entry
+    guard gone is base_codec::Json::Arr(keys) else { continue }
+    if keys.length() == 0 || self.progress_who(ws).is_none() { continue }
+    let state = self.inbox_state_shown(ws)
+    let kept : Array[base_codec::Json] = []
+    for item in keys {
+      if item is base_codec::Json::Str(key) && key.length() > 0 {
+        let canonical = "fail:" + key
+        if !inbox_is_dismissed(state, canonical, key) && (state.dismissed.contains(canonical) || state.dismissed.contains(key)) { continue }
+      }
+      kept.push(item)
+    }
+    if kept.length() == keys.length() { continue }
+    if changed.length() == 0 { changed = by_ws.copy() }
+    changed[i] = (ws, base_codec::json_arr(kept))
+  }
+  if changed.length() == 0 { return prefs }
+  Some(present::cj_with(doc, "failsGone", base_codec::json_obj(changed)))
+}
+
 /// This core's own account's workspaces' marks (`marks`, of one account). A summary is made of each station's counts
 /// alone, its dismissed and snoozed items found by their keys (`views::MarksMemo::summary_inbox_items`); `dense` (and a
 /// read-only handle, whose marks keep nothing) makes a workspace that keeps any of them with its items, as `marks.ts`
 /// `needDetails` does, for the overlay to take them from.
 fn ClientCore::own_workspace_marks(self : ClientCore, summary : Bool = false, dense~ : Bool = false) -> Result[base_codec::Json, String] {
   let sparse = summary && !dense && !self.db.is_read_only()
-  let prefs_opt : Option[base_codec::Json] = self.effective_marks_prefs()
+  let prefs_opt = self.marks_prefs_after_undo(self.effective_marks_prefs())
   match views::project_workspace_marks(
     self.db,
     self.viewer_marks.me,

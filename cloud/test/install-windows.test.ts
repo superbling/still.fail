@@ -1406,11 +1406,12 @@ test("a Windows station updating itself downloads its build's own archive, never
       const data = join(dir, "data");
       mkdirSync(join(data, "mesh"), { recursive: true });
       writeFileSync(join(data, "mesh", "cloud.json"), "{}");
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
       const script = join(dir, "install.ps1");
       writeFileSync(script, bundledWindowsInstallScript("en"));
       const done = await new Promise<{ code: number; out: string }>((resolve) =>
         execFile(powershell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], {
-          env: { ...process.env, STILLFAIL_ORIGIN: `http://127.0.0.1:${(server.address() as { port: number }).port}`, STILLFAIL_DATA: data, STILLFAIL_CHANNEL: "beta", STILLFAIL_RELEASE_SHA256: sha.toUpperCase(), STILLFAIL_RELEASE_BUILD: "8164", STILLFAIL_INSTALL_LANG: "en", PROCESSOR_ARCHITECTURE: "AMD64", USERPROFILE: dir },
+          env: { ...process.env, STILLFAIL_ORIGIN: origin, STILLFAIL_DATA: data, STILLFAIL_CHANNEL: "beta", STILLFAIL_RELEASE_SHA256: sha.toUpperCase(), STILLFAIL_RELEASE_BUILD: "8164", STILLFAIL_INSTALL_LANG: "en", PROCESSOR_ARCHITECTURE: "AMD64", USERPROFILE: dir },
           timeout: 120_000,
         }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: out + err })),
       );
@@ -1418,6 +1419,9 @@ test("a Windows station updating itself downloads its build's own archive, never
       assert.doesNotMatch(done.out, /doesn't match its signature/, name);
       assert.deepEqual([...new Set(said)], asked.map((a) => (a === "own" ? ownPath : "/releases/beta/stillfail-station-win32-x64.zip")), name);
       assert.equal(existsSync(join(data, "handed")), ok, name);
+      // (refused or cut off: from where it was asked and what to do, said last)
+      const told = `Couldn't download the still.fail station from ${origin}. Check the network, then run the install command again`;
+      assert.equal(done.out.trimEnd().endsWith(told), !ok, `${name}: ${done.out}`);
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });
@@ -1466,36 +1470,59 @@ test("a Windows download broken on the way or by a gateway is tried again; a ref
     asked.length = 0;
     rmSync(join(dir, "got"), { force: true });
     const { execFile } = await import("node:child_process");
-    const done = await new Promise<{ code: number; out: string }>((resolve) =>
+    const startedAt = performance.now();
+    const done = await new Promise<{
+      code: number | string | null;
+      signal: NodeJS.Signals | null;
+      killed: boolean;
+      errMessage: string | null;
+      out: string;
+      durationMs: number;
+    }>((resolve) =>
       execFile(powershell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file], {
         env: { ...process.env, TEST_URL: url, TEST_DIR: dir, STILLFAIL_DOWNLOAD_PAUSES: "0 0 0" }, timeout: 60_000,
-      }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: out + err })),
+      }, (e, out, err) => resolve({
+        code: e ? (e.code ?? null) : 0,
+        signal: e ? (e.signal ?? null) : null,
+        killed: Boolean(e?.killed),
+        errMessage: e ? (e.message.split(/\r?\n/, 1)[0] ?? e.message) : null,
+        out: out + err,
+        durationMs: Math.round(performance.now() - startedAt),
+      })),
     );
-    return { ...done, again: done.out.match(/trying again in 0s/g)?.length ?? 0 };
+    return { ...done, asked: [...asked], again: done.out.match(/trying again in 0s/g)?.length ?? 0 };
+  };
+  const oneLine = (text: string, limit: number) => {
+    const flat = text.replace(/\s+/g, " ").trim();
+    return flat ? (flat.length > limit ? `${flat.slice(0, limit)}...` : flat) : "<empty>";
+  };
+  const diag = (label: string, res: Awaited<ReturnType<typeof run>>) => {
+    const seen = res.asked.length > 12 ? [...res.asked.slice(0, 12), `...+${res.asked.length - 12}`] : res.asked;
+    return `${label}: code=${String(res.code)} signal=${String(res.signal)} killed=${res.killed} ms=${res.durationMs} again=${res.again} asked=[${seen.join(",")}] err=${oneLine(res.errMessage ?? "none", 180)} out=${oneLine(res.out, 600)}`;
   };
   const gateways = await run([503, 502]);
-  assert.equal(gateways.code, 0, gateways.out);
-  assert.deepEqual(asked, ["/releases/x.zip", "/releases/x.zip", "/releases/x.zip", "/releases/x.zip.sha256"]);
-  assert.equal(readFileSync(join(dir, "got"), "utf8"), "the file");
-  assert.equal(gateways.again, 2, gateways.out);
-  assert.match(gateways.out, /the file/, "an answer returned when there is no file");
+  assert.equal(gateways.code, 0, diag("gateways", gateways));
+  assert.deepEqual(asked, ["/releases/x.zip", "/releases/x.zip", "/releases/x.zip", "/releases/x.zip.sha256"], diag("gateways", gateways));
+  assert.equal(readFileSync(join(dir, "got"), "utf8"), "the file", diag("gateways", gateways));
+  assert.equal(gateways.again, 2, diag("gateways", gateways));
+  assert.match(gateways.out, /the file/, `an answer returned when there is no file (${diag("gateways", gateways)})`);
   const once = await run(["broken"]);
-  assert.equal(once.code, 0, once.out);
-  assert.equal(readFileSync(join(dir, "got"), "utf8"), "the file");
+  assert.equal(once.code, 0, diag("once", once));
+  assert.equal(readFileSync(join(dir, "got"), "utf8"), "the file", diag("once", once));
   const refused = await run([404]);
-  assert.notEqual(refused.code, 0, refused.out);
-  assert.equal(asked.length, 1);
-  assert.equal(refused.again, 0);
+  assert.notEqual(refused.code, 0, diag("refused", refused));
+  assert.equal(asked.length, 1, diag("refused", refused));
+  assert.equal(refused.again, 0, diag("refused", refused));
   const gone = await run([502, 503, 504, 502]);
-  assert.notEqual(gone.code, 0, gone.out);
-  assert.equal(asked.length, 4);
-  assert.equal(gone.again, 3, gone.out);
-  assert.ok(!existsSync(join(dir, "got")), "nothing left of it");
+  assert.notEqual(gone.code, 0, diag("gone", gone));
+  assert.equal(asked.length, 4, diag("gone", gone));
+  assert.equal(gone.again, 3, diag("gone", gone));
+  assert.ok(!existsSync(join(dir, "got")), `nothing left of it (${diag("gone", gone)})`);
   const cut = await run([], true);
-  assert.notEqual(cut.code, 0, cut.out);
-  assert.equal(cut.again, 3, cut.out);
-  assert.ok(asked.length >= 4, asked.join());
-  assert.ok(!existsSync(join(dir, "got")), "nothing left of it");
+  assert.notEqual(cut.code, 0, diag("cut", cut));
+  assert.equal(cut.again, 3, diag("cut", cut));
+  assert.ok(asked.length >= 4, diag("cut", cut));
+  assert.ok(!existsSync(join(dir, "got")), `nothing left of it (${diag("cut", cut)})`);
 });
 
 test("Windows Download resumes mid-body 200/206 disconnects in parallel and single-stream modes and never splices without ETag", { skip: !powershell && "no PowerShell" }, async (t) => {
@@ -1878,6 +1905,7 @@ test("Windows on ARM64 installs x64's release where its own is not out on the ch
         [
           "$ErrorActionPreference = 'Stop'",
           "function Say([string]$m) {}",
+          "function Fail([string]$m) { throw $m }",
           download,
           `$origin = '${origin}'`,
           ...each,

@@ -107,75 +107,43 @@ pub fn ClientCore::prefs_mesh_dscp(self : ClientCore) -> Option[Int] {
   }
 }
 
-/// `views.ts` `goneIn(station)` of the device's prefs as they now are (`current_prefs_doc`): the failures of
-/// `station`'s chats its viewer let go (`failsGone` of its workspace, only those of `station`), each once and in order.
-/// None where the prefs cannot be read or let none go.
+/// A station's part of the same dismissals the open chat reads.
 pub fn ClientCore::current_fails_gone_for_station(self : ClientCore, station : String) -> Array[String] {
-  match self.current_prefs_doc() {
-    sql::SqlResult::Ok(prefs) => self.fails_gone_for_station_in(prefs, station)
-    sql::SqlResult::Err(_) => []
-  }
-}
-
-/// `current_fails_gone_for_station` of `prefs` as read.
-pub fn ClientCore::fails_gone_for_station_in(self : ClientCore, prefs : base_codec::Json, station : String) -> Array[String] {
-  let ws = match station.index_of("/") {
-    -1 => self.workspace
-    at => station.slice(0, at)
-  }
-  match fails_gone_of_ws(prefs, ws) {
-    Some(xs) => fails_gone_of_station(xs, station)
+  let ws = self.membership.station_workspace(station, fallback_ws=self.workspace)
+  match self.current_fails_gone_by_station(ws).get(station) {
+    Some(keys) => keys
     None => []
   }
 }
 
-/// `current_fails_gone_for_station` of each of `stations` of `ws`, kept only for those that let some go (an empty
-/// map, and no list of any station's, where the prefs let none of `ws` go).
-pub fn ClientCore::current_fails_gone_by_station(self : ClientCore, ws : String, stations : Array[views::StationBrief]) -> Map[String, Array[String]] {
-  match self.current_prefs_doc() {
-    sql::SqlResult::Ok(prefs) => fails_gone_by_station_in(prefs, ws, stations)
-    sql::SqlResult::Err(_) => Map::new()
-  }
-}
-
-/// `current_fails_gone_by_station` of `prefs` as read.
-pub fn fails_gone_by_station_in(prefs : base_codec::Json, ws : String, stations : Array[views::StationBrief]) -> Map[String, Array[String]] {
+/// Index the shown state once per viewer and workspace. The list and whole rows only read these sorted keys.
+fn ClientCore::current_fails_gone_by_station(self : ClientCore, ws : String) -> Map[String, Array[String]] {
+  let state = self.inbox_state_shown(ws)
+  let held = self.inbox_memo.shown.get(ws)
+  if held is Some(h) && h.failures is Some(keys) { return keys }
   let out : Map[String, Array[String]] = Map::new()
-  let xs = match fails_gone_of_ws(prefs, ws) {
-    Some(xs) => xs
-    None => return out
-  }
-  for st in stations {
-    let picked = fails_gone_of_station(xs, st.address)
-    if picked.length() > 0 { out.set(st.address, picked) }
-  }
-  out
-}
-
-/// `prefs.ts` `failsGoneOf(prefs, ws)` as it is kept: `None` where it lets none go.
-fn fails_gone_of_ws(prefs : base_codec::Json, ws : String) -> Option[Array[base_codec::Json]] {
-  match base_codec::json_get(prefs, "failsGone") {
-    Some(fg) => match base_codec::json_get(fg, ws) {
-      Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => Some(xs)
-      _ => None
+  let prefix = ws + "/"
+  for k in state.dismissed.keys() {
+    // The pref fallback may have put both spellings in the state. A canonical undo also wins over a legacy key.
+    let key = if k.starts_with("fail:") {
+      k.slice(5, k.length())
+    } else {
+      if !inbox_failure_key(k) || state.dismissed.contains("fail:" + k) { continue }
+      k
     }
-    None => None
-  }
-}
-
-fn fails_gone_of_station(xs : Array[base_codec::Json], station : String) -> Array[String] {
-  let head = station + "/"
-  let seen : Map[String, Bool] = Map::new()
-  let out : Array[String] = []
-  for x in xs {
-    match x {
-      base_codec::Json::Str(k) if k.starts_with(head) && !seen.contains(k) => {
-        seen.set(k, true)
-        out.push(k)
-      }
-      _ => ()
+    if !inbox_is_dismissed(state, k, "") { continue }
+    let start = if key.starts_with(prefix) { prefix.length() } else { 0 }
+    let slash = key.slice(start, key.length()).index_of("/")
+    if slash <= 0 { continue }
+    let station = key.slice(0, start + slash)
+    match out.get(station) {
+      Some(xs) => xs.push(key)
+      None => out.set(station, [key])
     }
   }
-  out.sort()
+  for station in out.keys() {
+    if out.get(station) is Some(xs) { xs.sort() }
+  }
+  if held is Some(h) { h.failures = Some(out) }
   out
 }

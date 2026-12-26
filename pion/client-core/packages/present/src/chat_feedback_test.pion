@@ -1,0 +1,266 @@
+import "base_codec"
+
+fn cfb_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("chat_feedback_test failed: " + msg)
+  }
+}
+
+fn cfb_repeat(s : String, n : Int) -> String {
+  let mut out = ""
+  for _i in 0..<n {
+    out = out + s
+  }
+  out
+}
+
+test "feedback_revision counts valid reports and replies and skips invalid entries" {
+  cfb_must(feedback_revision(base_codec::json_null()) is None, "null")
+  cfb_must(feedback_revision(base_codec::json_obj([])) is None, "missing feedback")
+  cfb_must(feedback_revision(base_codec::json_obj([("feedback", base_codec::json_arr([]))])) is None, "empty")
+
+  let no_replies = base_codec::json_obj([
+    ("id", base_codec::json_str("r0")),
+    ("number", base_codec::json_num(99.0)),
+    ("replies", base_codec::json_arr([])),
+  ])
+  let bad_num_neg = base_codec::json_obj([
+    ("id", base_codec::json_str("r-neg")),
+    ("number", base_codec::json_num(-1.0)),
+    ("replies", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("z"))])])),
+  ])
+  let bad_num_frac = base_codec::json_obj([
+    ("id", base_codec::json_str("r-frac")),
+    ("number", base_codec::json_num(1.5)),
+    ("replies", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("z"))])])),
+  ])
+  let bad_num_big = base_codec::json_obj([
+    ("id", base_codec::json_str("r-big")),
+    ("number", base_codec::json_num(9007199254740992.0)),
+    ("replies", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("z"))])])),
+  ])
+  let missing_id = base_codec::json_obj([
+    ("number", base_codec::json_num(5.0)),
+    ("replies", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("z"))])])),
+  ])
+  cfb_must(
+    feedback_revision(base_codec::json_obj([
+      ("feedback", base_codec::json_arr([no_replies, bad_num_neg, bad_num_frac, bad_num_big, missing_id])),
+    ])) is None,
+    "only invalid or unreplied reports",
+  )
+
+  let ok1 = base_codec::json_obj([
+    ("id", base_codec::json_str("f1")),
+    ("number", base_codec::json_num(7.0)),
+    ("replies", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("a2"))]),
+      base_codec::json_obj([("text", base_codec::json_str("no id"))]),
+      base_codec::json_null(),
+    ])),
+  ])
+  let ok2 = base_codec::json_obj([
+    ("id", base_codec::json_str("f2")),
+    ("number", base_codec::json_num(42.0)),
+    ("replies", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("b1"))]),
+      base_codec::json_obj([("id", base_codec::json_str("a9"))]),
+    ])),
+  ])
+  let kept = base_codec::json_obj([
+    ("feedback", base_codec::json_arr([no_replies, ok1, bad_num_neg, ok2])),
+  ])
+  cfb_must(feedback_revision(kept) == Some("3:99:3:b1"), "revision token mismatch")
+}
+
+test "feedback_first_line skips blank lines and cuts at 140 UTF-16 units" {
+  cfb_must(feedback_first_line("") == "", "empty")
+  cfb_must(feedback_first_line("\n  \t \n\r\n") == "", "all blank")
+  cfb_must(feedback_first_line("\n  \n  first line  \nsecond line") == "first line", "trimmed first non-blank")
+  let exact_140 = cfb_repeat("a", 140)
+  cfb_must(feedback_first_line(exact_140) == exact_140, "exact 140 kept")
+  let over_141 = cfb_repeat("a", 141)
+  cfb_must(feedback_first_line(over_141) == cfb_repeat("a", 139) + "…", "141 cut to 139 plus ellipsis")
+  let emoji_140 = cfb_repeat("a", 138) + "😀"
+  cfb_must(feedback_first_line(emoji_140) == emoji_140, "emoji fitting 140 UTF-16 units kept")
+  let emoji_141 = cfb_repeat("a", 139) + "😀"
+  cfb_must(feedback_first_line(emoji_141) == cfb_repeat("a", 139) + "…", "emoji crossing 140 cut cleanly")
+}
+
+test "chat_feedback filters, keeps order, maps fields, handles latest team reply, and computes dismissed" {
+  let empty = chat_feedback(base_codec::json_null(), "ws1/st1", "s1", 1797107500000.0, 0, "u1", base_codec::json_null(), "en", "still.fail")
+  cfb_must(empty.reports.items.length() == 0, "null kept")
+
+  let now_ms = 1797107500000.0
+  let kept = base_codec::json_obj([
+    ("feedback", base_codec::json_arr([
+      // Kept report 1 (newest first): team reply followed by agent and person replies.
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-new")),
+        ("station", base_codec::json_str("st1")),
+        ("session", base_codec::json_str("s1")),
+        ("number", base_codec::json_num(15.0)),
+        ("title", base_codec::json_str("Crash on start")),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([
+            ("id", base_codec::json_str("r1")),
+            ("from", base_codec::json_str("team")),
+            ("text", base_codec::json_str("\n  First team note  \nmore")),
+            ("created_at", base_codec::json_num(1797107400.0)),
+          ]),
+          base_codec::json_obj([
+            ("id", base_codec::json_str("r-skip")),
+            ("from", base_codec::json_str("team")),
+          ]),
+          base_codec::json_obj([
+            ("id", base_codec::json_str("r2")),
+            ("from", base_codec::json_str("team")),
+            ("text", base_codec::json_str("Latest team reply\nand its second line")),
+          ]),
+          base_codec::json_obj([
+            ("id", base_codec::json_str("r3")),
+            ("from", base_codec::json_str("agent")),
+            ("text", base_codec::json_str("Checked locally")),
+          ]),
+          base_codec::json_obj([
+            ("id", base_codec::json_str("r4")),
+            ("from", base_codec::json_str("user")),
+            ("name", base_codec::json_str("Lin")),
+            ("text", base_codec::json_str("Thanks")),
+          ]),
+          base_codec::json_obj([
+            ("id", base_codec::json_str("r5")),
+            ("text", base_codec::json_str("Anon")),
+          ]),
+        ])),
+      ]),
+      // Wrong station: skipped.
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-st")),
+        ("station", base_codec::json_str("st2")),
+        ("session", base_codec::json_str("s1")),
+        ("number", base_codec::json_num(14.0)),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([("id", base_codec::json_str("r9")), ("from", base_codec::json_str("team")), ("text", base_codec::json_str("x"))]),
+        ])),
+      ]),
+      // Wrong session: skipped.
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-ses")),
+        ("station", base_codec::json_str("st1")),
+        ("session", base_codec::json_str("s2")),
+        ("number", base_codec::json_num(13.0)),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([("id", base_codec::json_str("r9")), ("from", base_codec::json_str("team")), ("text", base_codec::json_str("x"))]),
+        ])),
+      ]),
+      // Invalid number (fractional): skipped.
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-frac")),
+        ("station", base_codec::json_str("st1")),
+        ("session", base_codec::json_str("s1")),
+        ("number", base_codec::json_num(12.5)),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([("id", base_codec::json_str("r9")), ("from", base_codec::json_str("team")), ("text", base_codec::json_str("x"))]),
+        ])),
+      ]),
+      // No team reply: skipped.
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-agent-only")),
+        ("station", base_codec::json_str("st1")),
+        ("session", base_codec::json_str("s1")),
+        ("number", base_codec::json_num(11.0)),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([("id", base_codec::json_str("r9")), ("from", base_codec::json_str("agent")), ("text", base_codec::json_str("x"))]),
+        ])),
+      ]),
+      // Kept report 2 (older): verifies order preservation and stale dismissed id.
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-old")),
+        ("station", base_codec::json_str("st1")),
+        ("session", base_codec::json_str("s1")),
+        ("number", base_codec::json_num(9.0)),
+        ("title", base_codec::json_str("Old issue")),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([("id", base_codec::json_str("ro1")), ("from", base_codec::json_str("team")), ("text", base_codec::json_str("Fixed"))]),
+        ])),
+      ]),
+    ])),
+  ])
+
+  let dismissed = base_codec::json_obj([
+    ("f-new", base_codec::json_str("r2")),
+    ("f-old", base_codec::json_str("ro0")),
+  ])
+  let view = chat_feedback(kept, "ws1/st1", "s1", now_ms, 0, "acct1", dismissed, "en", "still.fail")
+  cfb_must(view.reports.items.length() == 2, "kept two reports")
+
+  let r0 = view.reports.items[0]
+  cfb_must(r0.id == "f-new" && r0.workspace == "ws1" && r0.account == "acct1" && r0.number == 15L && r0.label == "FB-15", "r0 header")
+  cfb_must(r0.title == "Crash on start" && r0.heading == "The still.fail team replied on FB-15", "r0 heading")
+  cfb_must(r0.latest == "Latest team reply" && r0.latest_id == "r2" && r0.dismissed, "r0 latest team reply and dismissed")
+  cfb_must(r0.replies.items.length() == 5, "r0 skipped reply missing text")
+  let said = ["r1:\n  First team note  \nmore", "r2:Latest team reply\nand its second line", "r3:Checked locally", "r4:Thanks", "r5:Anon"]
+  for i in 0..<said.length() {
+    cfb_must(r0.replies.items[i].id + ":" + r0.replies.items[i].text == said[i], "r0 reply id and text " + i.to_string())
+  }
+  cfb_must(r0.replies.items[0].from == "team" && r0.replies.items[0].who == "The still.fail team" && r0.replies.items[0].when == "20:30", "r0 team reply")
+  cfb_must(r0.replies.items[1].from == "team" && r0.replies.items[1].when == "", "r0 missing created_at")
+  cfb_must(r0.replies.items[2].from == "agent" && r0.replies.items[2].who == "Agent", "r0 agent reply")
+  cfb_must(r0.replies.items[3].from == "person" && r0.replies.items[3].who == "Lin", "r0 named person")
+  cfb_must(r0.replies.items[4].from == "person" && r0.replies.items[4].who == "Someone", "r0 unnamed person")
+
+  let r1 = view.reports.items[1]
+  cfb_must(r1.id == "f-old" && r1.number == 9L && r1.label == "FB-9" && !r1.dismissed, "r1 order and stale dismissed")
+
+  // Non-object dismissed leaves dismissed false.
+  let view_non_obj = chat_feedback(kept, "ws1/st1", "s1", now_ms, 0, "acct1", base_codec::json_str("bad"), "zh", "still.fail")
+  cfb_must(!view_non_obj.reports.items[0].dismissed && view_non_obj.reports.items[0].replies.items[4].who == "有人", "zh non-object dismissed")
+
+  // Station without slash sets workspace and id to the full string.
+  let bare_kept = base_codec::json_obj([
+    ("feedback", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("f-bare")),
+        ("station", base_codec::json_str("solo")),
+        ("session", base_codec::json_str("s1")),
+        ("number", base_codec::json_num(1.0)),
+        ("replies", base_codec::json_arr([
+          base_codec::json_obj([("id", base_codec::json_str("rb1")), ("from", base_codec::json_str("team")), ("text", base_codec::json_str("Done"))]),
+        ])),
+      ]),
+    ])),
+  ])
+  let bare = chat_feedback(bare_kept, "solo", "s1", now_ms, 0, "acct1", base_codec::json_obj([]), "en", "still.fail")
+  cfb_must(bare.reports.items.length() == 1 && bare.reports.items[0].workspace == "solo", "bare station")
+}
+
+test "feedback_dismissed_after deduplicates, drops non-strings, moves latest last, and caps at 200" {
+  cfb_must(feedback_dismissed_after(base_codec::json_obj([]), "", "r1") is None, "empty id")
+  cfb_must(feedback_dismissed_after(base_codec::json_obj([]), "f1", "") is None, "empty reply")
+
+  let existing = base_codec::json_obj([
+    ("f1", base_codec::json_str("r1")),
+    ("bad", base_codec::json_num(7.0)),
+    ("f2", base_codec::json_str("r2")),
+  ])
+  cfb_must(feedback_dismissed_after(existing, "f1", "r1") is None, "same reply noop")
+
+  guard feedback_dismissed_after(base_codec::json_null(), "f1", "r1") is Some(from_null) else { panic("from null") }
+  let nf = cj_fields(from_null)
+  cfb_must(nf.length() == 1 && nf[0].0 == "f1", "fresh object from null")
+
+  guard feedback_dismissed_after(existing, "f1", "r3") is Some(updated) else { panic("updated") }
+  let uf = cj_fields(updated)
+  cfb_must(uf.length() == 2 && uf[0].0 == "f2" && uf[1].0 == "f1", "dropped non-string and moved f1 last")
+  cfb_must(uf[0].1 is base_codec::Json::Str("r2") && uf[1].1 is base_codec::Json::Str("r3"), "the others' replies kept, f1's the new one")
+
+  let seed : Array[(String, base_codec::Json)] = []
+  for i in 0..<FEEDBACK_DISMISSED_KEPT {
+    seed.push(("k" + i.to_string(), base_codec::json_str("v" + i.to_string())))
+  }
+  guard feedback_dismissed_after(base_codec::json_obj(seed), "k-new", "v-new") is Some(capped) else { panic("capped") }
+  let cf = cj_fields(capped)
+  cfb_must(cf.length() == FEEDBACK_DISMISSED_KEPT, "cap length")
+  cfb_must(cf[0].0 == "k1" && cf[cf.length() - 1].0 == "k-new", "dropped oldest and kept newest")
+}

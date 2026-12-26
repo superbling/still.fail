@@ -151,7 +151,7 @@ fn acp_refusal(run : AcpRun, method : String, error : base_codec::Json) -> Strin
 // under way on a process taken up, adopt_turn.pion: nothing written, its answer read as whatever prompt's it is).
 // `stop` cancels the process (second stop / shutdown / eviction); `input.stop` cancels the running turn via
 // `session/cancel`, giving the process `stop_grace_ms` (default `STOP_GRACE_MS`) to answer before ending it.
-fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::DriverLaunchSpec, prompt : String, input : RunnerInput, stop : host_runtime::CancelToken, retry_open~ : Bool = false, skills_dir~ : Option[String] = None, stop_grace_ms~ : Int64 = STOP_GRACE_MS, fail_kind~ : Array[TurnFailKind] = []) -> Result[Unit,String] {
+fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::DriverLaunchSpec, prompt : String, input : RunnerInput, stop : host_runtime::CancelToken, retry_open~ : Bool = false, force_fold~ : Bool = false, skills_dir~ : Option[String] = None, stop_grace_ms~ : Int64 = STOP_GRACE_MS, fail_kind~ : Array[TurnFailKind] = []) -> Result[Unit,String] {
   if prompt != "" {
     p.last_said = ""
     p.said_in_msg = ""
@@ -166,6 +166,7 @@ fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::Drive
   // (fx's context as its last call left it: fx.ts keeps it with the session)
   if spec.runtime is Fx || spec.runtime is Vibe || spec.runtime is Acp { run.context[0] = p.warm.fx_context[0]; run.context[1] = p.warm.fx_context[1] }
   run.agy_retry_experiments = retry_open && p.session == ""
+  run.agy_force_fold = force_fold
   if p.session != "" {
     if p.warm.current_model != "" && (run.model == "" || spec.runtime is Acp) { run.model = p.warm.current_model }
     if spec.runtime is Grok {
@@ -315,7 +316,7 @@ fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::Drive
       }
       grok_move_commands(w,p,input.data)?
     }
-    if state.fd>=0 && host_agy_changed(state.fd)>0 {
+    if state.fd>=0 && (unsafe { host_agy_changed(state.fd) })>0 {
       state.sync(match w { Some(world) => clock_now_ms(world); None => 0L })
     }
     p.maybe_renew_vibe_live(w, input.profile_home)
@@ -603,6 +604,13 @@ fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::Drive
           p.generic_caps = prop(res,"agentCapabilities")
           p.warm.generic_agent_version = field(prop(res,"agentInfo"),"version")
           run.generic_prompt = generic_capability(prop(prop(p.generic_caps,"sessionCapabilities"),"systemPrompt"))
+        } else if spec.runtime is Agy {
+          let ver = field(prop(res, "agentInfo"), "version")
+          run.agy_version = ver
+          run.agy_lazy_mcp = station_drivers::agy_supports_lazy_mcp(ver)
+          run.agy_fold_tools = run.agy_force_fold || !run.agy_lazy_mcp
+          p.warm.agy_fold_tools = run.agy_fold_tools
+          set_agy_fold_tools_input(input, run.agy_fold_tools)
         }
         for ask in run.initialized(res)? { o.asks.push(ask) }
         o.stage = 1
@@ -611,8 +619,22 @@ fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::Drive
         if !run.session_valid(o.session) { finish_chunk(idx,acked); return Err("invalid ACP session id") }
         // (what it runs on checked before the session id is kept anywhere: agy.ts `ready` AgyNoCatalog)
         let opened_asks = match run.opened(o.session,res,caps=p.generic_caps) {
-          Ok(asks) => asks
+          Ok(asks) => {
+            if spec.runtime is Agy {
+              match w {
+                Some(world) => io_eprintln(world, "agy: open key=" + input.key + " version=" + run.agy_version + " lazy_mcp=" + run.agy_lazy_mcp.to_string() + " eager_fallback=" + run.agy_eager_fallback.to_string() + " fold_tools=" + run.agy_fold_tools.to_string())
+                None => ()
+              }
+            }
+            asks
+          }
           Err(e) => {
+            if spec.runtime is Agy && (e == AGY_MCP_STATE_FAILED_ERR || e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR) {
+              match w {
+                Some(world) => io_eprintln(world, "agy: open key=" + input.key + " version=" + run.agy_version + " lazy_mcp=" + run.agy_lazy_mcp.to_string() + " eager_fallback=" + run.agy_eager_fallback.to_string() + " fold_tools=" + run.agy_fold_tools.to_string())
+                None => ()
+              }
+            }
             if spec.runtime is Agy && e == AGY_NO_CATALOG_ERR {
               match acp_agy_unopened(w, run) {
                 Some(msg) => { finish_chunk(idx,acked); return Err(msg) }

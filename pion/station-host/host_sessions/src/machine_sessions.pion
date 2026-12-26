@@ -543,7 +543,7 @@ fn MachineDoor::schedule_agy_cleanup(self : MachineDoor, w : World, s : Scope, o
     let q_mu = self.cleanup_q
     let wake_ch = self.cleanup_wake
     let stop_ch = self.cleanup_stop
-    spawn(s, fn() -> Unit { host_upkeep::sessions_thread("agy_cleanup", fn() -> Unit { run_agy_cleanup_worker(w, data, box, stop, q_mu, wake_ch, stop_ch) }) })
+    spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "agy_cleanup", fn(s : Scope) -> Unit { run_agy_cleanup_worker(w, data, box, stop, q_mu, wake_ch, stop_ch) }) })
   }
   let release_ticket : Option[Int64] = if hold_owner && self.agy_owner.contains(ticket) { Some(ticket) } else { None }
   agy_cleanup_enqueue(self.cleanup_q, self.cleanup_wake, AgyCleanupTask::{ release_ticket: release_ticket, staged: staged, discard: discard })
@@ -577,18 +577,18 @@ fn MachineDoor::going_on(self : MachineDoor, w : World, s : Scope, db : sql_db::
       return
     }
   }
-  let finish = fn(r : host_http::Reply, defer_release : Bool) -> Unit {
+  let finish = fn(s : Scope, r : host_http::Reply, defer_release : Bool) -> Unit {
     let _ = self.asks.remove(ticket)
     // (a chat's view to answer with: read on the members' read lane, `session_made`)
     if is_later(r) { hand_reads(owner.data) } else { ask.answer(r.status, "application/json", r.body) }
     if !defer_release { self.release_agy_owner(w, s, db, owner, pool, events, ticket) }
   }
-  let finish_discard = fn(r : host_http::Reply) -> Unit {
+  let finish_discard = fn(s : Scope, r : host_http::Reply) -> Unit {
     let deferred = match staged_opt { Some(st) => self.schedule_agy_cleanup(w, s, owner, ticket, st, true, true); None => false }
-    finish(r, deferred)
+    finish(s, r, deferred)
   }
   let found = match going {
-    NotGoneOn(status, body) => { finish(reply(status, body), false); return }
+    NotGoneOn(status, body) => { finish(s, reply(status, body), false); return }
     FoundHere(f, _) => f
     BroughtHere(f, _, _, _, _, _) => f
     AgyReleased => return
@@ -596,24 +596,24 @@ fn MachineDoor::going_on(self : MachineDoor, w : World, s : Scope, db : sql_db::
   let viewer = ask.viewer
   let words = host_upkeep::config_lang(w, owner.data).in_lang(lang)
   if found.runtime == "agy" && !viewer.home {
-    finish_discard(said_coded(words, 400, "station.session.agyHomeOnly"))
+    finish_discard(s, said_coded(words, 400, "station.session.agyHomeOnly"))
     return
   }
   match going_chat(db, found.runtime, found.id) {
     Err(e) => {
-      finish_discard(said(500, e))
+      finish_discard(s, said(500, e))
       return
     }
     Ok(Some(gs)) => {
       if found.runtime == "agy" && gs.ws != "" {
-        finish_discard(said_coded(words, 400, "station.session.agyInUse"))
+        finish_discard(s, said_coded(words, 400, "station.session.agyInUse"))
         return
       }
       let thread_opt : Option[Int64] = match gs.thread {
         Some(tid) => Some(tid)
         None => if found.runtime == "agy" {
           if !session_seen(db, viewer, gs.key, here=true) {
-            finish_discard(said(404, "no such chat in this workspace"))
+            finish_discard(s, said(404, "no such chat in this workspace"))
             return
           }
           match open_existing_chat(db, gs.key, viewer.email, gs.title, clock_now_ms(w)) {
@@ -621,23 +621,23 @@ fn MachineDoor::going_on(self : MachineDoor, w : World, s : Scope, db : sql_db::
               if fresh { events.changed([base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(tid))])]) }
               Some(tid)
             }
-            Err(e) => { finish_discard(said(500, e)); return }
+            Err(e) => { finish_discard(s, said(500, e)); return }
           }
         } else { None }
       }
       match thread_opt {
         Some(thread) => {
           if !session_seen(db, viewer, gs.key, here=true) {
-            finish_discard(said(404, "no such chat in this workspace"))
+            finish_discard(s, said(404, "no such chat in this workspace"))
             return
           }
           if gs.archived {
             match show_again(w, s, db, owner, events, gs.key) {
               Ok(_) => ()
-              Err(e) => { finish_discard(said(500, e)); return }
+              Err(e) => { finish_discard(s, said(500, e)); return }
             }
           }
-          finish_discard(session_made(owner, ask, gs.key, thread))
+          finish_discard(s, session_made(owner, ask, gs.key, thread))
           return
         }
         None => ()
@@ -646,7 +646,7 @@ fn MachineDoor::going_on(self : MachineDoor, w : World, s : Scope, db : sql_db::
     Ok(None) => ()
   }
   match going {
-    FoundHere(_, Some((status, body))) => finish(reply(status, body), false)
+    FoundHere(_, Some((status, body))) => finish(s, reply(status, body), false)
     FoundHere(_, None) => {
       if found.runtime == "agy" && !self.agy_try_acquire(ticket, found) { return }
       let ws : Option[String] = if viewer.home { None } else { Some(viewer.workspace) }
@@ -655,7 +655,7 @@ fn MachineDoor::going_on(self : MachineDoor, w : World, s : Scope, db : sql_db::
       let profiles = workspace_runtime_candidates(Some(w), db, cfg, owner.data, found.runtime, ws, home_workspace(w, owner.data))
       if profiles.length() == 0 {
         let title = match station_drivers::runtime_kind_from_str(found.runtime) { Some(k) => station_drivers::runtime_label(k); None => found.runtime }
-        finish(said_coded(words, 400, "station.session.noProfile", args=[("runtime", title)]), false)
+        finish(s, said_coded(words, 400, "station.session.noProfile", args=[("runtime", title)]), false)
         return
       }
       let kept_model = machine_kept_model(profiles, found.model)
@@ -671,16 +671,16 @@ fn MachineDoor::going_on(self : MachineDoor, w : World, s : Scope, db : sql_db::
         None => match profile.model { Some(m) => Some(m); None => if profile.models.length() > 0 { Some(profile.models[0]) } else { None } }
       }
       let job = MachineAsked(MemberMachine::{ data: owner.data, lang: lang, roots: roots, step: Copied(ticket, BroughtHere(found, profile.id, profile.home, model, None, None)), box: owner.box, stop: owner.stop })
-      if !pool.submit(job) { finish(said(503, "the station is busy; try again shortly"), false) }
+      if !pool.submit(job) { finish(s, said(503, "the station is busy; try again shortly"), false) }
     }
     BroughtHere(_, profile, _, model, last, staged) => match continued(w, db, owner, viewer, lang, found, profile, model, last) {
-      Err(e) => finish_discard(said(500, e.message))
+      Err(e) => finish_discard(s, said(500, e.message))
       Ok((key, thread, n)) => {
         match staged { Some(st) => { let _ = self.schedule_agy_cleanup(w, s, owner, ticket, st, false, false) }; None => () }
         told_session(owner, key)
         chat_made(owner, key, clock_now_ms(w))
         events.changed([base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(thread))]), base_codec::json_obj([("type", base_codec::json_str("read")), ("viewer", base_codec::json_str(viewer.email)), ("thread", sql_db::int64_to_json(thread)), ("n", sql_db::int64_to_json(n))])])
-        finish(session_made(owner, ask, key, thread), false)
+        finish(s, session_made(owner, ask, key, thread), false)
       }
     }
     NotGoneOn(_, _) | AgyReleased => ()

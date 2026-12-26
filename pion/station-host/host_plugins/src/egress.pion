@@ -43,11 +43,20 @@ pub struct HttpHead {
 }
 
 /// A request on its way: `head(ms)` waits for its answer's head, asked once and first, `read(ms)` for its body's next
-/// piece, None at its end; `close` lets go of it, whatever came.
+/// piece, None at its end; `read_poll(ms)` waits for a streaming chunk with a server-side stall timeout (leaving the
+/// stream open when `ms` elapses); `close` lets go of it, whatever came.
 pub struct HttpAnswer {
   pub head : (Int) -> Result[HttpHead, String]
   pub read : (Int) -> Result[Option[Bytes], String]
+  pub read_poll : (Int) -> Result[Option[Bytes], String]
   pub close : () -> Unit
+}
+
+/// Outcome of `Fetch::open_stream`: 2xx responses stay open for incremental reads; non-2xx responses are read to
+/// completion (bounded by `MAX_HTTP_BODY`) and closed before returning.
+enum StreamOpenOutcome {
+  StreamOpened(HttpHead, HttpAnswer)
+  NonStream(Int, Array[proto::Header], String)
 }
 
 /// How a host reaches the network: `via(url)` the proxy a request to it goes through ("" for none), `resolve(host, ms)`
@@ -166,10 +175,12 @@ pub fn shell_send(ask : HttpAsk, ca_pem : String, wake : Int) -> Result[HttpAnsw
   }
   let call = host_native::shell_begin("stream.open", proto::json_text(proto::obj(fields)), ask.body)?
   let mut said = ""
+  let mut raw_id : Option[proto::Json] = None
   Ok(HttpAnswer::{
     head: fn(ms) {
       let (text, _) = call.finish(wake, ms)?
-      let (id, h) = head_of(text)?
+      let (rid, id, h) = head_of(text)?
+      raw_id = Some(rid)
       said = id
       Ok(h)
     },
@@ -178,15 +189,26 @@ pub fn shell_send(ask : HttpAsk, ca_pem : String, wake : Int) -> Result[HttpAnsw
       // (the end is said in the JSON: a piece may be empty)
       if more.contains("\"end\"") { Ok(None) } else { Ok(Some(piece)) }
     },
+    read_poll: fn(ms) {
+      // Never pass 0 (which disables `stallMs` and waits without a deadline on the shell).
+      let eff_ms = if ms <= 0 { 1 } else { ms }
+      let poll_json = match raw_id {
+        Some(id) => proto::json_text(proto::obj([("id", id), ("stallMs", proto::ji(eff_ms.to_int64()))]))
+        _ => said
+      }
+      let outer_ms = eff_ms + 5000
+      let (more, piece) = host_native::shell_run("stream.read", poll_json, None, wake, outer_ms)?
+      if more.contains("\"end\"") { Ok(None) } else { Ok(Some(piece)) }
+    },
     close: fn() { if said == "" { call.drop() } else { let _ = host_native::shell_run("stream.close", said, None, -1, 0) } },
   })
 }
 
-// A `stream.open`'s answer: the stream as the next calls name it, and the head.
-fn head_of(text : String) -> Result[(String, HttpHead), String] {
+// A `stream.open`'s answer: the stream id value, its encoded object for subsequent calls, and the head.
+fn head_of(text : String) -> Result[(proto::Json, String, HttpHead), String] {
   let j = proto::parse_json(text)?
-  let id = match proto::jget(j, "id") {
-    Some(v) => proto::obj([("id", v)])
+  let (raw_id, id) = match proto::jget(j, "id") {
+    Some(v) => (v, proto::obj([("id", v)]))
     None => return Err("no answer")
   }
   let headers : Array[proto::Header] = []
@@ -200,7 +222,7 @@ fn head_of(text : String) -> Result[(String, HttpHead), String] {
       _ => ()
     }
   }
-  Ok((proto::json_text(id), HttpHead::{ status: proto::jint_or(j, "status", 0L).to_int(), headers }))
+  Ok((raw_id, proto::json_text(id), HttpHead::{ status: proto::jint_or(j, "status", 0L).to_int(), headers }))
 }
 
 // What is left of `deadline` by `clock`; the station's stop first.
@@ -273,6 +295,7 @@ fn begin_fetch(
   stop : host_runtime::CancelToken,
   clock : () -> Int64,
   body_encoding~ : String = proto::BODY_UTF8,
+  head_timeout_ms~ : Int64 = HTTP_DEADLINE_MS,
 ) -> Result[Fetch, proto::PolicyError] {
   let body = if body_encoding == proto::BODY_BASE64 {
     match proto::b64_decode(body_said) {
@@ -285,7 +308,7 @@ fn begin_fetch(
   if body.length() > proto::MAX_HTTP_BODY {
     return Err(proto::policy_err("http_body", "request bodies are at most " + proto::MAX_HTTP_BODY.to_string() + " bytes"))
   }
-  let own = clock() + HTTP_DEADLINE_MS
+  let own = clock() + head_timeout_ms
   let deadline = if own < call_deadline { own } else { call_deadline }
   for h in headers {
     if proto::ascii_lower(h.name) == "accept-encoding" {
@@ -386,15 +409,15 @@ fn Fetch::failed(self : Fetch, e : String, ask : HttpAsk, ready : () -> Bool) ->
   self.send(ask, ready)
 }
 
-// The answer whole of the request on its way.
-fn Fetch::answered(self : Fetch) -> Result[(Int, Array[proto::Header], String), proto::PolicyError] {
+// Waits for the response head of the request on its way (retrying once on GET/HEAD lost under way).
+// On success the caller owns closing `answer`.
+fn Fetch::next_head(self : Fetch) -> Result[(HttpHead, HttpAnswer, Bool), proto::PolicyError] {
   while true {
     let s = match self.sent {
       Some(s) => s
       None => break
     }
     self.sent = None
-    // (let go of whatever happens)
     let head = match self.left() {
       Ok(ms) => (s.answer.head)(ms)
       Err(pe) => {
@@ -403,11 +426,7 @@ fn Fetch::answered(self : Fetch) -> Result[(Int, Array[proto::Header], String), 
       }
     }
     match head {
-      Ok(h) => {
-        let body = read_answer(h, s.answer, s.ask.method == "HEAD", self.deadline, self.stop, self.clock)
-        (s.answer.close)()
-        return Ok((h.status, h.headers, body?))
-      }
+      Ok(h) => return Ok((h, s.answer, s.ask.method == "HEAD"))
       Err(e) => {
         (s.answer.close)()
         self.failed(e, s.ask, s.ready)?
@@ -417,29 +436,94 @@ fn Fetch::answered(self : Fetch) -> Result[(Int, Array[proto::Header], String), 
   Err(net_err("nothing was sent"))
 }
 
+fn Fetch::is_redirect(status : Int) -> Bool {
+  status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn Fetch::follow_redirect(self : Fetch, hops : Int, status : Int, rh : Array[proto::Header]) -> Result[Unit, proto::PolicyError] {
+  let mut loc = ""
+  for h in rh {
+    if proto::ascii_lower(h.name) == "location" {
+      loc = h.value
+    }
+  }
+  if hops > MAX_REDIRECTS {
+    return Err(proto::policy_err("redirects", "more than " + MAX_REDIRECTS.to_string() + " redirects"))
+  }
+  self.u = proto::check_redirect(self.m, proto::NetKind::Http, self.u, loc, self.secret_ref)?
+  if status == 303 {
+    self.method = "GET"
+    self.body = ""
+  }
+  self.hop()
+}
+
 fn Fetch::finish(self : Fetch) -> Result[(Int, Array[proto::Header], String), proto::PolicyError] {
   let mut hops = 0
   while true {
-    let (status, rh, rb) = self.answered()?
-    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 {
-      return Ok((status, rh, rb))
-    }
-    let mut loc = ""
-    for h in rh {
-      if proto::ascii_lower(h.name) == "location" {
-        loc = h.value
-      }
+    let (h, answer, head_only) = self.next_head()?
+    let body = read_answer(h, answer, head_only, self.deadline, self.stop, self.clock)
+    (answer.close)()
+    let rb = body?
+    if !Fetch::is_redirect(h.status) {
+      return Ok((h.status, h.headers, rb))
     }
     hops = hops + 1
-    if hops > MAX_REDIRECTS {
-      return Err(proto::policy_err("redirects", "more than " + MAX_REDIRECTS.to_string() + " redirects"))
+    self.follow_redirect(hops, h.status, h.headers)?
+  }
+  Err(proto::policy_err("unreachable", ""))
+}
+
+fn response_content_type(hs : Array[proto::Header]) -> Option[String] {
+  for x in hs {
+    if proto::ascii_lower(x.name) == "content-type" {
+      let lower = proto::ascii_lower(x.value.trim())
+      let semi = lower.index_of(";")
+      return Some((if semi >= 0 { lower.slice(0, semi) } else { lower }).trim())
     }
-    self.u = proto::check_redirect(self.m, proto::NetKind::Http, self.u, loc, self.secret_ref)?
-    if status == 303 {
-      self.method = "GET"
-      self.body = ""
+  }
+  None
+}
+
+fn stream_content_type_ok(framing : String, hs : Array[proto::Header]) -> Bool {
+  match response_content_type(hs) {
+    None | Some("") => true
+    Some(ct) =>
+    if framing == "sse" {
+      ct == "text/event-stream"
+    } else if framing == "ndjson" {
+      ct != "text/html"
+    } else {
+      true
     }
-    self.hop()?
+  }
+}
+
+/// Opens a streaming HTTP response reusing all redirect, DNS-pinning, SSRF, secret-injection and CA checks.
+/// 2xx responses with compatible `Content-Type` stay open (`StreamOpened`); non-2xx responses and incompatible
+/// 2xx payloads (e.g. JSON error body or HTML login page on `sse`) are read boundedly and closed (`NonStream`).
+fn Fetch::open_stream(self : Fetch, framing~ : String = "sse") -> Result[StreamOpenOutcome, proto::PolicyError] {
+  let mut hops = 0
+  while true {
+    let (h, answer, head_only) = self.next_head()?
+    if Fetch::is_redirect(h.status) {
+      (answer.close)()
+      hops = hops + 1
+      self.follow_redirect(hops, h.status, h.headers)?
+      continue
+    }
+    for x in h.headers {
+      if proto::ascii_lower(x.name) == "content-encoding" && proto::ascii_lower(x.value.trim()) != "identity" {
+        (answer.close)()
+        return Err(proto::policy_err("http_encoding", "answers come as `identity` alone"))
+      }
+    }
+    if h.status >= 200 && h.status < 300 && stream_content_type_ok(framing, h.headers) {
+      return Ok(StreamOpenOutcome::StreamOpened(h, answer))
+    }
+    let body = read_answer(h, answer, head_only, self.deadline, self.stop, self.clock)
+    (answer.close)()
+    return Ok(StreamOpenOutcome::NonStream(h.status, h.headers, body?))
   }
   Err(proto::policy_err("unreachable", ""))
 }

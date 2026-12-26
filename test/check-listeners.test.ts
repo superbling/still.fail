@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { listenClasses, scanFile, scanTunnels, scannedFiles } from "../scripts/check-listeners.ts";
 
-const ts = (body: string) => scanFile("station/src/x.ts", body);
+const ts = (body: string) => scanFile("cloud/src/x.ts", body);
 const rs = (body: string) => scanFile("station/native/x/src/lib.rs", body);
 const DGRAM = 'import dgram from "node:dgram";\n';
 
@@ -134,7 +134,7 @@ test("Swift and C: bind( names a Unix socket's address on its line", () => {
 });
 
 test("tunnels: named with any whitespace, as words, ordinary words left alone", () => {
-  const t = (s: string) => scanTunnels("station/src/x.ts", s).length;
+  const t = (s: string) => scanTunnels("cloud/src/x.ts", s).length;
   assert.equal(t('spawn("ngrok", ["http", port])'), 1);
   assert.equal(t("// tailscale   funnel"), 1);
   assert.equal(t("// tailscale\n//   funnel 443"), 1);
@@ -145,28 +145,28 @@ test("tunnels: named with any whitespace, as words, ordinary words left alone", 
   assert.equal(t("a zrok share"), 1);
   assert.equal(t("// the boredom of waiting; a borer; frappe; a server we serve over a tunnel of our own words"), 0);
   assert.equal(t("const ngrokish = 1"), 0);
-  const where = scanTunnels("station/src/x.ts", "a\nb\n  c ngrok");
+  const where = scanTunnels("cloud/src/x.ts", "a\nb\n  c ngrok");
   assert.equal(where[0]!.line, 3);
 });
 
 test("a class's own listen(): its objects' calls are its, read inside it; another object's are not", () => {
   const proxy = 'class Proxy {\n  async listen(): Promise<void> {\n    this.#server.listen(this.socketPath); // local-listen: a Unix socket\n  }\n}\nclass Other { close() {} }';
   assert.deepEqual(listenClasses(proxy), ["Proxy"]);
-  assert.deepEqual(scanFile("station/src/p.ts", proxy, new Set(["Proxy"])), []);
+  assert.deepEqual(scanFile("cloud/src/p.ts", proxy, new Set(["Proxy"])), []);
   const own = new Set(listenClasses(proxy));
-  assert.deepEqual(scanFile("station/src/x.ts", "this.#proxy = new Proxy({ socketPath });\nawait this.#proxy.listen();", own), []);
-  assert.notDeepEqual(scanFile("station/src/x.ts", "this.#proxy = new Other();\nawait this.#proxy.listen();", own), []);
-  assert.notDeepEqual(scanFile("station/src/x.ts", "const server = createServer();\nserver.listen();", own), []);
-  assert.notDeepEqual(scanFile("station/src/p.ts", "class Bad {\n  listen() {\n    this.#server.listen(8080);\n  }\n}", own), []);
+  assert.deepEqual(scanFile("cloud/src/x.ts", "this.#proxy = new Proxy({ socketPath });\nawait this.#proxy.listen();", own), []);
+  assert.notDeepEqual(scanFile("cloud/src/x.ts", "this.#proxy = new Other();\nawait this.#proxy.listen();", own), []);
+  assert.notDeepEqual(scanFile("cloud/src/x.ts", "const server = createServer();\nserver.listen();", own), []);
+  assert.notDeepEqual(scanFile("cloud/src/p.ts", "class Bad {\n  listen() {\n    this.#server.listen(8080);\n  }\n}", own), []);
 });
 
 test("tunnels: every text file of the roots is read, the tests' aside", () => {
   assert.deepEqual(
-    scannedFiles(["station/src/a.ts", "station/src/AGENTS.md", "cloud/src/x.json", "station/native/b/run.sh", "station/native/c/Cargo.toml", "station/src/d.yml", "station/src/a.test.ts", "station/native/x/tests/t.rs", "web/src/y.ts"]),
-    ["station/src/a.ts", "station/src/AGENTS.md", "cloud/src/x.json", "station/native/b/run.sh", "station/native/c/Cargo.toml", "station/src/d.yml"],
+    scannedFiles(["cloud/src/a.ts", "cloud/src/AGENTS.md", "cloud/src/x.json", "station/native/b/run.sh", "station/native/c/Cargo.toml", "cloud/src/d.yml", "cloud/src/a.test.ts", "station/native/x/tests/t.rs", "web/src/y.ts"]),
+    ["cloud/src/a.ts", "cloud/src/AGENTS.md", "cloud/src/x.json", "station/native/b/run.sh", "station/native/c/Cargo.toml", "cloud/src/d.yml"],
   );
-  assert.equal(scanTunnels("station/src/README.md", "Expose it with `ngrok http 8080`.").length, 1);
+  assert.equal(scanTunnels("cloud/src/README.md", "Expose it with `ngrok http 8080`.").length, 1);
   assert.equal(scanTunnels("station/native/x/run.sh", "bore local 8080 --to bore.pub").length, 2);
   // A bare `bore` is an English word, and stays one.
-  assert.equal(scanTunnels("station/src/x.md", "a bore of a wait").length, 0);
+  assert.equal(scanTunnels("cloud/src/x.md", "a bore of a wait").length, 0);
 });

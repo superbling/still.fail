@@ -32,11 +32,6 @@ pub struct DynamicMcpEntry {
   pub cfg : station_tools::ManagedServerConfig
 }
 
-// A copy sharing no container with `self` (what `dynamic` keeps never leaves its lock).
-fn DynamicMcpEntry::copied(self : DynamicMcpEntry) -> DynamicMcpEntry {
-  DynamicMcpEntry::{ ..self, cfg: station_tools::ManagedServerConfig::{ ..self.cfg, args: self.cfg.args.copy(), env: self.cfg.env.copy(), headers: self.cfg.headers.copy() } }
-}
-
 // A server as the manager keeps it: what crosses threads is kept as text (its config's and its tools' JSON).
 pub struct Slot {
   name : String
@@ -175,20 +170,20 @@ pub fn ManagedMcp::start(w : World, s : Scope, data : String, plane : Option[hos
     (Some(_), Some((sp, slot))) => Some(host_runtime::WorkerPool::start_lazy(sp, slot, 8, 2 * host_mesh::PEER_QUEUED_MOST))
     (Some(_), None) => Some(host_runtime::WorkerPool::start(s, 8, 2 * host_mesh::PEER_QUEUED_MOST,
       fn(scope_ : Scope, _i : Int, worker : host_runtime::WorkerPool[PeerWork]) -> Unit {
-        spawn(scope_, fn() -> Unit { host_mesh::owner_thread("managed_mcp_refresh", fn() -> Unit {
+        spawn(scope_, fn() -> Unit { host_mesh::owner_thread(scope_, "managed_mcp_refresh", fn(scope_ : Scope) -> Unit {
           worker.run_worker(fn(job : PeerWork, _stop : host_runtime::CancelToken) -> Unit { base.do_peer_work(w, job) })
         }) })
       },
     ))
   }
   let m = ManagedMcp::{ ..base, refresh: refresh }
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("managed_mcp", fn() -> Unit { scope(w, fn(workers : Scope) -> Unit { m.run(w, workers) }) }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "managed_mcp", fn(s : Scope) -> Unit { scope(w, fn(workers : Scope) -> Unit { m.run(w, workers) }) }) })
   match plane {
     Some(p) => {
-      spawn(s, fn() -> Unit { host_mesh::owner_thread("managed_mcp_peers", fn() -> Unit { scope(w, fn(callers : Scope) -> Unit { m.serve_peers(w, callers) }) }) })
+      spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "managed_mcp_peers", fn(s : Scope) -> Unit { scope(w, fn(callers : Scope) -> Unit { m.serve_peers(w, callers) }) }) })
       let _ = p.serve(["mcp."], base_codec::json_obj([("mcp", base_codec::json_int(1))]), m.peers, 0L)
       let _ = p.watch_rosters_latch(m.roster_latch)
-      spawn(s, fn() -> Unit { host_mesh::owner_thread("managed_mcp_rosters", fn() -> Unit {
+      spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "managed_mcp_rosters", fn(s : Scope) -> Unit {
         while m.roster_latch.wait() {
           if m.running.load() == 0 { break }
           if !m.input.send(McpTold::PeersSync) { break }
@@ -230,7 +225,7 @@ pub fn ManagedMcp::config_changed(self : ManagedMcp) -> Unit { let _ = self.inpu
 // Registers or updates an ephemeral connect-owned MCP server (e.g. Comma `connected.mcp`).
 // Explicit config.json servers always win on name collision; never written to config.json.
 pub fn ManagedMcp::set_dynamic(self : ManagedMcp, source_key : String, name : String, workspace : Option[String], cfg : station_tools::ManagedServerConfig) -> Unit {
-  let entry = DynamicMcpEntry::{ name: name, workspace: workspace, cfg: cfg }.copied()
+  let entry = DynamicMcpEntry::{ name: name, workspace: workspace, cfg: cfg }
   self.dynamic.with_lock(fn(dyn_map) { dyn_map.set(source_key, entry) })
   let _ = self.input.send(McpTold::Sync)
 }
@@ -448,8 +443,9 @@ fn ManagedMcp::close_apart(self : ManagedMcp, w : World, workers : Scope, closin
   for h in closing { spawn(workers, fn() -> Unit { h.close(w, stop) }) }
 }
 
-// `connectEntry`: a thread of its own connects the server; it tells what came of it.
-fn ManagedMcp::connect(self : ManagedMcp, w : World, workers : Scope, slot : Slot) -> Slot {
+// `connectEntry`: a thread of its own connects the server; it tells what came of it. That thread is left in `starts`,
+// begun once the slots' lock is let go (`start_connects`).
+fn ManagedMcp::connect(self : ManagedMcp, w : World, starts : Array[(Scope) -> Unit], slot : Slot) -> Slot {
   if self.running.load() == 0 || !slot.enabled { return slot }
   let name = slot.name
   let gen = slot.gen + 1
@@ -460,17 +456,19 @@ fn ManagedMcp::connect(self : ManagedMcp, w : World, workers : Scope, slot : Slo
     station_tools::ManagedTransport::Stdio => {
       let asks : Channel[StdioAsk] = Channel::new(0)
       let cfg_raw = slot.cfg_raw
-      spawn(workers, fn() -> Unit { run_stdio_server(w, name, gen, cfg_raw, asks, told, stop) })
+      starts.push(fn(workers : Scope) -> Unit { spawn(workers, fn() -> Unit { run_stdio_server(w, name, gen, cfg_raw, asks, told, stop) }) })
       Slot::{ ..next, stdio: Some(asks) }
     }
     station_tools::ManagedTransport::Http => {
       let h = HttpMcp::new(name, slot.cfg_raw, egress=AGENT_EGRESS, stop=stop)
-      spawn(workers, fn() -> Unit {
-        let changed = fn() -> Unit { let _ = told.send(McpTold::Changed(name, gen)) }
-        match h.connect(w, stop, changed) {
-          Ok((tools, truncated)) => { let _ = told.send(McpTold::Ready(name, gen, tools_json(tools), truncated)) }
-          Err(e) => { let _ = told.send(McpTold::Exited(name, gen, e)) }
-        }
+      starts.push(fn(workers : Scope) -> Unit {
+        spawn(workers, fn() -> Unit {
+          let changed = fn() -> Unit { let _ = told.send(McpTold::Changed(name, gen)) }
+          match h.connect(w, stop, changed) {
+            Ok((tools, truncated)) => { let _ = told.send(McpTold::Ready(name, gen, tools_json(tools), truncated)) }
+            Err(e) => { let _ = told.send(McpTold::Exited(name, gen, e)) }
+          }
+        })
       })
       Slot::{ ..next, http: Some(h) }
     }
@@ -479,30 +477,37 @@ fn ManagedMcp::connect(self : ManagedMcp, w : World, workers : Scope, slot : Slo
       let conn_stop = host_runtime::CancelToken::new()
       if host_runtime::cancelled(stop) { host_runtime::cancel(conn_stop) }
       let sse = SseMcp::new(name, cfg.url, cfg.headers, conn_stop, egress=AGENT_EGRESS)
-      spawn(workers, fn() -> Unit {
-        match sse.open_stream(w) {
-          Err(e) => { sse.close(); let _ = told.send(McpTold::Exited(name, gen, e)) }
-          Ok(stream_id) => {
-            let endpoint_tx : Channel[Result[String, String]] = Channel::new(1)
-            spawn(workers, fn() -> Unit {
-              sse.pump_stream(
-                w,
-                stream_id,
-                endpoint_tx,
-                fn() -> Unit { let _ = told.send(McpTold::Changed(name, gen)) },
-                fn(why : String) -> Unit { let _ = told.send(McpTold::Exited(name, gen, why)) },
-              )
-            })
-            match sse.finish_connect(w, endpoint_tx) {
-              Ok((tools, truncated)) => { let _ = told.send(McpTold::Ready(name, gen, tools_json(tools), truncated)) }
-              Err(e) => { let _ = told.send(McpTold::Exited(name, gen, e)) }
+      starts.push(fn(workers : Scope) -> Unit {
+        spawn(workers, fn() -> Unit {
+          match sse.open_stream(w) {
+            Err(e) => { sse.close(); let _ = told.send(McpTold::Exited(name, gen, e)) }
+            Ok(stream_id) => {
+              let endpoint_tx : Channel[Result[String, String]] = Channel::new(1)
+              spawn(workers, fn() -> Unit {
+                sse.pump_stream(
+                  w,
+                  stream_id,
+                  endpoint_tx,
+                  fn() -> Unit { let _ = told.send(McpTold::Changed(name, gen)) },
+                  fn(why : String) -> Unit { let _ = told.send(McpTold::Exited(name, gen, why)) },
+                )
+              })
+              match sse.finish_connect(w, endpoint_tx) {
+                Ok((tools, truncated)) => { let _ = told.send(McpTold::Ready(name, gen, tools_json(tools), truncated)) }
+                Err(e) => { let _ = told.send(McpTold::Exited(name, gen, e)) }
+              }
             }
           }
-        }
+        })
       })
       Slot::{ ..next, sse: Some(sse) }
     }
   }
+}
+
+// The threads `connect` left, begun.
+fn start_connects(workers : Scope, starts : Array[(Scope) -> Unit]) -> Unit {
+  for start in starts { start(workers) }
 }
 
 fn ManagedMcp::relist(self : ManagedMcp, w : World, workers : Scope, name : String, gen : Int) -> Unit {
@@ -542,7 +547,7 @@ fn ManagedMcp::effective_entries_of(self : ManagedMcp, static_cfg : Array[(Strin
     let keys : Array[String] = []
     for k in dyn_map.keys() { keys.push(k) }
     keys.sort()
-    for k in keys { match dyn_map.get(k) { Some(v) => dyn_items.push((k, v.copied())); None => () } }
+    for k in keys { match dyn_map.get(k) { Some(v) => dyn_items.push((k, v)); None => () } }
   })
   for item in dyn_items {
     let (source_key, entry) = item
@@ -632,25 +637,31 @@ fn ManagedMcp::reconcile_with(
 fn ManagedMcp::reconcile(self : ManagedMcp, w : World, workers : Scope) -> Unit {
   // (the kept snapshots of connects config.json no longer has dropped, at start too: one deleted while the station was
   // down; never on a config.json that could not be read)
+  let starts : Array[(Scope) -> Unit] = []
+  let gone : Array[HttpMcp] = []
   self.reconcile_with(
     config_of(w, self.data),
-    fn(slot : Slot) -> Slot { self.connect(w, workers, slot) },
-    fn(closing : Array[HttpMcp]) -> Unit { self.close_apart(w, workers, closing) },
+    fn(slot : Slot) -> Slot { self.connect(w, starts, slot) },
+    fn(closing : Array[HttpMcp]) -> Unit { for h in closing { gone.push(h) } },
   )
+  start_connects(workers, starts)
+  self.close_apart(w, workers, gone)
 }
 
 fn ManagedMcp::reconnect(self : ManagedMcp, w : World, workers : Scope, name : String) -> Unit {
   self.reconcile(w, workers)
   let closing : Array[HttpMcp] = []
+  let starts : Array[(Scope) -> Unit] = []
   self.slots.with_lock(fn(held) {
     for n in sorted_names(held) {
       if name != "" && n != name { continue }
       match held.get(n) {
-        Some(slot) if slot.enabled => held.set(n, self.connect(w, workers, self.teardown(Slot::{ ..slot, failures: 0, error: None }, closing, clear_tools=false)))
+        Some(slot) if slot.enabled => held.set(n, self.connect(w, starts, self.teardown(Slot::{ ..slot, failures: 0, error: None }, closing, clear_tools=false)))
         _ => ()
       }
     }
   })
+  start_connects(workers, starts)
   self.close_apart(w, workers, closing)
 }
 
@@ -679,11 +690,13 @@ fn ManagedMcp::failed(self : ManagedMcp, w : World, name : String, gen : Int, wh
 
 fn ManagedMcp::retry_due(self : ManagedMcp, w : World, workers : Scope) -> Unit {
   let now = clock_now_ms(w)
+  let starts : Array[(Scope) -> Unit] = []
   self.slots.with_lock(fn(held) {
     for n in sorted_names(held) {
-      match held.get(n) { Some(slot) if slot.retry_at > 0L && slot.retry_at <= now => held.set(n, self.connect(w, workers, slot)); _ => () }
+      match held.get(n) { Some(slot) if slot.retry_at > 0L && slot.retry_at <= now => held.set(n, self.connect(w, starts, slot)); _ => () }
     }
   })
+  start_connects(workers, starts)
   self.retry_due_broadcasts(w, now)
 }
 
@@ -817,9 +830,9 @@ pub fn ManagedMcp::call_tool(self : ManagedMcp, w : World, server : String, tool
   }
   match (stdio, http, sse) {
     (Some(asks), _, _) => {
-      let reply : Channel[McpCallReply] = Channel::new(1)
+      let reply : host_runtime::WaitChan[McpCallReply] = host_runtime::WaitChan::new(1)
       if !asks.send(StdioAsk::Call(tool, base_codec::json_stringify(args), reply)) { return error_reply_json("MCP server " + server + " closed") }
-      match host_runtime::wait_until(reply, match caller { Some(c) => host_runtime::CancelToken::any(self.stop, c); None => self.stop }, MCP_CALL_MS + 5000L) {
+      match reply.recv_until(match caller { Some(c) => host_runtime::CancelToken::any(self.stop, c); None => self.stop }, MCP_CALL_MS + 5000L) {
         Got(r) if r.ok => match base_codec::json_parse(r.body) { Ok(v) => v; Err(e) => error_reply_json(e) }
         Got(r) => error_reply_json(r.body)
         Stopped => error_reply_json("the wait for MCP server " + server + " was cut short; the call may have been done")

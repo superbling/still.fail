@@ -1,66 +1,76 @@
-// The computer tool on a real app through the real agent-desktop (screens/ui.ts, `processUi`): an editor started, its
-// tree read, its text field found by its ref, a line set into it by ref and read back from the tree the action answers
-// with. Only where a desktop can be driven and agent-desktop is given: STILLFAIL_UI_LIVE=1 and STILLFAIL_AGENT_DESKTOP
-// (the pipeline's ui-windows job on GitHub's Windows, where the station's own agent-desktop.exe runs as here; on a Mac
-// whose terminal has Accessibility, by hand). The editor: Notepad on Windows, TextEdit on macOS.
+// agent-desktop, as a Windows station's release and the Mac's Helper carry it, on a real app: an editor started, its
+// tree read, its text field found by its ref, a line set into it by ref and read back from the tree. Each call is what
+// the agents' computer tool gives it (`tree_command` and `ComputerTreeJob` of pion/station-host/host_sessions/src/computer_tree.pion,
+// whose own test, computer_tree_parity_test.pion, drives nothing real). Only where a desktop can be driven and
+// agent-desktop is given: STILLFAIL_UI_LIVE=1 and STILLFAIL_AGENT_DESKTOP (pipeline.yml's ui-windows, on GitHub's
+// Windows; on a Mac whose terminal has Accessibility, by hand). The editor: Notepad on Windows, TextEdit on macOS.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { ScreenHub } from "../src/screens/hub.ts";
-import type { ScreenSource } from "../src/screens/source.ts";
-import { processUi } from "../src/screens/ui.ts";
-import { Computer, type Timers } from "../src/tools/computer.ts";
+import { setTimeout as later } from "node:timers/promises";
 
 const binary = process.env.STILLFAIL_AGENT_DESKTOP;
 const live = process.env.STILLFAIL_UI_LIVE === "1" && !!binary;
-const windows = process.platform === "win32";
-const editor = windows ? { launch: "notepad", app: /notepad(\.exe)?/i } : { launch: "TextEdit", app: /TextEdit/ };
+const editor = process.platform === "win32" ? { launch: "notepad", app: /notepad(\.exe)?/i, close: "notepad.exe" } : { launch: "TextEdit", app: /TextEdit/, close: "TextEdit" };
 
-const timers: Timers = {
-  later: (ms, f) => {
-    const t = setTimeout(f, ms);
-    return () => clearTimeout(t);
-  },
-};
+type Element = { ref_id?: string; role?: string; name?: string; value?: unknown; children?: Element[] };
+type Envelope = { ok: boolean; data?: any; error?: { code: string; message: string; details?: unknown } };
 
-test("a real editor: its tree, a line set into its text by ref, read back from the tree the action answers with", { skip: !live && "STILLFAIL_UI_LIVE=1 and STILLFAIL_AGENT_DESKTOP are not set" }, async () => { // opt-in: a real desktop editor, run by hand
-  const ui = processUi(binary!);
-  const desktop: ScreenSource = { id: "desktop", kind: "desktop", title: () => "desktop", size: () => ({ width: 0, height: 0 }), open: () => Promise.reject(new Error("no pictures here")), ui };
-  const hub = new ScreenHub();
-  hub.add(desktop);
-  const computer = new Computer({ hub, base: () => null, name: (s) => s, timers });
-  const say = (r: { content: { type: string; text?: string }[] }) => r.content.map((c) => c.text ?? "").join("\n");
-  const launched: any = await ui(["launch", editor.launch, "--timeout", "30000"]);
-  assert.equal(launched.ok, true, JSON.stringify(launched));
+/// The one JSON envelope a command prints.
+async function ui(...args: string[]): Promise<Envelope> {
+  const child = spawn(binary!, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 60_000 });
+  const [out, [status]] = await Promise.all([text(child.stdout), once(child, "close")]);
   try {
-    // Its name as the apps running say it (Windows': its executable's, notepad.exe), as an agent takes it.
-    const apps = say(await computer.act("t", { screen: "desktop", action: "tree" }));
-    const app = apps.slice(apps.indexOf(":") + 1).split(",").map((a) => a.trim()).find((a) => editor.app.test(a));
-    assert.ok(app, apps);
-    // An editor with several windows (documents it reopened) is refused with them to choose from, as an agent is: the
-    // first is taken. On Windows Server 2025, WinUI Notepad's top-level window appears before its XAML edit subtree
-    // mounts (its first cold UIA walk can return complete=false with only the window node), so read again until its
-    // text field is mounted.
-    const read = (window?: string) => computer.act("t", { screen: "desktop", action: "tree", app, ...(window ? { window } : {}) });
-    const snapshot = () =>
-      read().catch((error: Error) => {
-        const window = /"id":"([^"]+)"/.exec(error.message)?.[1];
-        if (!/AMBIGUOUS_TARGET/.test(error.message) || !window) throw error;
-        return read(window);
-      });
-    const deadline = Date.now() + 30_000;
-    let tree = "";
-    let field: RegExpExecArray | null = null;
-    for (;;) {
-      tree = say(await snapshot());
-      field = /^\s*(e\d+) (?:textfield|textarea|document|edit)\b/m.exec(tree);
-      if (field || Date.now() >= deadline) break;
-      await new Promise<void>((resolve) => { timers.later(250, resolve); });
-    }
-    assert.ok(field, `no text field in\n${tree}`);
+    return JSON.parse(out);
+  } catch {
+    throw new Error(`${args.join(" ")}: printed no answer (exit status ${status}): ${out}`);
+  }
+}
+async function done(...args: string[]): Promise<any> {
+  const answer = await ui(...args);
+  assert.ok(answer.ok, `${args.join(" ")}: ${JSON.stringify(answer.error)}`);
+  return answer.data;
+}
+
+/// The elements of a tree, each before what is in it.
+const elements = (of: Element): Element[] => [of, ...(of.children ?? []).flatMap(elements)];
+
+test("a real editor: its tree, a line set into its text by ref, read back from the tree", { skip: !live && "STILLFAIL_UI_LIVE=1 and STILLFAIL_AGENT_DESKTOP are not set" }, async () => { // opt-in: a real desktop editor
+  await done("launch", editor.launch, "--timeout", "30000");
+  try {
+    // Its name as the apps running say it (Windows': its executable's, notepad.exe).
+    const { apps } = await done("list-apps");
+    const app = apps.find((one: { name?: string; presentation?: string }) => one.presentation !== "background" && editor.app.test(one.name ?? ""))?.name;
+    assert.ok(app, JSON.stringify(apps));
+    let window: string[] = [];
+    /// The editor's window, one with several (documents it reopened) refused with them to choose from: the first is taken.
+    const read = async (): Promise<{ snapshot_id: string; tree: Element }> => {
+      const answer = await ui("snapshot", "--compact", "--app", app, ...window);
+      const first = answer.error?.code === "AMBIGUOUS_TARGET" && window.length === 0 ? /"id":"([^"]+)"/.exec(JSON.stringify(answer.error.details))?.[1] : undefined;
+      if (first !== undefined) {
+        window = ["--window-id", first];
+        return read();
+      }
+      assert.ok(answer.ok, `snapshot of ${app}: ${JSON.stringify(answer.error)}`);
+      return answer.data;
+    };
+    /// The first element that `is` so, by its ref in the tree it is in. Read again until it is there: on Windows Server
+    /// 2025 Notepad's window comes before what is in it, its first tree the window alone.
+    const shown = async (what: string, is: (one: Element) => boolean): Promise<string> => {
+      for (const end = performance.now() + 30_000; ; await later(250)) {
+        const { snapshot_id, tree } = await read();
+        const one = elements(tree).find(is);
+        if (one) return `@${snapshot_id}:${one.ref_id?.slice(one.ref_id.lastIndexOf(":") + 1)}`;
+        assert.ok(performance.now() < end, `no ${what} in ${JSON.stringify(tree)}`);
+      }
+    };
+    const field = await shown("text field", (one) => !!one.ref_id && /^(?:textfield|textarea|document|edit)$/.test(one.role ?? ""));
     const line = `still.fail tree ${Date.now()}`;
-    const after = say(await computer.act("t", { screen: "desktop", action: "set", ref: field[1], text: line }));
-    assert.ok(after.includes(line), `the line is not in the tree read again:\n${after}`);
+    await done("set-value", field, line);
+    await shown("line set", ({ name, value }) => [name, value].some((said) => String(said ?? "").includes(line)));
   } finally {
-    await ui(["close-app", windows ? "notepad.exe" : "TextEdit", "--force"]);
+    await ui("close-app", editor.close, "--force");
   }
 });

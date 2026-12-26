@@ -54,7 +54,7 @@ pub enum GardenApiErr {
   Cancelled
 }
 
-fn gc_read_cstr(buf : Ptr, cap : Int) -> String {
+unsafe fn gc_read_cstr(buf : Ptr, cap : Int) -> String {
   let mut n = 0
   while n < cap {
     if ptr_read_u8(buf, n.to_int64()) == 0 { break }
@@ -96,11 +96,11 @@ fn garden_http_do(
   if wake < 0 {
     return Err(GardenApiErr::Retryable(0, "cannot subscribe to cancel token", None))
   }
-  let out = ptr_alloc(12L)
+  let out = unsafe { ptr_alloc(12L) }
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
   let (mode, proxy) = egress_now(AGENT_EGRESS, url)
-  let raw = hn_http_full_via_err(
+  let raw = unsafe { hn_http_full_via_err(
     method.as_cstr(),
     url.as_cstr(),
     lines.to_string().as_cstr(),
@@ -116,13 +116,13 @@ fn garden_http_do(
     ptr_offset(out, 8L),
     err_buf,
     err_cap,
-  )
+  ) }
   let _ = payload.length()
   host_runtime::unsubscribe(w, stop, wake)
   if ptr_is_null(raw) {
-    let detail = gc_read_cstr(err_buf, err_cap)
-    ptr_free(err_buf)
-    ptr_free(out)
+    let detail = unsafe { gc_read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    unsafe { ptr_free(out) }
     if host_runtime::cancelled(stop) { return Err(GardenApiErr::Cancelled) }
     if detail.contains("too large") {
       return Err(GardenApiErr::ResponseTooLarge(detail))
@@ -133,14 +133,14 @@ fn garden_http_do(
     let msg = if detail != "" { detail } else { "Garden request failed" }
     return Err(GardenApiErr::Retryable(0, msg, None))
   }
-  ptr_free(err_buf)
-  let status = ptr_read_i32(out, 0L)
-  let head_len = ptr_read_i32(out, 4L)
-  let body_len = ptr_read_i32(out, 8L)
-  let head_str = if head_len > 0 { bytes_from_ptr(raw, head_len).to_string() } else { "" }
-  let body_str = if body_len > 0 { bytes_from_ptr(ptr_offset(raw, head_len.to_int64()), body_len).to_string() } else { "" }
-  ptr_free(out)
-  ptr_free(raw)
+  unsafe { ptr_free(err_buf) }
+  let status = unsafe { ptr_read_i32(out, 0L) }
+  let head_len = unsafe { ptr_read_i32(out, 4L) }
+  let body_len = unsafe { ptr_read_i32(out, 8L) }
+  let head_str = if head_len > 0 { unsafe { bytes_from_ptr(raw, head_len) }.to_string() } else { "" }
+  let body_str = if body_len > 0 { unsafe { bytes_from_ptr(ptr_offset(raw, head_len.to_int64()), body_len) }.to_string() } else { "" }
+  unsafe { ptr_free(out) }
+  unsafe { ptr_free(raw) }
   Ok(GardenHttpResp::{ status: status, head: head_str, body: body_str })
 }
 
@@ -341,4 +341,29 @@ fn garden_suggested(body : String) -> Result[Array[String], GardenApiErr] {
     match x { base_codec::Json::Str(s) if s.trim() != "" => out.push(s.trim()); _ => () }
   }
   Ok(out)
+}
+
+let GARDEN_SUGGESTS_TIMEOUT_MS : Int = 10000
+
+/// `GET <origin>/api/v1/prompts/settings`, which any member of the Garden workspace may read: whether its owner turned
+/// suggestions on. None where it cannot be told.
+pub fn garden_suggests_on(w : World, origin : String, token : String, stop : host_runtime::CancelToken) -> Option[Bool] {
+  match garden_http_do(w, origin + "/api/v1/prompts/settings", "GET", token, "", "", Bytes::new(0), stop, timeout_ms=GARDEN_SUGGESTS_TIMEOUT_MS) {
+    Ok(resp) => garden_suggests_of(resp.status, resp.body)
+    Err(_) => None
+  }
+}
+
+// `null` where they are off; a Garden from before them has no such page.
+fn garden_suggests_of(status : Int, body : String) -> Option[Bool] {
+  if status == 404 { return Some(false) }
+  if status != 200 { return None }
+  match gc_parse_json(body) {
+    Some(base_codec::Json::Null) => Some(false)
+    Some(j) => match base_codec::json_get(j, "model") {
+      Some(base_codec::Json::Str(m)) if m != "" => Some(true)
+      _ => None
+    }
+    None => None
+  }
 }

@@ -226,17 +226,31 @@ async function toGoogle(env: Env, kind: "traces" | "logs", value: { resourceSpan
     }
   }
   try {
-    const token = await accessToken(account, SCOPE);
-    if (!token) return false;
-    const response = await fetch(`${TELEMETRY}/${kind}`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify(value),
-    });
-    if (response.status === 401) dropToken(account, SCOPE);
-    if (!response.ok) console.warn(`telemetry ${kind}: ${response.status} ${(await response.text().catch(() => "")).slice(0, 200)}`);
-    else await response.body?.cancel().catch(() => {});
-    return response.ok;
+    const body = JSON.stringify(value);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tokenPromise = accessToken(account, SCOPE);
+      const token = await tokenPromise;
+      if (!token) return false;
+      const response = await fetch(`${TELEMETRY}/${kind}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body,
+      });
+      if (response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return true;
+      }
+      if (response.status === 401) {
+        dropToken(account, SCOPE, tokenPromise);
+        if (attempt === 0) {
+          await response.body?.cancel().catch(() => {});
+          continue;
+        }
+      }
+      console.warn(`telemetry ${kind}: ${response.status} ${(await response.text().catch(() => "")).slice(0, 200)}`);
+      return false;
+    }
+    return false;
   } catch (error) {
     console.warn(`telemetry ${kind}: ${errorMessage(error)}`);
     return false;
@@ -511,8 +525,9 @@ const SEVERITY = { INFO: 9, WARN: 13, ERROR: 17 } as const;
 
 /**
  * A line of still.fail cloud's own (`stillfail-cloud` in Cloud Logging, its fields `log.<name>` as a station's lines'
- * are): a call it failed (5xx, or a throw), a scheduled task that failed, a push service refusing. Only what is about
- * the Worker (a route with its ids as `:id`, a status, an error's text), never a person's token, device or address.
+ * are): a call it failed (5xx, or a throw), a scheduled task that failed, a push service refusing, how a station's
+ * install gets on (`src/pairing.ts`: its workspace's id with it). Else only what is about the Worker (a route with its ids
+ * as `:id`, a status, an error's text); never a person's token, device or address.
  * Dropped if that fails, as spans are: it never throws.
  */
 export async function cloudLogToTelemetry(env: Env, level: keyof typeof SEVERITY, target: string, message: string, fields: Record<string, string | number | boolean | undefined> = {}): Promise<void> {

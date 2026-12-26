@@ -1,0 +1,365 @@
+import "base_codec"
+import "host_runtime"
+import "parse_claude"
+import "sql_db"
+import "station_sys"
+
+// What Claude Code says of the messages it takes, and which of them are read for it (claude_reads.pion).
+
+// What the sessions actor and the runner heard in a turn, and what Claude Code was written. `told`: after which step, a
+// number read with all before it as it is, one alone as "2!", the station's own reminder as "own".
+struct ClrTurn {
+  told : String
+  runner : Array[String]
+  wrote : Array[String]
+  // How many of its steps are acknowledged whole.
+  acked : Int
+}
+
+// A turn on a Claude Code that says `steps` one at a time, each made of the names of what it was written by then. Of
+// `sends`, one is written after each step they name (0: before the first). `goes`: the station does after that step, its
+// turn under way.
+fn clr_turn(w : World, sends : Array[(Int, String)], steps : Array[(Array[String]) -> String], reads~ : ClaudeReads = ClaudeReads::new(), prompt~ : String = "", mark~ : String = "", compact~ : Bool = false, moves~ : Bool = false, goes~ : Int = -1) -> ClrTurn {
+  let input = RunnerInput::{ ..warm_input(""), mark, compact }
+  let names : Array[String] = []
+  let wrote : Array[String] = []
+  let told : Array[String] = []
+  let runner : Array[String] = []
+  let mut at = 0
+  let sizes : Array[Int64] = []
+  let mut taken = 0L
+  let hear = fn() -> Unit {
+    for req in rdl_drain_requests(input.sessions) {
+      match req {
+        SteerReceipt(_, _, seq, Through) => told.push(at.to_string() + ":" + seq.to_string())
+        SteerReceipt(_, _, seq, Echo) => told.push(at.to_string() + ":" + seq.to_string() + "!")
+        Read(_, _) => told.push(at.to_string() + ":own")
+        _ => ()
+      }
+    }
+  }
+  let write = fn(line : String) -> Result[Unit, String] {
+    let frame = match base_codec::json_parse(line) { Ok(f) => f; Err(_) => panic("no frame: " + line) }
+    if field(frame, "type") == "user" { names.push(field(frame, "uuid")); wrote.push(line) } else { wrote.push(field(prop(frame, "request"), "subtype")) }
+    Ok(())
+  }
+  let read = fn() -> Result[AgentOutput, String] {
+    hear()
+    if at == goes { return Err("the station goes") }
+    if at >= steps.length() { panic("read past the turn's end, told " + told.join(" ")) }
+    at += 1
+    for s in sends { if s.0 == at { debug_assert(input.inbox.send(s.1)) } }
+    let said = (steps[at - 1])(names).to_bytes()
+    sizes.push(said.length().to_int64())
+    Ok(Out(said))
+  }
+  for s in sends { if s.0 == 0 { debug_assert(input.inbox.send(s.1)) } }
+  let known = RunnerNames::{ ..RunnerNames::none(), read: fn(_ : String, name : String) -> Unit { runner.push(name) } }
+  let ended = stream_turn_with(None, prompt, input, ActiveCredential::{ token: None, known: false }, "", write, read, BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES), fn(n : Int64) { taken += n }, backgrounds=fn() -> Bool { moves }, names=known, reads=reads)
+  hear()
+  debug_assert(ended.is_ok() == (goes < 0) && at == (if goes < 0 { steps.length() } else { goes }), "ended at its last step, not at " + at.to_string() + ", told " + told.join(" "))
+  let mut acked = 0
+  for n in sizes { if taken < n { break }; taken -= n; acked += 1 }
+  debug_assert(goes >= 0 || acked == steps.length(), "all of a turn that is over is acknowledged, not " + acked.to_string())
+  input.inbox.release(w)
+  input.sessions.release(w)
+  input.events.release(w)
+  ClrTurn::{ told: told.join(" "), runner, wrote, acked }
+}
+
+fn clr_says(t : ClrTurn, want : String) -> Unit { debug_assert(t.told == want, "told [" + t.told + "], not [" + want + "]") }
+
+// It takes `names`.
+fn clr_took(names : Array[String]) -> String {
+  let mut out = ""
+  for n in names { out = out + "{\"type\":\"command_lifecycle\",\"command_uuid\":\"" + n + "\",\"state\":\"started\"}\n" }
+  out
+}
+
+// A request of its model that says what its turn took.
+fn clr_asks(names : Array[String]) -> String {
+  let ids : Array[base_codec::Json] = []
+  for n in names { ids.push(base_codec::json_str(n)) }
+  "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\",\"user_message_uuids\":" + base_codec::json_stringify(base_codec::json_arr(ids)) + "}\n"
+}
+
+// One that says nothing of it.
+let CLR_ASKS : String = "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"}\n"
+
+let CLR_BUSY : String = "{\"type\":\"system\",\"subtype\":\"init\"}\n"
+
+fn clr_idle(_ : Array[String]) -> String { CLR_BUSY }
+
+fn clr_over(_ : Array[String]) -> String { CARRIED_RESULT }
+
+fn clr_steer(seq : Int, name~ : String = "") -> String { "seq:" + seq.to_string() + (if name == "" { "" } else { " {\"uuid\":\"" + name + "\"}" }) + "\n" + user_line("m" + seq.to_string()) }
+
+// What the station before says of its writes, each its number and the name it went under (0: it was read).
+fn clr_left(items : Array[(Int, String)]) -> String {
+  let taken : Array[MarkTaken] = []
+  for i in items { taken.push(MarkTaken::{ seq: i.0, first: false, id: i.1, text: "" }) }
+  taken_line(items.length(), taken)
+}
+
+// `line` but for its name, which it must have.
+fn clr_words(line : String) -> String {
+  let name = match base_codec::json_parse(line) { Ok(f) => field(f, "uuid"); Err(_) => "" }
+  debug_assert(name.length() == 36 && line.starts_with("{\"uuid\":\"" + name + "\","), "under a name: " + line)
+  "{" + line.slice(name.length() + 11, line.length())
+}
+
+test "claude reads: a message is read with the request that took it, not with one that went out as it was written" (w : World) {
+  station_sys::set_world(w)
+  // (said as each is taken, in the request, or both)
+  for how in ["each", "request", "both"] {
+    let asks = fn(all : Array[String], new : Array[String]) -> String {
+      (if how == "request" { "" } else { clr_took(new) }) + (if how == "each" { CLR_ASKS } else { clr_asks(all) })
+    }
+    let t = clr_turn(w, [(1, clr_steer(1))], [
+      fn(n : Array[String]) -> String { asks([n[0]], [n[0]]) },
+      // (as it was written, an answer cut off is gone on with, or the context is about to be compacted)
+      fn(n : Array[String]) -> String { asks([n[0]], []) },
+      fn(n : Array[String]) -> String { "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"compacting\"}\n" + asks([n[0], n[1]], [n[1]]) },
+      clr_over,
+    ], prompt=user_line("go"))
+    clr_says(t, "3:1")
+  }
+}
+
+test "claude reads: of two messages the one it took is read alone, and the turn goes on till the other is" (w : World) {
+  station_sys::set_world(w)
+  for first in [1, 2] {
+    let other = 3 - first
+    let t = clr_turn(w, [(1, clr_steer(1)), (1, clr_steer(2))], [
+      fn(n : Array[String]) -> String { clr_asks([n[0]]) },
+      clr_idle,
+      fn(n : Array[String]) -> String { clr_asks([n[0], n[first]]) },
+      clr_over,
+      // (it goes on by itself with what it holds, which is a turn of its own to it)
+      fn(n : Array[String]) -> String { clr_asks([n[other]]) },
+      clr_over,
+    ], prompt=user_line("go"))
+    clr_says(t, "3:" + first.to_string() + (if first == 2 { "!" } else { "" }) + " 5:" + other.to_string())
+  }
+}
+
+test "claude reads: a third message left behind as two are taken up holds the turn once more" (w : World) {
+  station_sys::set_world(w)
+  let t = clr_turn(w, [(1, clr_steer(1)), (1, clr_steer(2)), (1, clr_steer(3))], [
+    clr_idle,
+    clr_idle,
+    clr_idle,
+    clr_over,
+    fn(n : Array[String]) -> String { clr_asks([n[0], n[1]]) },
+    clr_over,
+    fn(n : Array[String]) -> String { clr_asks([n[2]]) },
+    clr_over,
+  ])
+  clr_says(t, "5:2 7:3")
+}
+
+// Its requests say the first 64 messages of their turn and no more.
+test "claude reads: a message past the 64th of its turn is read as it is taken" (w : World) {
+  station_sys::set_world(w)
+  let part = fn(n : Array[String], from : Int, to : Int) -> Array[String] {
+    let out : Array[String] = []
+    for i in from..<to { out.push(n[i]) }
+    out
+  }
+  for each in [true, false] {
+    let sends : Array[(Int, String)] = []
+    let steps : Array[(Array[String]) -> String] = []
+    for i in 1..=70 { sends.push((i, clr_steer(i))); steps.push(clr_idle) }
+    steps.push(fn(n : Array[String]) -> String { (if each { clr_took(n) } else { "" }) + clr_asks(part(n, 0, 64)) })
+    // (the list alone would leave six unread, and the turn would wait for them)
+    if !each { steps.push(fn(n : Array[String]) -> String { clr_took(part(n, 64, 70)) + clr_asks(part(n, 0, 64)) }) }
+    steps.push(clr_over)
+    clr_says(clr_turn(w, sends, steps), if each { "71:70" } else { "71:64 72:70" })
+  }
+}
+
+test "claude reads: a process that named what it took is believed when it names none, one from before reads all" (w : World) {
+  station_sys::set_world(w)
+  let reads = ClaudeReads::new()
+  let _ = clr_turn(w, [], [fn(n : Array[String]) -> String { clr_took(n) + CLR_ASKS }, clr_over], reads~, prompt=user_line("go"))
+  let steps = fn(took : Bool) -> Array[(Array[String]) -> String] {
+    [clr_idle, fn(_ : Array[String]) -> String { CLR_ASKS }, fn(n : Array[String]) -> String { (if took { clr_took(n) } else { "" }) + CLR_ASKS }, clr_over]
+  }
+  // (a turn it began by itself)
+  clr_says(clr_turn(w, [(1, clr_steer(1))], steps(true), reads~), "3:1")
+  clr_says(clr_turn(w, [(1, clr_steer(1))], steps(false)), "2:1")
+  // (the next station knows it too, before it heard a name)
+  let told = fn(names : Bool) -> ClaudeReads { ClaudeReads::new(names=snapshot_names(claude_snapshot("id", "r", parse_claude::Turn::new(), None, names~))) }
+  let next = fn(names : Bool) -> ClrTurn {
+    clr_turn(w, [(0, clr_left([(1, "a")]))], [fn(_ : Array[String]) -> String { CLR_ASKS }, fn(_ : Array[String]) -> String { clr_asks(["a"]) }, clr_over], reads=told(names))
+  }
+  clr_says(next(true), "2:1")
+  clr_says(next(false), "1:1")
+}
+
+test "claude reads: what a station before wrote is waited for by its names" (w : World) {
+  station_sys::set_world(w)
+  let asks = fn(name : String) -> ((Array[String]) -> String) { fn(_ : Array[String]) -> String { clr_asks([name]) } }
+  // (one under no name is read with any request, one written twice as either is taken)
+  clr_says(clr_turn(w, [(1, clr_left([(1, "a"), (2, ""), (3, "b,c")]))], [clr_idle, asks("c"), asks("a"), clr_over]), "2:2! 2:3! 3:1")
+  // (told of only once it was read)
+  clr_says(clr_turn(w, [(2, clr_left([(1, "a"), (2, "b")]))], [asks("a"), clr_idle, asks("b"), clr_over]), "2:1 3:2")
+  // (no more than what the turn began with: any reply answers it)
+  clr_says(clr_turn(w, [(1, clr_left([(1, "a"), (2, "b")])), (1, "seq:2 first\n")], [clr_idle, clr_idle, fn(_ : Array[String]) -> String { WMR_REPLIES + "\n" }, clr_over]), "3:2")
+  // (read before, as its runner says: neither waited for nor said again, nor is a command moved for it)
+  let runs = fn(_ : Array[String]) -> String { "{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"b1\",\"is_backgrounded\":false}\n" }
+  let t = clr_turn(w, [(0, clr_left([(1, "a"), (2, "b,c")])), (0, clr_left([(0, "a"), (0, "c")]))], [runs, clr_over], moves=true)
+  debug_assert(t.told == "" && t.wrote.length() == 0, "told [" + t.told + "], wrote [" + t.wrote.join(" ") + "]")
+  clr_says(clr_turn(w, [(0, clr_left([(1, "a"), (2, "b")])), (0, clr_left([(0, "a")]))], [clr_idle, asks("b"), clr_over]), "2:2")
+  // (said so only once its reply was over: the turn ends then, unless something else is unread)
+  clr_says(clr_turn(w, [(0, clr_left([(1, "a")])), (1, clr_left([(0, "a")]))], [clr_over]), "")
+  clr_says(clr_turn(w, [(0, clr_left([(1, "a"), (2, "b")])), (1, clr_left([(0, "a")]))], [clr_over, asks("b"), clr_over]), "2:2")
+}
+
+// A new station reads on from what the one before acknowledged. Its turn ends at the result only if all was read.
+test "claude reads: wherever the station goes, a message past the 64th of its turn is read there or by the next" (w : World) {
+  station_sys::set_world(w)
+  let name = fn(i : Int) -> String { "m" + i.to_string() }
+  let first : Array[String] = []
+  let sends : Array[(Int, String)] = []
+  let rows : Array[String] = []
+  for i in 1..=66 { sends.push((i, clr_steer(i, name=name(i)))); rows.push(CLR_BUSY); if i <= 64 { first.push(name(i)) } }
+  rows.push(clr_asks(first))
+  for i in 65..=66 { for row in [clr_took([name(i)]), CLR_BUSY, clr_asks(first)] { rows.push(row) } }
+  rows.push(CARRIED_RESULT)
+  let from = fn(at : Int) -> Array[(Array[String]) -> String] {
+    let out : Array[(Array[String]) -> String] = []
+    for i in at..<rows.length() { let row = rows[i]; out.push(fn(_ : Array[String]) -> String { row }) }
+    out
+  }
+  for goes in 66..<rows.length() {
+    let old = clr_turn(w, sends, from(0), goes~)
+    let read = if goes < 67 { 0 } else if goes < 70 { 64 } else if goes < 73 { 65 } else { 66 }
+    debug_assert(read == 0 || old.told.ends_with(":" + read.to_string()), "after " + goes.to_string() + ": told [" + old.told + "]")
+    // (nothing is read again but what took a message no request had yet)
+    debug_assert(goes - old.acked == (if goes == 68 || goes == 71 { 1 } else if goes == 69 || goes == 72 { 2 } else { 0 }), "after " + goes.to_string() + ": " + old.acked.to_string() + " acknowledged")
+    let left : Array[(Int, String)] = []
+    for i in read + 1..=66 { left.push((i - read, name(i))) }
+    // (each that was left unread is told with the request that has it)
+    let want : Array[String] = []
+    for r in [(66, 64), (69, 65), (72, 66)] { if r.1 > read { want.push((r.0 + 1 - old.acked).to_string() + ":" + (r.1 - read).to_string()) } }
+    clr_says(clr_turn(w, if left.length() == 0 { [] } else { [(0, clr_left(left))] }, from(old.acked)), want.join(" "))
+  }
+}
+
+test "claude reads: a command is moved for a message till that was read, whatever its requests" (w : World) {
+  station_sys::set_world(w)
+  let runs = "{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"b1\",\"is_backgrounded\":false}\n"
+  let t = clr_turn(w, [(1, clr_steer(1))], [
+    fn(n : Array[String]) -> String { clr_asks([n[0]]) },
+    fn(n : Array[String]) -> String { clr_asks([n[0]]) + runs },
+    fn(n : Array[String]) -> String { clr_asks([n[0], n[1]]) + runs },
+    clr_over,
+  ], prompt=user_line("go"), moves=true)
+  clr_says(t, "3:1")
+  debug_assert(t.wrote.length() == 4 && t.wrote[1] == "background_tasks" && t.wrote[3] == "background_tasks", "before it and once more: " + t.wrote.join(" "))
+}
+
+test "claude reads: every line goes under a name, and the runner is told those read" (w : World) {
+  station_sys::set_world(w)
+  let given = "11111111-1111-4111-8111-111111111111"
+  let mark = "{\"turn\":\"t-1\",\"first\":false,\"refs\":[[0,1,2]],\"uuid\":\"" + given + "\"}"
+  // (the station's own reminder, then a message)
+  let t = clr_turn(w, [(1, user_line("own")), (1, "seq:1 " + mark + "\n" + user_line("m1"))], [
+    fn(n : Array[String]) -> String { clr_asks([n[0]]) },
+    clr_idle,
+    fn(n : Array[String]) -> String { clr_asks([n[0], n[1]]) },
+    fn(n : Array[String]) -> String { clr_asks(n) },
+    clr_over,
+  ], prompt=user_line("go"))
+  clr_says(t, "3:own 4:1")
+  let words : Array[String] = []
+  for l in t.wrote { words.push(clr_words(l)) }
+  debug_assert(words == [user_line("go"), user_line("own"), user_line("m1")] && t.wrote[2].contains(given), "each once: " + t.wrote.join(""))
+  debug_assert(t.runner.length() == 4 && t.runner[1] == READ_FIRST && t.runner[3] == given, "told: " + t.runner.join(" "))
+  // (what the runner has of them goes by the same name)
+  let link = unheard_link(w)
+  link.named(mark)
+  (link.names().read)("t-1", "22222222-2222-4222-8222-222222222222")
+  debug_assert(link.read.length() == 0)
+  (link.names().read)("t-1", given)
+  debug_assert(link.read == [mark] && link.written.length() == 0)
+  // (a command is given as it is)
+  let c = clr_turn(w, [], [fn(_ : Array[String]) -> String { CLR_ASKS }, clr_over], prompt=user_line("/compact"), compact=true)
+  debug_assert(c.wrote == [user_line("/compact")] && c.runner == [""], c.wrote.join(""))
+}
+
+// Its agent had read the reminder by its next request, and the message only a whole step after that.
+test "claude reads: a message does not wait for the station's own reminder where the two are told apart" (w : World) {
+  station_sys::set_world(w)
+  for runtime in ["claude", "codex", "mar", "vibe"] {
+    let dir = fo_temp("own-reminder")
+    let db = hr_open_db(dir)
+    let owner = wt_test_owner(dir)
+    dreg_seed_base(db, WS_KEY, "t")
+    debug_assert(db.exec("UPDATE sessions SET runtime='" + runtime + "' WHERE key='" + WS_KEY + "'").is_ok())
+    let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), steerable: true, opening: false, queue: steer_queue(runtime) }
+    owner.active.set(WS_KEY, run)
+    debug_assert(run.steer_direct(user_line("the reminder"), 2000L) && wm_taken(run).contains("the reminder") && !run.steer_direct(user_line("another"), 2000L))
+    dreg_insert_incoming(db, WS_KEY, false, 100, "words", 2010L)
+    let given = fn(at : Int64) -> Bool { debug_assert(pt_deliver(w, db, owner, WS_KEY, [], [], at).is_ok()); wm_taken(run).contains("words") }
+    let read = fn() -> Bool { dreg_stamp_of(db, WS_KEY, false, "words") >= 0L }
+    let apart = runtime != "vibe"
+    debug_assert(given(2050L) == apart, runtime + ": given at once")
+    if apart { debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Wrote, 2060L).is_ok() && run.queue.written.length() == 1, runtime + ": written") }
+    debug_assert(handle_turn_written(db, owner, WS_KEY, "t", 2070L).is_ok() && handle_turn_read(db, owner, WS_KEY, "t", at_ms=2080L).is_ok() && !run.direct_in_flight() && !read(), runtime + ": the reminder read, the message not")
+    if !apart { debug_assert(given(2090L) && batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Wrote, 2095L).is_ok(), runtime + ": given then") }
+    debug_assert(run.has_unread_in(1L) && !run.steer_direct(user_line("another"), 2100L), runtime + ": it waits to be read")
+    debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2110L).is_ok() && read() && !run.unread, runtime + ": read")
+    run.input.release(w)
+    ws_close(dir, db)
+  }
+}
+
+test "claude reads: a message read before the reminder is delivered, the hand-over's too" (w : World) {
+  station_sys::set_world(w)
+  for over in [false, true] {
+    let (dir, db, owner, run) = ws_written(w, "before-own")
+    run.direct_ack = DIRECT_ACK_BOTH
+    if over { ws_hand_over(dir, db, owner) } else { debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2200L).is_ok()) }
+    debug_assert(dreg_stamp_of(db, WS_KEY, false, "unread words") == 2200L && ws_rows(db) == (if over { 1L } else { 0L }), "the reminder is still under way")
+    ws_close(dir, db)
+  }
+}
+
+test "claude reads: MAR says of the reminder and of a message apart that it read them" {
+  let input = warm_input("01M9MM82A0MM7RNDKB8F4FM54C")
+  let link = wo_mar(cl_noop_io(), fn(_ : String) -> Unit { () })
+  link.p.session = input.resume
+  link.last = 3L
+  let batches : Map[Int64, Int] = Map::new()
+  batches.set(2L, 0)
+  batches.set(3L, 1)
+  let read = fn(upto : Int) -> String {
+    debug_assert(link.status(input, mar_json("{\"session_id\":\"" + input.resume + "\",\"protocol_version\":1,\"config_revision\":1,\"binding\":{\"workspace\":\"/test\",\"profile_id\":\"p\"},\"active_turn\":{},\"last_consumed_input_id\":\"" + upto.to_string() + "\"}"), batches).is_ok())
+    let out : Array[String] = []
+    for r in rdl_drain_requests(input.sessions) { match r { Read(_, _) => out.push("own"); SteerReceipt(_, _, seq, Through) => out.push(seq.to_string()); _ => out.push("?") } }
+    out.join(" ")
+  }
+  debug_assert(read(1) == "" && read(2) == "own" && read(2) == "" && read(3) == "1" && read(3) == "")
+}
+
+// Two writes of a turn, the second of a message and a letter, as the station goes: each is in flight by itself again.
+test "claude reads: a turn taken up waits for each write by itself, in the order they were written" (w : World) {
+  station_sys::set_world(w)
+  let (dir, db, owner, _) = ws_written(w, "each-write")
+  dreg_insert_incoming(db, WS_KEY, false, 101, "later words", 2110L)
+  dreg_insert_incoming(db, WS_KEY, true, 102, "later letter", 2110L)
+  debug_assert(pt_deliver(w, db, owner, WS_KEY, [], [], 2120L).is_ok() && batch_receipt(db, owner, WS_KEY, "t", 2, BatchReceipt::Wrote, 2130L).is_ok() && ws_rows(db) == 3L)
+  let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), steerable: true, opening: false, queue: steer_queue("claude") }
+  let next = wt_test_owner(dir)
+  next.active.set(WS_KEY, run)
+  debug_assert(written_steers_taken_up(db, WS_KEY, run, run.input).is_ok())
+  let taken = taken_of(wm_taken(run)).unwrap_or([])
+  debug_assert(taken.length() == 2 && taken[0].seq == 1 && taken[1].seq == 2 && taken[0].id != taken[1].id && wm_taken(run) == "", "in one line")
+  debug_assert(run.queue.written.length() == 2 && run.queue.written[0].pending.deliveries.length() == 1 && run.queue.written[1].pending.deliveries.length() == 2)
+  debug_assert(batch_receipt(db, next, WS_KEY, "t", 2, BatchReceipt::Echo, 2300L).is_ok())
+  debug_assert(dreg_stamp_of(db, WS_KEY, false, "later words") == 2300L && dreg_stamp_of(db, WS_KEY, true, "later letter") == 2300L && dreg_stamp_of(db, WS_KEY, false, "unread words") == -1L && ws_rows(db) == 1L, "the later one read alone")
+  debug_assert(batch_receipt(db, next, WS_KEY, "t", 1, BatchReceipt::Through, 2400L).is_ok() && dreg_stamp_of(db, WS_KEY, false, "unread words") == 2400L && ws_rows(db) == 0L)
+  ws_close(dir, db)
+}

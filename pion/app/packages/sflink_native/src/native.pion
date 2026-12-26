@@ -24,18 +24,26 @@ extern "C" fn pion_sflink_post_ev(channel : Ptr, ch_len : Int64, json : Ptr, jso
 extern "C" fn pion_sflink_spawn_worker() -> Int
 extern "C" fn pion_sflink_free(p : Ptr) -> Unit
 
+enum SflinkCtrl {
+  Stop
+  AccountChanged(String)
+  SystemWake
+  Cmd(link_ui::Cmd)
+  PumpEvents
+}
+
 struct SflinkLive {
   gen : Int
-  worker : ui::Worker[link_ui::Cmd, link_ui::Ev]
-  handle : link_runtime::LinkRuntimeHandle
-  stop_ch : Channel[Int]
+  ctrl_ch : Channel[SflinkCtrl]
+  pump_queued : AtomicInt
 }
 
 struct SflinkPendingLaunch {
   gen : Int
   world : World
-  host : link_ui::LinkPluginHost
+  owner : String
   root_home_dir : String
+  ui_ctx : ui::WorkerCtx[link_ui::Cmd, link_ui::Ev]
 }
 
 struct SflinkState {
@@ -45,7 +53,6 @@ struct SflinkState {
   mut live : Option[SflinkLive]
   mut pending : Option[SflinkPendingLaunch]
   mut account : (String, String, String)
-  auth_book : AuthCallbackBook[(link_ui::MonoidIdentityTokenResult) -> Unit]
 }
 
 // monoid-process-global: thread-safe mutex coordinating UI thread and the single optional monoid.link worker thread.
@@ -56,70 +63,61 @@ let sl_state : Mutex[SflinkState] = Mutex::new(SflinkState::{
   live: None,
   pending: None,
   account: ("", "", ""),
-  auth_book: AuthCallbackBook::new(),
 })
 
-// monoid-process-global: what the runtime asked of the person's station, on its way to the UI thread. An invite's token
-// is in it: the message that wakes the UI carries nothing.
-let sl_station_asks : Channel[link_ui::StationCall] = Channel::new(0)
-
-// monoid-process-global: UI-thread-only active Source and fixture override.
+// monoid-process-global: UI-thread-only active Source, worker pair, auth callbacks, and fixture override.
 let sl_ui_src : signals::Ref[Option[sfbase::Source]] = signals::ref_new(Option::None)
 /// What the last identity asked was refused with, which the page says under its reason ("": none, or one came since).
 let sl_refused : signals::Signal[String] = signals::signal("", same=fn(a, b) { a == b })
+// monoid-process-global: UI-thread-only worker bridge for the active embedded runtime generation.
+let sl_ui_worker : signals::Ref[Option[(Int, ui::Worker[link_ui::Cmd, link_ui::Ev], ui::WorkerCtx[link_ui::Cmd, link_ui::Ev])]] = signals::ref_new(Option::None)
+// monoid-process-global: UI-thread-only pending auth.identityToken callbacks (registered and settled on the UI thread).
+let sl_auth_book : AuthCallbackBook[(link_ui::MonoidIdentityTokenResult) -> Unit] = AuthCallbackBook::new()
 let sl_ready_gen : signals::Signal[Int] = signals::signal(0, same=fn(a, b) { a == b })
-// (told as a chat's link waits to be opened: sfbase::monoid_link_waiting_take)
 // monoid-process-global: what was open and unsent in the plugin's window while that is closed, in memory alone.
 let sl_kept : link_ui::PageKept = link_ui::PageKept::new()
-let sl_link_waits : signals::Signal[Int] = signals::signal(0, same=fn(a, b) { a == b })
-// (the workspace each AI was asked for in: what follows is asked there, though another is in view by then)
-let sl_asked_in : signals::Ref[Array[(String, String)]] = signals::ref_new([])
 let sl_fixture_snap : signals::Ref[Option[(Bool) -> link_ui::UiSnapshot]] = signals::ref_new(Option::None)
 
 fn read_c_dir() -> String {
-  let len_buf = ptr_alloc(8L)
-  ptr_write_i64(len_buf, 0L, 0L)
-  let p = pion_sflink_get_data_dir(len_buf)
-  let n = ptr_read_i64(len_buf, 0L)
-  ptr_free(len_buf)
+  let len_buf = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(len_buf, 0L, 0L) }
+  let p = unsafe { pion_sflink_get_data_dir(len_buf) }
+  let n = unsafe { ptr_read_i64(len_buf, 0L) }
+  unsafe { ptr_free(len_buf) }
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
-      pion_sflink_free(p)
+      unsafe { pion_sflink_free(p) }
     }
     return ""
   }
-  let s = bytes_from_ptr(p, n.to_int()).to_string()
-  pion_sflink_free(p)
+  let s = unsafe { bytes_from_ptr(p, n.to_int()) }.to_string()
+  unsafe { pion_sflink_free(p) }
   s
 }
 
 fn sflink_data_dir() -> String {
   let base = read_c_dir()
-  if base == "" {
-    return ""
-  }
-  if base.ends_with("/") || base.ends_with("\\") {
-    base + "monoid-link"
-  } else {
-    base + "/monoid-link"
-  }
+  if base == "" { return "" }
+  if base.ends_with("/") || base.ends_with("\\") { base + "monoid-link" } else { base + "/monoid-link" }
 }
 
 fn post_ui_json(channel : String, body : String) -> Unit {
-  pion_sflink_post_ev(
+  unsafe { pion_sflink_post_ev(
     str_data_ptr(channel),
     channel.length().to_int64(),
     str_data_ptr(body),
     body.length().to_int64(),
-  )
+  ) }
 }
 
 fn finish_auth_cb(req_id : Int, expected_sub : String, res : link_ui::MonoidIdentityTokenResult) -> Unit {
-  let mut taken : Option[((link_ui::MonoidIdentityTokenResult) -> Unit, Bool)] = None
+  let mut enabled = false
+  let mut cur_sub = ""
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
-    taken = st.auth_book.take(req_id, st.coord.enabled, st.account.0, expected_sub)
+    enabled = st.coord.enabled
+    cur_sub = st.account.0
   })
-  match taken {
+  match sl_auth_book.take(req_id, enabled, cur_sub, expected_sub) {
     Some((cb, true)) => {
       if res is link_ui::MonoidIdentityTokenResult::Ok(_) {
         sl_refused.set("")
@@ -150,105 +148,21 @@ fn host_world() -> Option[World] {
 }
 
 fn let_go_auth_cbs() -> Unit {
-  let mut left : Array[(link_ui::MonoidIdentityTokenResult) -> Unit] = []
-  sl_state.with_lock(fn(st : SflinkState) -> Unit { left = st.auth_book.take_all() })
+  let left = sl_auth_book.take_all()
   for cb in left { cb(ask_again()) }
 }
 
-/// Takes what the runtime asks of the station off `calls` until it closes, each to be asked by the UI thread.
-fn forward_station_calls(calls : Channel[link_ui::StationCall]) -> Unit {
-  while calls.recv() is Some(call) {
-    match sl_station_asks.try_send(call) {
-      Ok(_) => post_ui_json("sflink.station", "{}")
-      Err(_) => call.answer(no_station_answer())
-    }
-  }
-}
-
-/// What waits to be asked is not asked: its account is left, or the runtime with it.
-fn drop_station_asks() -> Unit {
-  while sl_station_asks.try_recv() is Ok(Some(call)) { call.answer(no_station_answer()) }
-}
-
-fn no_station_answer() -> link_ui::StationAnswer { link_ui::StationAnswer::{ status: 0, body: "", ai: "" } }
-
-/// What `ask` is to the core (`linkRoom.ask`).
-fn station_params(ask : link_ui::StationAsk, workspace : String) -> codec::Json {
-  let of = fn(action : String, request : String, more : Array[(String, codec::Json)]) -> codec::Json {
-    codec::Json::Object(collections::ordered_map_from_array(collections::arr_concat([
-      ("workspace", codec::Json::String(workspace)), ("action", codec::Json::String(action)), ("request", codec::Json::String(request)),
-    ], more)))
-  }
-  match ask {
-    link_ui::StationAsk::Prepare(r) => of("prepare", r.request, [
-      ("role", codec::Json::String(if r.inviter { "inviter" } else { "guest" })),
-      ("task", codec::Json::String(r.task)),
-      ("inviterName", codec::Json::String(r.inviter_name)),
-      ("again", if r.again { codec::Json::True } else { codec::Json::False }),
-    ])
-    link_ui::StationAsk::Enter(request, token) => of("enter", request, [("token", codec::Json::String(token))])
-    link_ui::StationAsk::Cancel(request) => of("cancel", request, [])
-  }
-}
-
-/// What the core says of it, as the runtime takes it. One it refused itself reached no station.
-fn station_answered(res : Result[codec::Json, codec::Json]) -> link_ui::StationAnswer {
-  match res {
-    Ok(j) => link_ui::StationAnswer::{
-      status: settings::number(Some(j), "status").to_int(),
-      body: match settings::field(Some(j), "body") { Some(codec::Json::Null) | None => "", Some(b) => b.stringify() },
-      ai: settings::text(Some(j), "ai"),
-    }
-    Err(_) => no_station_answer()
-  }
-}
-
-/// The workspace `ask` goes to: the one in view as its AI is asked for, kept for all that follows.
-fn asked_in(ask : link_ui::StationAsk, src : sfbase::Source) -> String {
-  let request = match ask {
-    link_ui::StationAsk::Prepare(r) => r.request
-    link_ui::StationAsk::Enter(r, _) => r
-    link_ui::StationAsk::Cancel(r) => r
-  }
-  for p in sl_asked_in.v {
-    if p.0 == request { return p.1 }
-  }
-  let ws = match signals::untracked(fn() { sfbase::workspace_in_view(src).0 }) { Some(w) => w.id, None => "" }
-  if ask is link_ui::StationAsk::Prepare(_) && ws != "" {
-    let kept = if sl_asked_in.v.length() >= 64 { collections::arr_drop(sl_asked_in.v, 1) } else { sl_asked_in.v }
-    sl_asked_in.v = collections::arr_concat(kept, [(request, ws)])
-  }
-  ws
-}
-
-fn handle_station_post(_raw : String, _bytes : Option[Bytes]) -> Unit {
-  let mut signed_in = false
-  sl_state.with_lock(fn(st : SflinkState) -> Unit { signed_in = st.coord.enabled && st.account.0 != "" })
-  while sl_station_asks.try_recv() is Ok(Some(call)) {
-    match sl_ui_src.v {
-      Some(src) if signed_in => {
-        let ws = asked_in(call.ask, src)
-        if ws == "" {
-          call.answer(no_station_answer())
-        } else {
-          (src.call)("linkRoom.ask", station_params(call.ask, ws), fn(res) { call.answer(station_answered(res)) })
-        }
-      }
-      _ => call.answer(no_station_answer())
-    }
-  }
-}
-
-/// `calls`: where the runtime's asks of the station go (None: the page's own, which asks none).
-fn make_embedded_host(calls : Option[Channel[link_ui::StationCall]]) -> link_ui::LinkPluginHost {
+/// Existing AI sessions still report through linkRooms. New invitations go on the
+/// clipboard, so neither the page nor its worker has a channel to start a room.
+fn make_embedded_host(owner? : String) -> link_ui::LinkPluginHost {
   link_ui::LinkPluginHost::{
     embedded_in_monoid: true,
     request_monoid_identity_token: fn(nonce : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
-      let mut req_id = 0
       let mut allowed = false
+      let mut cur_sub = ""
       sl_state.with_lock(fn(st : SflinkState) -> Unit {
-        if st.coord.enabled && st.account.0 != "" {
-          req_id = st.auth_book.register(st.account.0, done)
+        if st.coord.enabled && st.account.0 != "" && owner.unwrap_or(st.account.0) == st.account.0 {
+          cur_sub = st.account.0
           allowed = true
         }
       })
@@ -257,11 +171,12 @@ fn make_embedded_host(calls : Option[Channel[link_ui::StationCall]]) -> link_ui:
         done(link_ui::MonoidIdentityTokenResult::SignedOut)
         return ()
       }
+      let req_id = sl_auth_book.register(cur_sub, done)
       post_ui_json("sflink.auth", identity_ask_body(req_id, nonce, false))
     },
     monoid_account_sub: fn() -> String {
       let mut s = ""
-      sl_state.with_lock(fn(st : SflinkState) -> Unit { s = st.account.0 })
+      sl_state.with_lock(fn(st : SflinkState) -> Unit { if owner.unwrap_or(st.account.0) == st.account.0 { s = st.account.0 } })
       s
     },
     monoid_account_label: fn() -> String {
@@ -280,9 +195,8 @@ fn make_embedded_host(calls : Option[Channel[link_ui::StationCall]]) -> link_ui:
       ui::clipboard_set_then(sfbase::monoid_link_given(txt), fn(_ok : Bool) -> Unit { () })
     },
     on_open_url: fn(url : String) -> Unit {
-      let _ = hostapi::open_url(url)
+      let _ = hostapi::open_url(sfbase::monoid_link_given(url))
     },
-    // (the worker's too, on its own thread: what only the page has is given as it is mounted, hosted_in)
     on_exit_plugin: None,
     back_hook: None,
     dark_mode: None,
@@ -290,7 +204,8 @@ fn make_embedded_host(calls : Option[Channel[link_ui::StationCall]]) -> link_ui:
     on_share_link: None,
     on_mend_ai: None,
     sign_in_code: None,
-    link_station: calls,
+    link_station: None,
+    app_version: None,
     room_statuses: None,
     ai_sessions: None,
     window_keys: None,
@@ -357,10 +272,8 @@ fn window_keys_over(frame : sfbase::MonoidLinkFrame) -> link_ui::WindowKeys {
     none
   } else if frame.is_mobile {
     link_ui::WindowKeys::{ ..none, band: sf::window_keys_band_now() }
-  } else if frame.window > 0 {
-    link_ui::WindowKeys::{ ..none, room: sf::window_keys_room_at(link_ui::window_buttons_middle()) + 12.0 }
   } else {
-    link_ui::WindowKeys::{ ..none, room: sf::window_keys_room(roots=ui::tree_corner_roots_now()) + 12.0 }
+    link_ui::WindowKeys::{ ..none, room: sf::window_keys_room_at(link_ui::window_buttons_middle()) + 12.0 }
   }
 }
 
@@ -383,7 +296,7 @@ fn mend_ai(src : sfbase::Source, why : link_ui::AiTrouble) -> Option[() -> Unit]
     // (the AI that comes is the one a new chat begins with: chosen there)
     link_ui::AiTrouble::UsedUp(_) => Some(fn() { sfbase::open_page(.NewChat) })
     link_ui::AiTrouble::NotInWorkspace => Some(fn() { sfpages::open_workspaces(src, sf::Anchor::Unanchored) })
-    link_ui::AiTrouble::SignedOut | link_ui::AiTrouble::Other => None
+    link_ui::AiTrouble::SignedOut | link_ui::AiTrouble::KeptOut(_) | link_ui::AiTrouble::Other => None
   }
 }
 
@@ -517,17 +430,14 @@ fn handle_auth_post(raw : String, _bytes : Option[Bytes]) -> Unit {
   let req_id = settings::number(parsed, "req_id").to_int()
   let nonce = settings::text(parsed, "nonce")
   let again = settings::flag(parsed, "again")
-  if req_id <= 0 {
-    return ()
-  }
+  if req_id <= 0 { return () }
   let mut req_sub = ""
   let mut enabled = false
-  let mut matches = false
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
     enabled = st.coord.enabled
     req_sub = st.account.0
-    matches = st.auth_book.has_matching(req_id, req_sub)
   })
+  let matches = sl_auth_book.has_matching(req_id, req_sub)
   if !enabled || req_sub == "" {
     identity_noted("no-account", "")
     finish_auth_cb(req_id, req_sub, link_ui::MonoidIdentityTokenResult::SignedOut)
@@ -599,97 +509,148 @@ fn handle_ready_post(raw : String, _bytes : Option[Bytes]) -> Unit {
       _ => ()
     }
   })
-  if live_gen > 0 {
-    sl_ready_gen.set(live_gen)
+  if live_gen > 0 { sl_ready_gen.set(live_gen) }
+}
+
+/// Worker-thread-only `LinkPluginHost` for `start_link_plugin_runtime` (reads only `embedded_in_monoid`,
+/// `monoid_account_sub`, and `relay_origin`; never touches UI-thread state).
+fn make_worker_host(owner? : String) -> link_ui::LinkPluginHost {
+  link_ui::LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_nonce : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(link_ui::MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String {
+      let mut s = ""
+      sl_state.with_lock(fn(st : SflinkState) -> Unit { if owner.unwrap_or(st.account.0) == st.account.0 { s = st.account.0 } })
+      s
+    },
+    monoid_account_label: fn() -> String { "" },
+    monoid_user_name: fn() -> String { "" },
+    relay_origin: link_ui::DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() -> Unit { () },
+    on_copy_text: fn(_txt : String) -> Unit { () },
+    on_open_url: fn(_url : String) -> Unit { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+    send_button: None,
+    on_share_link: None,
+    on_mend_ai: None,
+    sign_in_code: None,
+    link_station: None,
+    app_version: None,
+    room_statuses: None,
+    ai_sessions: None,
+    window_keys: None,
+    own_window: None,
+    language: fn() { "zh" },
   }
 }
 
 pub extern "C" fn pion_sflink_worker_entry() -> Unit {
   run_serial_worker_loop(
-    sl_state,
-    fn(st : SflinkState) -> SerialPop[SflinkPendingLaunch] {
-      match st.pending {
-        Some(item) => {
-          st.pending = None
-          if st.coord.can_start(item.gen) {
-            SerialPop::Run(item.gen, item)
-          } else {
-            st.coord = st.coord.mark_stopped(item.gen)
-            SerialPop::Skip
+    fn() -> SerialPop[SflinkPendingLaunch] {
+      let mut step : SerialPop[SflinkPendingLaunch] = SerialPop::Exit
+      sl_state.with_lock(fn(st : SflinkState) -> Unit {
+        step = match st.pending {
+          Some(item) => {
+            st.pending = None
+            if st.coord.can_start(item.gen) {
+              SerialPop::Run(item.gen, item)
+            } else {
+              st.coord = st.coord.mark_stopped(item.gen)
+              SerialPop::Skip
+            }
+          }
+          None => {
+            st.worker_running = false
+            SerialPop::Exit
           }
         }
-        None => {
-          st.worker_running = false
-          SerialPop::Exit
-        }
-      }
+      })
+      step
     },
     fn(gen : Int, item : SflinkPendingLaunch) -> Unit {
       // Re-check generation right before entering `scope` so a disable between dequeue and start does zero work.
       let mut still_valid = false
-      let mut started_sub = ""
       sl_state.with_lock(fn(st : SflinkState) -> Unit {
         still_valid = st.coord.can_start(gen)
-        started_sub = st.account.0
       })
-      if !still_valid {
-        return ()
-      }
-      let calls = item.host.link_station
+      if !still_valid { return () }
       let world = item.world
       let conn_log : Channel[link_runtime::LinkConnEvent] = Channel::new(64)
-      let hear_no_more = fn() -> Unit {
-        match calls { Some(c) => c.close(), None => () }
-        conn_log.close()
-      }
       scope(item.world, fn(s : Scope) -> Unit {
-        match calls { Some(c) => spawn(s, fn() -> Unit { forward_station_calls(c) }), None => () }
-        spawn(s, fn() -> Unit { keep_link_faults(world, sflink_data_dir(), conn_log, fn() { post_ui_json("sflink.faults", "{}") }) })
-        let (worker, handle) = link_runtime::start_link_plugin_runtime(
+        let conn_log_fwd = conn_log
+        let world_fwd = world
+        spawn(s, fn() -> Unit { keep_link_faults(world_fwd, sflink_data_dir(), conn_log_fwd, fn() { post_ui_json("sflink.faults", "{}") }) })
+        let (rt_worker, handle) = link_runtime::start_link_plugin_runtime(
           item.world,
           s,
-          item.host,
+          make_worker_host(owner=item.owner),
           item.root_home_dir,
           "",
           "",
           conn_log=Some(conn_log),
         )
-        let stop_ch : Channel[Int] = Channel::new(1)
+        let ctrl_ch : Channel[SflinkCtrl] = Channel::new(0)
+        let pump_queued = AtomicInt::new(0)
         let mut accepted = false
-        let mut sync_sub_after_start : Option[String] = None
         sl_state.with_lock(fn(st : SflinkState) -> Unit {
           let (next_coord, ok) = st.coord.commit_started(gen)
           st.coord = next_coord
           if ok {
             accepted = true
-            st.live = Some(SflinkLive::{
-              gen: gen,
-              worker: worker,
-              handle: handle,
-              stop_ch: stop_ch,
-            })
-            if st.account.0 != started_sub {
-              sync_sub_after_start = Some(st.account.0)
-            }
+            st.live = Some(SflinkLive::{ gen: gen, ctrl_ch: ctrl_ch, pump_queued: pump_queued })
           }
         })
         if !accepted {
           handle.shutdown()
-          hear_no_more()
-          stop_ch.close()
+          conn_log.close()
+          ctrl_ch.close()
           return ()
         }
-        match sync_sub_after_start {
-          Some(cur_sub) => handle.notify_host_account_changed(cur_sub)
-          None => ()
+        let ui_ctx_cmd = item.ui_ctx
+        let ui_ctx_ev = item.ui_ctx
+        let ctrl_for_cmd = ctrl_ch
+        spawn(s, fn() -> Unit {
+          while ui_ctx_cmd.recv() is Some(cmd) {
+            if !ctrl_for_cmd.send(SflinkCtrl::Cmd(move cmd)) { break }
+          }
+        })
+        let flush_events = fn() -> Unit {
+          pump_queued.store(0)
+          if rt_worker.has_pending() {
+            for ev_item in rt_worker.take_events() {
+              ui_ctx_ev.emit_with_cause(ev_item.0, ev_item.1)
+            }
+          }
         }
+        flush_events()
         let ready_json = codec::Json::Object(collections::ordered_map_from_array([
           ("gen", codec::Json::Number(gen.to_double(), Option::None)),
         ])).stringify()
         post_ui_json("sflink.ready", ready_json)
-        let _ = stop_ch.recv()
+        while true {
+          match ctrl_ch.recv() {
+            Some(SflinkCtrl::Cmd(cmd)) => {
+              let _ = rt_worker.send(move cmd)
+              flush_events()
+            }
+            Some(SflinkCtrl::PumpEvents) => flush_events()
+            Some(SflinkCtrl::AccountChanged(sub)) => {
+              handle.notify_host_account_changed(sub)
+              flush_events()
+            }
+            Some(SflinkCtrl::SystemWake) => {
+              handle.notify_system_wake()
+              flush_events()
+            }
+            Some(SflinkCtrl::Stop) | None => break
+          }
+        }
         handle.shutdown()
-        hear_no_more()
+        conn_log.close()
         sl_state.with_lock(fn(st : SflinkState) -> Unit {
           match st.live {
             Some(lv) if lv.gen == gen => st.live = None
@@ -698,20 +659,46 @@ pub extern "C" fn pion_sflink_worker_entry() -> Unit {
         })
       })
     },
-    fn(st : SflinkState, gen : Int) -> Unit {
-      st.coord = st.coord.mark_stopped(gen)
+    fn(gen : Int) -> Unit {
+      sl_state.with_lock(fn(st : SflinkState) -> Unit {
+        st.coord = st.coord.mark_stopped(gen)
+      })
     },
   )
 }
 
+fn pump_rt_events() -> Unit {
+  match sl_ui_worker.v {
+    Some((wgen, _, _)) => {
+      let mut ctrl_opt : Option[Channel[SflinkCtrl]] = None
+      sl_state.with_lock(fn(st : SflinkState) -> Unit {
+        match st.live {
+          Some(lv) if lv.gen == wgen && st.coord.enabled => {
+            if lv.pump_queued.load() == 0 {
+              lv.pump_queued.store(1)
+              ctrl_opt = Some(lv.ctrl_ch)
+            }
+          }
+          _ => ()
+        }
+      })
+      match ctrl_opt {
+        Some(ch) => { let _ = ch.send(SflinkCtrl::PumpEvents) }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
 fn ensure_started() -> Int {
   let root_dir = sflink_data_dir()
-  if root_dir == "" {
-    return 0
-  }
+  if root_dir == "" { return 0 }
   let mut spawn_gen = 0
   let mut need_spawn = false
   let mut active_gen = 0
+  let (next_worker, next_ctx) : (ui::Worker[link_ui::Cmd, link_ui::Ev], ui::WorkerCtx[link_ui::Cmd, link_ui::Ev]) = ui::Worker::pair()
+  let mut started_gen = 0
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
     st.coord = st.coord.enable()
     let (next_coord, req) = st.coord.begin_mount()
@@ -720,21 +707,15 @@ fn ensure_started() -> Int {
       Some(g) => {
         match st.world {
           Some(w) => {
-            st.pending = Some(SflinkPendingLaunch::{
-              gen: g,
-              world: w,
-              host: make_embedded_host(Some(Channel::new(0))),
-              root_home_dir: root_dir,
-            })
+            started_gen = g
+            st.pending = Some(SflinkPendingLaunch::{ gen: g, world: w, owner: st.account.0, root_home_dir: root_dir, ui_ctx: next_ctx })
             if !st.worker_running {
               st.worker_running = true
               need_spawn = true
               spawn_gen = g
             }
           }
-          None => {
-            st.coord = st.coord.mark_stopped(g)
-          }
+          None => st.coord = st.coord.mark_stopped(g)
         }
       }
       None => {
@@ -745,13 +726,29 @@ fn ensure_started() -> Int {
       }
     }
   })
+  if started_gen > 0 {
+    match sl_ui_worker.v {
+      Some((_, old_w, _)) => old_w.close()
+      None => ()
+    }
+    sl_ui_worker.v = Some((started_gen, next_worker, next_ctx))
+  } else {
+    next_worker.close()
+  }
   if need_spawn {
-    if pion_sflink_spawn_worker() == 0 {
+    if (unsafe { pion_sflink_spawn_worker() }) == 0 {
       sl_state.with_lock(fn(st : SflinkState) -> Unit {
         st.worker_running = false
         st.pending = None
         st.coord = st.coord.mark_stopped(spawn_gen)
       })
+      match sl_ui_worker.v {
+        Some((wg, old_w, _)) if wg == spawn_gen => {
+          old_w.close()
+          sl_ui_worker.v = Option::None
+        }
+        _ => ()
+      }
       return 0
     }
     return 0
@@ -760,7 +757,7 @@ fn ensure_started() -> Int {
 }
 
 fn sflink_shutdown() -> Unit {
-  let mut to_stop : Option[SflinkLive] = None
+  let mut ctrl_opt : Option[Channel[SflinkCtrl]] = None
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
     let (next_coord, taken) = st.coord.disable_and_take_active()
     st.coord = next_coord
@@ -769,7 +766,7 @@ fn sflink_shutdown() -> Unit {
       Some(g) => {
         match st.live {
           Some(lv) if lv.gen == g => {
-            to_stop = Some(lv)
+            ctrl_opt = Some(lv.ctrl_ch)
             st.live = None
           }
           _ => ()
@@ -778,73 +775,66 @@ fn sflink_shutdown() -> Unit {
       None => ()
     }
   })
+  match sl_ui_worker.v {
+    Some((_, old_w, _)) => {
+      old_w.close()
+      sl_ui_worker.v = Option::None
+    }
+    None => ()
+  }
   let_go_auth_cbs()
   sl_kept.forget()
   sl_refused.set("")
-  drop_station_asks()
   sl_ready_gen.set(0)
-  match to_stop {
-    Some(lv) => {
-      lv.handle.shutdown()
-      lv.stop_ch.close()
+  match ctrl_opt {
+    Some(ch) => {
+      let _ = ch.send(SflinkCtrl::Stop)
+      ch.close()
     }
     None => ()
   }
 }
 
 fn sflink_account_changed(sub : String, label : String, name : String) -> Unit {
-  let mut handle_opt : Option[link_runtime::LinkRuntimeHandle] = None
-  let mut left = false
-  let mut one_left = false
+  // A runtime belongs to the account that opened its previous chats. Stop it and
+  // invalidate queued starts before publishing another account to the host.
+  let mut old = ""
+  sl_state.with_lock(fn(st : SflinkState) -> Unit { old = st.account.0 })
+  let leaving = old != "" && old != sub
+  if leaving { sflink_shutdown() }
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
-    let sub_changed = st.account.0 != sub
-    left = sub_changed
-    one_left = sub_changed && st.account.0 != ""
     st.account = (sub, label, name)
-    let (next_coord, fwd) = st.coord.note_account_changed(sub, label, name)
-    st.coord = next_coord
-    if fwd {
-      match st.live {
-        Some(lv) => handle_opt = Some(lv.handle)
-        None => ()
-      }
-    }
+    st.coord = st.coord.seed_account(sub, label, name)
   })
-  if left {
-    sl_kept.forget()
-    drop_station_asks()
-  }
   match host_world() {
     Some(w) => {
       faults_account(w, sflink_data_dir(), sub)
-      if one_left { window_chat_drop(w, sflink_data_dir()) }
+      if leaving { window_chat_drop(w, sflink_data_dir()) }
     }
     None => ()
   }
-  match handle_opt {
-    Some(h) => h.notify_host_account_changed(sub)
-    None => ()
-  }
-  if left { sl_refused.set("") }
-  // (only where the account itself changed, never its name or address; after the runtime is told, which asks as the
-  // account that is here now)
-  if left { let_go_auth_cbs() }
+}
+
+fn previous_account() -> Option[String] {
+  let mut sub = ""
+  sl_state.with_lock(fn(st : SflinkState) -> Unit { sub = st.account.0 })
+  if host_world() is Some(w) && previous_chats(w, sflink_data_dir(), sub) { Some(sub) } else { None }
 }
 
 fn sflink_system_wake() -> Unit {
-  let mut handle_opt : Option[link_runtime::LinkRuntimeHandle] = None
+  let mut ctrl_opt : Option[Channel[SflinkCtrl]] = None
   sl_state.with_lock(fn(st : SflinkState) -> Unit {
     let (next_coord, fwd) = st.coord.note_system_wake()
     st.coord = next_coord
     if fwd {
       match st.live {
-        Some(lv) => handle_opt = Some(lv.handle)
+        Some(lv) => ctrl_opt = Some(lv.ctrl_ch)
         None => ()
       }
     }
   })
-  match handle_opt {
-    Some(h) => h.notify_system_wake()
+  match ctrl_opt {
+    Some(ch) => { let _ = ch.send(SflinkCtrl::SystemWake) }
     None => ()
   }
 }
@@ -887,6 +877,7 @@ fn sflink_mount(parent : view::View, src : sfbase::Source, frame : sfbase::Monoi
         on_mend_ai: None,
         sign_in_code: None,
         link_station: None,
+        app_version: None,
         room_statuses: None,
         ai_sessions: None,
         window_keys: None,
@@ -903,27 +894,17 @@ fn sflink_mount(parent : view::View, src : sfbase::Source, frame : sfbase::Monoi
           is_mobile=is_mobile,
           initial_dark=sf::theme().dark,
           initial_snapshot=snap,
+          open_new_chat=sfbase::monoid_link_new,
         )
       })
       return ()
     }
     Option::None => ()
   }
+  if previous_account() != Some(sub) { return }
   sl_ui_src.v = Some(src)
-  let mut left = false
-  sl_state.with_lock(fn(st : SflinkState) -> Unit {
-    left = st.account.0 != sub
-    st.account = (sub, label, name)
-    if st.coord.active_count == 0 && st.coord.starting_gen == 0 {
-      st.coord = st.coord.seed_account(sub, label, name)
-    }
-  })
-  if left { let_go_auth_cbs() }
-  match host_world() { Some(w) => faults_account(w, sflink_data_dir(), sub), None => () }
   let active = ensure_started()
-  if active > 0 {
-    sl_ready_gen.set(active)
-  }
+  if active > 0 { sl_ready_gen.set(active) }
   let caps = link_keystore::query_capabilities()
   let is_android = caps.platform == link_keystore::NativePlatform::NativeAndroid
   parent.pick(at_once=true, fn() { sl_ready_gen.get() }, fn(slot, rgen) {
@@ -935,16 +916,23 @@ fn sflink_mount(parent : view::View, src : sfbase::Source, frame : sfbase::Monoi
     |> ignore
     let mut worker_opt : Option[ui::Worker[link_ui::Cmd, link_ui::Ev]] = None
     if rgen > 0 {
+      let mut is_live = false
       sl_state.with_lock(fn(st : SflinkState) -> Unit {
         match st.live {
-          Some(lv) if lv.gen == rgen && st.coord.enabled => worker_opt = Some(lv.worker)
+          Some(lv) if lv.gen == rgen && st.coord.enabled => is_live = true
           _ => ()
         }
       })
+      if is_live {
+        match sl_ui_worker.v {
+          Some((wgen, w, _)) if wgen == rgen => worker_opt = Some(w)
+          _ => ()
+        }
+      }
     }
     match worker_opt {
       Some(worker) => {
-        let host = hosted_in(make_embedded_host(None), src, frame)
+        let host = hosted_in(make_embedded_host(), src, frame)
         let init_snap = link_ui::empty_live_snapshot(
           link_ui::DEFAULT_SERVER_URL,
           caps.platform.wire_name(),
@@ -960,27 +948,22 @@ fn sflink_mount(parent : view::View, src : sfbase::Source, frame : sfbase::Monoi
             android=is_android,
             initial_dark=sf::theme().dark,
             initial_snapshot=init_snap,
+            open_new_chat=sfbase::monoid_link_new,
           )
         })
-        // (after the page: what the link leads to is shown on it)
-        slot.reacts(fn() { sl_link_waits.get() }, fn(_n) {
-          match sfbase::monoid_link_waiting_take() { Some(link) => worker.send(link_ui::Cmd::OpenLink(link)), None => () }
-        })
       }
-      None => {
-        sfbase::monoid_link_waiting_node(slot, frame)
-      }
+      None => sfbase::monoid_link_waiting_node(slot, frame)
     }
   }, loc="src/sflink_native/native.pion@stillfail")
 }
 
 /// Register the built-in `monoid.link` native hooks without starting threads, sockets, disk I/O, or keystore access.
 pub fn install(w : World) -> Unit {
-  let _ = pion_sflink_worker_entry
+  let _ = unsafe { c_fn_ptr(pion_sflink_worker_entry) }
   sl_state.with_lock(fn(st : SflinkState) -> Unit { st.world = Some(w) })
+  let _ = ui::on_before_frame(pump_rt_events)
   ui::on_message("sflink.auth", handle_auth_post)
   ui::on_message("sflink.ready", handle_ready_post)
-  ui::on_message("sflink.station", handle_station_post)
   ui::on_message("sflink.faults", handle_faults_post)
   sfbase::monoid_link_set_hooks(sfbase::MonoidLinkHostHooks::{
     mount: sflink_mount,
@@ -992,7 +975,8 @@ pub fn install(w : World) -> Unit {
     },
     system_wake: sflink_system_wake,
     active_runtimes: sflink_active_runtimes,
-    link_waits: fn() { sl_link_waits.set(sl_link_waits.untracked() + 1) },
+    previous: previous_account,
+    first_visit: fn() { match host_world() { Some(world) => first_browser_visit(world, sflink_data_dir()), None => false } },
     reports_allowed: sflink_reports_allowed,
     window_made: link_ui::window_buttons_in_line,
     window_keys_middle: link_ui::window_buttons_middle,
@@ -1000,9 +984,7 @@ pub fn install(w : World) -> Unit {
 }
 
 /// Shut down any active `monoid.link` runtime on host exit (preserves local identity and keystore files).
-pub fn shutdown() -> Unit {
-  sflink_shutdown()
-}
+pub fn shutdown() -> Unit { sflink_shutdown() }
 
 /// Register a deterministic offline fixture view for offscreen `sffilm` captures (zero threads, sockets, or disk I/O).
 pub fn install_fixture(make_snapshot : (Bool) -> link_ui::UiSnapshot) -> Unit {
@@ -1013,7 +995,8 @@ pub fn install_fixture(make_snapshot : (Bool) -> link_ui::UiSnapshot) -> Unit {
     shutdown: fn() { () },
     system_wake: fn() { () },
     active_runtimes: fn() { 0 },
-    link_waits: fn() { () },
+    previous: fn() { Some("sub-lin") },
+    first_visit: fn() { false },
     reports_allowed: fn(_) { () },
     window_made: link_ui::window_buttons_in_line,
     window_keys_middle: link_ui::window_buttons_middle,

@@ -84,15 +84,50 @@ pub fn Finder::remember_codex_rollout(
 
 /// Scoped snapshot of a `Finder`'s transcript location hints for one off-thread batch
 /// (`station/src/read/transcript.ts` `transcriptLocationHints`).
+/// Never changed once made: each scoped key in order with what the `Finder` had of it.
 pub struct HintSnapshot {
-  pub value : base_codec::Json
-  claude_keys : Array[String]
-  codex_keys : Array[(String, String)]
-  reported_ids : Array[String]
-  before_elsewhere : Map[String, Option[String]]
-  before_elsewhere_has : Map[String, Bool]
-  before_rollouts : Map[String, String]
-  before_said : Map[String, Array[(String, String, Bool)]]
+  // (none: the finder had no word of it; `Some(None)`: it said there is none)
+  elsewhere : ImmArray[(String, Option[Option[String]])]
+  rollouts : ImmArray[(String, Option[String])]
+  // (each id's directories as the finder kept them: directory, suffix, seen)
+  said : ImmArray[(String, ImmArray[(String, String, Bool)])]
+}
+
+/// The hints as `use_hints` takes them.
+pub fn HintSnapshot::value(self : HintSnapshot) -> base_codec::Json {
+  let elsewhere_json : Array[base_codec::Json] = []
+  for e in self.elsewhere {
+    let (k, had) = e
+    if let Some(v) = had {
+      let jv = match v { Some(p) => base_codec::json_str(p); None => base_codec::json_null() }
+      elsewhere_json.push(base_codec::json_arr([base_codec::json_str(k), jv]))
+    }
+  }
+  let rollouts_json : Array[base_codec::Json] = []
+  for r in self.rollouts {
+    let (k, had) = r
+    if let Some(p) = had { rollouts_json.push(base_codec::json_arr([base_codec::json_str(k), base_codec::json_str(p)])) }
+  }
+  let said_json : Array[base_codec::Json] = []
+  for s in self.said {
+    let (id, entries) = s
+    let entries_json : Array[base_codec::Json] = []
+    for e in entries {
+      let (dir, suffix, seen) = e
+      entries_json.push(
+        base_codec::json_arr([
+          base_codec::json_str(dir),
+          base_codec::json_obj([("suffix", base_codec::json_str(suffix)), ("seen", base_codec::json_bool(seen))]),
+        ]),
+      )
+    }
+    said_json.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_arr(entries_json)]))
+  }
+  base_codec::json_obj([
+    ("elsewhere", base_codec::json_arr(elsewhere_json)),
+    ("rollouts", base_codec::json_arr(rollouts_json)),
+    ("said", base_codec::json_arr(said_json)),
+  ])
 }
 
 fn push_unique_str(xs : Array[String], seen : Map[String, Bool], s : String) -> Unit {
@@ -102,7 +137,7 @@ fn push_unique_str(xs : Array[String], seen : Map[String, Bool], s : String) -> 
   }
 }
 
-/// Capture the scoped hints for `sources` so a worker `Finder` can run `use_hints(snap.value)`
+/// Capture the scoped hints for `sources` so a worker `Finder` can run `use_hints(snap.value())`
 /// and merge back only if no newer report or hint invalidated the snapshot (`transcriptLocationHints`).
 pub fn Finder::snapshot_hints(
   self : Finder,
@@ -112,7 +147,7 @@ pub fn Finder::snapshot_hints(
 ) -> HintSnapshot {
   let claude_keys : Array[String] = []
   let claude_seen : Map[String, Bool] = Map::new()
-  let codex_keys : Array[(String, String)] = []
+  let codex_keys : Array[String] = []
   let codex_seen : Map[String, Bool] = Map::new()
   let reported_ids : Array[String] = []
   let reported_seen : Map[String, Bool] = Map::new()
@@ -130,10 +165,7 @@ pub fn Finder::snapshot_hints(
       if src.runtime == "claude" {
         push_unique_str(claude_keys, claude_seen, k)
       } else {
-        if !codex_seen.contains(k) {
-          codex_seen.set(k, true)
-          codex_keys.push((k, src.id))
-        }
+        push_unique_str(codex_keys, codex_seen, k)
       }
     }
     if src.runtime == "codex" {
@@ -141,101 +173,35 @@ pub fn Finder::snapshot_hints(
     }
   }
 
-  let before_elsewhere : Map[String, Option[String]] = Map::new()
-  let before_elsewhere_has : Map[String, Bool] = Map::new()
-  let elsewhere_json : Array[base_codec::Json] = []
-  for k in claude_keys {
-    match self.elsewhere.get(k) {
-      Some(v) => {
-        before_elsewhere_has.set(k, true)
-        before_elsewhere.set(k, v)
-        let jv = match v { Some(p) => base_codec::json_str(p); None => base_codec::json_null() }
-        elsewhere_json.push(base_codec::json_arr([base_codec::json_str(k), jv]))
-      }
-      None => ()
-    }
-  }
-
-  let before_rollouts : Map[String, String] = Map::new()
-  let rollouts_json : Array[base_codec::Json] = []
-  for pair in codex_keys {
-    let (k, _) = pair
-    match self.rollouts.get(k) {
-      Some(p) => {
-        before_rollouts.set(k, p)
-        rollouts_json.push(base_codec::json_arr([base_codec::json_str(k), base_codec::json_str(p)]))
-      }
-      None => ()
-    }
-  }
-
-  let before_said : Map[String, Array[(String, String, Bool)]] = Map::new()
-  let said_json : Array[base_codec::Json] = []
+  let elsewhere : Array[(String, Option[Option[String]])] = []
+  for k in claude_keys { elsewhere.push((k, self.elsewhere.get(k))) }
+  let rollouts : Array[(String, Option[String])] = []
+  for k in codex_keys { rollouts.push((k, self.rollouts.get(k))) }
+  let said : Array[(String, ImmArray[(String, String, Bool)])] = []
   for id in reported_ids {
     let entries : Array[(String, String, Bool)] = []
-    let entries_json : Array[base_codec::Json] = []
-    match self.said.get(id) {
-      Some(group) => {
-        for dir in group.dir_keys {
-          match group.dirs.get(dir) {
-            Some(s) => {
-              entries.push((dir, s.suffix, s.seen))
-              entries_json.push(
-                base_codec::json_arr([
-                  base_codec::json_str(dir),
-                  base_codec::json_obj([
-                    ("suffix", base_codec::json_str(s.suffix)),
-                    ("seen", base_codec::json_bool(s.seen)),
-                  ]),
-                ]),
-              )
-            }
-            None => ()
-          }
-        }
+    if let Some(group) = self.said.get(id) {
+      for dir in group.dir_keys {
+        if let Some(s) = group.dirs.get(dir) { entries.push((dir, s.suffix, s.seen)) }
       }
-      None => ()
     }
-    before_said.set(id, entries)
-    said_json.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_arr(entries_json)]))
+    said.push((id, entries.take_imm()))
   }
-
-  let value = base_codec::json_obj([
-    ("elsewhere", base_codec::json_arr(elsewhere_json)),
-    ("rollouts", base_codec::json_arr(rollouts_json)),
-    ("said", base_codec::json_arr(said_json)),
-  ])
-  HintSnapshot::{
-    value: value,
-    claude_keys: claude_keys,
-    codex_keys: codex_keys,
-    reported_ids: reported_ids,
-    before_elsewhere: before_elsewhere,
-    before_elsewhere_has: before_elsewhere_has,
-    before_rollouts: before_rollouts,
-    before_said: before_said,
-  }
+  HintSnapshot::{ elsewhere: elsewhere.take_imm(), rollouts: rollouts.take_imm(), said: said.take_imm() }
 }
 
 /// Returns true iff none of the scoped hints changed in `finder` since this snapshot was taken.
 pub fn HintSnapshot::is_current(self : HintSnapshot, finder : Finder) -> Bool {
-  for k in self.claude_keys {
-    let had = self.before_elsewhere_has.contains(k)
-    match finder.elsewhere.get(k) {
-      Some(now_v) => {
-        if !had { return false }
-        let prev_v = self.before_elsewhere.get(k).unwrap_or(None)
-        if prev_v != now_v { return false }
-      }
-      None => if had { return false }
-    }
+  for e in self.elsewhere {
+    let (k, had) = e
+    if finder.elsewhere.get(k) != had { return false }
   }
-  for pair in self.codex_keys {
-    let (k, _) = pair
-    if self.before_rollouts.get(k) != finder.rollouts.get(k) { return false }
+  for r in self.rollouts {
+    let (k, had) = r
+    if finder.rollouts.get(k) != had { return false }
   }
-  for id in self.reported_ids {
-    let before = self.before_said.get(id).unwrap_or([])
+  for entry in self.said {
+    let (id, before) = entry
     match finder.said.get(id) {
       None => if before.length() != 0 { return false }
       Some(group) => {
@@ -258,7 +224,7 @@ pub fn HintSnapshot::is_current(self : HintSnapshot, finder : Finder) -> Bool {
 pub fn HintSnapshot::merge(self : HintSnapshot, finder : Finder, found : base_codec::Json) -> Bool {
   if !self.is_current(finder) { return false }
   let codex_map : Map[String, Bool] = Map::new()
-  for pair in self.codex_keys { codex_map.set(pair.0, true) }
+  for r in self.rollouts { codex_map.set(r.0, true) }
   match builders_core::json_get_last(found, "rollouts") {
     Some(base_codec::Json::Arr(pairs)) => {
       for item in pairs {

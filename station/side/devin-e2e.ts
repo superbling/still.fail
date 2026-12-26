@@ -4,7 +4,8 @@
 // again), each turn's usage is kept, and the station started again takes the session up (the agent remembers).
 //
 //   DEVIN_E2E_CREDENTIALS=<a signed-in Devin's credentials.toml> DEVIN_E2E_BIN=<a directory with the devin command>
-//   node station/side/devin-e2e.ts       (from a worktree with `pnpm run build` done in station/, the iroh dev relay
+//   node scripts/native.ts run station-pion -- node station/side/devin-e2e.ts
+//                                        (from a worktree with `pnpm run build` done in station/, the iroh dev relay
 //                                         on :3340; PORT, default 8907, and PORT+1..+4 free)
 //
 // It spends the Devin account's usage (a few turns on swe-2 at medium, free on its plans). It prints a line per check
@@ -86,7 +87,7 @@ async function api(who: Account, method: string, path: string, body?: unknown): 
 
 // ── the station: a Devin profile signed in (its credentials.toml, agents/devin.ts), devin first on its PATH ──
 
-const env = () => ({ ...process.env, PATH: `${BIN}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner") });
+const env = () => ({ ...process.env, PATH: `${BIN}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner") });
 type Station = { name: string; data: string; id: string };
 function makeStation(name: string, enroll: string[]): Station {
   const dir = join(WORK, name);

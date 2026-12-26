@@ -341,7 +341,7 @@ fn pending_notices(n : InboxNotices, workspace~ : (String) -> String = fn(_ : St
   let out : Map[String, Array[String]] = Map::new()
   for key in n.pending.keys() {
     let texts : Array[String] = []
-    for x in n.pending[key] { texts.push(job_runs::notice_with_run(redact_password_notice_for_handover(x.text), x.run)) }
+    for x in n.pending[key] { texts.push(job_runs::notice_with_run(redact_password_notice_for_handover(x.text), x.run_said())) }
     if texts.length() > 0 { out.set(key, texts) }
   }
   // (a call in the background answers this process alone: one that has not is told so, never left waited for)
@@ -854,6 +854,7 @@ fn take_up_notices(db : sql_db::Db, owner : TurnOwner, notices : Map[String, Arr
     for marked in notices[key] {
       // (the job run each carries kept with it, bound to the turn that takes it here)
       let (text, run) = job_runs::notice_run_of(marked)
+      if owner.notices.owed_unread(run) { continue }
       owner.notices.waking = run
       match owner.notices.push(db, key, text, at) { Ok(true) => owner.inbox_changed = true; _ => () }
       owner.notices.waking = ""
@@ -908,8 +909,8 @@ fn restore_silent_retry_state(owner : TurnOwner, handed : ClaimedHandover) -> Un
   }
 }
 
-fn restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, now : Int64, now_mono : Int64, owed~ : Option[OwedEnds] = None) -> Unit {
-  close_all_orphan_turns(db, owner)
+fn restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, now : Int64, now_mono : Int64, owed~ : Option[OwedEnds] = None, db_stop~ : Option[Int64] = None) -> Unit {
+  till_stopped(db, db_stop, fn() -> Unit { close_all_orphan_turns(db, owner) })
   restore_silent_retry_state(owner, handed)
   restore_waiting_timers(db, owner, handed.waiting, now, now_mono, owed~)
   restore_mid_turn_waits(db, owner, handed.mid_waiting, now_mono)
@@ -932,9 +933,9 @@ fn restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, 
   owner.borrow.sync_local_active(owner)
 }
 
-fn settle_and_restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, now : Int64, now_mono : Int64, owed~ : Option[OwedEnds] = None) -> Unit {
+fn settle_and_restore_handed(db : sql_db::Db, owner : TurnOwner, handed : ClaimedHandover, now : Int64, now_mono : Int64, owed~ : Option[OwedEnds] = None, db_stop~ : Option[Int64] = None) -> Unit {
   handed.settle()
-  restore_handed(db, owner, handed, now, now_mono, owed~)
+  restore_handed(db, owner, handed, now, now_mono, owed~, db_stop~)
 }
 
 // The mid-turn waiting timers each handed-over active-turn session names (key -> (turn_id, midWaitingMs, midWaitingSeconds, midWaitingDeclSeq)).
@@ -1209,7 +1210,7 @@ fn settle_for_handover_at(w_opt : Option[World], e : SessionEngine, db : sql_db:
         (said, kind)
       }
       None if left.contains(key) && !clearing && (!switched || codex_left_runner(told.get(key).unwrap_or("")) != "") => {
-        if (run.has_steer_written() || run.queue.written.length() > 0) && !run.direct_in_flight() {
+        if (run.has_steer_written() || run.queue.written.length() > 0) && !run.reminder_hides() {
           match db.first("SELECT runtime FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
             Ok(Some(r)) if text_column(r, "runtime") != "vibe" => {
               // A surviving runner keeps its stdin. A next host from before cannot recover

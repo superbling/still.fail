@@ -69,12 +69,12 @@ test "stop_run: run/ is let go before the last logs are flushed, so the next sta
   station_sys::set_world(w)
   // The lock is a socketpair's end on Windows (host_runtime AGENTS.md), not a descriptor `close` takes.
   if station_sys::os_name() == "win32" { return }
-  let close = fn(fd : Int) -> Unit { let _ = host_close_fd_raw(fd) }
+  let close = fn(fd : Int) -> Unit { let _ = unsafe { host_close_fd_raw(fd) } }
   let dir = run_test_dir("stop")
-  let pid = getpid().to_int64()
-  let lock = host_run_lock(dir.as_cstr())
+  let pid = unsafe { getpid() }.to_int64()
+  let lock = unsafe { host_run_lock(dir.as_cstr()) }
   debug_assert(lock >= 0, "this station holds run/")
-  debug_assert(host_run_lock(dir.as_cstr()) == -2, "while held, the next station waits")
+  debug_assert(unsafe { host_run_lock(dir.as_cstr()) } == -2, "while held, the next station waits")
   let (control, status_id, mcp_unix_id) = run_test_mine(dir, pid, -1)
   let hold = RunHold::new(dir, lock)
   hold.status_id = status_id
@@ -83,7 +83,7 @@ test "stop_run: run/ is let go before the last logs are flushed, so the next sta
   stop_run(hold, pid, control, close, fn() -> Unit {
     // The flush may wait 1.5 s on the cloud: by now run/ must be the next station's to take.
     for f in ["hub.json", "health.json", "status.sock", "mcp.sock"] { debug_assert(!run_test_has(dir, f), f + " left while the logs flush") }
-    let next = host_run_lock(dir.as_cstr())
+    let next = unsafe { host_run_lock(dir.as_cstr()) }
     debug_assert(next >= 0, "the next station locks run/ while the logs flush")
     if next >= 0 { close(next) }
     flushed = true
@@ -94,7 +94,7 @@ test "stop_run: run/ is let go before the last logs are flushed, so the next sta
   run_test_put(dir, "hub.json", "{\"pid\":5353}")
   let_go_run(hold, pid, control, close)
   debug_assert(pid_in(dir + "/hub.json") == 5353L, "the next station's hub.json stays")
-  let again = host_run_lock(dir.as_cstr())
+  let again = unsafe { host_run_lock(dir.as_cstr()) }
   debug_assert(again == -2 || again >= 0, "run/ lock usable")
   if again >= 0 { close(again) }
   let _ = station_sys::unlink(dir + "/hub.json")
@@ -103,10 +103,10 @@ test "stop_run: run/ is let go before the last logs are flushed, so the next sta
 test "let_go_doors: run/ is cleared and the sockets closed with the lock still held, until the process is dead" (w : World) {
   station_sys::set_world(w)
   if station_sys::os_name() == "win32" { return }
-  let close = fn(fd : Int) -> Unit { let _ = host_close_fd_raw(fd) }
+  let close = fn(fd : Int) -> Unit { let _ = unsafe { host_close_fd_raw(fd) } }
   let dir = run_test_dir("doors")
-  let pid = getpid().to_int64()
-  let lock = host_run_lock(dir.as_cstr())
+  let pid = unsafe { getpid() }.to_int64()
+  let lock = unsafe { host_run_lock(dir.as_cstr()) }
   debug_assert(lock >= 0, "this station holds run/")
   let (control, status_id, mcp_unix_id) = run_test_mine(dir, pid, -1)
   let hold = RunHold::new(dir, lock)
@@ -115,9 +115,9 @@ test "let_go_doors: run/ is cleared and the sockets closed with the lock still h
   let_go_doors(hold, pid, control, close)
   for f in ["hub.json", "health.json", "status.sock", "mcp.sock"] { debug_assert(!run_test_has(dir, f), f + " left") }
   debug_assert(hold.lock == lock && hold.status == -1 && hold.mcp_unix == -1, "the sockets let go, the lock kept")
-  debug_assert(host_run_lock(dir.as_cstr()) == -2, "no other station takes run/ over yet")
+  debug_assert(unsafe { host_run_lock(dir.as_cstr()) } == -2, "no other station takes run/ over yet")
   let_go_run(hold, pid, control, close)
-  let next = host_run_lock(dir.as_cstr())
+  let next = unsafe { host_run_lock(dir.as_cstr()) }
   debug_assert(next >= 0, "let go whole, the next takes it")
   if next >= 0 { close(next) }
 }
@@ -252,7 +252,7 @@ test "parity(ops-files-rename): live supervise_write_health_with retries startup
 // FB-139: hub.json's process is the one that wrote it, not whatever has its pid now (station_ops previous.pion).
 test "owner: on this machine: its own mark holds, another start or another user's does not" (w : World) {
   station_sys::set_world(w)
-  let me = getpid()
+  let me = unsafe { getpid() }
   let parent = station_sys::proc_ppid()
   let dir = station_sys::tmpdir() + "/host-main-owner-" + me.to_string()
   let _ = station_sys::mkdir_p(dir)
@@ -268,14 +268,17 @@ test "owner: on this machine: its own mark holds, another start or another user'
       }
       None => ()
     }
-    match (station_sys::boot_id(), station_sys::proc_start_ticks(parent)) {
-      (Some(b), Some(t)) => {
-        put(station_ops::hub_mark_json(parent, None, Some(b), Some(t + 1L)))
-        debug_assert(owner(path) == 0, "another start in clock ticks")
-        put(station_ops::hub_mark_json(parent, None, Some("0e9d5c4b-0000-4000-8000-000000000000"), Some(t)))
-        debug_assert(owner(path) == 0, "another boot")
+    let mark = match station_ops::previous_identity_of(station_ops::own_hub_mark(parent), None) { Some(m) => m; None => panic("its own mark is not read") }
+    match mark.start_ticks {
+      Some(began) => {
+        put(station_ops::hub_mark_json(parent, mark.start_time_ms, mark.boot_id, Some(began + 1L)))
+        debug_assert(owner(path) == 0, "another start, by the least the system tells apart")
+        if mark.boot_id is Some(_) {
+          put(station_ops::hub_mark_json(parent, None, Some("0e9d5c4b-0000-4000-8000-000000000000"), Some(began)))
+          debug_assert(owner(path) == 0, "another boot")
+        }
       }
-      _ => ()
+      None => debug_assert(station_sys::os_name() == "linux" && station_sys::boot_id() is None, "only a Linux that says no boot records no start")
     }
     if station_sys::geteuid() != 0 {
       put("{\"pid\":1}")
@@ -288,11 +291,11 @@ test "owner: on this machine: its own mark holds, another start or another user'
 }
 
 test "launcher receives startup progress only before readiness" (w : World) {
-  let sv = ptr_alloc(8L)
-  debug_assert(socketpair(1, 1, 0, sv) == 0, "launcher socket pair")
-  let reader = ptr_read_i32(sv, 0L)
-  let writer = ptr_read_i32(sv, 4L)
-  ptr_free(sv)
+  let sv = unsafe { ptr_alloc(8L) }
+  debug_assert(unsafe { socketpair(1, 1, 0, sv) } == 0, "launcher socket pair")
+  let reader = unsafe { ptr_read_i32(sv, 0L) }
+  let writer = unsafe { ptr_read_i32(sv, 4L) }
+  unsafe { ptr_free(sv) }
   let control = lch_launcher(writer, false, false)
   control.starting(w, "schema")
   control.ready = true
@@ -300,14 +303,14 @@ test "launcher receives startup progress only before readiness" (w : World) {
   let standalone = lch_launcher(-1, false, false)
   standalone.starting(w, "lock")
   debug_assert(!standalone.ready, "standalone remains unannounced")
-  let _ = close(writer)
+  let _ = unsafe { close(writer) }
   let mut received = ""
   while true {
     let chunk = tcp_read(w, reader, 1024)
     if chunk == "" { break }
     received = received + chunk
   }
-  let _ = close(reader)
+  let _ = unsafe { close(reader) }
   debug_assert(received == "{\"starting\":\"schema\"}\n", "only the cold start line")
 }
 

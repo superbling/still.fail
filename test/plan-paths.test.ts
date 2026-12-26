@@ -110,9 +110,14 @@ planTest("the core's end to end runs run on a branch", (checkPlan) => {
   checkPlan("pion/client-core/packages/core_runtime/native/core_runtime_stdio.c", {}, (flags) => assert.equal(flags.side_core, "true"));
   checkPlan("scripts/e2e-local.sh", {}, (flags) => assert.equal(flags.side_core, "true"));
   // (the builds the runs' devices say are held to these floors: a raise alone must run them, #13686 did not)
-  checkPlan("station/src/api/oldest.ts", {}, (flags) => assert.equal(flags.side_core, "true"));
   checkPlan("pion/station-host/host_mesh/src/member_builds.pion", {}, (flags) => assert.equal(flags.side_core, "true"));
   checkPlan("shared/moved-from.ts", {}, (flags) => assert.equal(flags.side_core, "true"));
+  // (the station's side of the locks the runs hold it to; not their own unit tests)
+  for (const f of ["pion/station-main/packages/station_cloud/src/vault_lock", "pion/station-main/packages/station_vault/src/device_keys",
+    "pion/station-host/host_mesh/src/member_lock_parts", "pion/station-host/host_mesh/src/peer_lock_sync", "pion/station-host/host_mesh/src/peer_person_sync"]) {
+    checkPlan(`${f}.pion`, {}, (flags) => assert.equal(flags.side_core, "true", f));
+    checkPlan(`${f}_test.pion`, {}, (flags) => assert.equal(flags.side_core, "false", f));
+  }
 });
 
 planTest("station host inputs select the matching Mac shards and Linux session tests on a branch", (checkPlan) => {
@@ -157,8 +162,6 @@ planTest("the station host's Windows tests alone run them on Windows, releasing 
   for (const f of [
     "station/test/runner-windows.test.ts",
     "station/test/job-cli.test.ts",
-    "station/test/windows-handoff.test.ts",
-    "station/test/remote-windows-paths.test.ts",
     "station/test/ui-live.test.ts",
     "station/test/support/mesh/endpoint.ts",
     "scripts/windows-checks.ts",
@@ -185,7 +188,7 @@ planTest("the station host's Windows tests alone run them on Windows, releasing 
     });
   }
   checkPlan("pion/station-host/tests/lifecycle.mjs", {}, (flags) => assert.equal(flags.station_windows_test, "false"));
-  checkPlan("station/test/runner.test.ts", {}, (flags) => assert.equal(flags.station_windows_test, "false"));
+  checkPlan("station/test/temp-dir.test.ts", {}, (flags) => assert.equal(flags.station_windows_test, "false"));
 });
 
 planTest("the web beta includes changes to the static build, the packer and its file list", (checkPlan) => {
@@ -221,7 +224,7 @@ planTest("web_beta says whether the web app goes out: only then do the static jo
       assert.match(p.parts!, /\bweb-beta\b/, f);
     });
   }
-  checkPlan("station/src/index.ts", {}, (flags) => assert.equal(flags.web_beta, "false"));
+  checkPlan("station/assets/agents/repo-rules-hook.mjs", {}, (flags) => assert.equal(flags.web_beta, "false"));
 });
 
 planTest("changes to the SQLite WASM build or its hosts run the Pion scale gate on branches", (checkPlan) => {
@@ -342,7 +345,7 @@ planTest("a branch runs only the inline base guards when Linux runs and check-ba
     const empty = [file, "web/src/admin/console.ts", "pion/app/android/app/src/main/AndroidManifest.xml",
       ".github/workflows/rules.yml\npion/rules/protocol/check.sh"];
     const nonempty = [
-      "cloud/src/index.ts", "test/admin-words.ts", "web/src/admin/views/new.ts", "station/src/main.ts",
+      "cloud/src/index.ts", "test/admin-words.ts", "web/src/admin/views/new.ts", "station/side/example.test.ts",
       "station/test/example.test.ts", "scripts/reader-skips.ts", "test/reader-skips.test.ts",
       "pion/rules/packages/lock/src/lock.pion", "pion/cli/scripts/test.sh", "scripts/check.sh",
       "cloud/AGENTS.md", "station/CLAUDE.md", ".github/AGENTS.md", ".github/workflows/pipeline.yml",

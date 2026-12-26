@@ -367,3 +367,55 @@ test "hot: shrinking budget with healthy relays re-narrows directly without re-i
   ht_must(!ht_has(net, "iroh.insertRelay " + ht_r3), "did not transiently re-insert r3")
   ht_close(net, client, server)
 }
+
+test "hot: moderate loss requires two consecutive ticks on active links and does not relax healthy idle links" {
+  let net = SimNet::new()
+  net.paths = Some(ht_paths(100, 0))
+  let idle = [false]
+  let opts = Options::new(
+    sim_alpn,
+    [sim_r1, sim_r2, ht_r3],
+    hot_relays=hot_relays_default,
+    idle_hot_relays=idle_hot_relays_default,
+    idle=Some(fn(_a : String) -> Bool { idle[0] }),
+  )
+  let (client, server, link) = ht_pair(net, opts)
+  let peer = link.peer
+  ht_advance(net, 35000)
+  ht_must(client.hot.hot.contains(peer), "narrowed active")
+  // Single tick of 10% moderate loss (below 20% severe threshold) must not relax active hot mode.
+  net.paths = Some(ht_paths(200, 10))
+  ht_advance(net, 5000)
+  ht_must(client.hot.hot.contains(peer), "single tick of 10% loss stays narrowed")
+  // A second consecutive tick of 10% loss relaxes the active station.
+  net.paths = Some(ht_paths(300, 20))
+  ht_advance(net, 5000)
+  ht_must(!client.hot.hot.contains(peer), "two consecutive ticks of 10% loss relax active link")
+  // Go idle, settle, and confirm moderate 10% loss over multiple ticks never relaxes a healthy idle link.
+  idle[0] = true
+  net.paths = Some(ht_paths(400, 20))
+  ht_advance(net, 35000)
+  ht_must(client.hot.hot.contains(peer), "narrowed idle")
+  net.paths = Some(ht_paths(500, 30))
+  ht_advance(net, 30000)
+  net.paths = Some(ht_paths(600, 40))
+  ht_advance(net, 30000)
+  ht_must(client.hot.hot.contains(peer), "healthy idle link stays narrowed under moderate 10% loss")
+  ht_close(net, client, server)
+}
+
+test "hot: active station narrows when only one relay is reachable instead of keeping unreachable relays open" {
+  let net = SimNet::new()
+  // Only r1 has a measured RTT; r2 and r3 are unreachable/unmeasured.
+  net.paths = Some([ht_path("p1", sim_r1, 25, true, 100, 0)])
+  let opts = Options::new(sim_alpn, [sim_r1, sim_r2, ht_r3], hot_relays=hot_relays_default)
+  let (client, server, link) = ht_pair(net, opts)
+  let peer = link.peer
+  ht_advance(net, 35000)
+  ht_must(client.hot.hot.contains(peer), "narrowed even with 1 measured relay < budget 2")
+  ht_must(ht_has(net, "iroh.removeRelay " + sim_r2) && ht_has(net, "iroh.removeRelay " + ht_r3), "unreachable relays removed")
+  // Next tick must not relax just because keys.length() (1) < budget (2) while budget did not grow.
+  ht_advance(net, 10000)
+  ht_must(client.hot.hot.contains(peer), "stays narrowed to the 1 reachable relay without oscillating")
+  ht_close(net, client, server)
+}

@@ -134,7 +134,8 @@ async function measured(name, realSize) {
         await rp.drained();
         const listedItemsOf = (f) => (f?.value?.days ?? []).flatMap((d) => d.items ?? []);
         const listedIdsOf = (f) => listedItemsOf(f).map((it) => `${it.station}/${it.id}`);
-        let lastListedTarget = listedIdsOf(initChatsFrame).includes(`${station}/${session}`);
+        let lastListedItems = listedItemsOf(initChatsFrame);
+        let lastListedTarget = lastListedItems.some((it) => `${it.station}/${it.id}` === `${station}/${session}`);
         const searchIds = new Set((initSearchFrame?.value?.items ?? []).map((it) => it.session ?? it.id));
         const otherChat = listedItemsOf(initChatsFrame).find((it) => it.station === station && it.id !== session && it.thread != null && searchIds.has(it.session ?? it.id))
           ?? listedItemsOf(initChatsFrame).find((it) => it.station === station && it.id !== session && it.thread != null)
@@ -211,7 +212,10 @@ async function measured(name, realSize) {
             assert.equal(outboxPut?.put?.text, uc.params.text, `${name} ${run} call:chat.send: optimistic chat frame must carry local outbox message`);
           } else if (uc.name === "chats.window") {
             const wChats = refreshed.findLast((f) => f.id === chatsSubId && f.value?.days);
-            if (wChats) lastListedTarget = listedIdsOf(wChats).includes(`${station}/${session}`);
+            if (wChats) {
+              lastListedItems = listedItemsOf(wChats);
+              lastListedTarget = lastListedItems.some((it) => `${it.station}/${it.id}` === `${station}/${session}`);
+            }
           } else if (uc.name === "chat.archive") {
             const chatFrames = refreshed.filter((f) => f.id === chatSubId);
             const chatsFrames = refreshed.filter((f) => f.id === chatsSubId);
@@ -224,8 +228,24 @@ async function measured(name, realSize) {
             if (!DAILY || (name !== "chats" && name !== "stations")) {
               assert.equal(lastListedTarget, true, `${name} ${run} call:chat.archive: target must be listed before archive so removal/rollback assertions are non-vacuous`);
             }
-            assert.ok(!listedIdsOf(chatsFrames[0]).includes(`${station}/${session}`), `${name} ${run} call:chat.archive: optimistic chats frame must remove archived target`);
-            assert.equal(listedIdsOf(chatsFrames[chatsFrames.length - 1]).includes(`${station}/${session}`), lastListedTarget, `${name} ${run} call:chat.archive: rollback chats frame must restore prior target visibility`);
+            if (lastListedTarget) {
+              assert.ok(!listedIdsOf(chatsFrames[0]).includes(`${station}/${session}`), `${name} ${run} call:chat.archive: optimistic chats frame must remove archived target`);
+              assert.equal(listedIdsOf(chatsFrames[chatsFrames.length - 1]).includes(`${station}/${session}`), true, `${name} ${run} call:chat.archive: rollback chats frame must restore prior target visibility`);
+            } else {
+              // At 10x chats/stations, >60 pinned rows push unpinned k-maple-0 out of the 60-row window,
+              // and only k-maple-0 has a seeded thread for chatSubId; verify listed-window removal/rollback
+              // non-vacuously with an unmetered archive probe on a listed row from the current window.
+              const alt = lastListedItems.find((it) => it.station === station && it.thread != null)
+                ?? lastListedItems.find((it) => it.thread != null);
+              assert.ok(alt, `${name} ${run} call:chat.archive: expected a listed chat with a thread in current window`);
+              const altKey = `${alt.station}/${alt.session ?? alt.id}`;
+              assert.ok(lastListedItems.some((it) => `${it.station}/${it.id}` === altKey), `${name} ${run} call:chat.archive: listed probe target must be in current window`);
+              await rp.wire({ id: 4299, call: "chat.archive", params: { station: alt.station, session: alt.session ?? alt.id, thread: alt.thread, archived: true } });
+              const altFrames = (await rp.drained()).filter((f) => f.id === chatsSubId && Array.isArray(f.value?.days));
+              assert.ok(altFrames.length >= 2, `${name} ${run} call:chat.archive: listed probe expected optimistic + rollback chats frames (got ${altFrames.length})`);
+              assert.ok(!listedIdsOf(altFrames[0]).includes(altKey), `${name} ${run} call:chat.archive: listed probe optimistic chats frame must remove target`);
+              assert.ok(listedIdsOf(altFrames[altFrames.length - 1]).includes(altKey), `${name} ${run} call:chat.archive: listed probe rollback chats frame must restore target`);
+            }
           }
           // These six user actions operate on a fixed window, so pin out to 1 to force judge()'s strict constant branch.
           runs[`call:${uc.name}`] = { sql: sumsOf(t), buckets, out: 1 };
@@ -263,12 +283,7 @@ test("what the Pion core runs answering each way the app asks follows what it se
       const b = sizes[knob].runs[way];
       // (every way asked at one is asked at each size: one missing would never be judged)
       assert.ok(b !== undefined, `${way}: asked at k = 1, not at ${knob}`);
-      // Optimistic chat.pin currently rolls back synchronously offline and fires refresh:chats twice
-      // (so chat_counts batch 785b2b2abca5b0e0 runs twice); byChatBuckets requires exactly one batch,
-      // so judge call:chat.pin directly while call:chat.archive uses strict byChatBuckets.
-      const judgedBig = way === "call:chat.pin"
-        ? b
-        : byChatBuckets(way, a, b, a.buckets, b.buckets);
+      const judgedBig = byChatBuckets(way, a, b, a.buckets, b.buckets);
       violations.push(...judge(way, knob, a, judgedBig));
     }
   }

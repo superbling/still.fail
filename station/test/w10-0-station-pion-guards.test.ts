@@ -374,7 +374,6 @@ test("scripts/check.sh Pion static guards reject negative mutations and allow co
   putIn(baseDir, "scripts/pion-station-gaps.ts", "process.exit(0);\n");
   putIn(baseDir, "test/pion-station-gaps.test.ts", "");
   putIn(baseDir, "station/test/refusal-catalog.test.ts", "");
-  putIn(baseDir, "station/test/refusal-codes.test.ts", "");
   putIn(baseDir, "station/test/pion-refusal-calls.test.ts", "");
   putIn(baseDir, "pion/station-main/packages/station_cli/src/cli.pion", "pub fn ok() -> Int { 1 }\n");
 
@@ -383,6 +382,9 @@ test("scripts/check.sh Pion static guards reject negative mutations and allow co
   gitBase("config", "user.email", "test@example.com");
   gitBase("config", "user.name", "test");
   gitBase("config", "commit.gpgsign", "false");
+  // The lanes copy this repository as soon as it has its commit. A commit starts `git maintenance` in the background,
+  // whose .git/objects/maintenance.lock outlives the commit (git 2.55 on): the copy lists it, then finds it gone.
+  gitBase("config", "maintenance.auto", "false");
   gitBase("add", "-A");
   gitBase("commit", "-qm", "base");
 

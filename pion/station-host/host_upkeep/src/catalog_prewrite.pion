@@ -5,7 +5,8 @@ import "crypto"
 import "station_replica"
 
 let LIVE_LOADED_LIMIT : Int = 256
-let CATALOG_WARM_OPENED_LIMIT : Int = 64
+let CATALOG_WARM_OPENED_LIMIT : Int = 512
+let CATALOG_WARM_OPENED_MAX : Int = 2048
 let CATALOG_STALE_PREWRITE_RETRY_MIN : Int = 3
 
 struct PrewrittenLeaf {
@@ -13,6 +14,14 @@ struct PrewrittenLeaf {
   rows_sha256 : String
   children : Array[(String, String)]
   paths : Array[String]
+  uploaded_at_ms : Int64
+}
+
+struct PrewrittenRoot {
+  base_root_id : Option[String]
+  rows_sha256 : String
+  root_id : String
+  path : String
   uploaded_at_ms : Int64
 }
 
@@ -89,23 +98,162 @@ fn Catalog::seed_unchanged_leaves(self : Catalog, prev : Catalog) -> Unit {
   }
 }
 
-/// Seeds immutable opened bundle directories from `other` into `self.opened`, rebuilding
-/// each pack's range reader over `self.sink` so `mark_pack` hits zero S3 GETs under lock.
-fn Catalog::seed_packs(self : Catalog, other : Catalog) -> Unit {
+/// Raises `self.opened_limit` to cover `self.opened.length() + extra + 16`, bounded within
+/// `[CATALOG_WARM_OPENED_LIMIT, CATALOG_WARM_OPENED_MAX]` and never shrinking `self.opened_limit`.
+fn Catalog::ensure_warm_opened_capacity(self : Catalog, extra : Int, force : Bool = false) -> Unit {
+  if !force && !self.snapshot && self.opened_limit < CATALOG_WARM_OPENED_LIMIT { return }
+  let extra_pos = if extra > CATALOG_WARM_OPENED_MAX {
+    CATALOG_WARM_OPENED_MAX
+  } else if extra > 0 {
+    extra
+  } else {
+    0
+  }
+  let want_raw = self.opened.length() + extra_pos + 16
+  let want = if want_raw > CATALOG_WARM_OPENED_MAX { CATALOG_WARM_OPENED_MAX } else { want_raw }
+  let floor = if want > CATALOG_WARM_OPENED_LIMIT { want } else { CATALOG_WARM_OPENED_LIMIT }
+  if self.opened_limit < floor { self.opened_limit = floor }
+}
+
+fn catalog_tick_lt(a : (Int64, String), b : (Int64, String)) -> Bool {
+  a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+fn catalog_sift_down_ticks(items : Array[(Int64, String)], start : Int, end : Int) -> Unit {
+  let mut root = start
+  while true {
+    let left = root * 2 + 1
+    if left >= end { break }
+    let mut best = left
+    let right = left + 1
+    if right < end && catalog_tick_lt(items[best], items[right]) { best = right }
+    if !catalog_tick_lt(items[root], items[best]) { break }
+    let tmp = items[root]
+    items[root] = items[best]
+    items[best] = tmp
+    root = best
+  }
+}
+
+fn catalog_sort_opened_ticks(items : Array[(Int64, String)]) -> Unit {
+  let n = items.length()
+  if n <= 1 { return }
+  let mut i = n / 2 - 1
+  while i >= 0 {
+    catalog_sift_down_ticks(items, i, n)
+    i -= 1
+  }
+  let mut end = n - 1
+  while end > 0 {
+    let tmp = items[0]
+    items[0] = items[end]
+    items[end] = tmp
+    catalog_sift_down_ticks(items, 0, end)
+    end -= 1
+  }
+}
+
+/// Evicts the least-recently-used entries from `self.opened` until `need_slots` entries fit
+/// within `self.opened_limit`, skipping any locator present in `protect`.
+fn Catalog::evict_warm_opened_lru(
+  self : Catalog,
+  need_slots : Int,
+  protect : Option[Map[String, Bool]] = None,
+) -> Unit {
+  let excess = self.opened.length() + need_slots - self.opened_limit
+  if excess <= 0 { return }
+  let is_protected = fn(loc : String) -> Bool {
+    match protect {
+      Some(p) => p.contains(loc)
+      None => false
+    }
+  }
+  if excess == 1 {
+    let mut oldest_loc = ""
+    let mut oldest_tick = 0L
+    let mut found = false
+    for loc in self.opened.keys() {
+      if is_protected(loc) { continue }
+      let tick = self.opened_used.get(loc).unwrap_or(0L)
+      if !found || tick < oldest_tick || (tick == oldest_tick && loc < oldest_loc) {
+        found = true
+        oldest_loc = loc
+        oldest_tick = tick
+      }
+    }
+    if found {
+      let _ = self.opened.remove(oldest_loc)
+      let _ = self.opened_used.remove(oldest_loc)
+    }
+    return
+  }
+  let ranked : Array[(Int64, String)] = []
+  for loc in self.opened.keys() {
+    if is_protected(loc) { continue }
+    ranked.push((self.opened_used.get(loc).unwrap_or(0L), loc))
+  }
+  catalog_sort_opened_ticks(ranked)
+  let drop_n = if excess < ranked.length() { excess } else { ranked.length() }
+  for i in 0..<drop_n {
+    let loc = ranked[i].1
+    let _ = self.opened.remove(loc)
+    let _ = self.opened_used.remove(loc)
+  }
+}
+
+/// Seeds immutable opened bundle directories from `other` into `self.opened` in LRU order,
+/// rebuilding each pack's range reader over `self.sink` so `mark_pack` hits zero S3 GETs under lock.
+/// When `prioritize` is true, evicts only oldest entries absent from `other.opened` if `self` is full
+/// and refreshes ticks for shared entries present in both caches.
+fn Catalog::seed_packs(self : Catalog, other : Catalog, prioritize : Bool = false) -> Unit {
   if other.opened.length() == 0 { return }
-  let need = other.opened.length() + 16
-  if self.opened_limit < CATALOG_WARM_OPENED_LIMIT { self.opened_limit = CATALOG_WARM_OPENED_LIMIT }
-  if self.opened_limit < need { self.opened_limit = need }
   let blocked : Map[String, Bool] = Map::new()
   for p in self.previous { blocked.set(p, true) }
   for p in self.retired.keys() { blocked.set(p, true) }
+  let incoming : Array[(Int64, String)] = []
   for locator in other.opened.keys() {
     if self.opened.contains(locator) { continue }
     let pack = other.opened[locator]
     if blocked.contains(pack.path) { continue }
-    let size = pack.dir.descriptor.size.to_int64()
-    let range = catalog_pack_range(self.sink, pack.path, size)
-    self.opened.set(locator, CatalogPack::{ path: pack.path, dir: pack.dir, range: range })
+    incoming.push((other.opened_used.get(locator).unwrap_or(0L), locator))
+  }
+  catalog_sort_opened_ticks(incoming)
+  self.ensure_warm_opened_capacity(incoming.length(), force=true)
+  if prioritize && self.opened.length() + incoming.length() > self.opened_limit {
+    let keep_other : Map[String, Bool] = Map::new()
+    for locator in other.opened.keys() { keep_other.set(locator, true) }
+    self.evict_warm_opened_lru(incoming.length(), protect=Some(keep_other))
+  }
+  let room = self.opened_limit - self.opened.length()
+  if room > 0 {
+    let start = if incoming.length() > room { incoming.length() - room } else { 0 }
+    for i in start..<incoming.length() {
+      if self.opened.length() >= self.opened_limit { break }
+      let locator = incoming[i].1
+      let pack = other.opened[locator]
+      let size = pack.dir.descriptor.size.to_int64()
+      let range = catalog_pack_range(self.sink, pack.path, size)
+      self.opened.set(locator, CatalogPack::{ path: pack.path, dir: pack.dir, range: range })
+      self.opened_tick += 1L
+      self.opened_used.set(locator, self.opened_tick)
+    }
+  }
+  if prioritize {
+    self.opened_seeded = true
+    self.opened_replay_slot = ""
+    let shared_hot : Array[(Int64, String)] = []
+    for locator in other.opened.keys() {
+      if self.opened.contains(locator) && !blocked.contains(self.opened[locator].path) {
+        shared_hot.push((other.opened_used.get(locator).unwrap_or(0L), locator))
+      }
+    }
+    if shared_hot.length() > 0 {
+      catalog_sort_opened_ticks(shared_hot)
+      for pair in shared_hot {
+        self.opened_tick += 1L
+        self.opened_used.set(pair.1, self.opened_tick)
+      }
+    }
   }
 }
 
@@ -145,6 +293,7 @@ fn Catalog::clone_readonly_snapshot(self : Catalog) -> Catalog {
     access: None,
     sync_pending: fn(_, _, _) { Ok(()) },
     stage_pending: fn(_) { () },
+    clear_deferred: fn(_, _, _) { Ok(true) },
     read: self.read,
     round_leaves: self.round_leaves,
     owner: self.owner,
@@ -173,8 +322,14 @@ fn Catalog::clone_readonly_snapshot(self : Catalog) -> Catalog {
     attachment_budget: self.attachment_budget,
     pending: Map::new(),
     opened: Map::new(),
+    opened_used: Map::new(),
+    opened_tick: 0L,
+    opened_seeded: false,
+    opened_replay_slot: "",
     frame: "",
     plain: Bytes::new(0),
+    deferred_delete: None,
+    deferred_superseded: false,
     last_stats: CatalogCommitStats::new(),
   }
   snap.seed_packs(self)
@@ -329,6 +484,118 @@ fn catalog_filter_prewritten(
     if !blocked { valid.set(p, pw) }
   }
   valid
+}
+
+/// Encodes, seals, and uploads the `C1` root page outside the write lock using prewritten leaf
+/// child mappings, returning a `PrewrittenRoot` for `Catalog::commit` to verify and adopt.
+fn Catalog::prewrite_root(
+  self : Catalog,
+  leaves : Map[String, PrewrittenLeaf],
+  track_path : (String) -> Unit,
+  stop : () -> Bool,
+  stopped_err : String = "Archive cancelled",
+  before_put : () -> Unit = fn() {},
+  on_abort : () -> Unit = fn() {},
+) -> Result[Option[PrewrittenRoot], String] {
+  if !(self.root_dirty || self.dirty.length() > 0 || self.retired.length() > 0) {
+    return Ok(None)
+  }
+  let sim_pages = catalog_copy_row_map(self.pages)
+  let sim_retired = self.retired.copy()
+  for p in self.dirty.keys() {
+    match sim_pages.get(p) {
+      Some(id) => {
+        sim_retired.set(self.path(id), true)
+        let _ = sim_pages.remove(p)
+      }
+      None => ()
+    }
+    match self.loaded.get(p) {
+      Some(m) if m.length() == 0 => ()
+      Some(_) => match leaves.get(p) {
+        Some(pw) if pw.children.length() > 0 => {
+          for child in pw.children { sim_pages.set(child.0, child.1) }
+        }
+        _ => return Ok(None)
+      }
+      None => return Ok(None)
+    }
+  }
+  let base_root_id = match self.state { Some(s) => s.root; None => None }
+  match base_root_id { Some(id) => sim_retired.set(self.path(id), true); None => () }
+  let rows : Map[String, String] = Map::new()
+  for k in sim_pages.keys() { rows.set(k, sim_pages.get(k).unwrap_or("")) }
+  for k in self.root_rows.keys() { rows.set(k, self.root_rows.get(k).unwrap_or("")) }
+  for k in sim_retired.keys() { rows.set("-" + k, "") }
+  let rows_sha256 = catalog_rows_digest(rows)
+  before_put()
+  if stop() { return Err(stopped_err) }
+  let wire = catalog_pack_page(catalog_encode("C1", rows))?
+  let body = station_replica::sfb1_seal(self.key, self.ctx("catalog/C1"), wire, ca_nonce()?)?
+  let root_id = crypto::sha256_hex(body)
+  let path = self.path(root_id)
+  let uploaded_at_ms = self.client.catalog_time()
+  // Track before PUT so a lost response still gets cleaned up if unadopted.
+  track_path(path)
+  let put_res = fn() -> Result[Unit, String] {
+    let w = catalog_s3((self.sink.put_control)(path, body))?
+    if !proof_valid(w) { return Err(catalog_bad) }
+    Ok(())
+  }()
+  match put_res {
+    Ok(()) => Ok(Some(PrewrittenRoot::{
+      base_root_id: base_root_id,
+      rows_sha256: rows_sha256,
+      root_id: root_id,
+      path: path,
+      uploaded_at_ms: uploaded_at_ms,
+    }))
+    Err(e) if stop() || e == stopped_err || e == s3_error_text(station_replica::S3ErrorKind::Cancelled) => Err(e)
+    Err(_) => {
+      on_abort()
+      Ok(None)
+    }
+  }
+}
+
+/// Fail-closed validation before passing an unlocked prewritten `C1` root to `Catalog::commit`.
+fn catalog_filter_prewritten_root(
+  cat : Catalog,
+  prewritten_root : Option[PrewrittenRoot],
+  now_ms : Int64,
+  swept : Bool = false,
+) -> Option[PrewrittenRoot] {
+  if swept { return None }
+  match prewritten_root {
+    Some(pw) => {
+      if now_ms < pw.uploaded_at_ms || now_ms - pw.uploaded_at_ms >= LIVE_SWEEP_VERIFY_MS {
+        return None
+      }
+      if cat.previous.contains(pw.path) { return None }
+      Some(pw)
+    }
+    None => None
+  }
+}
+
+/// Adopts a prewritten `C1` root only when base root, path safety, and full rows digest match.
+fn catalog_adopt_prewritten_root(
+  cat : Catalog,
+  base_root_id : Option[String],
+  rows : Map[String, String],
+  prewritten_root : Option[PrewrittenRoot],
+  on_adopt_prewritten : (String) -> Unit,
+) -> Option[String] {
+  match prewritten_root {
+    Some(pw) if pw.base_root_id == base_root_id &&
+    !cat.previous.contains(pw.path) &&
+    !cat.retired.contains(pw.path) &&
+    pw.rows_sha256 == catalog_rows_digest(rows) => {
+      on_adopt_prewritten(pw.path)
+      Some(pw.root_id)
+    }
+    _ => None
+  }
 }
 
 fn catalog_broker_delete_ok(keys : Array[String], res : station_replica::S3DeleteResult) -> Result[Unit, String] {

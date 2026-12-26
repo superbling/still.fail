@@ -11,7 +11,7 @@
   A record that cannot be read is never read as nobody: refuse for now. One that was damaged counts as others unknown.
 - A library another station moves here comes with whose it is, or that nobody is known. One that says neither is from a
   station too old to say it: refuse it before anything is written, so its source keeps it.
-- The Node station keeps the same tables (`station/src/vault/plain-accounts.ts`) and a station from before goes by the
+- The last release on Node keeps the same tables, and a station from before goes by the
   name alone, so a name an account no longer comes with must be let go of before another account is given it.
 - A request of the encrypted vault to keep a secret, to list or to use another workspace's is its account's
   (`ownerSub`, `request_accounts.pion`), for the same reason: `owner` is the email to show, and the lock's roster keeps

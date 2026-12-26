@@ -46,7 +46,7 @@ pub struct Held {
 
 pub struct SignalStore {
   // (by workspace, the plugins that may signal as it was last settled; locked before `held` wherever both are)
-  gates : Mutex[Map[String, Array[String]]]
+  gates : Mutex[Map[String, ImmArray[String]]]
   held : Mutex[Array[Held]]
 }
 
@@ -54,7 +54,7 @@ pub fn SignalStore::new() -> SignalStore {
   SignalStore::{ gates: Mutex::new(Map::new()), held: Mutex::new([]) }
 }
 
-fn may_signal(g : Map[String, Array[String]], ws : String, plugin : String) -> Bool {
+fn may_signal(g : Map[String, ImmArray[String]], ws : String, plugin : String) -> Bool {
   match g.get(ws) {
     Some(ids) => ids.contains(plugin)
     None => true
@@ -104,7 +104,7 @@ pub fn SignalStore::put(self : SignalStore, ws : String, plugin : String, target
   }
   let t = SoftTaint::{ target, plugin, key, value, expires_at_ms: now_ms + ttl_ms }
   let mut out : Result[Unit, proto::PolicyError] = Ok(())
-  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit {
+  self.gates.with_lock(fn(g : Map[String, ImmArray[String]]) -> Unit {
     if !may_signal(g, ws, plugin) {
       out = Err(proto::policy_err("signal_revoked", "the plugin may not signal in this workspace now"))
       return
@@ -169,8 +169,8 @@ fn SignalStore::keep(self : SignalStore, ws : String, plugin : String, target : 
 
 /// Settles workspace `ws`'s gate on plugins `keep` (None: none), letting go of every signal of the others.
 pub fn SignalStore::retain(self : SignalStore, ws : String, keep : Option[Array[String]]) -> Unit {
-  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit {
-    g.set(ws, keep.unwrap_or([]))
+  self.gates.with_lock(fn(g : Map[String, ImmArray[String]]) -> Unit {
+    g.set(ws, match keep { Some(ids) => ids.to_imm(); None => [] })
     self.drop_but(ws, keep)
   })
 }
@@ -200,8 +200,8 @@ fn SignalStore::drop_but(self : SignalStore, ws : String, keep : Option[Array[St
 pub fn SignalStore::live(self : SignalStore, ws : String, now_ms : Int64, of~ : Option[Array[String]] = None) -> Array[SoftTaint] {
   let by : Map[String, SoftTaint] = Map::new()
   let order : Array[String] = []
-  let mut gate : Option[Array[String]] = None
-  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit { gate = g.get(ws) })
+  let mut gate : Option[ImmArray[String]] = None
+  self.gates.with_lock(fn(g : Map[String, ImmArray[String]]) -> Unit { gate = g.get(ws) })
   self.held.with_lock(fn(all : Array[Held]) -> Unit {
     for h in all {
       let wanted = (match of {
@@ -252,7 +252,7 @@ pub fn signal_granted(e : reg::InstalledPlugin) -> Bool {
 /// The plugins of reckoning `rk` that may signal now: usable here and granted `sched.signal`.
 pub fn Reckoning::signalling(self : Reckoning) -> Array[String] {
   let out : Array[String] = []
-  for e in self.entries() {
+  for e in self.registry.entries {
     match self.usable(e.id) {
       Ok(u) if signal_granted(u) => out.push(u.id)
       _ => ()
@@ -292,7 +292,7 @@ pub fn settle_signals_at(data : String, signals : SignalStore, ws : String, full
 /// The workspaces the store has a gate or a signal of.
 pub fn SignalStore::workspaces(self : SignalStore) -> Array[String] {
   let out : Array[String] = []
-  self.gates.with_lock(fn(g : Map[String, Array[String]]) -> Unit {
+  self.gates.with_lock(fn(g : Map[String, ImmArray[String]]) -> Unit {
     for ws in g.keys() {
       out.push(ws)
     }

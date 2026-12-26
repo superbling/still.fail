@@ -8,6 +8,7 @@
 // external-writer recheck window.
 import "base_codec"
 import "host_shim"
+import "imm_map"
 import "jscase"
 import "readops_core"
 import "sql_db"
@@ -82,9 +83,9 @@ struct SearchCorpusFile {
   seq : Int
   words_mode : Int
   overflow : Option[CorpusOverflow]
-  by_thread : Map[Int64, CachedSearchThread]
-  members_by_thread : Map[Int64, Array[CachedSearchMember]]
-  sessions_by_key : Map[String, CachedSearchSession]
+  by_thread : imm_map::ImmMap[Int64, CachedSearchThread]
+  members_by_thread : imm_map::ImmMap[Int64, ImmArray[CachedSearchMember]]
+  sessions_by_key : imm_map::ImmMap[String, CachedSearchSession]
   total_bytes : Int
 }
 
@@ -433,7 +434,7 @@ fn cached_member_cmp(a : CachedSearchMember, b : CachedSearchMember) -> Int {
 
 let SEARCH_CORPUS_MEMBERS_OF_SQL : String = "SELECT m.thread, m.session, m.joined_at, m.rowid FROM json_each(?1) j CROSS JOIN thread_sessions m ON m.thread = CAST(j.value AS INTEGER)"
 
-fn search_corpus_members(sp_db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Result[Option[Map[Int64, Array[CachedSearchMember]]], readops_core::ReadError] {
+fn search_corpus_members(sp_db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Result[Option[Map[Int64, ImmArray[CachedSearchMember]]], readops_core::ReadError] {
   let members_by_thread : Map[Int64, Array[CachedSearchMember]] = Map::new()
   let mut bad_member = false
   match sp_db.each_row_while(sql, params, fn(cur : sql_db::RowCursor) -> Bool {
@@ -465,13 +466,15 @@ fn search_corpus_members(sp_db : sql_db::Db, sql : String, params : Array[base_c
   if bad_member {
     return Ok(None)
   }
+  let out : Map[Int64, ImmArray[CachedSearchMember]] = Map::new()
   for tid in members_by_thread.keys() {
     match members_by_thread.get(tid) {
-      Some(ms) if ms.length() >= 2 => members_by_thread.set(tid, readops_core::stable_sort(ms, cached_member_cmp))
-      _ => ()
+      Some(ms) if ms.length() >= 2 => out.set(tid, readops_core::stable_sort(ms, cached_member_cmp).to_imm())
+      Some(ms) => out.set(tid, ms.to_imm())
+      None => ()
     }
   }
-  Ok(Some(members_by_thread))
+  Ok(Some(out))
 }
 
 fn same_member_atom(a : CachedAtom, b : CachedAtom) -> Bool {
@@ -484,7 +487,12 @@ fn same_member_atom(a : CachedAtom, b : CachedAtom) -> Bool {
   }
 }
 
-fn same_members(a : Array[CachedSearchMember], b : Array[CachedSearchMember]) -> Bool {
+fn no_members() -> ImmArray[CachedSearchMember] {
+  let none : Array[CachedSearchMember] = []
+  none.to_imm()
+}
+
+fn same_members(a : ImmArray[CachedSearchMember], b : ImmArray[CachedSearchMember]) -> Bool {
   if a.length() != b.length() { return false }
   for i in 0..<a.length() {
     if a[i].session_key != b[i].session_key || !same_member_atom(a[i].joined, b[i].joined) || !same_member_atom(a[i].rowid, b[i].rowid) { return false }
@@ -606,7 +614,7 @@ fn search_corpus_fill(
     outflow_gen: og, outflow_ring: oring, opened_gen: vg, opened_ring: vring,
     proj_gen: pg, proj_ring: pring, conn: conn_id, dv, ext_token: own_ext_token(ext_token),
     checked_at_ms: now_ms, seq: SEARCH_CORPUS_SEQ.fetch_add(1), words_mode: mode, overflow: None,
-    by_thread: Map::new(), members_by_thread: Map::new(), sessions_by_key: Map::new(), total_bytes: 0,
+    by_thread: imm_map::empty(), members_by_thread: imm_map::empty(), sessions_by_key: imm_map::empty(), total_bytes: 0,
   }
   let by_thread : Map[Int64, CachedSearchThread] = Map::new()
   let total_bytes = match scan_corpus_threads(sp_db, mode, [], by_thread, 0)? {
@@ -627,7 +635,10 @@ fn search_corpus_fill(
     None => return Ok(None)
   }
   let _ = SEARCH_CORPUS_FILLS.fetch_add(1)
-  Ok(Some(SearchCorpusFile::{ ..empty, by_thread, members_by_thread, sessions_by_key, total_bytes }))
+  Ok(Some(SearchCorpusFile::{
+    ..empty, by_thread: imm_map::take_imm(by_thread), members_by_thread: imm_map::take_imm(members_by_thread),
+    sessions_by_key: imm_map::take_imm(sessions_by_key), total_bytes,
+  }))
 }
 
 fn search_corpus_refresh(
@@ -647,10 +658,7 @@ fn search_corpus_refresh(
   let mut next_threads = f.by_thread
   let mut next_bytes = f.total_bytes
   if dirty_threads.length() > 0 {
-    let copied : Map[Int64, CachedSearchThread] = Map::new()
-    for k in f.by_thread.keys() {
-      copied.set(k, f.by_thread[k])
-    }
+    let copied = f.by_thread.to_map()
     let id_js : Array[base_codec::Json] = []
     for tid in dirty_threads {
       id_js.push(base_codec::json_str(tid.to_string()))
@@ -661,7 +669,7 @@ fn search_corpus_refresh(
     for tid in dirty_threads {
       if let Some(old) = copied.get(tid) {
         next_bytes -= old.bytes
-        let _ = copied.remove(tid)
+        copied.remove(tid)
       }
     }
     match scan_corpus_threads(sp_db, f.words_mode, [ids_param], copied, next_bytes)? {
@@ -670,32 +678,28 @@ fn search_corpus_refresh(
       CorpusScan::Overflow(reason) => return Ok(Some(SearchCorpusFile::{
         ..f, outflow_gen: og, outflow_ring: oring, opened_gen: vg, opened_ring: vring,
         proj_gen: pg, proj_ring: pring, checked_at_ms: checked_ms, overflow: Some(reason),
-        by_thread: Map::new(), members_by_thread: Map::new(), sessions_by_key: Map::new(), total_bytes: 0,
+        by_thread: imm_map::empty(), members_by_thread: imm_map::empty(), sessions_by_key: imm_map::empty(), total_bytes: 0,
       }))
     }
-    next_threads = copied
+    next_threads = imm_map::take_imm(copied)
     let fresh = match search_corpus_members(sp_db, SEARCH_CORPUS_MEMBERS_OF_SQL, [ids_param])? {
       Some(ms) => ms
       None => return Ok(None)
     }
-    let mut changed = false
+    let nobody = no_members()
+    let mut changed : Option[Map[Int64, ImmArray[CachedSearchMember]]] = None
     for tid in dirty_threads {
-      let ms = fresh.get(tid).unwrap_or([])
-      if same_members(f.members_by_thread.get(tid).unwrap_or([]), ms) { continue }
-      if !changed {
-        next_members = Map::new()
-        for k in f.members_by_thread.keys() { next_members.set(k, f.members_by_thread[k]) }
-        changed = true
-      }
-      if ms.length() == 0 { let _ = next_members.remove(tid) } else { next_members.set(tid, ms) }
+      let ms = fresh.get(tid).unwrap_or(nobody)
+      if same_members(f.members_by_thread.get(tid).unwrap_or(nobody), ms) { continue }
+      let d = match changed { Some(d) => d; None => f.members_by_thread.to_map() }
+      changed = Some(d)
+      if ms.length() == 0 { d.remove(tid) } else { d.set(tid, ms) }
     }
+    match changed { Some(d) => next_members = imm_map::take_imm(d); None => () }
   }
   let mut next_sessions = f.sessions_by_key
   if dirty_sessions.length() > 0 {
-    let copied : Map[String, CachedSearchSession] = Map::new()
-    for k in f.sessions_by_key.keys() {
-      copied.set(k, f.sessions_by_key[k])
-    }
+    let copied = f.sessions_by_key.to_map()
     let found_keys : Map[String, Bool] = Map::new()
     match sp_db.each_row(SEARCH_CORPUS_SESSIONS_OF_SQL, [readops_core::key_set_json(dirty_sessions)], fn(cur : sql_db::RowCursor) -> Unit {
       let k = own_str(readops_core::js_text(cur.json(0)))
@@ -707,10 +711,10 @@ fn search_corpus_refresh(
     }
     for k in dirty_sessions {
       if !found_keys.contains(k) {
-        let _ = copied.remove(k)
+        copied.remove(k)
       }
     }
-    next_sessions = copied
+    next_sessions = imm_map::take_imm(copied)
   }
   Ok(Some(SearchCorpusFile::{
     ..f,
@@ -1144,8 +1148,8 @@ fn corpus_coalesce_atom(a : CachedAtom, fallback : base_codec::Json) -> base_cod
 
 fn corpus_matches_scope(
   t : CachedSearchThread,
-  members : Array[CachedSearchMember],
-  sessions_by_key : Map[String, CachedSearchSession],
+  members : ImmArray[CachedSearchMember],
+  sessions_by_key : imm_map::ImmMap[String, CachedSearchSession],
   ws_scope : Array[base_codec::Json],
 ) -> Bool {
   let target_ws = ws_scope[0]
@@ -1205,8 +1209,8 @@ fn corpus_matches_project(t : CachedSearchThread, project_mode : Int, filter_pro
 
 fn corpus_matches_archived(
   t : CachedSearchThread,
-  members : Array[CachedSearchMember],
-  sessions_by_key : Map[String, CachedSearchSession],
+  members : ImmArray[CachedSearchMember],
+  sessions_by_key : imm_map::ImmMap[String, CachedSearchSession],
   archived_mode : Int,
 ) -> Bool {
   if archived_mode == 0 {
@@ -1242,8 +1246,8 @@ fn corpus_matches_archived(
 
 fn corpus_matches_query(
   t : CachedSearchThread,
-  members : Array[CachedSearchMember],
-  sessions_by_key : Map[String, CachedSearchSession],
+  members : ImmArray[CachedSearchMember],
+  sessions_by_key : imm_map::ImmMap[String, CachedSearchSession],
   query : String,
   has_space : Bool,
 ) -> Bool {
@@ -1315,14 +1319,19 @@ fn corpus_begun(db : sql_db::Db, corpus : SearchCorpusFile) -> Result[readops_co
   let sessions : Array[String] = []
   if accounts.shared() {
     for tid in corpus.by_thread.keys() {
-      let t = corpus.by_thread[tid]
-      match (t.created_by_lo, t.home.to_json()) {
-        (Some(e), base_codec::Json::Str(h)) if accounts.unsure(e) => sessions.push(h)
-        _ => ()
+      match corpus.by_thread.get(tid) {
+        Some(t) => match (t.created_by_lo, t.home.to_json()) {
+          (Some(e), base_codec::Json::Str(h)) if accounts.unsure(e) => sessions.push(h)
+          _ => ()
+        }
+        None => ()
       }
     }
     for key in corpus.sessions_by_key.keys() {
-      match corpus.sessions_by_key[key].created_by_lo { Some(e) if accounts.unsure(e) => sessions.push(key); _ => () }
+      match corpus.sessions_by_key.get(key) {
+        Some(s) => match s.created_by_lo { Some(e) if accounts.unsure(e) => sessions.push(key); _ => () }
+        None => ()
+      }
     }
   }
   accounts.begun(db, sessions)
@@ -1357,14 +1366,14 @@ fn search_chat_list_cached(
     Ok(SearchCorpusLookup::Fallback) => return Ok(CachedSearchOutcome::Fallback)
     Err(e) => return Err(e)
   }
-  let nobody : Array[CachedSearchMember] = []
+  let nobody = no_members()
   let empty_whole : Map[String, base_codec::Json] = Map::new()
   let hits : Array[SearchRow] = []
   let found_first : Map[String, base_codec::Json] = Map::new()
   let has_space = query != "" && query.contains(" ")
   let begun = if filter_creator is Some(_) { Some(corpus_begun(sp_db, corpus)?) } else { None }
   for tid in corpus.by_thread.keys() {
-    let t = corpus.by_thread[tid]
+    let t = match corpus.by_thread.get(tid) { Some(t) => t; None => continue }
     if !corpus_matches_project(t, project_mode, filter_project) {
       continue
     }
@@ -1497,8 +1506,8 @@ fn test_corpus_entry(
   SearchCorpusFile::{
     outflow_gen: og, outflow_ring: oring, opened_gen: vg, opened_ring: vring,
     proj_gen: pg, proj_ring: pring, conn, dv, ext_token, checked_at_ms, seq,
-    words_mode: tag, overflow: None, by_thread: Map::new(), members_by_thread: Map::new(),
-    sessions_by_key: Map::new(), total_bytes: 0,
+    words_mode: tag, overflow: None, by_thread: imm_map::empty(), members_by_thread: imm_map::empty(),
+    sessions_by_key: imm_map::empty(), total_bytes: 0,
   }
 }
 

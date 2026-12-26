@@ -438,10 +438,21 @@ pub fn HandIns::check_begin_repeat(self : HandIns, w : World, peer : String, wor
   }
 }
 
+fn validate_stopped_for(lang : Words, request : base_codec::Json) -> Result[base_codec::Json, String] {
+  let sf = normalize_stopped_for(request)
+  if sf is Obj(_) {
+    let m = jstr(sf, "module")
+    if m != "accounts" && m != "connects" {
+      return Err(why_in(lang, "badRequest", [("detail", "unsupported stoppedFor module")]))
+    }
+  }
+  Ok(sf)
+}
+
 fn HandIns::begin(self : HandIns, w : World, req : HandoverAsk, request : base_codec::Json, id : String, console_only~ : Bool = false) -> Result[base_codec::Json,String] {
   self.check_begin_repeat(w,req.peer,req.workspace,request)?
   let (platform_kinds, described_identities) = self.admitted_platform_connects(w,req.workspace,request)
-  let stopped_for = normalize_stopped_for(request)
+  let stopped_for = validate_stopped_for(self.lang, request)?
   let keys = strs(jget(request,"keys"))
   if keys.length() == 0 { return Err(why_in(self.lang,"badRequest",[("detail","no chat named")])) }
   for k in keys { if k == "" || k.to_bytes().length() > 400 { return Err(why_in(self.lang,"badRequest",[("detail","not a chat's key")])) } }
@@ -476,8 +487,8 @@ fn HandIns::begin(self : HandIns, w : World, req : HandoverAsk, request : base_c
   let missing = resolved.missing
   let console_rebound = resolved.console_rebound
   let console_rt_fields = resolved.console_rt_fields
-  // (one arriving stopped, waiting for what it needs, comes without it: handover.ts `stoppedFor`)
-  if missing.length() > 0 && stopped_for is Null { return Err(why_in(self.lang,"accountsMissing",[("names",missing.join(", "))])) }
+  // (only `stoppedFor.module == "accounts"` admits missing local accounts; a connect wait must never bypass `accountsMissing`)
+  if missing.length() > 0 && jstr(stopped_for, "module") != "accounts" { return Err(why_in(self.lang,"accountsMissing",[("names",missing.join(", "))])) }
   let runtime_sessions : Array[base_codec::Json] = []
   match jget(request,"runtimeSessions") {
     Arr(xs) => { for rs in xs { if keys.contains(jstr(rs,"key")) && jstr(rs,"runtime") != "" && jstr(rs,"id") != "" { runtime_sessions.push(rs) } } }
@@ -495,7 +506,7 @@ fn HandIns::begin(self : HandIns, w : World, req : HandoverAsk, request : base_c
   // (begun here for these chats, every check passed: what earlier hand-overs of them here kept let go)
   self.recycle_for_keys(w,keys)
   save_meta(self.data,id,meta)?
-  self.note_coming(id,req.peer,req.workspace,keys)
+  self.note_coming(id,req.peer,req.workspace,keys.to_imm())
   self.hold_update(id)
   let (free,total) = match disk_space(self.data) { Some(ft) => { let (f,t) = ft; (base_codec::json_int64(f),base_codec::json_int64(t)) }; None => (base_codec::json_null(),base_codec::json_null()) }
   Ok(base_codec::json_obj([
@@ -759,7 +770,7 @@ fn HandIns::show(self : HandIns, w : World, id : String, meta : base_codec::Json
       db.close()
       match r { Err(e) => return Err(e.message); Ok(_) => () }
       save_meta(self.data,id,with_step(meta,"done"))?
-      self.note_shown(id,jstr(meta,"origin"),jstr(meta,"ws"),keys,true)
+      self.note_shown(id,jstr(meta,"origin"),jstr(meta,"ws"),keys.to_imm(),true)
     }
     return Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
   }
@@ -826,12 +837,12 @@ fn HandIns::show(self : HandIns, w : World, id : String, meta : base_codec::Json
   }
   let shown = match with_step(meta,"shown") { Obj(f) => { let c : Array[(String,base_codec::Json)] = []; for x in f { c.push(x) }; base_codec::json_obj_set(c,"shownAt",base_codec::json_int64(clock_now_ms(w))); base_codec::json_obj(c) }; o => o }
   save_meta(self.data,id,shown)?
-  self.note_shown(id,jstr(meta,"origin"),jstr(meta,"ws"),keys,false)
+  self.note_shown(id,jstr(meta,"origin"),jstr(meta,"ws"),keys.to_imm(),false)
   self.release_update(id)
   // (shown kept first; only then what only a drop would undo let go: a chat shown here is never dropped, and a stop
   // between the two leaves it shown, its undo let go at its next show or start)
   self.keep_shown_now(w,id)
-  let _ = upkeep_rm_rf_one_fs(handover_dir(self.data).as_cstr(),(handover_dir(self.data) + "/in/" + id).as_cstr(),-1,30000)
+  let _ = unsafe { upkeep_rm_rf_one_fs(handover_dir(self.data).as_cstr(),(handover_dir(self.data) + "/in/" + id).as_cstr(),-1,30000) }
   (self.shown)(keys)
   Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
 }
@@ -864,7 +875,7 @@ fn HandIns::drop(self : HandIns, w : World, id : String, meta : base_codec::Json
     r?
     unplace_carried(w,self.data,id,stop=Some(self.stop))?
     let saved = save_meta(self.data,id,with_step(meta,"dropped"))
-    if saved.is_ok() { self.note_ended(id,jstr(meta,"origin"),jstr(meta,"ws"),strs(jget(meta,"keys"))) }
+    if saved.is_ok() { self.note_ended(id,jstr(meta,"origin"),jstr(meta,"ws"),strs(jget(meta,"keys")).to_imm()) }
     saved
   }
   let res = run_drop()
