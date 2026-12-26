@@ -560,3 +560,107 @@ test "share.status ProfileDoor.done manual agy check with empty quota_text lets 
   pool.held.store(0)
   rl_rm_tree(dir)
 }
+
+fn ssrl_run_priority_recheck_case(
+  w : World,
+  tag : String,
+  quota_text : String,
+  fill_pool : Bool,
+) -> (base_codec::Json, String, Bool, Bool, String, Int64) {
+  let dir = rl_temp_dir(tag)
+  let (door, pool) = br_make_door(dir)
+  let db = sched_db()
+  let owner = wt_test_owner(dir)
+  let ps = pacing_profiles()
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr(ps))])
+  ssrl_expect(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config.json")
+  let overview = fn(_ : Option[host_mesh::Viewer]) -> OverviewBuild { panic("unexpected overview") }
+  let words = failover_words_for(None, dir)
+  let prior_at : Int64 = 4000000L
+  let _ = keep_check_and_quota_at(
+    db,
+    "a1",
+    Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+    Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("windows", base_codec::json_arr([])), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+    prior_at,
+  )
+  ssrl_expect(door.submit_check_any("a0", base_codec::json_stringify(ps[0]), false, "", ""), "a0 occupies AGY slot")
+  let jobs0 = ajq_drain_pool_jobs(pool)
+  pool.held.store(0)
+  ssrl_expect(jobs0.length() == 1, "expected active a0 check")
+  let t0_ticket = match jobs0[0].work {
+    CheckAny(_, _, _, ticket, _, _, _) => ticket
+    _ => panic("expected CheckAny for a0")
+  }
+  let p1 = host_mesh::PlaneInbox::new()
+  let _ = door.handle_host_status_ask(Some(w), db, "a1", true, "", host_mesh::PeerRequest::local("ws1", "st-b1", "{}", p1), prior_at + 10L, owner_opt=Some(owner))
+  let person_inbox = host_mesh::PlaneInbox::new()
+  let person_ask = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/a1/check", "{}", "", 903L, person_inbox)
+  let (t_man, _) = door.tokens.begin_check("a1")
+  ssrl_expect(door.submit(CheckAnyByPerson("a1", base_codec::json_stringify(ps[1]), true, t_man, "", "", false), Some(person_ask)), "queue urgent byPerson recheck=true for a1")
+  let ok_a0 = "{\"state\":\"ok\",\"detail\":\"signed in\",\"checkedAt\":4000050}"
+  let _ = door.done(w, db, owner, Checked(jobs0[0].ask, "a0", ok_a0, false, t0_ticket, "", ""), overview)
+  let jobs_man = ajq_drain_pool_jobs(pool)
+  ssrl_expect(jobs_man.length() == 1, "urgent manual recheck dequeued first")
+  match jobs_man[0].work {
+    CheckAnyByPerson(_, _, true, ticket, _, _, _) => ssrl_expect(ticket == t_man, "dequeued job is byPerson recheck=true")
+    _ => panic("expected CheckAnyByPerson recheck=true")
+  }
+  if fill_pool { pool.held.store(pool.most) } else { pool.held.store(0) }
+  let ok_a1 = "{\"state\":\"ok\",\"detail\":\"signed in\",\"checkedAt\":4000100}"
+  let _ = door.done(w, db, owner, Checked(jobs_man[0].ask, "a1", ok_a1, false, t_man, "", quota_text), overview)
+  ssrl_expect(door.tokens.borrowed.lent_gate.waiters.length() == 0, "borrower settled")
+  let body = match ssr_take_answer(p1) {
+    Some(Ok(ans)) => ans.json()
+    _ => panic("expected borrower answer")
+  }
+  let b_db = sched_db()
+  let (b_door, _) = br_make_door(dir)
+  let _ = keep_check_and_quota_at(
+    b_db,
+    "b-a1",
+    Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+    Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("windows", base_codec::json_arr([])), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+    prior_at,
+  )
+  let (b_state, b_unans) = b_door.apply_borrowed_recheck_said(
+    b_db,
+    "b-a1",
+    false,
+    prior_at,
+    base_codec::json_stringify(body),
+    None,
+    None,
+    words,
+    4000200L,
+  )
+  let revoked = b_door.tokens.borrowed.auth_revoked.contains("b-a1")
+  let (stored_c, stored_q) = status_of(b_db, "b-a1")
+  let stored_state = match stored_c { Some(c) => field(c, "state"); None => "" }
+  let stored_q_at = json_checked_at_ms(stored_q)
+  pool.held.store(0)
+  rl_rm_tree(dir)
+  (body, b_state, b_unans, revoked, stored_state, stored_q_at)
+}
+
+test "share.status ProfileDoor.done byPerson recheck=true upstream 503 preserves borrower ok while signedOut revokes" (w : World) {
+  station_sys::set_world(w)
+  let unans_q = "{\"state\":\"unavailable\",\"detail\":\"Antigravity returned 503\",\"unanswered\":true,\"checkedAt\":4000100}"
+  // 1) Upstream 503 + full pool (exact R5 repro): must propagate quotaUnanswered=true and keep borrower + SQLite ok.
+  let (b1, st1, un1, rev1, db_st1, db_qat1) = ssrl_run_priority_recheck_case(w, "recheck-done-agy-503-full", unans_q, true)
+  ssrl_expect(prop(b1, "quotaUnanswered") is Bool(true), "upstream 503 (full pool) must set quotaUnanswered=true")
+  ssrl_expect(st1 == "ok" && un1 && !rev1, "upstream 503 (full pool) preserves borrower ok without auth_revoked")
+  ssrl_expect(db_st1 == "ok" && db_qat1 == 4000000L, "upstream 503 (full pool) keeps SQLite check=ok and cached quota")
+
+  // 2) Upstream 503 + non-full pool: still propagates quotaUnanswered=true instead of falsely revoking borrower.
+  let (b2, st2, un2, rev2, db_st2, db_qat2) = ssrl_run_priority_recheck_case(w, "recheck-done-agy-503-open", unans_q, false)
+  ssrl_expect(prop(b2, "quotaUnanswered") is Bool(true), "upstream 503 (non-full pool) must set quotaUnanswered=true")
+  ssrl_expect(st2 == "ok" && un2 && !rev2, "upstream 503 (non-full pool) preserves borrower ok without auth_revoked")
+  ssrl_expect(db_st2 == "ok" && db_qat2 == 4000000L, "upstream 503 (non-full pool) keeps SQLite check=ok and cached quota")
+
+  // 3) Confirmed signedOut + full pool: settles definitively before release_agy so queued 503 cannot mask revocation.
+  let signed_out_q = "{\"state\":\"unavailable\",\"detail\":\"sign in expired\",\"signedOut\":true,\"checkedAt\":4000100}"
+  let (b3, st3, un3, rev3, db_st3, _) = ssrl_run_priority_recheck_case(w, "recheck-done-agy-signedout", signed_out_q, true)
+  ssrl_expect(!(prop(b3, "quotaUnanswered") is Bool(true)), "confirmed signedOut must not be masked by queued 503")
+  ssrl_expect(st3 == "login" && !un3 && rev3 && db_st3 == "login", "confirmed signedOut revokes borrower and persists login")
+}

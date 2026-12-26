@@ -394,6 +394,32 @@ fn keep_check(w : World, db : sql_db::Db, id : String, check : base_codec::Json,
   let _ = keep_profile_check_at(db, id, check, clock_now_ms(w), ticket=ticket, started_at=started_at)
 }
 
+// Classifies a `Checked` result's quota payload for lent-health settlement ordering:
+// - `Confirmed`: fresh answered `ok`/`unsupported` quota alongside `check="ok"`.
+// - `Revoked`: non-`ok` check or answered non-`ok` quota (`signedOut`, `blocked`, or non-unanswered failure).
+// - `Unanswered`: transient upstream quota failure (`unanswered: true`) alongside `check="ok"`.
+// - `Empty`: no quota payload (e.g. manual check with `recheck=false`) alongside `check="ok"`.
+enum CheckedQuotaKind {
+  Empty
+  Confirmed
+  Unanswered
+  Revoked
+}
+
+fn checked_quota_kind(next_state : String, quota_text : String) -> CheckedQuotaKind {
+  if next_state != "ok" { return CheckedQuotaKind::Revoked }
+  if quota_text == "" { return CheckedQuotaKind::Empty }
+  match base_codec::json_parse(quota_text) {
+    Ok(q) if q is Obj(_) => {
+      if prop(q, "signedOut") is Bool(true) { return CheckedQuotaKind::Revoked }
+      if prop(q, "unanswered") is Bool(true) { return CheckedQuotaKind::Unanswered }
+      let qst = field(q, "state")
+      if qst == "ok" || qst == "unsupported" { CheckedQuotaKind::Confirmed } else { CheckedQuotaKind::Revoked }
+    }
+    _ => CheckedQuotaKind::Empty
+  }
+}
+
 // A check kept as it answers (`Checked`), with the allowance it read on its way (`quota_text`, "" for none): a signed-out
 // or blocked agy login's, kept at once as `Accounts.check` keeps it, never a borrowed profile's (its host's is kept).
 fn keep_checked_at(db : sql_db::Db, id : String, check : base_codec::Json, quota_text : String, borrowed : Bool, now_ms : Int64) -> Unit {
@@ -1387,12 +1413,22 @@ fn ProfileDoor::done_result(self : ProfileDoor, w : World, db : sql_db::Db, owne
       if quota_text != "" { self.wake_for_reading(w, db, owner, id, prev_quota) }
       answer_json(ask,check)
       for f in followers { answer_json(Some(f),check) }
-      if quota_text != "" {
-        self.settle_lent_health_for(db, id, true, owner.wall_ms(w), w_opt=Some(w))
-        self.release_agy(db,token,owner.wall_ms(w),None,read=true)
-      } else {
-        self.release_agy(db,token,owner.wall_ms(w),None,read=false)
-        self.settle_lent_health_for(db, id, true, owner.wall_ms(w), w_opt=Some(w))
+      let has_quota = quota_text != ""
+      match checked_quota_kind(next_state, quota_text) {
+        CheckedQuotaKind::Confirmed | CheckedQuotaKind::Revoked => {
+          let _ = self.tokens.borrowed.lent_gate.recheck_unanswered.remove(id)
+          self.settle_lent_health_for(db, id, true, owner.wall_ms(w), w_opt=Some(w))
+          self.release_agy(db, token, owner.wall_ms(w), None, read=has_quota)
+        }
+        CheckedQuotaKind::Unanswered => {
+          self.tokens.borrowed.lent_gate.recheck_unanswered.set(id, true)
+          self.release_agy(db, token, owner.wall_ms(w), None, read=has_quota)
+          self.settle_lent_health_for(db, id, true, owner.wall_ms(w), w_opt=Some(w))
+        }
+        CheckedQuotaKind::Empty => {
+          self.release_agy(db, token, owner.wall_ms(w), None, read=has_quota)
+          self.settle_lent_health_for(db, id, true, owner.wall_ms(w), w_opt=Some(w))
+        }
       }
       let had_after = self.tokens.after_sign_in_quota.contains(id)
       if had_after { let _ = self.tokens.after_sign_in_quota.remove(id) }
