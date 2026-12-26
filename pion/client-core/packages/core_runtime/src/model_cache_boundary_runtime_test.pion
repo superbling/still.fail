@@ -1,0 +1,192 @@
+// Round-4 review of #17717: fails on 15bd9d41, passes on its parent 5eaa3fce. The caches page through the whole runtime (`pbt_runtime_main_chain_test.pion`'s harness), its
+// station answering `/profiles/pace`, the account as it was mounted, signed in again, or switched away and back.
+
+import "base_codec"
+import "effect"
+import "sync"
+
+fn r4rt_hour(at : Int64, model : String) -> String {
+  "{\"at\":" + at.to_string() + ",\"model\":\"" + model + "\",\"runtime\":\"claude\",\"totalIn\":100000,\"cacheRead\":80000,\"cont\":10,\"drop\":1,\"dropHot\":0,\"dropTtl\":1,\"dropSwitch\":0,\"expTok\":500,\"lostTok\":50,\"penaltyUsd\":0.01}"
+}
+
+fn r4rt_pace(now : Int64, model : String, rev : String) -> String {
+  let h = now / 3600000L
+  let q = now / 900000L
+  "{\"rev\":\"" + rev + "\",\"nowAt\":" + now.to_string() + ",\"fromHour\":" + (h - 184L).to_string() + ",\"profiles\":{},\"speedHours\":[],\"speedQuarters\":[],\"cacheHours\":[" + r4rt_hour(h, model) + "],\"cacheQuarters\":[" + r4rt_hour(q, model) + "]}"
+}
+
+struct R4rt {
+  x : Mcx
+  asked : Array[String]
+  streams : Array[(effect::Exit[Unit]) -> Unit]
+  mut model : String
+  mut rev : String
+}
+
+/// `u-a`'s first station on a link of its own, answering its pace as `model` and `rev` say now (304 to the tag it gave).
+fn R4rt::attach(self : R4rt) -> String {
+  let x = self.x
+  let dev = x.dev()
+  let ws = MC_WA1
+  let addr = ws + "/" + MC_ST[0]
+  let tr = sync::StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], _b : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+      if p.starts_with("/profiles/pace") {
+        let mut tag = ""
+        for one in h { if ascii_lower_cred(one.0) == "if-none-match" { tag = one.1 } }
+        let now_tag = "\"" + self.rev + "\""
+        if tag == now_tag {
+          self.asked.push("304")
+          k(effect::Exit::Succeeded(sync::HttpReply::{ status: 304, headers: [("etag", now_tag)], body: "".to_bytes() }))
+        } else {
+          let body = r4rt_pace(x.h.rt.now(), self.model, self.rev)
+          self.asked.push("200:" + body.length().to_string() + "B" + (if tag.length() > 0 { " (tag " + tag + ")" } else { " (no tag)" }))
+          k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("etag", now_tag)], body: body.to_bytes() }))
+        }
+      } else {
+        k(effect::Exit::Succeeded(sync::HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route\"}".to_bytes() }))
+      }
+    },
+    // (its events' stream open and quiet, so the link stays up)
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit { self.streams.push(k) },
+  }
+  dev.core.attach_station_transport(addr, tr, workspace=ws)
+  dev.core.note_station_link(addr, sync::ConnectionState::Connected)
+  x.run_ready()
+  addr
+}
+
+fn r4rt_models(shown : String) -> String {
+  let out : Array[String] = []
+  for m in ["gemini-3-pro", "claude-sonnet-4", "claude-opus-4"] {
+    if shown.contains("claude/" + m + "\"") { out.push(m) }
+  }
+  if out.length() > 0 { "[" + out.join(",") + "]" } else if shown == "{\"rows\":[],\"hidden\":0}" { "EMPTY PAGE" } else { mc_cut(shown) }
+}
+
+fn r4rt_case(kind : String) -> (String, Bool) {
+  let x = Mcx::new()
+  let r = R4rt::{ x, asked: [], streams: [], model: "gemini-3-pro", rev: "r1" }
+  x.step(Mc::ReadMe)
+  x.settle_all(8)
+  match kind {
+    "signed in again" => { x.sign_in("u-a"); x.settle_all(8) }
+    "signed out of all, then in" => { x.step(Mc::SignOut(1)); x.settle_all(8); x.step(Mc::SignOut(0)); x.settle_all(8); x.sign_in("u-a"); x.settle_all(8) }
+    "switched away and back" => { x.step(Mc::Switch(1)); x.settle_all(8); x.step(Mc::Switch(0)); x.settle_all(8) }
+    _ => ()
+  }
+  let addr = r.attach()
+  let page = x.subscribe("{\"topic\":\"modelCache\",\"scope\":\"" + MC_WA1 + "\",\"span\":\"h24\"}")
+  x.run_ready()
+  let _ = x.take_frames()
+  let first = r4rt_models(mc_shown(page))
+  // (its pace moved, the page opened again four times, 20 s apart)
+  let steps : Array[String] = []
+  let models = ["claude-sonnet-4", "claude-sonnet-4", "claude-opus-4", "claude-opus-4"]
+  for i in 0..<models.length() {
+    r.model = models[i]
+    r.rev = if i < 2 { "r2" } else { "r3" }
+    x.h.rt.advance(20000)
+    x.run_ready()
+    x.dev().core.note_station_link(addr, sync::ConnectionState::Connected)
+    x.unsubscribe(x.subs.length() - 1)
+    x.dev().core.note_station_link(addr, sync::ConnectionState::Connected)
+    let again = x.subscribe("{\"topic\":\"modelCache\",\"scope\":\"" + MC_WA1 + "\",\"span\":\"h24\"}")
+    x.run_ready()
+    let _ = x.take_frames()
+    steps.push(r4rt_models(mc_shown(again)))
+  }
+  let good = first == "[gemini-3-pro]" && steps[1] == "[claude-sonnet-4]" && steps[3] == "[claude-opus-4]"
+  (kind + " (account " + x.dev().core.db_account_sub.unwrap_or("none") + "): first=" + first + " then=" + steps.join(" | ") + " asked=[" + r.asked.join("; ") + "]", good)
+}
+
+test "r4 runtime: the caches page shows its station's pace after a sign-in as before one" {
+  let lines : Array[String] = []
+  let mut bad = 0
+  for kind in ["as mounted", "signed in again", "signed out of all, then in", "switched away and back"] {
+    let (l, good) = r4rt_case(kind)
+    lines.push((if good { "ok   " } else { "BAD  " }) + l)
+    if !good { bad += 1 }
+  }
+  if bad > 0 { panic("r4 runtime bad=" + bad.to_string() + "\n  " + lines.join("\n  ")) }
+}
+
+// A Comma host's cold start with a kept account (`b6e3b_comma_runtime_test.pion`'s harness), then
+// the caches page of a station answering `/profiles/pace`. No sign-in, no switch, nothing done by the person.
+fn r4cm_hour(at : Int64, model : String) -> String {
+  "{\"at\":" + at.to_string() + ",\"model\":\"" + model + "\",\"runtime\":\"claude\",\"totalIn\":100000,\"cacheRead\":80000,\"cont\":10,\"drop\":1,\"dropHot\":0,\"dropTtl\":1,\"dropSwitch\":0,\"expTok\":500,\"lostTok\":50,\"penaltyUsd\":0.01}"
+}
+
+fn r4cm_pace(now : Int64, model : String, rev : String) -> String {
+  let h = now / 3600000L
+  let q = now / 900000L
+  "{\"rev\":\"" + rev + "\",\"nowAt\":" + now.to_string() + ",\"fromHour\":" + (h - 184L).to_string() + ",\"profiles\":{},\"speedHours\":[],\"speedQuarters\":[],\"cacheHours\":[" + r4cm_hour(h, model) + "],\"cacheQuarters\":[" + r4cm_hour(q, model) + "]}"
+}
+
+fn r4cm_shown(text : String) -> String {
+  let out : Array[String] = []
+  for m in ["gemini-3-pro", "claude-sonnet-4", "claude-opus-4"] {
+    if text.contains("claude/" + m) { out.push(m) }
+  }
+  if out.length() > 0 { "[" + out.join(",") + "]" } else if text.contains("\"rows\":[]") { "EMPTY PAGE" } else { "no value" }
+}
+
+fn r4cm_case(cloud : Bool) -> (String, Bool) {
+  let r = CommaRig::new(kept=true, setup=fn(rig : CommaRig) -> Unit {
+    if !cloud { rig.lease[0] = None }
+    let docs : Map[String, String] = Map::new()
+    docs.set("me", me_json("usr_1", ["ws1"]))
+    rig.h.own_docs.set(encode_account_db_name("usr_1"), docs)
+    rig.h.workspaces.set("ws1", workspace_json("ws1", [IT_ST1]))
+  })
+  if cloud {
+    let _ = r.answer("/v1/comma/stations/me", TEST_COMMA_ME)
+    let _ = r.answer("/v1/comma/workspaces/ws1/stations", "{\"stations\":[{\"id\":\"" + IT_ST1 + "\",\"name\":\"studio\",\"version\":\"0.1.9\",\"online\":true}]}")
+  }
+  let addr = "ws1/" + IT_ST1
+  let core = r.sess.core
+  let asked : Array[String] = []
+  let streams : Array[(effect::Exit[Unit]) -> Unit] = []
+  let now = r.h.rt.now()
+  let tr = sync::StationTransport::{
+    request_k: fn(_m : String, p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+      if p.starts_with("/profiles/pace") {
+        asked.push(p)
+        k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [("etag", "\"r1\"")], body: r4cm_pace(r.h.rt.now(), "gemini-3-pro", "r1").to_bytes() }))
+      } else {
+        k(effect::Exit::Succeeded(sync::HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route\"}".to_bytes() }))
+      }
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit { streams.push(k) },
+  }
+  core.attach_station_transport(addr, tr, workspace="ws1")
+  core.note_station_link(addr, sync::ConnectionState::Connected)
+  r.storage()
+  let views : Array[String] = []
+  for i in 0..<3 {
+    if i > 0 { r.h.rt.advance(20000); r.storage() }
+    core.note_station_link(addr, sync::ConnectionState::Connected)
+    unsafe { pion_rt_test_emitted_clear() }
+    let id = (200 + i).to_string()
+    send(r.h, r.sess, "{\"id\":" + id + ",\"subscribe\":{\"topic\":\"modelCache\",\"scope\":\"ws1\",\"span\":\"h24\"},\"keyed\":true}")
+    r.storage()
+    views.push(r4cm_shown(emitted_text()))
+    send(r.h, r.sess, "{\"id\":" + id + ",\"unsubscribe\":true}")
+    r.storage()
+  }
+  let good = views[0] == "[gemini-3-pro]" && views[2] == "[gemini-3-pro]"
+  let out = (if cloud { "cold start, cloud answered" } else { "cold start, offline" }) + " (account " + core.db_account_sub.unwrap_or("none") + "): opened three times=" + views.join(" | ") + " GETs answered 200=" + asked.length().to_string() + " at=" + now.to_string()
+  stop_runtime_session(r.sess)
+  (out, good)
+}
+
+test "r4 comma: the caches page shows its station's pace after a plain cold start" {
+  let lines : Array[String] = []
+  let mut bad = 0
+  for cloud in [false, true] {
+    let (l, good) = r4cm_case(cloud)
+    lines.push((if good { "ok   " } else { "BAD  " }) + l)
+    if !good { bad += 1 }
+  }
+  if bad > 0 { panic("r4 comma bad=" + bad.to_string() + "\n  " + lines.join("\n  ")) }
+}

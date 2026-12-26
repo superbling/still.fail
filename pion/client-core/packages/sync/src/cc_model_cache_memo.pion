@@ -1,0 +1,371 @@
+// Lightweight `modelCache` station selector and bounded topic memo.
+//
+// `model_cache_stations` returns the online station addresses matching `choose_online(scope_ws)`
+// (permission gates, confirmation gate, online predicate, and order) without calling `choose_rows`,
+// `station_marks_view`, `kept_os`, or per-station overview/row reads.
+//
+// `ModelCacheMemo` guards cached `TypedModelCacheView` values on:
+// - physical + id equality of `self.db`
+// - `store::DbGuard` on `profile_pace`, `profile_pace_part`, and `workspace_pref` (table generations,
+//   `soon_rollback_count`, and trusted/writable/open handle state)
+// - `lang` and normalized `span`
+// - time bucket (`h6`: 15-minute quarter + 1-hour bucket for weekly tiebreak; `h24`/`d7`: 1-hour bucket)
+// - exact ordered online station list, and per-station `read_open`, `fenced`, `station_gen`,
+//   `PaceHeld` object identity, and `PaceHeld::cache_ver`
+//
+// During cold evaluation, writes/invalidations are tracked by `ModelCacheMemo::write_epoch`
+// and `PaceHeld::data_ver` so pure cold-read fills (`None -> held`, `cache_only -> full`) can
+// commit to the memo while any external write, clear, DB swap, or direct `pace_take_said` mutation
+// rejects storing stale results.
+
+import "base_codec"
+import "core_bus"
+import "present"
+import "sql"
+import "store"
+
+let MODEL_CACHE_MEMO_MAX : Int = 16
+let MODEL_CACHE_QUARTER_MS : Double = 900000.0
+let MODEL_CACHE_HOUR_MS : Double = 3600000.0
+
+struct ModelCacheStationSig {
+  station : String
+  read_open : Bool
+  fenced : Bool
+  gen : Int
+  held : Option[PaceHeld]
+  cache_ver : Int64
+  data_ver : Int64
+}
+
+struct ModelCacheEntry {
+  lang : String
+  hour_bucket : Double
+  quarter_bucket : Double
+  stations : Array[ModelCacheStationSig]
+  view : core_bus::TypedModelCacheView
+}
+
+struct ModelCacheMemo {
+  guard_ : store::DbGuard
+  mut db_ref : Option[sql::Sql]
+  entries : Map[String, ModelCacheEntry]
+  mut order : Array[String]
+  mut write_epoch : Int64
+  mut hits : Int64
+  mut misses : Int64
+}
+
+fn ModelCacheMemo::new() -> ModelCacheMemo {
+  ModelCacheMemo::{
+    guard_: store::DbGuard::new(["profile_pace", "profile_pace_part", "workspace_pref"]),
+    db_ref: None,
+    entries: Map::new(),
+    order: [],
+    write_epoch: 0L,
+    hits: 0L,
+    misses: 0L,
+  }
+}
+
+fn ModelCacheMemo::clear(self : ModelCacheMemo) -> Unit {
+  self.guard_.clear()
+  self.db_ref = None
+  self.entries.clear()
+  self.order.clear()
+}
+
+fn ModelCacheMemo::forget_workspace(self : ModelCacheMemo, ws : String) -> Unit {
+  if ws.length() == 0 {
+    self.clear()
+    return
+  }
+  let target = ws + "\u{0}"
+  let all = "\u{0}"
+  let kept : Array[String] = []
+  for key in self.order {
+    if key.starts_with(target) || key.starts_with(all) {
+      self.entries.remove(key)
+    } else {
+      kept.push(key)
+    }
+  }
+  self.order = kept
+}
+
+fn ModelCacheMemo::db_current(self : ModelCacheMemo, db : sql::Sql) -> Bool {
+  match self.db_ref {
+    Some(prev) => physical_equal(prev, db) && self.guard_.is_current(db)
+    None => false
+  }
+}
+
+fn ModelCacheMemo::prepare(self : ModelCacheMemo, db : sql::Sql) -> Bool {
+  match self.db_ref {
+    Some(prev) if physical_equal(prev, db) => ()
+    _ => self.clear()
+  }
+  match self.guard_.settle(db) {
+    store::DbSettle::Unusable => {
+      self.clear()
+      false
+    }
+    store::DbSettle::Reset => {
+      self.entries.clear()
+      self.order.clear()
+      self.db_ref = Some(db)
+      true
+    }
+    store::DbSettle::Kept => true
+  }
+}
+
+fn model_cache_memo_key(scope_ws : String, span : String) -> String {
+  scope_ws + "\u{0}" + span
+}
+
+fn model_cache_buckets(now_ms : Int64, span : String) -> (Double, Double) {
+  let now = now_ms.to_double()
+  let h = (now / MODEL_CACHE_HOUR_MS).floor()
+  let q = if span == "h6" { (now / MODEL_CACHE_QUARTER_MS).floor() } else { 0.0 }
+  (h, q)
+}
+
+/// Keep `host_silent`'s 15s timer aligned with `stations` using only in-memory host state (0 SQL).
+fn ClientCore::model_cache_note_silent(self : ClientCore, st : String, online : Bool) -> Unit {
+  let now = self.choose_now()
+  if !online {
+    let _ = self.host_silent(st, false, true, false, now)
+    return
+  }
+  let host_raw = match self.host_reading(st) {
+    Some(r) => Some(r)
+    None => if self.station_read_open(st) && !self.observations_fenced(st) {
+      match self.station_observations.get(st + "\nhost") {
+        Some(rec) if rec.looked && present::cj_is_obj(rec.value) => Some(rec.value)
+        _ => None
+      }
+    } else {
+      None
+    }
+  }
+  let (host_shaped, unreadable) = match host_raw {
+    Some(r) => {
+      let h = self.host_shaped_of(st, r)
+      (h.shaped, present::cj_is_obj(r) && h.shaped.is_none())
+    }
+    None => (None, false)
+  }
+  let _ = self.host_silent(st, true, host_shaped.is_none(), unreadable, now)
+}
+
+/// The stations of a scope up now (`#stationsOr`'s, `online`), their addresses: matches
+/// `choose_online(scope_ws)` permission gates, online state, and station order without reading
+/// `choose_rows`, overview parts, `stationOs`, or `stationMarks`.
+fn ClientCore::model_cache_stations(self : ClientCore, scope_ws : String) -> Array[String] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() || (scope_ws.length() > 0 && !self.can_read_workspace(scope_ws)) {
+    return []
+  }
+  if scope_ws.length() > 0 && !self.can_read_confirmed_key(scope_ws, "stations:" + scope_ws) {
+    return []
+  }
+  let scopes = if scope_ws.length() > 0 { [scope_ws] } else { self.membership.known_workspaces() }
+  let is_online = self.link_online_of()
+  let out : Array[String] = []
+  self.workspace_docs_while(fn() -> Unit {
+    for one in scopes {
+      if scope_ws.length() == 0 && (!self.can_read_workspace(one) || !self.can_read_confirmed_key(one, "stations:" + one)) {
+        continue
+      }
+      let view = match self.workspace_doc_or_none(one) {
+        Some(j) => j
+        None => continue
+      }
+      let listed = present::cj_arr(view, "stations")
+      for i in 0..<listed.length() {
+        let s = listed[i]
+        let id = match present::cj_string(s, "id") {
+          Some(x) => x
+          None => continue
+        }
+        let address = one + "/" + id
+        if !self.can_read_station(address) {
+          continue
+        }
+        let online = match is_online {
+          Some(f) => !self.station_link_shown(address, f(address)).down
+          None => {
+            let (state, last, cause) = self.station_link_of(address)
+            !present::link_down(state, last, cause)
+          }
+        }
+        self.model_cache_note_silent(address, online)
+        if online && present::station_version_listable(present::cj_get(s, "version")) {
+          out.push(address)
+        }
+      }
+    }
+  })
+  out
+}
+
+fn ClientCore::model_cache_station_sig(self : ClientCore, st : String) -> ModelCacheStationSig {
+  let gen = self.station_gen(st)
+  let held = match self.profile_pace.get(st) {
+    Some(h) if h.gen == gen => Some(h)
+    _ => None
+  }
+  let (cache_ver, data_ver) = match held {
+    Some(h) => (h.cache_ver, h.data_ver)
+    None => (0L, 0L)
+  }
+  ModelCacheStationSig::{
+    station: st,
+    read_open: self.station_read_open(st),
+    fenced: self.observations_fenced(st),
+    gen,
+    held,
+    cache_ver,
+    data_ver,
+  }
+}
+
+fn ClientCore::model_cache_sig_matches(self : ClientCore, sig : ModelCacheStationSig) -> Bool {
+  if sig.read_open != self.station_read_open(sig.station) { return false }
+  if sig.fenced != self.observations_fenced(sig.station) { return false }
+  let gen = self.station_gen(sig.station)
+  if sig.gen != gen { return false }
+  let cur = match self.profile_pace.get(sig.station) {
+    Some(h) if h.gen == gen => Some(h)
+    _ => None
+  }
+  match (sig.held, cur) {
+    (Some(a), Some(b)) => physical_equal(a, b) && sig.cache_ver == b.cache_ver
+    (None, None) => true
+    _ => false
+  }
+}
+
+fn ClientCore::model_cache_memo_lookup(self : ClientCore, key : String, lang : String, h : Double, q : Double, stations : Array[String]) -> Option[core_bus::TypedModelCacheView] {
+  let memo = self.model_cache_memo
+  if !memo.db_current(self.db) {
+    memo.clear()
+    memo.misses += 1L
+    return None
+  }
+  let entry = match memo.entries.get(key) {
+    Some(e) => e
+    None => {
+      memo.misses += 1L
+      return None
+    }
+  }
+  if entry.lang != lang || entry.hour_bucket != h || entry.quarter_bucket != q || entry.stations.length() != stations.length() {
+    memo.misses += 1L
+    return None
+  }
+  for i in 0..<stations.length() {
+    let sig = entry.stations[i]
+    if sig.station != stations[i] || !self.model_cache_sig_matches(sig) {
+      memo.misses += 1L
+      return None
+    }
+  }
+  memo.hits += 1L
+  Some(entry.view)
+}
+
+fn ClientCore::model_cache_memo_insert(self : ClientCore, key : String, lang : String, h : Double, q : Double, stations : Array[String], view : core_bus::TypedModelCacheView) -> Unit {
+  let memo = self.model_cache_memo
+  let sigs : Array[ModelCacheStationSig] = []
+  for st in stations {
+    sigs.push(self.model_cache_station_sig(st))
+  }
+  let next_order : Array[String] = []
+  for k in memo.order {
+    if k != key {
+      next_order.push(k)
+    }
+  }
+  next_order.push(key)
+  while next_order.length() > MODEL_CACHE_MEMO_MAX {
+    let evicted = next_order.remove(0)
+    memo.entries.remove(evicted)
+  }
+  memo.order = next_order
+  memo.entries.set(key, ModelCacheEntry::{ lang, hour_bucket: h, quarter_bucket: q, stations: sigs, view })
+}
+
+fn ClientCore::model_cache_pre_valid(self : ClientCore, pre_sigs : Array[ModelCacheStationSig]) -> Bool {
+  for sig in pre_sigs {
+    if sig.read_open != self.station_read_open(sig.station) { return false }
+    if sig.fenced != self.observations_fenced(sig.station) { return false }
+    let gen = self.station_gen(sig.station)
+    if sig.gen != gen { return false }
+    let cur = match self.profile_pace.get(sig.station) {
+      Some(h) if h.gen == gen => Some(h)
+      _ => None
+    }
+    match (sig.held, cur) {
+      (None, None) => ()
+      (None, Some(cur_h)) => if cur_h.data_ver != 0L { return false }
+      (Some(pre_h), Some(cur_h)) => {
+        if physical_equal(pre_h, cur_h) {
+          if cur_h.data_ver != sig.data_ver { return false }
+        } else if pace_cache_only(pre_h) && cur_h.data_ver == 0L {
+          ()
+        } else {
+          return false
+        }
+      }
+      (Some(_), None) => return false
+    }
+  }
+  true
+}
+
+fn ClientCore::model_cache_view(self : ClientCore, scope_ws : String, span : String) -> core_bus::TypedModelCacheView {
+  let stations = self.model_cache_stations(scope_ws)
+  let lang = self.lang
+  let (h0, q0) = model_cache_buckets(self.rt.now(), span)
+  let key = model_cache_memo_key(scope_ws, span)
+  match self.model_cache_memo_lookup(key, lang, h0, q0, stations) {
+    Some(view) => return view
+    None => ()
+  }
+  let db0 = self.db
+  let eval_guard = store::DbGuard::new(["profile_pace", "profile_pace_part", "workspace_pref"])
+  if eval_guard.settle(db0) is store::DbSettle::Unusable {
+    self.model_cache_memo.clear()
+    let raw = self.pace_preload_cache(scope_ws, stations)
+    let now_ms = self.rt.now()
+    return present::model_caches(stations, fn(st : String) -> base_codec::Json { self.profile_pace_for_read(st) }, now_ms, span, lang, raw=Some(raw))
+  }
+  let epoch0 = self.model_cache_memo.write_epoch
+  let pre_sigs : Array[ModelCacheStationSig] = []
+  for st in stations {
+    pre_sigs.push(self.model_cache_station_sig(st))
+  }
+  let read_ok = [true]
+  let raw = self.pace_preload_cache(scope_ws, stations, read_ok=Some(read_ok))
+  // Sample the clock after preload completes so bucket and rendered window agree on live clocks.
+  let now_ms = self.rt.now()
+  let (h, q) = model_cache_buckets(now_ms, span)
+  let rows = present::model_caches(stations, fn(st : String) -> base_codec::Json {
+    if !self.station_read_open(st) {
+      return base_codec::Json::Null
+    }
+    let held = self.pace_held_checked(st, Some(read_ok))
+    pace_for_read(held, read_ok=Some(read_ok))
+  }, now_ms, span, lang, raw=Some(raw))
+  if !read_ok[0] || !physical_equal(db0, self.db) || !eval_guard.is_current(db0) || self.model_cache_memo.write_epoch != epoch0 {
+    return rows
+  }
+  if !self.model_cache_pre_valid(pre_sigs) {
+    return rows
+  }
+  if self.model_cache_memo.prepare(db0) {
+    self.model_cache_memo_insert(key, lang, h, q, stations, rows)
+  }
+  rows
+}

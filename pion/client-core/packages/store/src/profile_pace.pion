@@ -19,27 +19,29 @@ pub fn sql_ensure_profile_pace() -> String {
   "CREATE TRIGGER IF NOT EXISTS profile_pace_drop AFTER DELETE ON station WHEN old.kind = 'overview' BEGIN DELETE FROM profile_pace WHERE address = old.address; END;"
 }
 
-fn has_profile_pace_table(db : sql::Sql) -> Bool {
+fn has_profile_pace_table(db : sql::Sql) -> sql::SqlResult[Bool] {
   if db.verified_tables.contains("profile_pace") {
-    return true
+    return sql::SqlResult::Ok(true)
   }
   if db.verified_tables.contains("profile_pace_absent") {
-    return false
+    return sql::SqlResult::Ok(false)
   }
   match row_typed(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_pace'", [], fn(_r : sql::SqlRow) -> Bool { true }) {
     sql::SqlResult::Ok(found) => {
       if db.confirmed_autocommit() {
         db.verified_tables.set(if found.is_some() { "profile_pace" } else { "profile_pace_absent" }, true)
       }
-      found.is_some()
+      sql::SqlResult::Ok(found.is_some())
     }
-    sql::SqlResult::Err(_) => false
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
   }
 }
 
 pub fn get_profile_pace_head(db : sql::Sql, st : String) -> sql::SqlResult[Option[ProfilePaceRow]] {
-  if !has_profile_pace_table(db) {
-    return sql::SqlResult::Ok(None)
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(None)
+    sql::SqlResult::Ok(true) => ()
   }
   row_typed(db, "SELECT etag, rev, from_hour, max_hour, max_quarter, body, updated_at FROM profile_pace WHERE address = ?", [sql::SqlParam::Text(st)], fn(r : sql::SqlRow) -> ProfilePaceRow {
     ProfilePaceRow::{
@@ -116,7 +118,11 @@ pub fn get_profile_paces_for(db : sql::Sql, addresses : Array[String]) -> sql::S
 
 fn query_profile_paces(db : sql::Sql, stmt : String, params : Array[sql::SqlParam]) -> sql::SqlResult[Map[String, ProfilePaceRow]] {
   let out : Map[String, ProfilePaceRow] = Map::new()
-  if !has_profile_pace_table(db) { return sql::SqlResult::Ok(out) }
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(out)
+    sql::SqlResult::Ok(true) => ()
+  }
   match db.query_each(stmt, params,
     fn(r : sql::SqlRow) -> Bool {
       out.set(r.col_text(0), ProfilePaceRow::{
@@ -173,8 +179,13 @@ let LEGACY_PACE_MIGRATED : String = "FROM station WHERE kind = 'memory\nprofileP
 /// found writes nothing, so `station`'s generation (and what is kept by it) stays; those deleted keep `station`'s other
 /// caches as `put_profile_pace` deleting one does.
 pub fn delete_migrated_legacy_profile_paces(db : sql::Sql, ws : String) -> sql::SqlResult[Int] {
-  if ws.length() == 0 || db.is_read_only() || !has_profile_pace_table(db) {
+  if ws.length() == 0 || db.is_read_only() {
     return sql::SqlResult::Ok(0)
+  }
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(0)
+    sql::SqlResult::Ok(true) => ()
   }
   let range = [sql::SqlParam::Text(ws + "/"), sql::SqlParam::Text(ws + "0")]
   match row_typed(db, "SELECT 1 " + LEGACY_PACE_MIGRATED + " LIMIT 1", range, fn(_r : sql::SqlRow) -> Bool { true }) {
@@ -262,12 +273,16 @@ pub fn put_profile_pace_split_in_burst(
     return sql::SqlResult::Ok(())
   }
   // Only cache presence in verified_tables once outside any transaction so a rolled-back tx or savepoint never poisons it.
-  if !has_profile_pace_table(db) {
-    match b.exec(sql_ensure_profile_pace()) {
-      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-      sql::SqlResult::Ok(_) => {
-        db.verified_tables.remove("profile_pace_absent")
-        if db.confirmed_autocommit() { db.verified_tables.set("profile_pace", true) }
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(true) => ()
+    sql::SqlResult::Ok(false) => {
+      match b.exec(sql_ensure_profile_pace()) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => {
+          db.verified_tables.remove("profile_pace_absent")
+          if db.confirmed_autocommit() { db.verified_tables.set("profile_pace", true) }
+        }
       }
     }
   }
@@ -367,22 +382,37 @@ fn pace_part_ready(b : sql::Burst) -> sql::SqlResult[Unit] {
 /// A station's kept pace, its body and parts as they are, told its etag, rev and time alone (by key): how many rows
 /// it changed (0: none kept, so the caller writes it whole).
 pub fn update_profile_pace_meta(db : sql::Sql, st : String, etag : String, rev : String, updated_at : Int64) -> sql::SqlResult[Int] {
-  if db.is_read_only() || !has_profile_pace_table(db) {
+  if db.is_read_only() {
     return sql::SqlResult::Ok(0)
+  }
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(0)
+    sql::SqlResult::Ok(true) => ()
   }
   sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] { update_profile_pace_meta_in_burst(b, st, etag, rev, updated_at) })
 }
 
 /// `update_profile_pace_meta` in the caller's burst.
 pub fn update_profile_pace_meta_in_burst(b : sql::Burst, st : String, etag : String, rev : String, updated_at : Int64) -> sql::SqlResult[Int] {
-  if b.db.is_read_only() || !has_profile_pace_table(b.db) {
+  if b.db.is_read_only() {
     return sql::SqlResult::Ok(0)
+  }
+  match has_profile_pace_table(b.db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(0)
+    sql::SqlResult::Ok(true) => ()
   }
   b.run_typed("UPDATE profile_pace SET etag = ?, rev = ?, updated_at = ? WHERE address = ?", params=[sql::SqlParam::Text(etag), sql::SqlParam::Text(rev), sql::SqlParam::Int64(updated_at), sql::SqlParam::Text(st)])
 }
 
 pub fn delete_workspace_profile_pace(db : sql::Sql, ws : Option[String]) -> sql::SqlResult[Unit] {
-  if db.is_read_only() || !has_profile_pace_table(db) { return sql::SqlResult::Ok(()) }
+  if db.is_read_only() { return sql::SqlResult::Ok(()) }
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(())
+    sql::SqlResult::Ok(true) => ()
+  }
   match ws {
     None => delete_pace_rows(db, "DELETE FROM profile_pace", "DELETE FROM profile_pace_part", [])
     Some(w) => delete_pace_rows(db, "DELETE FROM profile_pace WHERE address >= ? AND address < ?", "DELETE FROM profile_pace_part WHERE address >= ? AND address < ?", [sql::SqlParam::Text(w + "/"), sql::SqlParam::Text(w + "0")])
@@ -487,7 +517,12 @@ pub let PROFILE_PACE_OV_PUT : String = "INSERT INTO profile_pace_part AS o (addr
 /// `ov`. One whose `ov` is of another head, or none, is not told of: its body is to be read.
 pub fn get_profile_pace_ovs_for(db : sql::Sql, addresses : Array[String]) -> sql::SqlResult[Map[String, (ProfilePaceRow, String)]] {
   let out : Map[String, (ProfilePaceRow, String)] = Map::new()
-  if addresses.length() == 0 || !has_profile_pace_table(db) { return sql::SqlResult::Ok(out) }
+  if addresses.length() == 0 { return sql::SqlResult::Ok(out) }
+  match has_profile_pace_table(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(out)
+    sql::SqlResult::Ok(true) => ()
+  }
   match has_profile_pace_part(db) {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(false) => return sql::SqlResult::Ok(out)

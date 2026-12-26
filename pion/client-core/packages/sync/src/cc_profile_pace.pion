@@ -45,6 +45,8 @@ struct PaceHeld {
   /// moved since (`body_dirty`: a write of its etag and rev alone would leave the kept body behind).
   mut disk : Option[PaceDisk]
   mut body_dirty : Bool
+  mut cache_ver : Int64
+  mut data_ver : Int64
   gen : Int
 }
 
@@ -134,6 +136,8 @@ fn pace_held_of(value : base_codec::Json, gen : Int, etag : String = "", rev : S
     has_legacy: false,
     disk: None,
     body_dirty: true,
+    cache_ver: 0L,
+    data_ver: 0L,
     gen,
   }
 }
@@ -303,15 +307,23 @@ fn merge_profile_pace(
   PaceMerge::Kept(base_codec::json_obj(fields), rev, true)
 }
 
-fn ClientCore::read_kept_station_memory(self : ClientCore, st : String, key : String) -> base_codec::Json {
+fn ClientCore::read_kept_station_memory_checked(self : ClientCore, st : String, key : String, read_ok : Option[Array[Bool]] = None) -> base_codec::Json {
   match store::get_station_doc(self.db, st, kind="memory\n" + key) {
     sql::SqlResult::Ok(Some(row)) =>
     match base_codec::json_parse(row.json) {
       base_codec::JsonParseResult::Ok(value) => value
       _ => base_codec::Json::Null
     }
-    _ => base_codec::Json::Null
+    sql::SqlResult::Ok(None) => base_codec::Json::Null
+    sql::SqlResult::Err(_) => {
+      if read_ok is Some(ok) { ok[0] = false }
+      base_codec::Json::Null
+    }
   }
+}
+
+fn ClientCore::read_kept_station_memory(self : ClientCore, st : String, key : String) -> base_codec::Json {
+  self.read_kept_station_memory_checked(st, key)
 }
 
 /// What is kept of a station's pace, as it is held: its canonical value (`Null` where `lazy` or none), whether it is
@@ -369,19 +381,29 @@ fn pace_kept_of_legacy(legacy : base_codec::Json) -> PaceKept {
 
 /// Reads persisted profile pace from dedicated `profile_pace` table (its compact body held, decoded as it is asked
 /// whole), falling back to legacy `station(kind='memory\nprofilePace')` during migration.
-fn ClientCore::read_kept_profile_pace(self : ClientCore, st : String) -> PaceKept {
+fn ClientCore::read_kept_profile_pace(self : ClientCore, st : String, read_ok : Option[Array[Bool]] = None) -> PaceKept {
   if !self.station_read_open(st) || self.observations_fenced(st) {
     return pace_kept_none()
   }
   let read_gen = pace_gens(self.db).0
   match store::get_profile_pace_head(self.db, st) {
-    sql::SqlResult::Ok(Some(row)) => match pace_read_document(self.db, st, row, head_gen=Some(read_gen)) {
-      Some(kept) => return kept
-      None => ()
+    sql::SqlResult::Ok(Some(row)) => {
+      let doc_ok = [true]
+      match pace_read_document(self.db, st, row, head_gen=Some(read_gen), read_ok=Some(doc_ok)) {
+        Some(kept) => return kept
+        None => if !doc_ok[0] {
+          if read_ok is Some(ok) { ok[0] = false }
+          return pace_kept_none()
+        }
+      }
     }
-    _ => ()
+    sql::SqlResult::Ok(None) => ()
+    sql::SqlResult::Err(_) => {
+      if read_ok is Some(ok) { ok[0] = false }
+      return pace_kept_none()
+    }
   }
-  pace_kept_of_legacy(self.read_kept_station_memory(st, PROFILE_PACE_MEMORY))
+  pace_kept_of_legacy(self.read_kept_station_memory_checked(st, PROFILE_PACE_MEMORY, read_ok=read_ok))
 }
 
 fn pace_held_kept(kept : PaceKept, gen : Int) -> PaceHeld {
@@ -412,6 +434,8 @@ fn pace_held_kept(kept : PaceKept, gen : Int) -> PaceHeld {
     has_legacy: kept.has_legacy,
     disk: kept.disk,
     body_dirty: false,
+    cache_ver: 0L,
+    data_ver: 0L,
     gen,
   }
 }
@@ -424,16 +448,86 @@ fn ClientCore::pace_held_now(self : ClientCore, st : String) -> Option[PaceHeld]
   }
 }
 
-fn ClientCore::pace_held(self : ClientCore, st : String) -> PaceHeld {
+fn ClientCore::pace_snapshot_slots(self : ClientCore, stations : Array[String]) -> (Map[String, Option[PaceHeld]], Map[String, Int64], Map[String, Int]) {
+  let pre_slots : Map[String, Option[PaceHeld]] = Map::new()
+  let pre_vers : Map[String, Int64] = Map::new()
+  let pre_gens : Map[String, Int] = Map::new()
+  for st in stations {
+    if pre_slots.contains(st) { continue }
+    pre_gens.set(st, self.station_gen(st))
+    match self.pace_held_now(st) {
+      Some(h) => {
+        pre_slots.set(st, Some(h))
+        pre_vers.set(st, h.cache_ver)
+      }
+      None => pre_slots.set(st, None)
+    }
+  }
+  (pre_slots, pre_vers, pre_gens)
+}
+
+fn ClientCore::pace_slot_unchanged(
+  self : ClientCore,
+  st : String,
+  pre_slots : Map[String, Option[PaceHeld]],
+  pre_vers : Map[String, Int64],
+  pre_gens : Map[String, Int],
+) -> Bool {
+  if self.station_gen(st) != pre_gens.get(st).unwrap_or(-1) {
+    return false
+  }
+  if !self.station_read_open(st) || self.observations_fenced(st) {
+    return false
+  }
+  let cur = self.pace_held_now(st)
+  match (pre_slots.get(st), cur) {
+    (Some(None), None) => true
+    (Some(Some(pre_h)), Some(cur_h)) => {
+      let pre_ver = pre_vers.get(st).unwrap_or(0L)
+      physical_equal(pre_h, cur_h) && cur_h.cache_ver == pre_ver
+    }
+    _ => false
+  }
+}
+
+fn ClientCore::pace_held_checked(self : ClientCore, st : String, read_ok : Option[Array[Bool]]) -> PaceHeld {
   match self.pace_held_now(st) {
     Some(held) if !pace_cache_only(held) => held
-    _ => {
-      let held = pace_held_kept(self.read_kept_profile_pace(st), self.station_gen(st))
+    pre => {
+      let db0 = self.db
+      let pre_gen = self.station_gen(st)
+      let pre_fenced = self.observations_fenced(st)
+      let pre_ver = match pre { Some(h) => h.cache_ver; None => 0L }
+      let ok = [true]
+      let kept = self.read_kept_profile_pace(st, read_ok=Some(ok))
+      if !physical_equal(db0, self.db) || self.station_gen(st) != pre_gen || !self.station_read_open(st) || self.observations_fenced(st) != pre_fenced {
+        if read_ok is Some(r) { r[0] = false }
+        return pace_held_kept(pace_kept_none(), self.station_gen(st))
+      }
+      if !ok[0] {
+        if read_ok is Some(r) { r[0] = false }
+        return pace_held_kept(kept, pre_gen)
+      }
+      let cur = self.pace_held_now(st)
+      let same = match (pre, cur) {
+        (None, None) => true
+        (Some(a), Some(b)) => physical_equal(a, b) && b.cache_ver == pre_ver
+        _ => false
+      }
+      if !same {
+        if read_ok is Some(r) { r[0] = false }
+        return match cur { Some(b) => b; None => pace_held_kept(kept, self.station_gen(st)) }
+      }
+      let held = pace_held_kept(kept, pre_gen)
       self.profile_pace.set(st, held)
       self.schedule_profile_pace_migrate(st, held)
       held
     }
   }
+}
+
+fn ClientCore::pace_held(self : ClientCore, st : String) -> PaceHeld {
+  self.pace_held_checked(st, None)
 }
 
 /// A pace held of its legacy row (`has_legacy`) written to `profile_pace` (and the row deleted) as a due write, in a
@@ -465,11 +559,21 @@ fn ClientCore::schedule_legacy_pace_sweep(self : ClientCore, ws : String) -> Uni
   self.rt.after(0, fn() { () })
 }
 
+fn pace_fail_read(read_ok : Option[Array[Bool]]) -> Unit {
+  if read_ok is Some(ok) { ok[0] = false }
+}
+
+fn ClientCore::pace_db_same(self : ClientCore, db0 : sql::Sql, read_ok : Option[Array[Bool]]) -> Bool {
+  if physical_equal(db0, self.db) { return true }
+  pace_fail_read(read_ok)
+  false
+}
+
 /// What is kept of the pace of `stations` (workspace `ws`'s) that none is held of yet, read in one statement (and one
 /// more where some are kept only as the legacy row), as `pace_held` reads each: none read again after, none held
 /// where a read fails (`pace_held` reads it then, as ever). `overview`: read for the overview alone, so what it reads
 /// of each is taken packed where it is kept so (`pace_preload_packed`), and the rest left to be packed (`pace_ov_due`).
-fn ClientCore::pace_preload(self : ClientCore, ws : String, stations : Array[String], overview : Bool = false) -> Unit {
+fn ClientCore::pace_preload(self : ClientCore, ws : String, stations : Array[String], overview : Bool = false, read_ok : Option[Array[Bool]] = None) -> Unit {
   if ws.length() == 0 {
     return
   }
@@ -485,15 +589,19 @@ fn ClientCore::pace_preload(self : ClientCore, ws : String, stations : Array[Str
   if missing.length() == 0 {
     return
   }
-  let missing = if overview { self.pace_preload_packed(ws, missing) } else { missing }
-  if missing.length() == 0 {
-    return
-  }
-  let read_gen = pace_gens(self.db).0
-  let rows = match store::get_profile_paces_for(self.db, missing) {
+  let db0 = self.db
+  let (pre_slots, pre_vers, pre_gens) = self.pace_snapshot_slots(missing)
+  let missing = if overview { self.pace_preload_packed(ws, missing, read_ok=read_ok) } else { missing }
+  if !self.pace_db_same(db0, read_ok) || missing.length() == 0 { return }
+  let read_gen = pace_gens(db0).0
+  let rows = match store::get_profile_paces_for(db0, missing) {
     sql::SqlResult::Ok(rows) => rows
-    sql::SqlResult::Err(_) => return
+    sql::SqlResult::Err(_) => {
+      pace_fail_read(read_ok)
+      return
+    }
   }
+  if !self.pace_db_same(db0, read_ok) { return }
   if rows.length() > 0 {
     self.schedule_legacy_pace_sweep(ws)
   }
@@ -502,27 +610,59 @@ fn ClientCore::pace_preload(self : ClientCore, ws : String, stations : Array[Str
     match rows.get(st) {
       Some(row) => match present::pace_raw(row.body) {
         Some(raw) => {
-          self.hold_pace_row(st, row, raw, read_gen)
+          if !self.pace_slot_unchanged(st, pre_slots, pre_vers, pre_gens) {
+            pace_fail_read(read_ok)
+            continue
+          }
+          let _ = self.hold_pace_row(st, row, raw, read_gen)
           if overview { self.schedule_pace_ov(st, row.etag) }
         }
-        None => match pace_read_document(self.db, st, row, head_gen=Some(read_gen)) {
-          Some(kept) => self.profile_pace.set(st, pace_held_kept(kept, self.station_gen(st)))
-          None => left.push(st)
+        None => {
+          let doc_ok = [true]
+          let kept_opt = pace_read_document(db0, st, row, head_gen=Some(read_gen), read_ok=Some(doc_ok))
+          if !self.pace_db_same(db0, read_ok) { return }
+          match kept_opt {
+            Some(kept) => {
+              if !self.pace_slot_unchanged(st, pre_slots, pre_vers, pre_gens) {
+                pace_fail_read(read_ok)
+                continue
+              }
+              let h = pace_held_kept(kept, self.station_gen(st))
+              self.profile_pace.set(st, h)
+            }
+            None => if !doc_ok[0] {
+              pace_fail_read(read_ok)
+            } else if !self.pace_slot_unchanged(st, pre_slots, pre_vers, pre_gens) {
+              pace_fail_read(read_ok)
+            } else {
+              left.push(st)
+            }
+          }
         }
       }
-      None => left.push(st)
+      None => if !self.pace_slot_unchanged(st, pre_slots, pre_vers, pre_gens) {
+        pace_fail_read(read_ok)
+      } else {
+        left.push(st)
+      }
     }
   }
-  if left.length() == 0 {
-    return
-  }
+  if left.length() == 0 || !self.pace_db_same(db0, read_ok) { return }
   // (the legacy rows of these stations alone, by key: never every station's of the workspace, which holds those moved
   // to `profile_pace` and those gone too)
-  let legacy = match store::get_legacy_profile_paces_for(self.db, left) {
+  let legacy = match store::get_legacy_profile_paces_for(db0, left) {
     sql::SqlResult::Ok(docs) => docs
-    sql::SqlResult::Err(_) => return
+    sql::SqlResult::Err(_) => {
+      pace_fail_read(read_ok)
+      return
+    }
   }
+  if !self.pace_db_same(db0, read_ok) { return }
   for st in left {
+    if !self.pace_slot_unchanged(st, pre_slots, pre_vers, pre_gens) {
+      pace_fail_read(read_ok)
+      continue
+    }
     let doc = match legacy.get(st) {
       Some(json) => match base_codec::json_parse(json) {
         base_codec::JsonParseResult::Ok(value) => value
@@ -583,8 +723,8 @@ fn pace_compact_of(held : PaceHeld) -> Option[base_codec::Json] {
 
 /// A held pace as the pages made of every station's read it (`present`'s pools and caches, which read a `compact=1`
 /// one as it is): never made whole for them. (A canonical one that says `compact` is read as the canonical one it is.)
-fn pace_for_read(held : PaceHeld) -> base_codec::Json {
-  pace_materialize(held)
+fn pace_for_read(held : PaceHeld, read_ok : Option[Array[Bool]] = None) -> base_codec::Json {
+  pace_materialize(held, read_ok=read_ok)
   if held.lazy {
     return match held.compact { Some(c) => c; None => base_codec::Json::Null }
   }
@@ -948,6 +1088,9 @@ fn pace_take_said(held : PaceHeld, has_prev : Bool, said : base_codec::Json, rev
         held.body_dirty = true
         held.raw = None
         held.cache_text = None
+        held.pending = None
+        held.cache_ver += 1L
+        held.data_ver += 1L
         held.value = if said_compact { base_codec::Json::Null } else { value }
         held.lazy = said_compact
         // A cold compact row can be valid yet unsorted. A full merge establishes order.
@@ -1031,6 +1174,8 @@ fn ClientCore::read_profile_pace_k(self : ClientCore, st : String, read : PaceRe
   let resp_etag : Array[String] = [""]
   let resp_now_at : Array[Option[Int64]] = [None]
   let sent_inm = inm.is_some()
+  let sent_etag = held.etag
+  let sent_rev = held.rev
   let sent = self.station_get_k(
     st,
     path,
@@ -1039,13 +1184,25 @@ fn ClientCore::read_profile_pace_k(self : ClientCore, st : String, read : PaceRe
       if !current() {
         return
       }
+      let live_opt = self.pace_held_now(st)
+      let tail_base_ok = match live_opt {
+        Some(live) => physical_equal(live, held) && live.etag == sent_etag && live.rev == sent_rev
+        None => false
+      }
       match got {
         StationGot::Answered(304, _) => {
-          if !sent_inm {
-            // Unexpected 304 without If-None-Match: reject and refetch full unconditionally once.
-            held.etag = ""
-            held.rev = ""
-            held.prefix_key = ""
+          if !sent_inm || !tail_base_ok {
+            if !sent_inm {
+              // Unexpected 304 without If-None-Match: reject and refetch full unconditionally once.
+              match live_opt {
+                Some(live) => {
+                  live.etag = ""
+                  live.rev = ""
+                  live.prefix_key = ""
+                }
+                None => ()
+              }
+            }
             if !whole {
               self.read_profile_pace_k(st, read, true)
               return
@@ -1054,8 +1211,13 @@ fn ClientCore::read_profile_pace_k(self : ClientCore, st : String, read : PaceRe
             return
           }
           // Legal 304: 0 SQLite writes, 0 JSON parse, 0 topic invalidations.
-          held.last_ok_at = Some(self.choose_now())
-          match resp_now_at[0] { Some(n) => held.now_at = Some(n); None => () }
+          match live_opt {
+            Some(live) => {
+              live.last_ok_at = Some(self.choose_now())
+              match resp_now_at[0] { Some(n) => live.now_at = Some(n); None => () }
+            }
+            None => ()
+          }
           finish()
           return
         }
@@ -1066,31 +1228,58 @@ fn ClientCore::read_profile_pace_k(self : ClientCore, st : String, read : PaceRe
         StationGot::Answered(404, _) => base_codec::json_obj([("profiles", base_codec::json_obj([]))])
         _ => { finish(); return }
       }
-      match pace_take_said(held, has_prev, said, rev, req_tail) {
+      if req_tail.is_some() && !tail_base_ok {
+        if !whole {
+          self.read_profile_pace_k(st, read, true)
+          return
+        }
+        finish()
+        return
+      }
+      let target_was_detached = live_opt.is_none()
+      if target_was_detached && (!self.station_read_open(st) || self.observations_fenced(st)) {
+        finish()
+        return
+      }
+      let target = match live_opt {
+        Some(live) => live
+        None => pace_held_of(base_codec::Json::Null, self.station_gen(st))
+      }
+      let target_has_prev = if req_tail.is_some() { has_prev } else { pace_has_value(target) }
+      let target_rev = if whole || !target_has_prev { "" } else { target.rev }
+      match pace_take_said(target, target_has_prev, said, target_rev, req_tail) {
         None => if !whole {
-          held.etag = ""
-          held.rev = ""
-          held.prefix_key = ""
+          target.etag = ""
+          target.rev = ""
+          target.prefix_key = ""
           self.read_profile_pace_k(st, read, true)
           return
         }
         Some((next_rev, changed)) => {
-          held.last_ok_at = Some(self.choose_now())
+          target.last_ok_at = Some(self.choose_now())
           let next_etag = resp_etag[0]
-          let meta_changed = next_etag != held.etag || next_rev != held.rev
-          held.etag = next_etag
-          held.rev = next_rev
-          if changed {
-            if resp_raw[0].length() > 0 && !present::cj_true(said, "tail") && held.lazy {
-              held.text_slices = pace_seed_raw_slices(resp_raw[0], said, merged=held.compact, previous=Some(held.text_slices))
+          let meta_changed = next_etag != target.etag || next_rev != target.rev
+          target.etag = next_etag
+          target.rev = next_rev
+          if target_was_detached {
+            self.profile_pace.set(st, target)
+          }
+          if changed || target_was_detached {
+            if !changed {
+              target.cache_ver += 1L
+              target.data_ver += 1L
             }
-            self.keep_profile_pace(st, held)
+            self.model_cache_memo.write_epoch += 1L
+            if resp_raw[0].length() > 0 && !present::cj_true(said, "tail") && target.lazy {
+              target.text_slices = pace_seed_raw_slices(resp_raw[0], said, merged=target.compact, previous=Some(target.text_slices))
+            }
+            self.keep_profile_pace(st, target)
             // (the overview's pools, made of every station's, made again once for a burst of stations' answers, as an
             // overview written makes them: `queue_view_refresh`; the rest, a station's own and the caches, at once)
             self.queue_view_refresh(fn(t : protocol::Topic) -> Bool { t.name == "profilesOverview" && self.pace_topic_matches(t, st) })
             self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name != "profilesOverview" && self.pace_topic_matches(t, st) })
-          } else if meta_changed && has_prev {
-            self.keep_profile_pace(st, held)
+          } else if meta_changed && target_has_prev {
+            self.keep_profile_pace(st, target)
           }
         }
       }
@@ -1121,7 +1310,7 @@ fn pace_cache_only(h : PaceHeld) -> Bool {
 /// as of then: its parts as they are read here (a head written whole without `split` keeps none:
 /// `profile_pace_part_put`), its body not known (a write after makes it whole; one of its etag and rev alone needs it
 /// not).
-fn pace_read_document(db : sql::Sql, st : String, row : store::ProfilePaceRow, head_gen : Option[Int64] = None) -> Option[PaceKept] {
+fn pace_read_document(db : sql::Sql, st : String, row : store::ProfilePaceRow, head_gen : Option[Int64] = None, read_ok : Option[Array[Bool]] = None) -> Option[PaceKept] {
   let gen = Some(head_gen.unwrap_or(pace_gens(db).0))
   if !row.body.starts_with("{\"compact\":1,\"split\":") {
     return match pace_kept_of_row(row) {
@@ -1131,6 +1320,10 @@ fn pace_read_document(db : sql::Sql, st : String, row : store::ProfilePaceRow, h
   }
   let text = match store::profile_pace_document(db, st, row) {
     sql::SqlResult::Ok(Some(doc)) => doc
+    sql::SqlResult::Err(_) => {
+      if read_ok is Some(ok) { ok[0] = false }
+      return None
+    }
     _ => return None
   }
   let c = match base_codec::json_parse(text) { base_codec::JsonParseResult::Ok(v) => v; _ => return None }
@@ -1149,13 +1342,27 @@ fn pace_read_document(db : sql::Sql, st : String, row : store::ProfilePaceRow, h
   Some(PaceKept::{ ordered, text_slices: slices, value: base_codec::Json::Null, lazy: true, compact: Some(c), etag: row.etag, rev: row.rev, from_hour: row.from_hour, max_hour: row.max_hour, max_quarter: row.max_quarter, has_legacy: false, disk: Some(pace_disk_of(db, None, cache, speed, head_gen=gen)) })
 }
 
-fn pace_materialize(h : PaceHeld) -> Unit {
+fn pace_materialize(h : PaceHeld, read_ok : Option[Array[Bool]] = None) -> Unit {
+  let start_ver = h.data_ver
   let pending = match h.pending { Some(x) => x; None => return }
-  let (db, st, row, read_gen) = pace_pending_row(pending).unwrap_or(pending)
+  let doc_ok = [true]
+  let kept = match pace_pending_row(pending, read_ok=Some(doc_ok)) {
+    Some((db, st, row, read_gen)) => match pace_read_document(db, st, row, head_gen=Some(read_gen), read_ok=Some(doc_ok)) {
+      Some(k) => k
+      None => pace_kept_none()
+    }
+    None => pace_kept_none()
+  }
+  if !doc_ok[0] {
+    if read_ok is Some(ok) { ok[0] = false }
+    return
+  }
+  if h.data_ver != start_ver || h.pending.is_none() {
+    return
+  }
   h.pending = None
   h.raw = None
   h.cache_text = None
-  let kept = pace_read_document(db, st, row, head_gen=Some(read_gen)).unwrap_or(pace_kept_none())
   h.disk = kept.disk
   h.body_dirty = false
   h.value = kept.value
@@ -1169,6 +1376,7 @@ fn pace_materialize(h : PaceHeld) -> Unit {
   h.from_hour = kept.from_hour
   h.max_hour = kept.max_hour
   h.max_quarter = kept.max_quarter
+  h.cache_ver += 1L
 }
 
 fn ClientCore::pace_preload_overview(self : ClientCore, ws : String, stations : Array[String]) -> Map[String, present::PaceRaw] {
@@ -1184,47 +1392,71 @@ fn ClientCore::pace_preload_overview(self : ClientCore, ws : String, stations : 
   out
 }
 
-fn ClientCore::pace_preload_cache(self : ClientCore, ws : String, stations : Array[String]) -> Map[String, String] {
+fn ClientCore::pace_preload_cache(self : ClientCore, ws : String, stations : Array[String], read_ok : Option[Array[Bool]] = None) -> Map[String, String] {
   let out : Map[String, String] = Map::new()
   let missing : Array[String] = []
+  let named : Map[String, Bool] = Map::new()
   for st in stations {
     if !st.starts_with(ws + "/") || !self.station_read_open(st) || self.observations_fenced(st) { continue }
     match self.pace_held_now(st) {
       Some(h) => match (h.cache_text, h.raw) {
         (Some(text), _) => out.set(st, text)
         (_, Some(raw)) if !raw.is_packed() && raw.split % 2 == 0 => out.set(st, present::pace_cache_text(raw))
-        (_, Some(_)) => missing.push(st)
+        (_, Some(_)) => if !named.contains(st) {
+          named.set(st, true)
+          missing.push(st)
+        }
         _ => ()
       }
-      None => missing.push(st)
+      None => if !named.contains(st) {
+        named.set(st, true)
+        missing.push(st)
+      }
     }
   }
   if missing.length() == 0 { return out }
-  let parts = match store::get_profile_pace_parts_for(self.db, missing, "cache") {
+  let db0 = self.db
+  let (pre_slots, pre_vers, pre_gens) = self.pace_snapshot_slots(missing)
+  let parts = match store::get_profile_pace_parts_for(db0, missing, "cache") {
     sql::SqlResult::Ok(m) => m
-    _ => return out
+    _ => {
+      pace_fail_read(read_ok)
+      return out
+    }
   }
+  if !self.pace_db_same(db0, read_ok) { return out }
   let rest : Array[String] = []
   for st in missing {
+    if !self.pace_slot_unchanged(st, pre_slots, pre_vers, pre_gens) {
+      pace_fail_read(read_ok)
+      continue
+    }
     match parts.get(st) {
       Some(text) => {
-        let h = match self.pace_held_now(st) {
-          Some(v) => v
+        match self.pace_held_now(st) {
+          Some(h) => {
+            h.cache_text = Some(text)
+            h.cache_ver += 1L
+          }
           None => {
             let v = pace_held_of(base_codec::Json::Null, self.station_gen(st))
+            v.cache_text = Some(text)
+            v.cache_ver += 1L
             self.profile_pace.set(st, v)
-            v
           }
         }
-        h.cache_text = Some(text)
         out.set(st, text)
       }
       None => rest.push(st)
     }
   }
-  self.pace_preload(ws, rest)
-  self.pace_packed_caches(rest)
+  if !self.pace_db_same(db0, read_ok) { return out }
+  self.pace_preload(ws, rest, read_ok=read_ok)
+  if !self.pace_db_same(db0, read_ok) { return out }
+  self.pace_packed_caches(rest, read_ok=read_ok)
+  if !self.pace_db_same(db0, read_ok) { return out }
   for st in rest {
+    if !self.station_read_open(st) || self.observations_fenced(st) { continue }
     match self.pace_held_now(st) {
       Some(h) => match h.raw {
         Some(raw) if raw.is_packed() => match h.cache_text { Some(text) => out.set(st, text); None => () }
