@@ -395,3 +395,228 @@ test "chat_entries_same rebuilds when switch_station changes or offline toggles 
   if target_of(r_cur.v.list) != "" { panic("expected switch_station removed after withdrawal") }
   stop()
 }
+
+///|
+test "chat_entries_same rebuilds empty chat when chat_hides_empty flips under updating=true" {
+  kept_reset()
+  let _tester = ui::Tester::new(fn(_) { }, loc="src/sfbase/chat_head_same_wbtest_test.pion:402@stillfail")
+  let r = ChatRef::{ station: "ws1/st1", session: "s-empty", title: "空态测试", station_name: "Willow" }
+  let online = head_chat(Option::None, false, [])
+  let updating_offline = head_with_field(head_with_field(online, "offline", codec::Json::True), "updating", codec::Json::True)
+  let topic = signals::ref_new(online)
+  let changes = signals::signal(0)
+  let src = head_source(topic, changes)
+  let ids_of = fn(entries : Array[Entry]) -> String {
+    collections::arr_map(entries, fn(e) { e.id() }).join(",")
+  }
+  let read = fn() -> ChatRead {
+    match chat_read.read(src, chat_params(r)).0 {
+      Some(cr) => cr
+      Option::None => panic("missing ChatRead")
+    }
+  }
+  let r_cur = signals::ref_new(read())
+  let stop = signals::effect(fn() { r_cur.v = read() }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+  let v0 = r_cur.v.view
+  if chat_away(v0) || chat_hides_empty(v0) { panic("expected online empty chat visible") }
+  if ids_of(r_cur.v.list) != "top,empty,foot" { panic("unexpected online ids: " + ids_of(r_cur.v.list)) }
+  topic.v = updating_offline
+  changes.set(1)
+  let v1 = r_cur.v.view
+  if chat_away(v1) || !chat_hides_empty(v1) { panic("expected offline+updating chat_away=false and hides_empty=true") }
+  if chat_entries_same(v0, v1) { panic("expected chat_entries_same false when chat_hides_empty flips") }
+  let got1 = ids_of(r_cur.v.list)
+  let cold1 = ids_of(chat_entries(v1).0)
+  if got1 != "top,foot" || got1 != cold1 { panic("offline+updating list mismatch: got=" + got1 + " cold=" + cold1) }
+  topic.v = online
+  changes.set(2)
+  let v2 = r_cur.v.view
+  if chat_entries_same(v1, v2) { panic("expected chat_entries_same false restoring online empty chat") }
+  let got2 = ids_of(r_cur.v.list)
+  let cold2 = ids_of(chat_entries(v2).0)
+  if got2 != "top,empty,foot" || got2 != cold2 { panic("restored online list mismatch: got=" + got2 + " cold=" + cold2) }
+  stop()
+}
+
+///|
+test "chat_entries_same hides and restores switch_station while updating=true keeps chat_away false" {
+  kept_reset()
+  let _tester = ui::Tester::new(fn(_) { }, loc="src/sfbase/chat_head_same_wbtest_test.pion:444@stillfail")
+  let r = ChatRef::{ station: "ws1/st1", session: "s-upd-sw", title: "更新中切站", station_name: "Willow" }
+  let sw = head_json("{\"session\":\"s-upd-sw\",\"reason\":\"quota\",\"at\":10,\"targets\":[{\"id\":\"st2\",\"name\":\"Maple\",\"fit\":\"good\"}]}")
+  let base = head_with_field(
+    head_with_field(
+      head_chat(Option::None, false, [head_json("{\"seq\":1,\"authorKind\":\"person\",\"text\":\"hi\"}")]),
+      "updating",
+      codec::Json::True,
+    ),
+    "switchStation",
+    sw,
+  )
+  let topic = signals::ref_new(base)
+  let changes = signals::signal(0)
+  let src = head_source(topic, changes)
+  let target_of = fn(entries : Array[Entry]) -> String {
+    for e in entries {
+      if e is Entry::SwitchStation(s) {
+        return collections::arr_map(s.targets.to_array(), fn(t) { t.id }).join(",")
+      }
+    }
+    ""
+  }
+  let read = fn() -> ChatRead {
+    match chat_read.read(src, chat_params(r)).0 {
+      Some(cr) => cr
+      Option::None => panic("missing ChatRead")
+    }
+  }
+  let r_cur = signals::ref_new(read())
+  let stop = signals::effect(fn() { r_cur.v = read() }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+  let msgs0 = r_cur.v.view.messages
+  if chat_away(r_cur.v.view) || target_of(r_cur.v.list) != "st2" { panic("expected initial st2 with chat_away=false") }
+  topic.v = head_with_field(head_with_field(base, "offline", codec::Json::True), "title", codec::Json::String("离线标题"))
+  changes.set(1)
+  if chat_away(r_cur.v.view) || !physical_equal(msgs0, r_cur.v.view.messages) { panic("offline updating must keep chat_away=false and reuse messages") }
+  if target_of(r_cur.v.list) != "" || r_cur.v.view.title != "离线标题" { panic("offline updating must drop switch_station and update title") }
+  topic.v = head_with_field(head_with_field(base, "offline", codec::Json::False), "title", codec::Json::String("恢复标题"))
+  changes.set(2)
+  if chat_away(r_cur.v.view) || !physical_equal(msgs0, r_cur.v.view.messages) { panic("online updating must keep chat_away=false and reuse messages") }
+  if target_of(r_cur.v.list) != "st2" || r_cur.v.view.title != "恢复标题" { panic("online updating must restore switch_station and update title") }
+  stop()
+}
+
+///|
+test "chat_typed normalizes non-canonical switch_station and tabs for head and list reuse" {
+  kept_reset()
+  let _tester = ui::Tester::new(fn(_) { }, loc="src/sfbase/chat_head_same_wbtest_test.pion:491@stillfail")
+  let r = ChatRef::{ station: "ws1/st1", session: "s-norm", title: "规范化", station_name: "Willow" }
+  let base = head_chat(Option::None, false, [head_json("{\"seq\":1,\"authorKind\":\"person\",\"text\":\"hi\"}")])
+  let sw_a = head_json("{\"session\":\"s-norm\",\"reason\":\"quota\",\"at\":10,\"targets\":[{\"id\":\"st2\",\"name\":\"Maple\",\"fit\":\"good\",\"left\":84}]}")
+  let sw_b = head_json("{\"session\":\"s-norm\",\"reason\":\"quota\",\"at\":10,\"targets\":[{\"id\":\"\",\"name\":\"bad\",\"fit\":\"good\"},{\"id\":\"st2\",\"name\":\"Maple\",\"fit\":\"good\",\"left\":84}]}")
+  let sw_c = head_json("{\"session\":\"s-norm\",\"reason\":\"quota\",\"at\":10,\"targets\":[{\"id\":\"st2\",\"name\":\"Maple\",\"fit\":\"good\",\"profile\":\"\",\"left\":84}]}")
+  // Zero-alloc passthrough on canonical switch_station and tabs.
+  let raw_a = chat_head_raw_of(head_with_field(base, "switchStation", sw_a), Option::None)
+  let view_a = chat_view_from_head(raw_a, [], Option::None)
+  guard raw_a.switch_station is Some(rsw) && view_a.switch_station is Some(vsw) else { panic("expected canonical switch_station") }
+  if !physical_equal(rsw, vsw) { panic("expected canonical switch_station passed through without allocation") }
+  let raw_tabs_canon = chat_head_raw_of(head_with_field(base, "tabs", head_json("{\"open\":[\"jobs\"],\"canReopen\":true}")), Option::None)
+  let view_tabs_canon = chat_view_from_head(raw_tabs_canon, [], Option::None)
+  guard raw_tabs_canon.tabs is Some(rtb) else { panic("expected canonical tabs") }
+  if !physical_equal(rtb, view_tabs_canon.tabs) { panic("expected canonical tabs passed through without allocation") }
+  // Non-canonical tabs collapse explicit Some(false) to Option::None and reuse chat_tabs_empty.
+  let raw_tabs_none = chat_head_raw_of(base, Option::None)
+  let view_tabs_none = chat_view_from_head(raw_tabs_none, [], Option::None)
+  if !physical_equal(view_tabs_none.tabs, chat_tabs_empty) { panic("absent tabs must reuse chat_tabs_empty") }
+  for raw_tabs in ["{\"open\":[],\"auto\":false}", "{\"open\":[],\"canReopen\":false}", "{\"open\":[],\"auto\":false,\"canReopen\":false}"] {
+    let raw_t = chat_head_raw_of(head_with_field(base, "tabs", head_json(raw_tabs)), Option::None)
+    let view_t = chat_view_from_head(raw_t, [], Option::None)
+    if view_t.tabs != view_tabs_none.tabs || !physical_equal(view_t.tabs, chat_tabs_empty) {
+      panic("non-canonical empty tabs did not reuse chat_tabs_empty: " + raw_tabs)
+    }
+  }
+  let raw_open_a = chat_head_raw_of(head_with_field(base, "tabs", head_json("{\"open\":[\"jobs\"]}")), Option::None)
+  let raw_open_b = chat_head_raw_of(head_with_field(base, "tabs", head_json("{\"open\":[\"jobs\"],\"auto\":false}")), Option::None)
+  if chat_view_from_head(raw_open_a, [], Option::None).tabs != chat_view_from_head(raw_open_b, [], Option::None).tabs {
+    panic("auto=false must match absent auto for non-empty tabs")
+  }
+  // Live chat_read reuse across [A] -> [empty id, A] -> [A, profile=""].
+  let topic = signals::ref_new(head_with_field(base, "switchStation", sw_a))
+  let changes = signals::signal(0)
+  let src = head_source(topic, changes)
+  let read = fn() -> ChatRead {
+    match chat_read.read(src, chat_params(r)).0 {
+      Some(cr) => cr
+      Option::None => panic("missing ChatRead")
+    }
+  }
+  let r_cur = signals::ref_new(read())
+  let stop = signals::effect(fn() { r_cur.v = read() }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+  let list0 = r_cur.v.list
+  let view0 = r_cur.v.view
+  for next_sw in [sw_b, sw_c] {
+    let next_n = changes.get() + 1
+    topic.v = head_with_field(base, "switchStation", next_sw)
+    changes.set(next_n)
+    if !chat_head_same(view0, r_cur.v.view) { panic("non-canonical switch_station changed chat_head_same") }
+    if !chat_entries_same(view0, r_cur.v.view) { panic("non-canonical switch_station changed chat_entries_same") }
+    if !physical_equal(list0, r_cur.v.list) { panic("non-canonical switch_station did not reuse list") }
+  }
+  stop()
+}
+
+///|
+test "chat_typed reuses non-empty tabs identity across absent and false flags" {
+  kept_reset()
+  let _tester = ui::Tester::new(fn(_) { }, loc="src/sfbase/chat_head_same_wbtest_test.pion:550@stillfail")
+  let base = head_chat(Option::None, false, [head_json("{\"seq\":1,\"authorKind\":\"person\",\"text\":\"hi\"}")])
+  let cases = [
+    ("open", "s-tabs-open", "{\"open\":[\"jobs\"]}", "{\"open\":[\"jobs\"],\"auto\":false}"),
+    ("shown", "s-tabs-shown", "{\"open\":[],\"shown\":\"jobs\"}", "{\"open\":[],\"shown\":\"jobs\",\"canReopen\":false}"),
+    ("both", "s-tabs-both", "{\"open\":[\"jobs\"],\"shown\":\"jobs\",\"auto\":true}", "{\"open\":[\"jobs\"],\"shown\":\"jobs\",\"auto\":true,\"canReopen\":false}"),
+  ]
+  for c in cases {
+    let (label, sid, t_absent, t_false) = c
+    let r = ChatRef::{ station: "ws1/st1", session: sid, title: label, station_name: "Willow" }
+    let topic = signals::ref_new(head_with_field(base, "tabs", head_json(t_absent)))
+    let changes = signals::signal(0)
+    let src = head_source(topic, changes)
+    let direct_n = signals::ref_new(0)
+    let comp_n = signals::ref_new(0)
+    let eff_n = signals::ref_new(0)
+    let latest_tabs = signals::ref_new(chat_tabs_empty)
+    let stop_direct = signals::effect(fn() {
+      direct_n.v += 1
+      match chat_head(src, r).0 {
+        Some(v) => latest_tabs.v = v.tabs
+        Option::None => panic("missing chat_head for " + label)
+      }
+    }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+    let tabs_comp = signals::computed(fn(_) {
+      comp_n.v += 1
+      match chat_head(src, r).0 {
+        Some(v) => v.tabs
+        Option::None => chat_tabs_empty
+      }
+    }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+    let stop_eff = signals::effect(fn() {
+      eff_n.v += 1
+      tabs_comp.get() |> ignore
+    }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+    let tabs0 = latest_tabs.v
+    if direct_n.v != 1 || comp_n.v != 1 || eff_n.v != 1 {
+      panic(label + ": expected initial evals 1/1/1, got " + direct_n.v.to_string() + "/" + comp_n.v.to_string() + "/" + eff_n.v.to_string())
+    }
+    for next_json in [t_false, t_absent] {
+      let next_n = changes.get() + 1
+      topic.v = head_with_field(base, "tabs", head_json(next_json))
+      changes.set(next_n)
+      if !physical_equal(tabs0, latest_tabs.v) {
+        panic(label + ": expected physical_equal tabs reuse on " + next_json)
+      }
+      if direct_n.v != 1 || comp_n.v != 1 || eff_n.v != 1 {
+        panic(label + ": expected evals 1/1/1 on " + next_json + ", got " + direct_n.v.to_string() + "/" + comp_n.v.to_string() + "/" + eff_n.v.to_string())
+      }
+    }
+    if label == "both" {
+      let updates = [
+        ("{\"open\":[\"jobs\"],\"shown\":\"files\",\"auto\":true}", 2),
+        ("{\"open\":[\"jobs\"],\"shown\":\"files\"}", 3),
+        ("{\"open\":[\"jobs\"],\"shown\":\"files\",\"canReopen\":true}", 4),
+        ("{\"open\":[\"jobs\",\"files\"],\"shown\":\"files\",\"canReopen\":true}", 5),
+      ]
+      for u in updates {
+        let next_n = changes.get() + 1
+        topic.v = head_with_field(base, "tabs", head_json(u.0))
+        changes.set(next_n)
+        if direct_n.v != u.1 || comp_n.v != u.1 || eff_n.v != u.1 {
+          panic("both real update expected " + u.1.to_string() + ", got " + direct_n.v.to_string() + "/" + comp_n.v.to_string() + "/" + eff_n.v.to_string())
+        }
+      }
+      if latest_tabs.v.shown != Some("files") || latest_tabs.v.auto is Some(true) || latest_tabs.v.can_reopen != Some(true) || latest_tabs.v.open.items.length() != 2 {
+        panic("both real updates did not land expected tabs state")
+      }
+    }
+    stop_eff()
+    stop_direct()
+  }
+}
