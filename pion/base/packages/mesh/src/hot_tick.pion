@@ -141,7 +141,7 @@ fn Mesh::pick_hot(self : Mesh, id : String) -> Unit {
         None => best_score.set(k, score)
       }
     }
-    if measured.length() < budget {
+    if measured.length() == 0 {
       return
     }
     // by score, the order measured kept where they tie
@@ -212,7 +212,7 @@ fn Mesh::pick_hot(self : Mesh, id : String) -> Unit {
       }
       add_pick(measured[i])
     }
-    if picked.length() < budget {
+    if picked.length() == 0 {
       return
     }
     per_link.push(picked)
@@ -260,6 +260,12 @@ fn Mesh::pick_hot(self : Mesh, id : String) -> Unit {
     return
   }
   self.hot.hot.set(id, chosen)
+  self.hot.picked_budget.set(id, budget)
+  if chosen.length() < budget {
+    self.hot.partial_at.set(id, now)
+  } else {
+    self.hot.partial_at.remove(id)
+  }
   self.hot.relaxed_at.remove(id)
   self.record("conn hot", fn() -> String {
     let sb = StringBuilder::new()
@@ -339,12 +345,19 @@ fn Mesh::hot_on_tick_k(self : Mesh, place : Place, k : (effect::Exit[Unit]) -> U
   }
   match self.hot.hot.get(id) {
     Some(keys) => {
-      if keys.length() < budget {
+      let picked = self.hot.picked_budget.get(id).unwrap_or(keys.length())
+      if budget > picked {
+        self.relax_station_now_k(id, k)
+        return
+      }
+      if keys.length() < budget && self.now_ms() - self.hot.partial_at.get(id).unwrap_or(0L) >= hot_partial_look_ms.to_int64() {
         self.relax_station_now_k(id, k)
         return
       }
       if keys.length() > budget {
         self.hot.hot.remove(id)
+        self.hot.picked_budget.remove(id)
+        self.hot.partial_at.remove(id)
         self.pick_hot(id)
         // If re-narrowing returned early (e.g., direct path, disconnected kept relays, or ineligible),
         // relax and sync immediately so previously disabled/removed relays are not stranded on iroh.
@@ -355,6 +368,7 @@ fn Mesh::hot_on_tick_k(self : Mesh, place : Place, k : (effect::Exit[Unit]) -> U
         k(effect::Exit::Succeeded(()))
         return
       }
+      let idle = self.station_idle(id)
       let down = self.disconnected_official()
       let live_in : Array[String] = []
       let ps = c.paths()
@@ -363,9 +377,16 @@ fn Mesh::hot_on_tick_k(self : Mesh, place : Place, k : (effect::Exit[Unit]) -> U
         if json_get_bool(p, "selected") == Some(true) {
           match self.path_loss(c, json_get_str(p, "id").unwrap_or("")) {
             Some(s) =>
-            if s.delta_tx >= hot_loss_min_tx && s.rate >= hot_loss_relax_rate {
-              self.relax_station_now_k(id, k)
-              return
+            if s.delta_tx >= hot_loss_min_tx {
+              let relax_loss = if idle {
+                s.rate >= hot_severe_loss_relax_rate && s.streak >= 2
+              } else {
+                s.rate >= hot_severe_loss_relax_rate || (s.rate >= hot_loss_relax_rate && s.streak >= 2)
+              }
+              if relax_loss {
+                self.relax_station_now_k(id, k)
+                return
+              }
             }
             None => ()
           }
@@ -422,28 +443,36 @@ fn Mesh::sample_link_loss(self : Mesh, link : Link) -> Unit {
     let lost = int_of(base_codec::json_get(p, "lostPackets"))
     let mut delta_tx = 0L
     let mut rate = 0.0
+    let mut streak = 0
     match m.get(id) {
       Some(prev) => {
         rate = prev.rate
+        streak = prev.streak
         if tx < prev.sent || lost < prev.lost {
           delta_tx = tx
           rate = if tx >= hot_loss_min_tx { hot_min1(lost.to_double() / tx.to_double()) } else { 0.0 }
+          streak = if delta_tx >= hot_loss_min_tx && rate >= hot_loss_relax_rate { 1 } else { 0 }
         } else {
           delta_tx = tx - prev.sent
           let delta_lost = lost - prev.lost
           if delta_tx >= hot_loss_min_tx {
             rate = hot_min1(delta_lost.to_double() / delta_tx.to_double())
+            streak = if rate >= hot_loss_relax_rate { prev.streak + 1 } else { 0 }
           } else if delta_tx > 0L && delta_lost == 0L {
             rate = rate * 0.5
+            streak = 0
+          } else {
+            streak = 0
           }
         }
       }
       None => {
         delta_tx = tx
         rate = if tx >= hot_loss_min_tx { hot_min1(lost.to_double() / tx.to_double()) } else { 0.0 }
+        streak = if delta_tx >= hot_loss_min_tx && rate >= hot_loss_relax_rate { 1 } else { 0 }
       }
     }
-    m.set(id, PathLoss::{ sent: tx, lost, rate, delta_tx })
+    m.set(id, PathLoss::{ sent: tx, lost, rate, delta_tx, streak })
   }
   let keys = m.keys()
   for i in 0..<keys.length() {
@@ -547,6 +576,40 @@ fn Mesh::wake_all_steers(self : Mesh) -> Unit {
     }
   }
   self.hot.wakes.clear()
+  let wkeys = self.hot.ways_wakes.keys()
+  for i in 0..<wkeys.length() {
+    match self.hot.ways_wakes.get(wkeys[i]) {
+      Some((_, d)) => {
+        let _ = d.succeed(())
+      }
+      None => ()
+    }
+  }
+  self.hot.ways_wakes.clear()
+}
+
+/// Sleep helper for `steer_ways_k`: sleeps `idle_tick_ms` when idle & healthy, woken immediately when active.
+fn Mesh::ways_sleep_k(self : Mesh, place : Place, wait : Int, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if wait <= tick_ms {
+    effect::sleep_later_k(tick_ms, true, k)
+    return
+  }
+  let wake : effect::Deferred[Unit] = effect::Deferred::new()
+  let pk = place.map_key()
+  self.hot.sleeps += 1
+  let n = self.hot.sleeps
+  self.hot.ways_wakes.set(pk, (n, wake))
+  effect::race_first_k(
+    fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit { effect::sleep_later_k(wait, true, rk) },
+    fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit { wake.wait_k(rk) },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      match self.hot.ways_wakes.get(pk) {
+        Some((m, _)) => if m == n { self.hot.ways_wakes.remove(pk) }
+        None => ()
+      }
+      k(ex)
+    },
+  )
 }
 
 /// A link come on a way (`#adopt`'s hot part): a pinned one relaxes a narrowed station; one on the main endpoint going

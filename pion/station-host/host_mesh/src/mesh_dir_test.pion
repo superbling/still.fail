@@ -31,7 +31,7 @@ fn md_db(name : String) -> sql_db::Db {
 fn md_dir(seed : Bytes, db : sql_db::Db, plane : PlaneInbox) -> MeshDir {
   MeshDir::{
     db, seed, id: md_id(seed), plane, answers: ReplyQueue::new(), said: [], scopes: Map::new(), by_ws: Map::new(), applied: Map::new(),
-    known: [], jobs: Map::new(), asks: Map::new(), watchers: Map::new(), cache: AnnouncementCache::new(), hydrate: HydrateSlot::new(false), records_cache: Map::new(), records_gen: 1L, records_verifies: 0, next: 0L, active: 0, configuring: false, reconcile_again: false, asking_rosters: false,
+    known: [], jobs: Map::new(), asks: Map::new(), watchers: Map::new(), cache: AnnouncementCache::new(), hydrate: HydrateSlot::new(false), records_cache: Map::new(), publish_gates: Map::new(), records_gen: 1L, records_verifies: 0, next: 0L, active: 0, configuring: false, reconcile_again: false, asking_rosters: false,
     rosters_again: false, last_rosters: base_codec::json_null(), roster_wait: 0L, roster_due: -1L, old_front: false, on_mesh: false, endpoint_gen: 0L,
   }
 }
@@ -1075,4 +1075,45 @@ test "mesh plane: detach_transport and bind_anew reset ready leaf scopes and reb
   debug_assert(p.peer_completed(bound2, 2000L, 102L), "second bind handled")
   debug_assert(p.net.endpoint_gen == 2L, "second bind bumps endpoint_gen to 2")
   debug_assert(station_common::json_int64_field(p.mesh_rosters(102L), "endpointGen") == Some(2L), "mesh_rosters exports endpointGen=2")
+}
+
+test "mesh dir: rapid IP-only flaps are dampened and reverted flaps bump zero revisions while relay changes publish immediately" (w : World) {
+  station_sys::set_world(w)
+  let a = md_station(95, "ip-flap")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "roster applied")
+  let desc_with = fn(addrs : Array[base_codec::Json]) -> base_codec::Json {
+    let base = md_descriptor(a.seed, sid, 1L)
+    let addr = base_codec::json_get(base, "address").unwrap_or(base_codec::json_null())
+    let nid = station_common::json_str_field(addr, "id").unwrap_or("")
+    base_codec::json_obj([
+      ("binding", base_codec::json_get(base, "binding").unwrap_or(base_codec::json_null())),
+      ("address", base_codec::json_obj([("id", base_codec::json_str(nid)), ("addrs", base_codec::json_arr(addrs))])),
+    ])
+  }
+  let d1 = desc_with([base_codec::json_obj([("Relay", base_codec::json_str("https://r1.example/"))]), base_codec::json_obj([("Ip", base_codec::json_str("192.168.1.10:5000"))])])
+  let d2 = desc_with([base_codec::json_obj([("Relay", base_codec::json_str("https://r1.example/"))]), base_codec::json_obj([("Ip", base_codec::json_str("192.168.1.10:5000"))]), base_codec::json_obj([("Ip", base_codec::json_str("192.168.156.0:5000"))])])
+  let d3 = desc_with([base_codec::json_obj([("Relay", base_codec::json_str("https://r2.example/"))]), base_codec::json_obj([("Ip", base_codec::json_str("192.168.1.10:5000"))])])
+  // Initial publish is immediate (rev 1)
+  a.dir.publish(sid, d1, now=1000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 1L, "initial rev 1")
+  // IP-only flap 5s later is deferred (still rev 1)
+  a.dir.publish(sid, d2, now=6000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 1L, "IP flap deferred within 30s cooldown")
+  // Reverting to d1 cancels the pending flap -> flushing at 35s publishes nothing
+  a.dir.publish(sid, d1, now=10000L)
+  a.dir.flush_pending_publishes(35000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 1L, "reverted IP flap causes zero revision bump")
+  // A persistent IP-only change publishes once the 30s cooldown elapses (rev 2) and doubles cooldown to 60s
+  a.dir.publish(sid, d2, now=12000L)
+  a.dir.flush_pending_publishes(31000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "persistent IP change published after 30s cooldown")
+  // Next IP flap 40s later is still inside the doubled 60s cooldown
+  a.dir.publish(sid, d1, now=71000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "second IP flap dampened to 60s")
+  // A relay URL change bypasses IP cooldown and publishes immediately (rev 3)
+  a.dir.publish(sid, d3, now=72000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 3L, "relay change publishes immediately")
+  a.dir.db.close()
 }

@@ -144,3 +144,34 @@ test "D280: a legacy station's own dial timing out cools it down, its connection
   let _ = p.dispatch_endpoint_done(zz_done(pp_active_call_for_token(p, 3L), "", "{\"id\":811}"), t + 30L, PP_SECS)
   debug_assert(p.net.pool.sync_offline_until.get(PP_PEER).is_none(), "its connection ends the cooldown")
 }
+
+test "D280: consecutive dial timeouts back off exponentially up to 10 min and reset on connect" (w : World) {
+  station_sys::set_world(w)
+  debug_assert(sync_offline_backoff_ms(1) == 30000L, "strike 1 = 30s")
+  debug_assert(sync_offline_backoff_ms(2) == 60000L, "strike 2 = 60s")
+  debug_assert(sync_offline_backoff_ms(3) == 120000L, "strike 3 = 120s")
+  debug_assert(sync_offline_backoff_ms(4) == 240000L, "strike 4 = 240s")
+  debug_assert(sync_offline_backoff_ms(5) == 480000L, "strike 5 = 480s")
+  debug_assert(sync_offline_backoff_ms(6) == 600000L, "strike 6 capped at 600s")
+  let h = pp_make("d280-backoff"); let p = h.plane; let rq = ReplyQueue::new(16)
+  // 1st timeout -> 30s
+  let t1 = sc_time_out(h, rq, 1L, 1000L)
+  debug_assert(p.net.pool.sync_offline_strikes.get(PP_PEER) == Some(1), "strike 1 recorded")
+  // 2nd timeout after 30s -> 60s
+  let t2_start = t1 + SYNC_OFFLINE_COOLDOWN_MS
+  sc_ask(p, rq, 2L, "meshScopes.exchange", t2_start)
+  let t2 = t2_start + CONNECT_MS + 1L
+  p.active_tick(t2)
+  let _ = zz_replied(rq)
+  debug_assert(p.net.pool.sync_offline_strikes.get(PP_PEER) == Some(2), "strike 2 recorded")
+  debug_assert(p.net.pool.sync_offline_until.get(PP_PEER) == Some(t2 + 60000L), "60s cooldown on strike 2")
+  // Still held at 59.999s
+  let dials = pp_count_op(h.front, "connect")
+  sc_ask(p, rq, 3L, "memory.get", t2 + 59999L)
+  debug_assert(zz_replied(rq) == "err 3 " + NOT_CONNECTED_ERR, "still cooled at 59.999s")
+  debug_assert(pp_count_op(h.front, "connect") == dials, "no dial during 60s cooldown")
+  // Arrival clears both cooldown and strike streak
+  p.pool_peer_arrived(PP_PEER, 955L)
+  debug_assert(p.net.pool.sync_offline_until.get(PP_PEER).is_none(), "arrival clears cooldown")
+  debug_assert(p.net.pool.sync_offline_strikes.get(PP_PEER).is_none(), "arrival resets strikes")
+}

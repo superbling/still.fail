@@ -1,0 +1,99 @@
+// A station narrowed while some of its relays were down measures them again (`hot_partial_look_ms`) and is back at its
+// budget once they are up. The link's paths are those of the relays its endpoint still keeps.
+
+fn hp_kept(net : SimNet, relay : String) -> Bool {
+  let mut on = true
+  for i in 0..<net.relay_ops.length() {
+    if net.relay_ops[i] == "iroh.removeRelay " + relay { on = false }
+    if net.relay_ops[i] == "iroh.insertRelay " + relay { on = true }
+  }
+  on
+}
+
+/// r1 slow and always there; r2 and r3 fast, only once `up` and only while the endpoint keeps them.
+fn hp_run(net : SimNet, up : Bool, ms : Int, tx : Array[Int]) -> Unit {
+  let mut left = ms
+  while left > 0 {
+    tx[0] += 100
+    let r2 = up && hp_kept(net, sim_r2)
+    let paths : Array[base_codec::Json] = [ht_path("p1", sim_r1, 200, !r2, tx[0], 0)]
+    if r2 { paths.push(ht_path("p2", sim_r2, 10, true, tx[0], 0)) }
+    if up && hp_kept(net, ht_r3) { paths.push(ht_path("p3", ht_r3, 20, false, tx[0], 0)) }
+    net.paths = Some(paths)
+    ht_advance(net, 5000)
+    left -= 5000
+  }
+}
+
+test "a station narrowed while relays were down takes the better ones back once they are up" {
+  let net = SimNet::new()
+  let tx = [100]
+  net.paths = Some([ht_path("p1", sim_r1, 200, true, tx[0], 0)])
+  let opts = Options::new(sim_alpn, [sim_r1, sim_r2, ht_r3], hot_relays=hot_relays_default, idle_hot_relays=idle_hot_relays_default, idle=Some(fn(_a : String) -> Bool { false }))
+  let (client, server, link) = ht_pair(net, opts)
+  hp_run(net, false, 40000, tx)
+  ht_must(client.hot.hot.contains(link.peer) && !hp_kept(net, sim_r2), "narrowed to the one relay that is up")
+  hp_run(net, true, 720000, tx)
+  ht_must(hp_kept(net, sim_r2), "the better relay is on the endpoint again")
+  let kept = match client.hot.hot.get(link.peer) { Some(ks) => ks.length(); None => 0 }
+  ht_must(kept == hot_relays_default, "and the station is at its budget")
+  ht_close(net, client, server)
+}
+
+test "a partial active narrowing waits through idle and measures again once active past hot_partial_look_ms" {
+  let net = SimNet::new()
+  let tx = [100]
+  let idle = [false]
+  net.paths = Some([ht_path("p1", sim_r1, 200, true, tx[0], 0)])
+  let opts = Options::new(
+    sim_alpn,
+    [sim_r1, sim_r2, ht_r3],
+    hot_relays=hot_relays_default,
+    idle_hot_relays=idle_hot_relays_default,
+    idle=Some(fn(_a : String) -> Bool { idle[0] }),
+  )
+  let (client, server, link) = ht_pair(net, opts)
+  hp_run(net, false, 40000, tx)
+  ht_must(client.hot.hot.contains(link.peer) && !hp_kept(net, sim_r2), "narrowed to r1 while r2/r3 are down")
+  ht_must(client.hot.picked_budget.get(link.peer) == Some(hot_relays_default), "picked_budget keeps active budget 2")
+  ht_must(client.hot.partial_at.contains(link.peer), "partial_at recorded")
+  // Drop to idle (budget 1): stay quietly on r1 even after hot_partial_look_ms passes.
+  idle[0] = true
+  hp_run(net, true, 630000, tx)
+  ht_must(client.hot.hot.contains(link.peer) && !hp_kept(net, sim_r2), "stays on 1 relay while idle")
+  // Wake back to active (budget 2): re-probe runs and picks up r2.
+  idle[0] = false
+  client.refresh_idle(address=Some(link.peer))
+  hp_run(net, true, 90000, tx)
+  ht_must(hp_kept(net, sim_r2), "r2 restored after waking from idle past hot_partial_look_ms")
+  let kept = match client.hot.hot.get(link.peer) { Some(ks) => ks.length(); None => 0 }
+  ht_must(kept == hot_relays_default, "and back at active budget 2")
+  ht_must(!client.hot.partial_at.contains(link.peer), "partial_at cleared once full budget is picked")
+  ht_close(net, client, server)
+}
+
+test "loss streak resets across ticks with fewer than hot_loss_min_tx packets" {
+  let net = SimNet::new()
+  net.paths = Some(ht_paths(100, 0))
+  let opts = Options::new(sim_alpn, [sim_r1, sim_r2, ht_r3], hot_relays=hot_relays_default)
+  let (client, server, link) = ht_pair(net, opts)
+  let peer = link.peer
+  ht_advance(net, 35000)
+  ht_must(client.hot.hot.contains(peer), "narrowed")
+  // Tick 1: 5% moderate loss (streak = 1).
+  net.paths = Some(ht_paths(200, 5))
+  ht_advance(net, 5000)
+  ht_must(client.hot.hot.contains(peer), "first 5% tick stays narrowed")
+  // Two zero-packet ticks must reset streak to 0.
+  ht_advance(net, 10000)
+  ht_must(client.hot.hot.contains(peer), "quiet ticks stay narrowed")
+  // Another 5% tick is streak = 1 again (not 2 consecutive ticks), so stay narrowed.
+  net.paths = Some(ht_paths(300, 10))
+  ht_advance(net, 5000)
+  ht_must(client.hot.hot.contains(peer), "non-consecutive 5% tick does not relax")
+  // Immediately consecutive 5% tick reaches streak = 2 and relaxes.
+  net.paths = Some(ht_paths(400, 15))
+  ht_advance(net, 5000)
+  ht_must(!client.hot.hot.contains(peer), "two consecutive 5% ticks relax")
+  ht_close(net, client, server)
+}

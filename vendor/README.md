@@ -119,7 +119,9 @@ the same.
   gateway's neighbor entry and resolving it again (ETW TCPIP 1592), dropping the machine's outbound packets meanwhile;
   never turn that feature on for Windows. On Linux and Android (`Cargo.toml`), the netlink crates are aligned to
   upstream 0.20.0 (`netlink-packet-core 0.9`, `netlink-packet-route 0.33`, `netlink-proto 0.13`, `netlink-sys 0.9`,
-  matching `netdev 0.46`) so only one copy is linked.
+  matching `netdev 0.46`) so only one copy is linked. `local_addresses` and `is_usable_v4` (`src/interfaces/netdev_impl.rs`)
+  skip RFC 2544 benchmarking addresses (`198.18.0.0/15`, commonly assigned to local fake-IP proxy TUN adapters) so iroh
+  does not advertise them as peer-to-peer direct candidates or run futile QNT probes against them.
 
 - **noq-udp 1.3.0** (src/linux.rs): no UDP segmentation offload (GSO) on Android, each datagram sent on its own. An
   Android emulator's network accepts a segmented burst and drops all of it; QUIC on a direct path then got nothing

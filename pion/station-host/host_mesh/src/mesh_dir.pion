@@ -208,6 +208,15 @@ enum DirAsked {
   Revoke(String, String, Int64, String, host_runtime::WaitChan[Result[String, String]])
 }
 
+struct IpPublishGate {
+  mut last_core : String
+  mut last_desc : String
+  mut last_at : Int64
+  mut cooldown : Int64
+  mut pending : Option[base_codec::Json]
+  mut due : Int64
+}
+
 struct MeshDir {
   db : sql_db::Db
   seed : Bytes
@@ -225,6 +234,7 @@ struct MeshDir {
   cache : AnnouncementCache
   hydrate : HydrateSlot
   records_cache : Map[String, KeptAnnouncements]
+  publish_gates : Map[String, IpPublishGate]
   mut records_gen : Int64
   // Announcements verified for `records_cache` (each `announcement_of`): what a test and benchmark count.
   mut records_verifies : Int
@@ -321,7 +331,7 @@ pub fn MeshDirHandle::start(w : World, s : Scope, data : String, seed_hex : Stri
     let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => { io_eprintln(w, "mesh directory: " + e.message); return } }
     let dir = MeshDir::{
       db, seed, id, plane, answers: h.answers, said: [], scopes: Map::new(), by_ws: Map::new(), applied: Map::new(), known: [], jobs: Map::new(),
-      asks: Map::new(), watchers: Map::new(), cache: AnnouncementCache::new(), hydrate: h.hydrate, records_cache: Map::new(), records_gen: 1L, records_verifies: 0, next: 0L, active: 0, configuring: false, reconcile_again: false, asking_rosters: false, rosters_again: false,
+      asks: Map::new(), watchers: Map::new(), cache: AnnouncementCache::new(), hydrate: h.hydrate, records_cache: Map::new(), publish_gates: Map::new(), records_gen: 1L, records_verifies: 0, next: 0L, active: 0, configuring: false, reconcile_again: false, asking_rosters: false, rosters_again: false,
       last_rosters: base_codec::json_null(), roster_wait: 0L, roster_due: -1L, old_front: false, on_mesh: false, endpoint_gen: 0L,
     }
     dir.run(w, h)
@@ -377,6 +387,7 @@ fn MeshDir::drain_plane_inbox(self : MeshDir, inbox : MeshDirInbox) -> Bool {
 fn MeshDir::pump_and_report(self : MeshDir, w : World) -> Unit {
   let now = clock_monotonic_us() / 1000L
   if self.roster_due >= 0L && now >= self.roster_due { self.roster_due = -1L; self.ask_rosters() }
+  self.flush_pending_publishes(now)
   self.pump(now)
   for line in self.said { io_eprintln(w, "mesh directory: " + line) }
   self.said.clear()
@@ -419,6 +430,13 @@ fn MeshDir::run(self : MeshDir, w : World, h : MeshDirHandle) -> Unit {
 
 fn MeshDir::delay(self : MeshDir, now : Int64) -> Int64 {
   let mut best = if self.roster_due >= 0L { if self.roster_due > now { self.roster_due - now } else { 0L } } else { -1L }
+  for sid in self.publish_gates.keys() {
+    let g = self.publish_gates[sid]
+    if g.pending.is_some() && g.due >= 0L {
+      let rem = if g.due > now { g.due - now } else { 0L }
+      if best < 0L || rem < best { best = rem }
+    }
+  }
   for key in self.jobs.keys() {
     let j = self.jobs[key]
     if !j.running && j.due > now && (best < 0L || j.due - now < best) { best = j.due - now }
@@ -588,6 +606,9 @@ fn MeshDir::apply_rosters(self : MeshDir) -> Result[Unit, String] {
   let dropped : Array[String] = []
   for sid in self.records_cache.keys() { if !self.scopes.contains(sid) { dropped.push(sid) } }
   for sid in dropped { self.records_cache.remove(sid) }
+  let dropped_gates : Array[String] = []
+  for sid in self.publish_gates.keys() { if !self.scopes.contains(sid) { dropped_gates.push(sid) } }
+  for sid in dropped_gates { let _ = self.publish_gates.remove(sid) }
   let live_scopes : Map[String, Array[String]] = Map::new()
   for sid in self.scopes.keys() { live_scopes.set(sid, self.scopes[sid].nodes) }
   self.cache.retain_scopes(live_scopes)

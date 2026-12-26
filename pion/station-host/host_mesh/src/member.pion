@@ -722,8 +722,18 @@ fn pending_named(store : station_cloud::CloudStore, ws : Option[String]) -> Bool
   }
 }
 
-// The first line (`admit`) and later ones (`renew`) of a door's credential stream.
+fn is_light_ping(line : base_codec::Json) -> Bool {
+  base_codec::json_get(line,"ping") is Some(Bool(true)) && base_codec::json_get(line,"credential").is_none()
+}
+
+// The first line (`admit`) and later ones (`renew` or lightweight `ping`) of a door's credential stream.
 fn Plane::member_line(self : Plane, door : Door, line : base_codec::Json, first : Bool, secs : Int64) -> Result[base_codec::Json,mesh_door::Refusal] {
+  if !first && is_light_ping(line) {
+    return match self.member_gone(door,secs) {
+      mesh_door::StreamGuardVerdict::Allow => Ok(base_codec::json_obj([("ok",base_codec::json_bool(true)),("expires_at",base_codec::json_int64(door.exp))]))
+      mesh_door::StreamGuardVerdict::Close(_,reason) => Err(refused(reason,reason))
+    }
+  }
   let kept = match door.viewer { Some(v) if !first && base_codec::json_get(line,"lock").is_none() => base_codec::json_obj([("lock",base_codec::json_obj([("base",match v.lock_base { Some(b) => base_codec::json_str(b); None => base_codec::json_null() }),("proof",match v.lock_proof { Some(p) => base_codec::json_str(p); None => base_codec::json_null() })]))]); _ => base_codec::json_null() }
   let asked = match (line,kept) { (Obj(f),Obj(k)) => { let all : Array[(String,base_codec::Json)] = []; for kv in f { all.push(kv) }; for kv in k { all.push(kv) }; base_codec::json_obj(all) }; _ => line }
   match self.verify_member(asked,door.device,secs) {
@@ -749,6 +759,7 @@ fn Plane::member_line(self : Plane, door : Door, line : base_codec::Json, first 
         let via = self.conn_via(door.conn)
         self.members.door_meta.set(door.conn,(trace,clock_now_ms_host()))
         self.log_member_connected(viewer.email,door.device,trace,via)
+        if base_codec::json_get(asked,"ping") is Some(Bool(true)) { fields.push(("ping",base_codec::json_bool(true))) }
         if self.leaf_available() { fields.push(("meshLeaf",base_codec::json_bool(true))) }
         self.member_direct_addrs(fields)
         let name = match self.client.store.membership(viewer.workspace,secs.to_double()) { Some(m) if m.name != "" => m.name; _ => match self.client.store.state { Some(s) => s.name; None => "" } }
@@ -866,6 +877,12 @@ fn Plane::member_control_done(self : Plane, door : Door, step : MemberStep, d : 
         Some(b) if d.error == "" => door.state.feed_control(b,clock_now_ms_host(),fn(hello : base_codec::Json) -> mesh_door::AdmitResult {
           match self.member_line(door,hello,true,secs) { Ok(l) => mesh_door::AdmitResult::Admitted(l,Some(door.exp*1000L)); Err(r) => { self.members.door_cause.set(door.conn,r.error); mesh_door::AdmitResult::Refused(r) } }
         },fn(line : base_codec::Json) -> mesh_door::RenewOutcome {
+          if is_light_ping(line) {
+            return match self.member_gone(door,secs) {
+              mesh_door::StreamGuardVerdict::Allow => mesh_door::RenewOutcome::Reply(base_codec::json_obj([("ok",base_codec::json_bool(true)),("expires_at",base_codec::json_int64(door.exp))]),Some(door.exp*1000L))
+              mesh_door::StreamGuardVerdict::Close(code,reason) => mesh_door::RenewOutcome::End(mesh_door::Ending::{ message: reason, code, reason, line: refused(reason,reason).line })
+            }
+          }
           match self.member_line(door,line,false,secs) { Ok(l) => mesh_door::RenewOutcome::Reply(l,Some(door.exp*1000L)); Err(r) => mesh_door::RenewOutcome::SoftError(r.error) }
         })
         _ => door.state.eof_control()

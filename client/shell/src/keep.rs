@@ -34,6 +34,7 @@ const KEEPER_PATH_IDLE: Duration = Duration::from_secs(60);
 
 fn keeper_transport() -> iroh::endpoint::QuicTransportConfig {
     iroh::endpoint::QuicTransportConfig::builder()
+        .keep_alive_interval(KEEPER_KEEP_ALIVE)
         .default_path_keep_alive_interval(KEEPER_KEEP_ALIVE)
         .default_path_max_idle_timeout(KEEPER_PATH_IDLE)
         .build()

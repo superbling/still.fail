@@ -201,21 +201,159 @@ fn MeshDir::configured(self : MeshDir, sid : String, word : String, gen : Int64,
   }
 }
 
-/// This station's descriptor in `sid` announced (scope-directory.ts `#addresses`): a new revision only where it
-/// changed, which the peers are brought level with.
-fn MeshDir::publish(self : MeshDir, sid : String, descriptor : base_codec::Json) -> Unit {
-  if !self.scopes.contains(sid) { return }
-  let bounded = bounded_descriptor(descriptor)
+let IP_PUBLISH_COOLDOWN_MS : Int64 = 30000L
+let IP_PUBLISH_MAX_COOLDOWN_MS : Int64 = 300000L
+
+/// Extracts the non-IP core of a descriptor (`binding`, `address.id`, and sorted `Relay` URLs) so
+/// pure local-IP flaps (e.g. transient virtual NICs) can be dampened while relay/binding changes
+/// still publish immediately.
+fn descriptor_core_key(descriptor : base_codec::Json) -> String {
+  let binding = base_codec::json_get(descriptor, "binding").unwrap_or(base_codec::json_null())
+  let address = base_codec::json_get(descriptor, "address").unwrap_or(base_codec::json_null())
+  let id = station_common::json_str_field(address, "id").unwrap_or("")
+  let relays : Array[String] = []
+  match base_codec::json_get(address, "addrs") {
+    Some(Arr(xs)) => {
+      for a in xs {
+        match base_codec::json_get(a, "Relay") {
+          Some(Str(url)) => if !relays.contains(url) { relays.push(url) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  relays.sort()
+  let rjson : Array[base_codec::Json] = []
+  for u in relays { rjson.push(base_codec::json_str(u)) }
+  base_codec::json_stringify(base_codec::json_arr([binding, base_codec::json_str(id), base_codec::json_arr(rjson)]))
+}
+
+fn descriptor_ip_addrs(descriptor : base_codec::Json) -> (Bool, Array[String]) {
+  let address = base_codec::json_get(descriptor, "address").unwrap_or(base_codec::json_null())
+  let mut has_relay = false
+  let ips : Array[String] = []
+  match base_codec::json_get(address, "addrs") {
+    Some(Arr(xs)) => {
+      for a in xs {
+        match base_codec::json_get(a, "Relay") {
+          Some(Str(_)) => has_relay = true
+          _ => ()
+        }
+        match base_codec::json_get(a, "Ip") {
+          Some(Str(ip)) => if !ips.contains(ip) { ips.push(ip) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  (has_relay, ips)
+}
+
+/// Without any relay fallback, publish immediately when direct IPs first appear or when every
+/// previously published direct IP has been replaced (disjoint sets). Overlapping IP changes and
+/// relay-backed IP flaps continue to coalesce behind the exponential backoff.
+fn should_publish_direct_ip_now(last_desc : String, next_desc : base_codec::Json) -> Bool {
+  let (next_has_relay, next_ips) = descriptor_ip_addrs(next_desc)
+  if next_has_relay || next_ips.length() == 0 { return false }
+  let prev_json = match base_codec::json_parse(last_desc) { Ok(v) => v; Err(_) => return false }
+  let (_, prev_ips) = descriptor_ip_addrs(prev_json)
+  if prev_ips.length() == 0 { return true }
+  for ip in next_ips {
+    if prev_ips.contains(ip) { return false }
+  }
+  true
+}
+
+fn MeshDir::publish_now(self : MeshDir, sid : String, bounded : base_codec::Json, core_key : String, desc_str : String, now : Int64, cooldown : Int64) -> Unit {
   let prev_rev = match self.cache.entries.get(cache_key(sid, self.id)) { Some(e) => e.0; None => 0L }
+  let prev_at = match self.publish_gates.get(sid) { Some(g) if g.last_at >= 0L => g.last_at; _ => now }
   let published = announcement_publish_cached(self.cache, self.db, sid, self.id, bounded, self.seed)
   // (the kept records are read again only where a revision moved: a descriptor unchanged and already kept is none)
   match published {
     Ok((_, true)) => {
+      self.publish_gates.set(sid, IpPublishGate::{ last_core: core_key, last_desc: desc_str, last_at: now, cooldown, pending: None, due: -1L })
       self.records_gen += 1L
       self.changed(sid)
     }
-    Ok((rec, false)) => if rec.number("revision") > prev_rev { self.records_gen += 1L }
-    Err(e) => self.said.push("this station's announcement was not kept: " + e)
+    Ok((rec, false)) => {
+      self.publish_gates.set(sid, IpPublishGate::{ last_core: core_key, last_desc: desc_str, last_at: prev_at, cooldown, pending: None, due: -1L })
+      if rec.number("revision") > prev_rev { self.records_gen += 1L }
+    }
+    Err(e) => {
+      self.said.push("this station's announcement was not kept: " + e)
+      // (asked again after the pause, never at once: a due time left behind makes `run` spin)
+      match self.publish_gates.get(sid) {
+        Some(g) => { g.pending = Some(bounded); g.due = now + IP_PUBLISH_COOLDOWN_MS }
+        None => self.publish_gates.set(sid, IpPublishGate::{ last_core: "", last_desc: "", last_at: -1L, cooldown: IP_PUBLISH_COOLDOWN_MS, pending: Some(bounded), due: now + IP_PUBLISH_COOLDOWN_MS })
+      }
+    }
+  }
+}
+
+/// This station's descriptor in `sid` announced (scope-directory.ts `#addresses`): a new revision only where it
+/// changed, which the peers are brought level with. Pure local-IP changes (same binding and relays) are coalesced
+/// with exponential dampening (`30s -> 60s -> 120s -> 240s -> 300s`) so flickering virtual NICs cannot trigger
+/// continuous workspace-wide gossip waves; relay or binding changes always publish immediately.
+fn MeshDir::publish(self : MeshDir, sid : String, descriptor : base_codec::Json, now~ : Int64 = -1L) -> Unit {
+  if !self.scopes.contains(sid) { return }
+  let at = if now >= 0L { now } else { clock_monotonic_us() / 1000L }
+  let bounded = bounded_descriptor(descriptor)
+  let desc_str = base_codec::json_stringify(bounded)
+  let core_key = descriptor_core_key(bounded)
+  match self.publish_gates.get(sid) {
+    Some(gate) => {
+      if desc_str == gate.last_desc {
+        gate.pending = None
+        gate.due = -1L
+        // Still delegate to announcement_publish_cached so a handover peer's DB revision advance
+        // is detected while normal unchanged publishes short-circuit via read-only SELECT.
+        self.publish_now(sid, bounded, core_key, desc_str, at, gate.cooldown)
+        return
+      }
+      if core_key == gate.last_core {
+        if should_publish_direct_ip_now(gate.last_desc, bounded) {
+          self.publish_now(sid, bounded, core_key, desc_str, at, IP_PUBLISH_COOLDOWN_MS)
+          return
+        }
+        let elapsed = at - gate.last_at
+        if elapsed >= 0L && elapsed < gate.cooldown {
+          gate.pending = Some(bounded)
+          // timer: coalesce IP-only announcement flaps until cooldown elapses
+          gate.due = gate.last_at + gate.cooldown
+          return
+        }
+        let next_cd = if elapsed >= IP_PUBLISH_MAX_COOLDOWN_MS {
+          IP_PUBLISH_COOLDOWN_MS
+        } else {
+          let doubled = gate.cooldown * 2L
+          if doubled > IP_PUBLISH_MAX_COOLDOWN_MS { IP_PUBLISH_MAX_COOLDOWN_MS } else { doubled }
+        }
+        self.publish_now(sid, bounded, core_key, desc_str, at, next_cd)
+        return
+      }
+      self.publish_now(sid, bounded, core_key, desc_str, at, IP_PUBLISH_COOLDOWN_MS)
+    }
+    None => self.publish_now(sid, bounded, core_key, desc_str, at, IP_PUBLISH_COOLDOWN_MS)
+  }
+}
+
+fn MeshDir::flush_pending_publishes(self : MeshDir, now : Int64) -> Unit {
+  let ready : Array[(String, base_codec::Json)] = []
+  for sid in self.publish_gates.keys() {
+    let g = self.publish_gates[sid]
+    match g.pending {
+      Some(desc) if g.due >= 0L && now >= g.due => {
+        g.pending = None
+        g.due = -1L
+        ready.push((sid, desc))
+      }
+      _ => ()
+    }
+  }
+  for item in ready {
+    self.publish(item.0, item.1, now=now)
   }
 }
 

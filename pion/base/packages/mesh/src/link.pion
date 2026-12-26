@@ -166,6 +166,16 @@ fn Control::send_k(
   })
 }
 
+fn Control::send_ping_k(self : Control, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  self.stream.write_k(wire::ping_line().to_bytes(), fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(()))
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(cut(e)))
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
 fn Control::answer_k(self : Control, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
   self.lines.next_k(fn(ex : effect::Exit[Option[String]]) -> Unit {
     match ex {
@@ -328,6 +338,8 @@ pub struct Link {
   lock : effect::Semaphore
   credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit
   mut credential : String
+  // True when the station's initial hello reply advertised `ping: true` (lightweight control-stream pings).
+  mut light_ping : Bool
   mut renewal_failed : Bool
   mut refused : Option[effect::EffectError]
   mut answer : Option[base_codec::Json]
@@ -391,6 +403,37 @@ pub fn Link::exchange_k(self : Link, credential : String, k : (effect::Exit[base
   self.lock.with_permit_k(
     fn(pk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
       self.control.send_k(credential, fn(sex : effect::Exit[Unit]) -> Unit {
+        match sex {
+          effect::Exit::Interrupted => pk(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => pk(effect::Exit::Failed(e))
+          effect::Exit::Succeeded(_) =>
+          self.control.answer_k(fn(aex : effect::Exit[base_codec::Json]) -> Unit {
+            match aex {
+              effect::Exit::Succeeded(ans) => {
+                self.control.noted()
+                pk(effect::Exit::Succeeded(ans))
+              }
+              effect::Exit::Failed(e) => pk(effect::Exit::Failed(e))
+              effect::Exit::Interrupted => pk(effect::Exit::Interrupted)
+            }
+          })
+        }
+      })
+    },
+    k,
+  )
+}
+
+/// Sends a lightweight `{"ping":true}` liveness probe when the station advertised `ping: true`; otherwise falls back
+/// to resending the current credential line for backwards compatibility with older stations.
+pub fn Link::ping_exchange_k(self : Link, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+  if !self.light_ping {
+    self.exchange_k(self.credential, k)
+    return
+  }
+  self.lock.with_permit_k(
+    fn(pk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+      self.control.send_ping_k(fn(sex : effect::Exit[Unit]) -> Unit {
         match sex {
           effect::Exit::Interrupted => pk(effect::Exit::Interrupted)
           effect::Exit::Failed(e) => pk(effect::Exit::Failed(e))

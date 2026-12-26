@@ -168,3 +168,76 @@ test "parity(renewal-role): admitted renewal swaps role and expiry timer, surviv
     panic("connection must close with credential_expired at renewed expiry")
   }
 }
+
+test "parity(member): lightweight control-stream ping opts in via hello, answers without credential, and refuses after expiry" (w : World) {
+  station_sys::set_world(w)
+  let sk = seed_of(43)
+  let jwk = ml_jwk(sk, "k1")
+  let ws_a = "01HAAAAAAAAAAAAAAAAAAAAAAA"
+  let dev = "bbbb222233334444555566667777888811112222333344445555666677778888"
+  let p = stream_test_plane("/member-light-ping", "", false)
+  let st = match p.client.store.state { Some(s) => s; None => panic("no state") }
+  p.client.store.state = Some(station_cloud::CloudState::{ ..st, workspace: ws_a, grant_keys: base_codec::json_obj([("keys", base_codec::json_arr([jwk]))]), revocations: [] })
+  let conn = 93L
+  let door = Door::{ conn: conn, device: dev, state: mesh_door::DoorConn::new(conn), control: 1L, writing: false, queue: station_common::FifoQueue::new(), viewer: None, lock_id: None, named: "", exp: 0L, iat: 0L, sid: "" }
+  p.members.doors.set(conn, door)
+  let start = 1700000000L
+  let hello = base_codec::json_obj([
+    ("credential", base_codec::json_str(rr_jwt(sk, ws_a, dev, "member", start, start + 600L))),
+    ("ping", base_codec::json_bool(true)),
+  ])
+  match p.member_line(door, hello, true, start) {
+    Ok(reply) => {
+      if !(base_codec::json_get(reply, "ping") is Some(Bool(true))) {
+        panic("hello reply must advertise ping: true when requested")
+      }
+    }
+    Err(r) => panic("hello failed: " + r.error)
+  }
+  let ping = base_codec::json_obj([("ping", base_codec::json_bool(true))])
+  match p.member_line(door, ping, false, start + 30L) {
+    Ok(reply) => {
+      if !(base_codec::json_get(reply, "ok") is Some(Bool(true))) {
+        panic("lightweight ping must reply ok: true")
+      }
+    }
+    Err(r) => panic("valid lightweight ping refused: " + r.error)
+  }
+  match p.member_line(door, ping, false, start + 601L) {
+    Err(r) => {
+      if r.reason != "credential_expired" {
+        panic("expired ping expected credential_expired, got: " + r.reason)
+      }
+    }
+    Ok(_) => panic("expired lightweight ping must be refused")
+  }
+}
+
+test "parity(member): lightweight ping closes an expired session while failed credential renewal keeps it open" (w : World) {
+  station_sys::set_world(w)
+  let sk = seed_of(44)
+  let jwk = ml_jwk(sk, "k1")
+  let ws_a = "01HAAAAAAAAAAAAAAAAAAAAAAA"
+  let dev = "cccc222233334444555566667777888811112222333344445555666677778888"
+  let p = stream_test_plane("/member-light-ping-close", "", false)
+  let st = match p.client.store.state { Some(s) => s; None => panic("no state") }
+  p.client.store.state = Some(station_cloud::CloudState::{ ..st, workspace: ws_a, grant_keys: base_codec::json_obj([("keys", base_codec::json_arr([jwk]))]), revocations: [] })
+  let conn = 94L
+  let door = Door::{ conn: conn, device: dev, state: mesh_door::DoorConn::new(conn), control: 1L, writing: false, queue: station_common::FifoQueue::new(), viewer: None, lock_id: None, named: "", exp: 0L, iat: 0L, sid: "" }
+  p.members.doors.set(conn, door)
+  let start = 1700000000L
+  let hello_line = base_codec::json_stringify(base_codec::json_obj([
+    ("credential", base_codec::json_str(rr_jwt(sk, ws_a, dev, "member", start, start + 600L))),
+    ("ping", base_codec::json_bool(true)),
+  ])) + "\n"
+  p.member_control_done(door, CredentialRead, host_shim::ShellDone::{ id: 1L, error: "", json: "", bytes: Some(hello_line.to_bytes()) }, start)
+  debug_assert(door.state.is_open(), "door admitted and open")
+  // An ordinary credential renewal failure must emit a soft error without closing the existing session.
+  let bad_renew = "{\"credential\":\"not-a-jwt\"}\n"
+  p.member_control_done(door, CredentialRead, host_shim::ShellDone::{ id: 2L, error: "", json: "", bytes: Some(bad_renew.to_bytes()) }, start + 30L)
+  debug_assert(door.state.is_open() && !door.state.is_pending_close(), "bad credential renewal keeps existing session open")
+  // A lightweight ping on an expired session must transition to EndingPendingClose.
+  let ping_line = "{\"ping\":true}\n"
+  p.member_control_done(door, CredentialRead, host_shim::ShellDone::{ id: 3L, error: "", json: "", bytes: Some(ping_line.to_bytes()) }, start + 601L)
+  debug_assert(door.state.is_pending_close(), "expired lightweight ping closes the session")
+}
