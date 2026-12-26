@@ -793,7 +793,7 @@ test "大屏: workspace_window_open omits restoreScreen for interactive opens an
 }
 
 ///|
-fn wsw_account_change(action : String, closes_on_update : Bool, keep_open? : Bool) -> Unit {
+fn wsw_account_change(action : String, succeeds : Bool, keep_open? : Bool) -> Unit {
   let stays = keep_open.unwrap_or(false)
   new_run()
   let base = sffixture::fixture("home-accounts")
@@ -869,10 +869,13 @@ fn wsw_account_change(action : String, closes_on_update : Bool, keep_open? : Boo
   sfbase::mask_global.v = was
   if settings::answer_process.v != process { panic("account change altered the next call's reply routing") }
   guard t.windows_beside().length() == 1 && logout.v != 0 && app_is(src) is .Starting && accounts.value.is_none() else { panic("expected masked accounts") }
-  if closes_on_update {
-    // The membership update can arrive a frame before the reply.
+  let update_workspaces = fn() {
     receive("{\"id\":0,\"auth\":{\"conn\":1,\"global\":1,\"aggregate\":2,\"scopes\":{\"ws1\":1,\"ws2\":2}}}")
     tell(spaces.id, work(a, "ws1"), 2)
+  }
+  // The membership update can close the window before the reply.
+  if succeeds && !stays {
+    update_workspaces()
   } else if !stays {
     t.close_window_beside(wid)
   }
@@ -880,15 +883,24 @@ fn wsw_account_change(action : String, closes_on_update : Bool, keep_open? : Boo
   if t.windows_beside().is_empty() == stays { panic("unexpected window state before reply") }
   if accounts.value.is_some() { panic("accounts visible before reply") }
   sent.clear()
-  let answer = if closes_on_update { "\"ok\":null" } else { "\"error\":{\"code\":\"offline\",\"message\":\"offline\"}" }
+  let answer = if succeeds { "\"ok\":null" } else { "\"error\":{\"code\":\"offline\",\"message\":\"offline\"}" }
+  let before = t.haptics().length()
   receive("{\"id\":" + logout.v.to_string() + "," + answer + ",\"conn\":1,\"authGen\":1}")
+  let feedback = t.haptics()
+  if stays {
+    let expected = if succeeds { ui::Haptic::Confirm } else { ui::Haptic::Reject }
+    if feedback.length() != before + 1 || feedback[before] != expected { panic("missing feedback in the open window") }
+  } else if feedback.length() != before {
+    panic("feedback from a closed window")
+  }
   if accounts.value.is_some() { panic("old accounts visible before the fresh reply") }
   if !sent.contains(ask_accounts) { panic("main window did not ask for fresh accounts") }
-  if !closes_on_update {
+  if !succeeds {
     if !sent.contains(ask_workspaces) { panic("missing workspace read after failure") }
     tell(spaces.id, work(a, "ws1") + "," + work(b, "ws2"), 1)
   }
-  let rows = if closes_on_update { a } else { both }
+  if succeeds && stays { update_workspaces() }
+  let rows = if succeeds { a } else { both }
   tell(accounts.id, rows, 1)
   t.run_for(ui::move_most_ms)
   guard accounts.value is Some(value) && value.stringify() == "[" + rows + "]" else { panic("wrong accounts after reply") }
@@ -918,4 +930,9 @@ test "deleting the account in a workspace window closed by hand before failure" 
 ///|
 test "deleting the account in a workspace window still open at failure" {
   wsw_account_change("auth.deleteAccount", false, keep_open=true)
+}
+
+///|
+test "signing out in a workspace window still open at success" {
+  wsw_account_change("auth.signOut", true, keep_open=true)
 }
