@@ -701,3 +701,125 @@ test "real auth.signOut on retiring primary keeps promoted wake visible on exist
   clear_hub_pool(cs)
   let _ = h.rt.run_ready()
 }
+
+test "same-id non-doing call succeeding on promoted slot does not clear promoted wake doing row before wake fails" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":255,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  // Start a same-id read/query (`account.referral`, no doing row) on secondary `cs` with id 106.
+  send(h, cs, "{\"id\":106,\"call\":\"account.referral\",\"params\":{\"account\":\"" + c.sub + "\"}}")
+  let ref_req = match h.take_fetch("https://cloud.example/v1/me/referral") {
+    Some(r) => r
+    None => panic("expected GET /v1/me/referral fetch for id 106")
+  }
+  runtime_integration_must(cs.core.peek_call_wire_gen(106L).is_some() && !cs.core.has_call_doing(106L), "referral 106 holds wire_gen without a doing row on cs")
+
+  // Start retry wake 106 (with doing row) on primary `sess`, then promote via real auth.signOut.
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":106,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(106), "wake 106 pending before auth.signOut")
+
+  send(h, sess, "{\"id\":902,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + p.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  settle_storage(h)
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted")
+
+  // Same-id account.referral(106) succeeds FIRST -> must NOT clear wake 106's running doing row.
+  h.reply(ref_req, 200, "{\"code\":\"REF1\",\"claims\":0,\"claimed\":false}")
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(cs)
+  let after_ref = sl_value(255)
+  runtime_integration_must(after_ref.contains(SL_WC + "/st1") && after_ref.contains("\"stage\":\"running\""), "account.referral(106) ok must not clear wake 106 doing row: " + after_ref)
+
+  // Wake 106 then fails -> doing row must transition to failed with wake error, and both calls answer once.
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.err\",\"id\":\"" + sent + "\",\"code\":\"wake_failed\",\"error\":\"station failed to wake\"}")
+  let after_fail = sl_value(255)
+  runtime_integration_must(after_fail.contains(SL_WC + "/st1") && after_fail.contains("\"stage\":\"failed\""), "wake 106 failure must stay visible on doing sub 255: " + after_fail)
+  let f106 = rsg_frames(106)
+  runtime_integration_must(f106.length() == 2 && f106[0].contains("\"ok\"") && f106[1].contains("\"error\"") && retry_wake_frame_gen(f106[1], conn, ag_wake), "both id-106 calls answered once with their own outcome/gen: " + emitted_text())
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
+
+test "same-id non-doing call failing on promoted slot does not stamp error onto promoted wake doing row before wake succeeds" {
+  let h = Harness::new(hub_key=true)
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let sess = sl_session(h, p, [p, c])
+  let cs = sl_open(h, sess, c.sub)
+  sl_me_came(h, sess, p, [SL_WP], [SL_STP])
+  retry_wake_me_hub_url(h, cs, c, SL_WC)
+  let two_asleep = "[{\"station\":\"st1\",\"status\":\"sleeping\",\"mode\":\"serverless\"},{\"station\":\"st2\",\"status\":\"sleeping\",\"mode\":\"serverless\"}]"
+  retry_wake_dialled_ws_id(h, SL_WC, 17, two_asleep, bearer=c.access)
+
+  let _ = sess.core.emit_auth_handshake()
+  let _ = drain_and_emit(sess)
+  let conn = sess.core.auth.conn_seq()
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":256,\"subscribe\":{\"topic\":\"doing\"}}")
+
+  // Start a same-id read/query (`account.referral`, no doing row) on secondary `cs` with id 106.
+  send(h, cs, "{\"id\":106,\"call\":\"account.referral\",\"params\":{\"account\":\"" + c.sub + "\"}}")
+  let ref_req = match h.take_fetch("https://cloud.example/v1/me/referral") {
+    Some(r) => r
+    None => panic("expected GET /v1/me/referral fetch for id 106")
+  }
+  runtime_integration_must(cs.core.peek_call_wire_gen(106L).is_some() && !cs.core.has_call_doing(106L), "referral 106 holds wire_gen without a doing row on cs")
+
+  // Start retry wake 106 (with doing row) on primary `sess`, then promote via real auth.signOut.
+  let ag_wake = sess.core.auth.global_gen()
+  send(h, sess, "{\"id\":106,\"call\":\"client.wake\",\"params\":{\"away\":0,\"network\":true,\"retry\":true,\"asleep\":\"" + SL_WC + "/st1\"}}")
+  let _ = retry_wake_take_ws_op(h, "ws.close", 17)
+  let _ = retry_wake_take_ws_op(h, "ws.next", 17)
+  retry_wake_dialled_ws_id(h, SL_WC, 18, retry_wake_asleep, bearer=c.access)
+  let sent = hcw_ws_sent_for(h, 18, "client.wake")
+  runtime_integration_must(sent.length() > 0 && retry_wake_unanswered(106), "wake 106 pending before auth.signOut")
+
+  send(h, sess, "{\"id\":903,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + p.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  settle_storage(h)
+  let _ = drain_and_emit(cs)
+  runtime_integration_must(is_primary_slot(cs), "company slot promoted")
+
+  // Same-id account.referral(106) FAILS FIRST -> must NOT overwrite wake 106's doing row with referral error.
+  h.reply(ref_req, 403, "{\"error\":\"referral lookup rejected\"}")
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(cs)
+  let after_ref_err = sl_value(256)
+  runtime_integration_must(
+    after_ref_err.contains(SL_WC + "/st1") &&
+    after_ref_err.contains("\"stage\":\"running\"") &&
+    !after_ref_err.contains("referral lookup rejected") &&
+    !after_ref_err.contains("\"stage\":\"failed\""),
+    "account.referral(106) error must not corrupt wake 106 doing row: " + after_ref_err,
+  )
+
+  // Wake 106 then succeeds -> doing row clears completely with no lingering referral failure.
+  hcw_ws_reply_for(h, 18, "{\"type\":\"client.wake.ok\",\"id\":\"" + sent + "\",\"status\":\"online\"}")
+  let after_ok = sl_value(256)
+  runtime_integration_must(!after_ok.contains(SL_WC + "/st1") && !after_ok.contains("referral lookup rejected") && cs.core.doing.count() == 0, "doing sub 256 cleared cleanly after wake 106 succeeded: " + after_ok)
+  let f106 = rsg_frames(106)
+  runtime_integration_must(f106.length() == 2 && f106[0].contains("\"error\"") && f106[1].contains("\"ok\"") && retry_wake_frame_gen(f106[1], conn, ag_wake), "both id-106 calls answered once with their own outcome/gen: " + emitted_text())
+  clear_hub_pool(cs)
+  let _ = h.rt.run_ready()
+}
