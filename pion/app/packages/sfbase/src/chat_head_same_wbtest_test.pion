@@ -620,3 +620,99 @@ test "chat_typed reuses non-empty tabs identity across absent and false flags" {
     stop_direct()
   }
 }
+
+///|
+test "chat_moving_norm reuses canonical identity and collapses false flags and empty detail" {
+  kept_reset()
+  let _tester = ui::Tester::new(fn(_) { }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+  let r = ChatRef::{ station: "ws1/st1", session: "s-moving-norm", title: "迁移归一", station_name: "Willow" }
+  let base = head_chat(Option::None, false, [head_json("{\"seq\":1,\"authorKind\":\"person\",\"text\":\"hi\"}")])
+  let mv_canon = "{\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}"
+  let mv_false = "{\"canMove\":false,\"canPause\":false,\"paused\":false,\"stopping\":false,\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"detail\":\"\",\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}"
+  let mv_true = "{\"canMove\":true,\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}"
+  let mv_detail = "{\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"detail\":\"syncing\",\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}"
+  // Canonical typed moving passes through without allocation.
+  let raw_canon = chat_head_raw_of(head_with_field(base, "moving", head_json(mv_canon)), Option::None)
+  let view_canon = chat_view_from_head(raw_canon, [], Option::None)
+  guard raw_canon.moving is Some(rm) && view_canon.moving is Some(vm) else { panic("expected canonical moving") }
+  if !physical_equal(rm, vm) { panic("expected canonical moving reused without allocation") }
+  // JSON path normalizes false flags and empty detail identically.
+  if chat_moving_of(Some(head_json(mv_canon))) != chat_moving_of(Some(head_json(mv_false))) {
+    panic("chat_moving_of did not match canonical and explicit false/empty")
+  }
+  // Typed chat_item path shares chat_moving_norm and rejects bad progress (negative done, unknown unit, done > total, zero total).
+  let item_base_s = "{\"id\":\"c1\",\"session\":\"s1\",\"title\":\"t\",\"unread\":false,\"station\":\"st1\",\"stationName\":\"Willow\",\"agents\":[],\"moving\":"
+  let item_of = fn(mv_s : String) -> ChatItem {
+    guard core_bus::chat_item_from_json(item_base_s + mv_s + "}") is Some(it) else { panic("bad chat item fixture: " + mv_s) }
+    chat_item_from_typed(it)
+  }
+  let it_canon = item_of(mv_canon)
+  let it_false = item_of(mv_false)
+  if it_canon.moving != it_false.moving { panic("chat_item_from_typed did not normalize moving") }
+  for bad_prog in [
+    "{\"unit\":\"bytes\",\"done\":-1,\"total\":4,\"text\":\"x\"}",
+    "{\"unit\":\"unknown\",\"done\":1,\"total\":4,\"text\":\"x\"}",
+    "{\"unit\":\"files\",\"done\":5,\"total\":4,\"text\":\"x\"}",
+    "{\"unit\":\"bytes\",\"done\":0,\"total\":0,\"text\":\"x\"}",
+  ] {
+    let it_bad = item_of("{\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":" + bad_prog + "}")
+    guard it_bad.moving is Some(bm) && bm.progress is Option::None else { panic("chat_item_from_typed kept bad progress: " + bad_prog) }
+  }
+  // Live chat_head & chat_read reuse across absent <-> explicit false/empty detail, while true/detail notify.
+  let topic = signals::ref_new(head_with_field(base, "moving", head_json(mv_canon)))
+  let changes = signals::signal(0)
+  let src = head_source(topic, changes)
+  let read = fn() -> ChatRead {
+    match chat_read.read(src, chat_params(r)).0 {
+      Some(cr) => cr
+      Option::None => panic("missing ChatRead")
+    }
+  }
+  let r_cur = signals::ref_new(read())
+  let h_cur = signals::ref_new(r_cur.v.view)
+  let eff_n = signals::ref_new(0)
+  let stop_read = signals::effect(fn() {
+    r_cur.v = read()
+  }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+  let stop_head = signals::effect(fn() {
+    match chat_head(src, r).0 {
+      Some(hv) => { h_cur.v = hv; eff_n.v += 1 }
+      Option::None => panic("missing chat_head")
+    }
+  }, loc="src/sfbase/chat_head_same_wbtest_test.pion@stillfail")
+  let list0 = r_cur.v.list
+  let view0 = r_cur.v.view
+  let head0 = h_cur.v
+  if eff_n.v != 1 { panic("expected initial eval 1, got " + eff_n.v.to_string()) }
+  for next_mv in [
+    mv_false,
+    mv_canon,
+    "{\"canMove\":false,\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}",
+    "{\"canPause\":false,\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}",
+    "{\"paused\":false,\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}",
+    "{\"stopping\":false,\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}",
+    "{\"to\":\"st2\",\"text\":\"moving\",\"held\":false,\"detail\":\"\",\"progress\":{\"unit\":\"bytes\",\"done\":2,\"total\":4,\"text\":\"2 / 4\"}}",
+  ] {
+    let next_n = changes.get() + 1
+    topic.v = head_with_field(base, "moving", head_json(next_mv))
+    changes.set(next_n)
+    if !chat_head_same(view0, r_cur.v.view) || !chat_entries_same(view0, r_cur.v.view) || !physical_equal(list0, r_cur.v.list) {
+      panic("non-canonical moving broke reuse: " + next_mv)
+    }
+    if !physical_equal(head0, h_cur.v) || eff_n.v != 1 {
+      panic("non-canonical moving notified chat_head: " + next_mv + " eff_n=" + eff_n.v.to_string())
+    }
+  }
+  topic.v = head_with_field(base, "moving", head_json(mv_true))
+  changes.set(changes.get() + 1)
+  if eff_n.v != 2 || !(h_cur.v.moving is Some(mt) && mt.can_move is Some(true)) {
+    panic("real canMove=true change missed")
+  }
+  topic.v = head_with_field(base, "moving", head_json(mv_detail))
+  changes.set(changes.get() + 1)
+  if eff_n.v != 3 || !(h_cur.v.moving is Some(md) && md.detail is Some("syncing")) {
+    panic("real detail change missed")
+  }
+  stop_head()
+  stop_read()
+}
