@@ -237,6 +237,13 @@ fn install_actor_tables(db : sql_db::Db) -> Unit {
   }, fn(e : sql_db::SqlError) -> String { e.message })
 }
 
+// Whether the store may open in a moment: it is locked or, on Windows, a process that ended is still letting go of it.
+// Its shared memory can then not be cut short (10, an I/O error) or opened (14: as a store that is not there, too).
+fn store_in_use(e : sql_db::SqlError, windows : Bool, path : String) -> Bool {
+  let code = e.code & 255
+  sql_db::is_busy(e) || (windows && (code == 10 || code == 14) && station_sys::stat_raw(path) is Some(_))
+}
+
 // A current station can still have a backfill holding a write transaction
 // when the next process starts, or an exiting child (e.g. replica-export)
 // finishing a WAL-close checkpoint with a transient exclusive lock.
@@ -254,6 +261,7 @@ fn open_schema_db_detail(
   on_busy_wait~ : () -> Unit = fn() -> Unit { () },
   on_fresh~ : (sql_db::Db) -> Unit = fn(_db : sql_db::Db) -> Unit { () },
   on_schema_phase~ : () -> Unit = fn() -> Unit { () },
+  windows~ : Bool = station_sys::os_name() == "win32",
 ) -> Result[(Option[String], Bool), String] {
   let data_dir = if path.ends_with("/stillfail.db") {
     path.slice(0, path.length() - "/stillfail.db".length())
@@ -269,7 +277,7 @@ fn open_schema_db_detail(
   let mut wait_ms = slice
   let remaining = fn(now : Int64) -> Int64 { budget.to_int64() * 1000L - (now - started_us) }
   let retry = fn(e : sql_db::SqlError) -> Bool {
-    if !sql_db::is_busy(e) { return false }
+    if !store_in_use(e, windows, path) { return false }
     let now = clock_monotonic_us()
     let delay = match schema_busy_delay(attempt, wait_ms, now - attempt_us, remaining(now)) {
       None => return false
@@ -434,7 +442,7 @@ fn open_schema(
   let (warn, fresh) = match open_schema_db_detail(path, clock_now_ms(w), no_ckpt_on_close=true, on_busy_wait=fn() -> Unit {
     if !warned {
       warned = true
-      host_upkeep::station_log_warn(w, "station", "open schema waiting on database lock", [])
+      host_upkeep::station_log_warn(w, "station", "the store cannot be opened yet, another process may still hold it: trying again", [])
     }
     on_busy_wait()
   }, on_schema_phase=on_schema_phase, on_fresh=install_actor_tables) {
