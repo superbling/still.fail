@@ -791,7 +791,8 @@ fn ClientCore::push_console(self : ClientCore, sub : String) -> Bool {
 }
 
 struct PushLanguageUpdate {
-  mut again : Bool
+  // A request queued before notifications were turned off must not run after they are turned on again.
+  mut again : Option[Int64]
   mut replaced : Bool
 }
 
@@ -813,16 +814,16 @@ fn ClientCore::push_language_k(self : ClientCore, sub : String) -> Unit {
   }
   if !self.notify_on || !self.signed_in_here(sub) { return }
   if self.push_languages.get(sub) is Some(pending) {
-    pending.again = true
+    pending.again = Some(self.push_order.off)
     return
   }
-  let update = PushLanguageUpdate::{ again: false, replaced: false }
+  let update = PushLanguageUpdate::{ again: None, replaced: false }
   self.push_languages.set(sub, update)
   let gen = self.push_order.off
   let current = fn() -> Bool { !update.replaced && self.push_order.off == gen && self.notify_on && self.signed_in_here(sub) }
   let done = fn() -> Unit {
     self.push_languages.remove(sub)
-    if update.again { self.push_language_k(sub) }
+    if update.again == Some(self.push_order.off) { self.push_language_k(sub) }
   }
   (host.kept.get_k)(PUSH_KEY, fn(got : Result[Option[Bytes], String]) -> Unit {
     guard current() && got is Ok(Some(b)) else { done(); return }
@@ -852,7 +853,7 @@ fn ClientCore::push_language_k(self : ClientCore, sub : String) -> Unit {
         fields.push(("lang", base_codec::json_str(lang)))
         base_codec::json_obj(fields)
       }
-      let still = fn() -> Bool { current() && self.lang == lang && !update.again }
+      let still = fn() -> Bool { current() && self.lang == lang && update.again.is_none() }
       if !still() { done(); return }
       // A restart can ask for confirmation. A delayed lookup can also have replaced the
       // ticket. In either case only the same choice on the same row gets one more write.
@@ -1064,7 +1065,15 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
         self.push_give_k(PushGiving::{ ..g, at: g.at + 1 })
       }
       Err(e) if self.push_address.revision != g.revision => (g.k)(Err(e))
-      Err(e) => self.push_give_k(PushGiving::{ ..g, at: g.at + 1, failed: Some(e) })
+      Err(e) => {
+        // The first account can sign out after the server saves another account's
+        // registration but before the reply. Let the remaining account check its
+        // own row if the language changed while the registration was in flight.
+        if self.slot_peers.is_none() && owner.slot_peers.is_some() && self.push_order.off == g.gen && g.code != owner.lang {
+          owner.push_language_k(sub)
+        }
+        self.push_give_k(PushGiving::{ ..g, at: g.at + 1, failed: Some(e) })
+      }
     }
   })
 }
