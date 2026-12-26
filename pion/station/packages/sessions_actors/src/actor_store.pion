@@ -343,62 +343,6 @@ fn is_json_true(v : Option[base_codec::Json]) -> Bool {
 /// never the last person who spoke.
 pub let AUTOMATED_PERSON : String = "system:auto"
 
-fn actor_col_i64(r : Map[String, base_codec::Json], name : String) -> Int64 {
-  match col(r, name) {
-    base_codec::Json::Num(n, _) => n.to_int64()
-    _ => 0L
-  }
-}
-
-fn actor_max_i64(a : Int64, b : Int64) -> Int64 {
-  if a > b { a } else { b }
-}
-
-fn next_turn_order_in(
-  tx : StoreDb,
-  session : base_codec::Json,
-  now_ms : Int64,
-) -> Result[Option[Int64], sql_db::SqlError] {
-  let (has_sto, has_soe) = match tx.has_schemas {
-    Some(check) => {
-      let flags = check([("table", "session_turn_order"), ("table", "session_order_entries")])?
-      (flags.length() > 0 && flags[0], flags.length() > 1 && flags[1])
-    }
-    None => return Ok(None)
-  }
-  if !has_sto {
-    return Ok(None)
-  }
-  let t_rows = (tx.all)(
-    "SELECT COALESCE(MAX(COALESCE(turn_order, started_at)), 0) AS k_t, COALESCE(MAX(started_at), 0) AS m_t, COUNT(*) AS n_t FROM turns WHERE session_key = ?1",
-    [session],
-  )?
-  let (k_t, m_t, n_t) = if t_rows.length() > 0 {
-    (actor_col_i64(t_rows[0], "k_t"), actor_col_i64(t_rows[0], "m_t"), actor_col_i64(t_rows[0], "n_t"))
-  } else {
-    (0L, 0L, 0L)
-  }
-  let (k_e, m_e, n_e) = if has_soe {
-    let e_rows = (tx.all)(
-      "SELECT COALESCE(MAX(COALESCE(e.turn_order, e.at)), 0) AS k_e, COALESCE(MAX(e.at), 0) AS m_e, COUNT(*) AS n_e FROM thread_sessions ts JOIN session_order_entries e ON e.thread = ts.thread WHERE ts.session = ?1 AND ts.rowid = (SELECT rowid FROM thread_sessions WHERE thread = ts.thread ORDER BY joined_at, rowid LIMIT 1)",
-      [session],
-    )?
-    if e_rows.length() > 0 {
-      (actor_col_i64(e_rows[0], "k_e"), actor_col_i64(e_rows[0], "m_e"), actor_col_i64(e_rows[0], "n_e"))
-    } else {
-      (0L, 0L, 0L)
-    }
-  } else {
-    (0L, 0L, 0L)
-  }
-  let k_before = actor_max_i64(k_t, k_e)
-  let m_before = actor_max_i64(m_t, m_e)
-  let n_before = n_t + n_e
-  let from_k = if k_before > 0L { k_before + 1L } else { 0L }
-  let from_mn = if n_before > 0L { m_before + n_before } else { 0L }
-  Ok(Some(actor_max_i64(actor_max_i64(1L, now_ms), actor_max_i64(from_k, from_mn))))
-}
-
 /// Whether a turn is started afresh by something other than a person (`store.ts` `startTurnFor`): no person and no
 /// thread given, of a kind that does not go on with the turn before it (`AUTOMATED_TURN_KINDS`: a job ending, a watch
 /// or notice, another agent's letter, the runtime starting one by itself).
@@ -544,11 +488,21 @@ pub fn ActorsGen::local_store_with_db(
   }
 
   if f == "setRunning" {
+    let flag = sql_flag(sessions_core::truthy(arg_at(args, 1)))
+    let now_ms = self.gen.counters.now.to_int64()
     match (sdb.run)(
-      "UPDATE sessions SET running = ?1, last_active_at = ?2 WHERE key = ?3",
-      [sql_flag(sessions_core::truthy(arg_at(args, 1))), now, arg_at(args, 0)],
+      "UPDATE sessions SET running = ?1, last_active_at = ?2, activity_seq = CASE WHEN running != ?1 THEN MAX(COALESCE(activity_seq, 0) + 1, ?3, 1) ELSE activity_seq END WHERE key = ?4",
+      [flag, now, sql_db::int64_to_json(now_ms), arg_at(args, 0)],
     ) {
       Ok(_) => ()
+      Err(e) if e.message.contains("no such column") =>
+      match (sdb.run)(
+        "UPDATE sessions SET running = ?1, last_active_at = ?2 WHERE key = ?3",
+        [flag, now, arg_at(args, 0)],
+      ) {
+        Ok(_) => ()
+        Err(e2) => return Err(e2)
+      }
       Err(e) => return Err(e)
     }
     self.changed_store([session_changed(key)])
@@ -686,43 +640,21 @@ pub fn ActorsGen::local_store_with_db(
       }
       // (a session runs one turn at a time: one still open is run by nothing any more, and nobody else would end it)
       let _ = turns_run(tx, "UPDATE turns SET ended_at = started_at, outcome = 'aborted', detail = 'other: cut off' WHERE session_key = ?1 AND ended_at IS NULL", [arg_at(args, 1)], arg_at(args, 1))?
-      let now_ms = self.gen.counters.now.to_int64()
-      match next_turn_order_in(tx, arg_at(args, 1), now_ms)? {
-        Some(ord) => {
-          let sql_ord = "INSERT INTO turns (id, session_key, kind, started_at, profile, person, thread, turn_order) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, (SELECT person FROM turns WHERE session_key = ?2 ORDER BY started_at DESC LIMIT 1)), COALESCE(?7, (SELECT thread FROM turns WHERE session_key = ?2 ORDER BY started_at DESC LIMIT 1)), ?8)"
-          let _ = turns_run(
-            tx,
-            sql_ord,
-            [
-              arg_at(args, 0),
-              arg_at(args, 1),
-              arg_at(args, 2),
-              now,
-              sessions_core::field_of(by, "profile"),
-              person_given,
-              thread,
-              sql_db::int64_to_json(ord),
-            ],
-            arg_at(args, 1),
-          )?
-        }
-        None => {
-          let _ = turns_run(
-            tx,
-            sql,
-            [
-              arg_at(args, 0),
-              arg_at(args, 1),
-              arg_at(args, 2),
-              now,
-              sessions_core::field_of(by, "profile"),
-              person_given,
-              thread,
-            ],
-            arg_at(args, 1),
-          )?
-        }
-      }
+      let _ = turns_run(
+        tx,
+        sql,
+        [
+          arg_at(args, 0),
+          arg_at(args, 1),
+          arg_at(args, 2),
+          now,
+          sessions_core::field_of(by, "profile"),
+          person_given,
+          thread,
+        ],
+        arg_at(args, 1),
+      )?
+      let _ = sql_db::bump_session_activity_seq_in(tx.all, arg_at(args, 1), self.gen.counters.now.to_int64())?
       let _ = job_runs::job_runs_inherit(job_runs::RunsDb::new(tx.all, tx.run), str_val(arg_at(args, 1)), str_val(arg_at(args, 0)), str_val(arg_at(args, 2)))?
       Ok(base_codec::json_null())
     }) {
@@ -846,6 +778,13 @@ pub fn ActorsGen::local_store_with_db(
         }
         _ => ()
       }
+      let bump_key = match stop_key {
+        Some(k) if k != "" => base_codec::json_str(k)
+        _ => of_turn
+      }
+      if bump_key is base_codec::Json::Str(s) && s != "" {
+        let _ = sql_db::bump_session_activity_seq_in(tx.all, bump_key, self.gen.counters.now.to_int64())?
+      }
       Ok(of_turn)
     }) {
       Ok(v) => v
@@ -890,6 +829,7 @@ pub fn ActorsGen::local_store_with_db(
           Ok(jobs) => { for j in jobs { cut.push(j) } }
           Err(e) => return Err(e)
         }
+        let _ = sql_db::bump_session_activity_seq_in(tx.all, a0, self.gen.counters.now.to_int64())?
       }
       Ok(sessions_core::jint(n))
     }) {
@@ -904,15 +844,22 @@ pub fn ActorsGen::local_store_with_db(
   }
 
   if f == "stopWait" {
-    let n = match turns_run(
-      sdb,
-      "UPDATE turns SET outcome = 'aborted', declared = NULL, wait_seconds = NULL, detail = 'other: stopped while waiting' WHERE id = (SELECT id FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1) AND ended_at IS NOT NULL AND (declared = 'waiting' OR (outcome = 'failed' AND detail = 'other: session_cap') OR (?2 AND outcome = 'failed' AND detail LIKE 'rate_limit:%'))",
-      [arg_at(args, 0), sql_flag(sessions_core::truthy(arg_at(args, 1)))],
-      arg_at(args, 0),
-    ) {
-      Ok(cnt) => cnt
+    let n_json = match (sdb.tx_err)(fn(tx : StoreDb) -> Result[base_codec::Json, sql_db::SqlError] {
+      let cnt = turns_run(
+        tx,
+        "UPDATE turns SET outcome = 'aborted', declared = NULL, wait_seconds = NULL, detail = 'other: stopped while waiting' WHERE id = (SELECT id FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1) AND ended_at IS NOT NULL AND (declared = 'waiting' OR (outcome = 'failed' AND detail = 'other: session_cap') OR (?2 AND outcome = 'failed' AND detail LIKE 'rate_limit:%'))",
+        [arg_at(args, 0), sql_flag(sessions_core::truthy(arg_at(args, 1)))],
+        arg_at(args, 0),
+      )?
+      if cnt > 0 {
+        let _ = sql_db::bump_session_activity_seq_in(tx.all, arg_at(args, 0), self.gen.counters.now.to_int64())?
+      }
+      Ok(sessions_core::jint(cnt))
+    }) {
+      Ok(v) => v
       Err(e) => return Err(e)
     }
+    let n = sessions_core::int_of(Some(n_json))
     if n > 0 {
       self.changed_store([session_changed(key)])
     }

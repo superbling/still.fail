@@ -396,16 +396,21 @@ fn cloud_notify_gather_turn_notices_json(
   lang_str : String,
   now_ms~ : Int64 = 0L,
   names~ : Array[(String, String)] = [],
+  turn_id~ : String = "",
 ) -> String {
+  let arg_fields : Array[(String, base_codec::Json)] = [
+    ("key", base_codec::json_str(key)),
+    ("since", sql_db::int64_to_json(since_ms)),
+    ("ended", base_codec::json_null()),
+    ("lang", base_codec::json_str(lang_str)),
+    ("now", sql_db::int64_to_json(now_ms)),
+    ("words", cloud_notify_words_json(lang_str)),
+  ]
+  if turn_id != "" {
+    arg_fields.push(("turnId", base_codec::json_str(turn_id)))
+  }
   let req = base_codec::json_obj([
-    ("args", base_codec::json_obj([
-      ("key", base_codec::json_str(key)),
-      ("since", sql_db::int64_to_json(since_ms)),
-      ("ended", base_codec::json_null()),
-      ("lang", base_codec::json_str(lang_str)),
-      ("now", sql_db::int64_to_json(now_ms)),
-      ("words", cloud_notify_words_json(lang_str)),
-    ])),
+    ("args", base_codec::json_obj(arg_fields)),
     ("names", cloud_notify_names_json(names)),
     ("processes", base_codec::json_arr([])),
     ("clientKeys", base_codec::json_arr([])),
@@ -472,20 +477,27 @@ fn CloudNotifier::on_session_changed(
   words : host_upkeep::Words,
   deadline_fn : (String) -> Option[Int64],
   names~ : Array[(String, String)] = [],
+  turn_id~ : Option[String] = None,
 ) -> Unit {
   if cloud_notify_is_led(db, key) { return }
-  let (ended_at, outcome, declared, started_at, raw_order) = match cloud_notify_latest_turn_row(db, key) {
+  let (ended_at, outcome, declared, started_at, raw_order) = match cloud_notify_turn_row(db, key, turn_id) {
     Some(row) => row
     None => return
   }
-  if ended_at < self.since { return }
+  let prev_opt = self.ended.get(key)
+  let newer_order = raw_order > 0L && (match prev_opt {
+    Some(prev) => raw_order > prev
+    None => raw_order > self.since
+  })
+  if ended_at < self.since && turn_id.is_none() && !newer_order { return }
   let seen_mark = if raw_order > 0L { raw_order } else { ended_at }
-  match self.ended.get(key) {
+  match prev_opt {
     Some(prev) if prev == seen_mark => return
     _ => ()
   }
   self.ended.set(key, seen_mark)
-  let raw = cloud_notify_gather_turn_notices_json(db, data, key, self.since, cloud_notify_lang_str(words), now_ms=now_ms, names=names)
+  let eff_since = if ended_at < self.since { ended_at } else { self.since }
+  let raw = cloud_notify_gather_turn_notices_json(db, data, key, eff_since, cloud_notify_lang_str(words), now_ms=now_ms, names=names, turn_id=turn_id.unwrap_or(""))
   let covered : Array[String] = []
   if raw != "" {
     match base_codec::json_parse(raw) {
@@ -692,8 +704,9 @@ fn cloud_notify_apply_ready(
 }
 
 /// Production hook called from `actor_handle_ended_with` (`actor.pion`) after a turn finishes.
-/// Dispatches `readops_chats::turn_notices` off-actor onto `owner.cmft.pool` when running on a live station.
-fn cloud_notify_turn_ended(w_opt : Option[World], db : sql_db::Db, data : String, owner : TurnOwner, key : String, now_ms : Int64) -> Unit {
+/// Dispatches `readops_chats::turn_notices` and any silent Live Activity completion off-actor onto
+/// `owner.cmft.pool` when running on a live station (never runs recipient/mute SQL on the writer thread).
+fn cloud_notify_turn_ended(w_opt : Option[World], db : sql_db::Db, data : String, owner : TurnOwner, key : String, now_ms : Int64, turn_id~ : Option[String] = None) -> Unit {
   if data == "" || cloud_notify_is_led(db, key) { return }
   let words = match w_opt {
     Some(w) => host_upkeep::config_lang(w, data)
@@ -701,20 +714,31 @@ fn cloud_notify_turn_ended(w_opt : Option[World], db : sql_db::Db, data : String
   }
   match owner.cmft.pool {
     Some(pool) => {
-      let (ended_at, outcome, declared, started_at, raw_order) = match cloud_notify_latest_turn_row(db, key) {
+      let (ended_at, outcome, declared, started_at, raw_order) = match cloud_notify_turn_row(db, key, turn_id) {
         Some(row) => row
         None => return
       }
-      if ended_at < owner.failover.cloud_notifier.since { return }
+      let prev_opt = owner.failover.cloud_notifier.ended.get(key)
+      let newer_order = raw_order > 0L && (match prev_opt {
+        Some(prev) => raw_order > prev
+        None => raw_order > owner.failover.cloud_notifier.since
+      })
+      if ended_at < owner.failover.cloud_notifier.since && turn_id.is_none() && !newer_order { return }
       let seen_mark = if raw_order > 0L { raw_order } else { ended_at }
-      match owner.failover.cloud_notifier.ended.get(key) { Some(prev) if prev == seen_mark => return; _ => () }
+      match prev_opt { Some(prev) if prev == seen_mark => return; _ => () }
       owner.failover.cloud_notifier.ended.set(key, seen_mark)
-      let snap = cloud_notify_names_snapshot(owner.names)
-      cloud_notify_silent_completed_if_needed(w_opt, db, data, owner.failover.cloud_notifier, snap, key, now_ms, outcome, declared, started_at, raw_order)
-      let names = snap.take_imm()
-      let _ = pool.submit(Profile(ProfileJob::{ work: ProfileWork::GatherTurnNotices(key, owner.failover.cloud_notifier.since, now_ms, cloud_notify_lang_str(words), names), data: data, stop: owner.stop, box: owner.box, share: None, ask: 0L }))
+      let eff_since = if ended_at < owner.failover.cloud_notifier.since { ended_at } else { owner.failover.cloud_notifier.since }
+      let names = cloud_notify_names_snapshot(owner.names).take_imm()
+      let _ = pool.submit(Profile(ProfileJob::{
+        work: ProfileWork::GatherTurnNotices(key, eff_since, now_ms, cloud_notify_lang_str(words), names, turn_id.unwrap_or(""), raw_order, outcome, declared, started_at),
+        data: data,
+        stop: owner.stop,
+        box: owner.box,
+        share: None,
+        ask: 0L,
+      }))
     }
-    None => owner.failover.cloud_notifier.on_session_changed(db, data, key, now_ms, words, fn(_ : String) -> Option[Int64] { None }, names=cloud_notify_names_snapshot(owner.names))
+    None => owner.failover.cloud_notifier.on_session_changed(db, data, key, now_ms, words, fn(_ : String) -> Option[Int64] { None }, names=cloud_notify_names_snapshot(owner.names), turn_id~)
   }
 }
 
@@ -789,6 +813,7 @@ fn cloud_notify_station_warning(
   text : String,
   at : Int64,
   notice : Option[station_store::EntryNotice] = None,
+  session~ : String = "",
 ) -> Unit {
   if !text.starts_with("⚠️") { return }
   let fields : Array[(String, base_codec::Json)] = [
@@ -798,6 +823,9 @@ fn cloud_notify_station_warning(
     ("author", base_codec::json_str("station")),
     ("text", base_codec::json_str(text)),
   ]
+  if session != "" {
+    fields.push(("session", base_codec::json_str(session)))
+  }
   // The entry's code as the store keeps it beside its text (`notice_kept`), an object with a string `key` as the reader takes one
   // (`station/src/store/rows.ts` `withNoticeCode`): the reader says what a push keeps of it.
   match notice {

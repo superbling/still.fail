@@ -54,9 +54,10 @@ enum ProfileWork {
   PushLoginNotices(ImmArray[(Option[String],String)])
   // Gathered 1s cloud push batches (turn/said/billed notices) posted off-actor to `/v1/stations/notify`, keyed by workspace.
   PushCloudBatches(String,ImmArray[(Option[String],String)])
-  // Off-actor `turn_notices` / `said_notices` computation on `WaitPool` (never blocks sessions actor).
-  GatherTurnNotices(String,Int64,Int64,String,ImmArray[(String,String)])
+  // Off-actor `turn_notices` / `said_notices` / silent Live Activity computation on `WaitPool` (never blocks sessions actor).
+  GatherTurnNotices(String,Int64,Int64,String,ImmArray[(String,String)],String,Int64,String,String,Int64)
   GatherSaidNotices(Int64,String,Int64,Int64,String,ImmArray[(String,String)])
+  GatherSilentActivity(String,String,Int64,Int64,ImmArray[String],ImmArray[(String,String)])
   // Periodic Kimi Code OAuth scan + renewal (off-actor on `WaitPool`: never reads disk on sessions actor).
   ScanRenewKimis(Int64,String)
   // Interactive HTTP/OAuth device-code login steps (Console, Kimi, Copilot, Cursor).
@@ -138,6 +139,8 @@ pub enum ProfileDone {
   KimiScanDone(String)
   // Off-actor `turn_notices`/`said_notices` JSON array + `now_ms` ready to apply login deadlines and enqueue.
   CloudNoticesReady(String,Int64)
+  // Off-actor silent Live Activity updates JSON array (`[{ws, activity}]`) + `now_ms` ready to enqueue.
+  CloudActivitiesReady(String,Int64)
   // A gathered batch reached the plane: its workspace, its notices' JSON and when, kept as pushed (`PushedRecently`).
   CloudPushed(String,String,Int64)
   // An off-actor `PushCloudBatches` job finished (Ok or Err) for workspace key `ws_key`.
@@ -380,13 +383,31 @@ fn ProfileJob::run(self : ProfileJob, w : World, assets~ : String = "", leaving~
       }
       job.told(CloudBatchesDone(ws_key))
     }
-    GatherTurnNotices(key,since_ms,now_ms,lang_str,names) => {
+    GatherTurnNotices(key,since_ms,now_ms,lang_str,names,turn_id,raw_order,outcome,declared,started_at) => {
       if host_runtime::cancelled(self.stop) { return }
       match sql_db::Db::attach(self.data + "/stillfail.db") {
         Ok(ro) => {
-          let raw = cloud_notify_gather_turn_notices_json(ro, self.data, key, since_ms, lang_str, now_ms=now_ms, names=names.to_array())
+          let names_arr = names.to_array()
+          let raw = cloud_notify_gather_turn_notices_json(ro, self.data, key, since_ms, lang_str, now_ms=now_ms, names=names_arr, turn_id=turn_id)
+          let covered : Array[String] = []
+          if raw != "" {
+            match base_codec::json_parse(raw) {
+              Ok(Arr(items)) => {
+                for n in items {
+                  if prop(n, "to") is Arr(xs) {
+                    for x in xs {
+                      if x is Str(email) && !covered.contains(email) { covered.push(email) }
+                    }
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+          let acts = cloud_notify_gather_silent_completed_json(ro, self.data, names_arr, key, now_ms, outcome, declared, started_at, raw_order, covered)
           ro.close()
           if raw != "" { self.told(CloudNoticesReady(raw, now_ms)) }
+          if acts != "" { self.told(CloudActivitiesReady(acts, now_ms)) }
         }
         Err(_) => ()
       }
@@ -398,6 +419,17 @@ fn ProfileJob::run(self : ProfileJob, w : World, assets~ : String = "", leaving~
           let raw = cloud_notify_gather_said_notices_json(ro, self.data, thread_id, entries_json, since_ms, lang_str, now_ms=now_ms, names=names.to_array())
           ro.close()
           if raw != "" { self.told(CloudNoticesReady(raw, now_ms)) }
+        }
+        Err(_) => ()
+      }
+    }
+    GatherSilentActivity(key,phase,now_ms,seq,covered,names) => {
+      if host_runtime::cancelled(self.stop) { return }
+      match sql_db::Db::attach(self.data + "/stillfail.db") {
+        Ok(ro) => {
+          let acts = cloud_notify_gather_silent_activity_json(ro, self.data, key, phase, now_ms, seq, covered.to_array(), names.to_array())
+          ro.close()
+          if acts != "" { self.told(CloudActivitiesReady(acts, now_ms)) }
         }
         Err(_) => ()
       }

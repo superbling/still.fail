@@ -653,7 +653,7 @@ fn start_runner_from_login(w : World, s : Scope, e : SessionEngine, db : sql_db:
         match launch_res {
           Ok(_) => {
             if pending_long { owner.long_chat_pending.set(key, turn) }
-            notify_turn_resumed(db, owner, row, key, turn, compact, owner.wall_ms(w))
+            notify_turn_resumed(Some(w), db, owner, row, key, turn, compact, owner.wall_ms(w))
             return Ok(())
           }
           Err(e) => {
@@ -693,7 +693,7 @@ fn start_runner_from_login(w : World, s : Scope, e : SessionEngine, db : sql_db:
           }
           if box.send(Request::RunnerReady(wait_key, wait_turn, bin)) { wake() }
         }) })
-        notify_turn_resumed(db, owner, row, key, turn, compact, owner.wall_ms(w))
+        notify_turn_resumed(Some(w), db, owner, row, key, turn, compact, owner.wall_ms(w))
         return Ok(())
       }
       _ => None
@@ -702,7 +702,7 @@ fn start_runner_from_login(w : World, s : Scope, e : SessionEngine, db : sql_db:
     None
   }
   finish_runner_launch(w, s, owner, DeferredRunnerLaunch::{ row, key, turn, profile_id, spec, input, prompt, run, steer, stop, afresh_note, read_back, pending_long, bin: resolved_bin, mcp_mounts })?
-  notify_turn_resumed(db, owner, row, key, turn, compact, owner.wall_ms(w))
+  notify_turn_resumed(Some(w), db, owner, row, key, turn, compact, owner.wall_ms(w))
   Ok(())
 }
 
@@ -837,7 +837,8 @@ fn post_retry_failure_notice_in_tx(t : sql_db::Db, key : String, thread : Int64,
       [base_codec::json_str(failed_turn), base_codec::json_str(detail), tid, sql_db::int64_to_json(n), base_codec::json_str(ts), base_codec::json_str(key)],
       key,
     )?
-    record_order(turn_order_of_turn(t, key, failed_turn))
+    let ord = sql_db::bump_session_activity_seq(t, key, now)?
+    record_order(ord)
     Ok(())
   }
   let latest = t.first("SELECT n,ts,author_kind,text FROM entries WHERE thread=?1 ORDER BY n DESC LIMIT 1",[tid])?
@@ -845,8 +846,7 @@ fn post_retry_failure_notice_in_tx(t : sql_db::Db, key : String, thread : Int64,
     Some(r) if text_column(r,"author_kind") == "station" && text_column(r,"text") == text => {
       let existing_n = int_column(r, "n")
       if failed_turn == "" && bump_on_dedup {
-        let ord = station_store::bump_event_order_minimal_in_tx(t, key)?
-        station_store::set_entry_turn_order_in_tx(t, thread, existing_n, ord)?
+        let ord = sql_db::bump_session_activity_seq(t, key, now)?
         record_order(ord)
       }
       bind_failed_turn(existing_n, text_column(r, "ts"))?
@@ -859,8 +859,7 @@ fn post_retry_failure_notice_in_tx(t : sql_db::Db, key : String, thread : Int64,
     Some(r) => {
       let existing_n = int_column(r, "n")
       if failed_turn == "" && bump_on_dedup {
-        let ord = station_store::bump_event_order_minimal_in_tx(t, key)?
-        station_store::set_entry_turn_order_in_tx(t, thread, existing_n, ord)?
+        let ord = sql_db::bump_session_activity_seq(t, key, now)?
         record_order(ord)
       }
       bind_failed_turn(existing_n, text_column(r, "ts"))?
@@ -870,8 +869,7 @@ fn post_retry_failure_notice_in_tx(t : sql_db::Db, key : String, thread : Int64,
   }
   let (n, ts) = station_says_in_tx(t, key, thread, text, now, notice=Some(notice))?
   if failed_turn == "" {
-    let ord = station_store::next_event_order_in_tx(t, key, now)?
-    station_store::set_entry_turn_order_in_tx(t, thread, n, ord)?
+    let ord = sql_db::bump_session_activity_seq(t, key, now)?
     record_order(ord)
   }
   bind_failed_turn(n, ts)?
@@ -1333,8 +1331,11 @@ fn try_resume_turn(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
           if let Some((ak, seq_idx)) = settle_action {
             station_store::hub_inbox_mark_action_status_tx(t, ak, "done", now, seq_idx~)?
           }
-        } else if let Some((ak, seq_idx)) = settle_action {
-          station_store::hub_inbox_reset_action_pending_tx(t, ak, now, seq_idx~)?
+        } else {
+          let _ = sql_db::bump_session_activity_seq(t, key, now)?
+          if let Some((ak, seq_idx)) = settle_action {
+            station_store::hub_inbox_reset_action_pending_tx(t, ak, now, seq_idx~)?
+          }
         }
         Ok(())
       })
@@ -1399,8 +1400,7 @@ fn turn_notice_at(db : sql_db::Db, key : String, turn : String, text : String, a
     }
     let (n, ts) = station_says_in_tx(t,key,tid,text,at,notice=notice)?
     if !(sql_db::row_val(row, "ended_at") is Null) && text.starts_with("⚠️") {
-      let ord = station_store::next_event_order_in_tx(t, key, at)?
-      station_store::set_entry_turn_order_in_tx(t, tid, n, ord)?
+      let _ = sql_db::bump_session_activity_seq(t, key, at)?
     }
     if bind_retry {
       let _ = t.run_outflow_session("UPDATE turns SET about_thread=?1,about_n=?2,about_ts=?3 WHERE id=?4 AND session_key=?5",[sql_db::int64_to_json(tid),sql_db::int64_to_json(n),base_codec::json_str(ts),base_codec::json_str(turn),base_codec::json_str(key)],key)?
@@ -1409,7 +1409,7 @@ fn turn_notice_at(db : sql_db::Db, key : String, turn : String, text : String, a
     Ok(())
   })?
   match (owner, wrote.length() > 0) {
-    (Some(o), true) => cloud_notify_station_warning(w_opt, db, data, o, wrote[0].0, wrote[0].1, text, at, notice=notice)
+    (Some(o), true) => cloud_notify_station_warning(w_opt, db, data, o, wrote[0].0, wrote[0].1, text, at, notice=notice, session=key)
     _ => ()
   }
   Ok(if wrote.length() > 0 { Some(wrote[0]) } else { None })
@@ -1424,15 +1424,14 @@ fn session_notice_at(db : sql_db::Db, key : String, text : String, at : Int64, n
     let tid = match session_notice_thread(t,key)? { Some(id) => id; None => return Ok(()) }
     let (n, _) = station_says_in_tx(t,key,tid,text,at,notice=Some(notice))?
     if needs_order {
-      let ord = station_store::next_event_order_in_tx(t, key, at)?
-      station_store::set_entry_turn_order_in_tx(t, tid, n, ord)?
-      match order_out { Some(xs) => xs.push(ord); None => () }
+      let ord = sql_db::bump_session_activity_seq(t, key, at)?
+      match order_out { Some(xs) if ord > 0L => xs.push(ord); _ => () }
     }
     wrote.push((tid, n))
     Ok(())
   })?
   match (owner, wrote.length() > 0) {
-    (Some(o), true) => cloud_notify_station_warning(w_opt, db, data, o, wrote[0].0, wrote[0].1, text, at, notice=Some(notice))
+    (Some(o), true) => cloud_notify_station_warning(w_opt, db, data, o, wrote[0].0, wrote[0].1, text, at, notice=Some(notice), session=key)
     _ => ()
   }
   Ok(())

@@ -1,6 +1,7 @@
 // Silent Live Activity state updates (`activities` on `/v1/stations/notify`),
-// per-turn resume order lookup, and silent-completion detection so locked phones settle
-// without sending extra user-facing push alerts.
+// per-session monotonic version (`sessions.activity_seq`) lookups, and off-actor
+// silent-completion/start gathering so locked phones stay accurate without sending
+// extra user-facing push alerts or blocking the single writer thread.
 
 import "base_codec"
 import "builders_core"
@@ -9,8 +10,6 @@ import "readops_chats"
 import "sql_db"
 import "station_store"
 import "station_sys"
-
-let ACTIVITY_MAX_HALF_ORDER : Int64 = 4503599627370495L
 
 fn activity_entry_notice_key(notice : station_store::EntryNotice) -> String {
   match notice.notice {
@@ -22,67 +21,61 @@ fn activity_entry_notice_key(notice : station_store::EntryNotice) -> String {
   }
 }
 
-fn turn_order_of_turn(db : sql_db::Db, key : String, turn : String) -> Int64 {
-  if key == "" || turn == "" { return 0L }
-  match db.first(
-    "SELECT COALESCE(turn_order, started_at) AS ord FROM turns WHERE id=?1 AND session_key=?2 LIMIT 1",
-    [base_codec::json_str(turn), base_codec::json_str(key)],
-  ) {
-    Ok(Some(r)) => int_column(r, "ord")
-    Ok(None) => 0L
-    Err(e) if e.message.contains("no such column") => match db.first(
-      "SELECT started_at AS ord FROM turns WHERE id=?1 AND session_key=?2 LIMIT 1",
-      [base_codec::json_str(turn), base_codec::json_str(key)],
-    ) {
-      Ok(Some(r)) => int_column(r, "ord")
-      _ => 0L
-    }
-    Err(_) => 0L
-  }
+fn is_done_declared(declared : String) -> Bool {
+  declared == "all_done" || declared == "final"
 }
 
-fn session_base_order(db : sql_db::Db, key : String) -> Int64 {
-  if key == "" { return 0L }
-  match readops_chats::session_turn_orders(db, Some([key])) {
-    Ok((base_map, _)) => {
-      let base = base_map.get(key).unwrap_or(0L)
-      if base > 0L { return base }
-    }
-    Err(_) => ()
-  }
-  match db.first(
-    "SELECT COALESCE(MAX(started_at), 0) AS ord FROM turns WHERE session_key=?1 AND ended_at IS NOT NULL",
-    [base_codec::json_str(key)],
-  ) {
-    Ok(Some(r)) => int_column(r, "ord")
-    _ => 0L
-  }
+fn is_non_terminal_or_block_declared(declared : String) -> Bool {
+  declared == "waiting" || declared == "block" || declared == "need_help" || declared == "need_human" || declared == "need_decision"
 }
 
-/// Announces `resumed` with the launched turn's wire `turnOrder` (even `2*ord` for normal turns,
-/// odd `2*base+1` for compactions) ONLY after runner launch actually succeeded.
+/// Announces `resumed` (for outstanding alert requests) and dispatches a silent `activities`
+/// `running` update (for participants not covered by `resumed`, including normal restarts while
+/// locked when `requests` is empty) ONLY after runner launch actually succeeded.
 fn notify_turn_resumed(
+  w_opt : Option[World],
   db : sql_db::Db,
   owner : TurnOwner,
   row : Map[String, base_codec::Json],
   key : String,
-  turn : String,
-  compact : Bool,
+  _turn : String,
+  _compact : Bool,
   now_ms : Int64,
 ) -> Unit {
-  if owner.failover.cloud_notifier.requests.size() == 0 { return }
-  let ord : Option[Int64] = if !compact {
-    let raw = turn_order_of_turn(db, key, turn)
-    if raw > 0L && raw <= ACTIVITY_MAX_HALF_ORDER { Some(raw * 2L) } else { None }
-  } else {
-    let base = session_base_order(db, key)
-    if base >= 0L && base <= ACTIVITY_MAX_HALF_ORDER { Some(base * 2L + 1L) } else { None }
+  let seq = sql_db::read_session_activity_seq(db, key)
+  let ord : Option[Int64] = if seq > 0L { Some(seq) } else { None }
+  let covered = owner.failover.cloud_notifier.resumed(text_column(row, "ws"), key, now_ms, turn_order=ord)
+  if seq > 0L {
+    cloud_notify_silent_activity(w_opt, db, owner.data, owner, key, "running", now_ms, seq, covered=covered)
   }
-  owner.failover.cloud_notifier.resumed(text_column(row, "ws"), key, now_ms, turn_order=ord)
 }
 
 /// Enqueues a silent Live Activity update (`activities`) for `session` to `to` without
 /// generating any alert notification or dismissal.
+fn CloudNotifier::enqueue_activity_ws(
+  self : CloudNotifier,
+  ws : String,
+  session : String,
+  phase : String,
+  to : Array[String],
+  now_ms : Int64,
+  seq : Int64,
+) -> Unit {
+  if session == "" || to.length() == 0 || seq <= 0L { return }
+  let to_json : Array[base_codec::Json] = []
+  for email in to { to_json.push(base_codec::json_str(email)) }
+  self.waiting_activities.push((ws, base_codec::json_obj([
+    ("to", base_codec::json_arr(to_json)),
+    ("session", base_codec::json_str(session)),
+    ("phase", base_codec::json_str(phase)),
+    ("at", sql_db::int64_to_json(now_ms)),
+    ("turnOrder", sql_db::int64_to_json(seq)),
+  ])))
+  if self.gather_due_at is None {
+    self.gather_due_at = Some(now_ms + NOTIFY_GATHER_MS)
+  }
+}
+
 fn CloudNotifier::enqueue_activity(
   self : CloudNotifier,
   db : sql_db::Db,
@@ -91,26 +84,15 @@ fn CloudNotifier::enqueue_activity(
   phase : String,
   to : Array[String],
   now_ms : Int64,
-  raw_order : Int64,
+  seq : Int64,
 ) -> Unit {
-  if session == "" || to.length() == 0 || raw_order <= 0L || raw_order > ACTIVITY_MAX_HALF_ORDER { return }
+  if session == "" || to.length() == 0 || seq <= 0L { return }
   let db_ws = match db.first("SELECT ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(session)]) {
     Ok(Some(r)) => text_column(r, "ws")
     _ => ""
   }
   let ws = if db_ws != "" { db_ws } else { home }
-  let to_json : Array[base_codec::Json] = []
-  for email in to { to_json.push(base_codec::json_str(email)) }
-  self.waiting_activities.push((ws, base_codec::json_obj([
-    ("to", base_codec::json_arr(to_json)),
-    ("session", base_codec::json_str(session)),
-    ("phase", base_codec::json_str(phase)),
-    ("at", sql_db::int64_to_json(now_ms)),
-    ("turnOrder", sql_db::int64_to_json(raw_order * 2L)),
-  ])))
-  if self.gather_due_at is None {
-    self.gather_due_at = Some(now_ms + NOTIFY_GATHER_MS)
-  }
+  self.enqueue_activity_ws(ws, session, phase, to, now_ms, seq)
 }
 
 /// Takes waiting silent Live Activity updates (at most NOTIFY_MAX_BATCH), each with its workspace.
@@ -158,7 +140,85 @@ fn cloud_notify_home_ws(w_opt : Option[World], data : String) -> String {
   }
 }
 
-/// Enqueues a silent Live Activity update for all non-led participants of `key`.
+fn cloud_notify_activity_ws(db : sql_db::Db, data : String, key : String, w_opt : Option[World]) -> String {
+  let db_ws = match db.first("SELECT ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => text_column(r, "ws")
+    _ => ""
+  }
+  if db_ws != "" { db_ws } else { cloud_notify_home_ws(w_opt, data) }
+}
+
+fn cloud_notify_activity_wire_json(
+  ws : String,
+  session : String,
+  phase : String,
+  to : Array[String],
+  now_ms : Int64,
+  seq : Int64,
+) -> String {
+  if session == "" || to.length() == 0 || seq <= 0L { return "" }
+  let to_json : Array[base_codec::Json] = []
+  for email in to { to_json.push(base_codec::json_str(email)) }
+  let item = base_codec::json_obj([
+    ("ws", base_codec::json_str(ws)),
+    ("activity", base_codec::json_obj([
+      ("to", base_codec::json_arr(to_json)),
+      ("session", base_codec::json_str(session)),
+      ("phase", base_codec::json_str(phase)),
+      ("at", sql_db::int64_to_json(now_ms)),
+      ("turnOrder", sql_db::int64_to_json(seq)),
+    ])),
+  ])
+  base_codec::json_stringify(base_codec::json_arr([item]))
+}
+
+/// Applies off-actor gathered silent Live Activity entries back on the sessions actor (zero SQL).
+fn cloud_notify_apply_activities_ready(owner : TurnOwner, raw_json : String, now_ms : Int64) -> Unit {
+  if raw_json == "" { return }
+  match base_codec::json_parse(raw_json) {
+    Ok(Arr(items)) => {
+      for item in items {
+        let ws = field(item, "ws")
+        let act = prop(item, "activity")
+        if act is Obj(_) {
+          owner.failover.cloud_notifier.waiting_activities.push((ws, act))
+          if owner.failover.cloud_notifier.gather_due_at is None {
+            owner.failover.cloud_notifier.gather_due_at = Some(now_ms + NOTIFY_GATHER_MS)
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Off-actor worker helper: resolves recipients for a silent Live Activity update (`running`/`done`/`failed`),
+/// excluding `covered`, and returns a JSON array ready for `ProfileDone::CloudActivitiesReady`.
+fn cloud_notify_gather_silent_activity_json(
+  db : sql_db::Db,
+  data : String,
+  key : String,
+  phase : String,
+  now_ms : Int64,
+  seq : Int64,
+  covered : Array[String],
+  names : Array[(String, String)],
+) -> String {
+  if data == "" || key == "" || seq <= 0L || cloud_notify_is_led(db, key) { return "" }
+  let all_to = cloud_notify_activity_recipients(db, data, key, names)
+  if all_to.length() == 0 { return "" }
+  let missing : Array[String] = []
+  for email in all_to {
+    if !covered.contains(email) { missing.push(email) }
+  }
+  if missing.length() == 0 { return "" }
+  let ws = cloud_notify_activity_ws(db, data, key, None)
+  cloud_notify_activity_wire_json(ws, key, phase, missing, now_ms, seq)
+}
+
+/// Enqueues a silent Live Activity update for all non-led participants of `key` not in `covered`.
+/// Offloads recipient SQL onto `owner.cmft.pool` on a live station; falls back to direct SQL only
+/// in unit tests where `owner.cmft.pool` is `None`.
 fn cloud_notify_silent_activity(
   w_opt : Option[World],
   db : sql_db::Db,
@@ -167,71 +227,92 @@ fn cloud_notify_silent_activity(
   key : String,
   phase : String,
   now_ms : Int64,
-  raw_order : Int64,
+  seq : Int64,
+  covered~ : Array[String] = [],
 ) -> Unit {
-  if raw_order <= 0L || cloud_notify_is_led(db, key) { return }
+  if seq <= 0L { return }
   let eff_data = if data != "" { data } else { owner.data }
   if eff_data == "" { return }
-  let to = cloud_notify_activity_recipients(db, eff_data, key, cloud_notify_names_snapshot(owner.names))
-  if to.length() == 0 { return }
-  owner.failover.cloud_notifier.enqueue_activity(db, cloud_notify_home_ws(w_opt, eff_data), key, phase, to, now_ms, raw_order)
+  let snap = cloud_notify_names_snapshot(owner.names)
+  match owner.cmft.pool {
+    Some(pool) => {
+      let names_imm = snap.take_imm()
+      let cov_imm = covered.copy().take_imm()
+      let _ = pool.submit(Profile(ProfileJob::{
+        work: ProfileWork::GatherSilentActivity(key, phase, now_ms, seq, cov_imm, names_imm),
+        data: eff_data,
+        stop: owner.stop,
+        box: owner.box,
+        share: None,
+        ask: 0L,
+      }))
+    }
+    None => {
+      if cloud_notify_is_led(db, key) { return }
+      let all_to = cloud_notify_activity_recipients(db, eff_data, key, snap)
+      let missing : Array[String] = []
+      for email in all_to {
+        if !covered.contains(email) { missing.push(email) }
+      }
+      if missing.length() > 0 {
+        owner.failover.cloud_notifier.enqueue_activity(db, cloud_notify_home_ws(w_opt, eff_data), key, phase, missing, now_ms, seq)
+      }
+    }
+  }
 }
 
-/// Reads the latest turn of `key` using `session_turn_order.latest_rowid` when present
-/// (so backward clock skew cannot hide a newer turn behind an older `started_at`).
-fn cloud_notify_latest_turn_row(db : sql_db::Db, key : String) -> Option[(Int64, String, String, Int64, Int64)] {
-  let has_sto = match db.has_schema("table", "session_turn_order") { Ok(v) => v; Err(_) => false }
-  let has_col = match db.has_column("turns", "turn_order") { Ok(v) => v; Err(_) => false }
-  let sql = if has_sto && has_col {
-    "SELECT ended_at, outcome, declared, started_at, COALESCE(turn_order, started_at) AS ord FROM turns WHERE rowid = COALESCE((SELECT latest_rowid FROM session_turn_order WHERE session = ?1), (SELECT rowid FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1)) LIMIT 1"
-  } else if has_col {
-    "SELECT ended_at, outcome, declared, started_at, COALESCE(turn_order, started_at) AS ord FROM turns WHERE session_key = ?1 ORDER BY COALESCE(turn_order, started_at) DESC, rowid DESC LIMIT 1"
-  } else {
-    "SELECT ended_at, outcome, declared, started_at, started_at AS ord FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1"
+/// Reads a finished turn row (by PK `turn_id` when given, else latest turn) together with `sessions.activity_seq`.
+fn cloud_notify_turn_row(db : sql_db::Db, key : String, turn_id : Option[String]) -> Option[(Int64, String, String, Int64, Int64)] {
+  let row_opt = match turn_id {
+    Some(tid) if tid != "" =>
+    db.first(
+      "SELECT ended_at, outcome, declared, started_at FROM turns WHERE id = ?1 AND session_key = ?2 LIMIT 1",
+      [base_codec::json_str(tid), base_codec::json_str(key)],
+    )
+    _ =>
+    db.first(
+      "SELECT ended_at, outcome, declared, started_at FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+      [base_codec::json_str(key)],
+    )
   }
-  match db.first(sql, [base_codec::json_str(key)]) {
+  match row_opt {
     Ok(Some(r)) => match r.get("ended_at") {
-      Some(Num(n, _)) => Some((n.to_int64(), text_column(r, "outcome"), text_column(r, "declared"), int_column(r, "started_at"), int_column(r, "ord")))
+      Some(Num(n, _)) =>
+      Some((n.to_int64(), text_column(r, "outcome"), text_column(r, "declared"), int_column(r, "started_at"), sql_db::read_session_activity_seq(db, key)))
       _ => None
     }
     _ => None
   }
 }
 
-fn is_non_terminal_or_block_declared(declared : String) -> Bool {
-  declared == "waiting" || declared == "block" || declared == "need_help" || declared == "need_human" || declared == "need_decision"
-}
-
-/// Emits silent `activities` updates when a `completed` turn produces no alert push for one or
-/// more participants (silent `final` with no message in this turn, unexpected empty `declared`,
-/// or a viewer who muted the chat). Never emits for `waiting` or `block`/`need_*`.
-fn cloud_notify_silent_completed_if_needed(
-  w_opt : Option[World],
+/// Computes which participants need a silent `activities` completion push (silent `all_done`/`final`,
+/// muted viewer on a normal completion, or unexpected empty `declared`). Runs off-actor on `WaitPool`
+/// in production, or directly in `on_session_changed` unit tests.
+fn cloud_notify_silent_completed_missing(
   db : sql_db::Db,
   data : String,
-  notifier : CloudNotifier,
   names : Array[(String, String)],
   key : String,
-  now_ms : Int64,
   outcome : String,
   declared : String,
   started_at : Int64,
-  raw_order : Int64,
-  covered~ : Array[String] = [],
-) -> Unit {
-  if outcome != "completed" || raw_order <= 0L || is_non_terminal_or_block_declared(declared) || cloud_notify_is_led(db, key) {
-    return
+  seq : Int64,
+  covered : Array[String],
+) -> Option[(String, Array[String])] {
+  if outcome != "completed" || seq <= 0L || is_non_terminal_or_block_declared(declared) || cloud_notify_is_led(db, key) {
+    return None
   }
-  if data == "" { return }
-  let phase = if declared == "final" { "done" } else { "failed" }
+  if data == "" { return None }
+  let done = is_done_declared(declared)
+  let phase = if done { "done" } else { "failed" }
   let all_to = cloud_notify_activity_recipients(db, data, key, names)
-  if all_to.length() == 0 { return }
+  if all_to.length() == 0 { return None }
   let missing : Array[String] = []
   if covered.length() > 0 {
     for email in all_to {
       if !covered.contains(email) { missing.push(email) }
     }
-  } else if declared != "final" {
+  } else if !done {
     for email in all_to { missing.push(email) }
   } else {
     // Check whether any non-hidden chat thread has a fresh agent message from this turn.
@@ -269,8 +350,47 @@ fn cloud_notify_silent_completed_if_needed(
       }
     }
   }
-  if missing.length() > 0 {
-    notifier.enqueue_activity(db, cloud_notify_home_ws(w_opt, data), key, phase, missing, now_ms, raw_order)
+  if missing.length() > 0 { Some((phase, missing)) } else { None }
+}
+
+fn cloud_notify_gather_silent_completed_json(
+  db : sql_db::Db,
+  data : String,
+  names : Array[(String, String)],
+  key : String,
+  now_ms : Int64,
+  outcome : String,
+  declared : String,
+  started_at : Int64,
+  seq : Int64,
+  covered : Array[String],
+) -> String {
+  match cloud_notify_silent_completed_missing(db, data, names, key, outcome, declared, started_at, seq, covered) {
+    Some((phase, missing)) => {
+      let ws = cloud_notify_activity_ws(db, data, key, None)
+      cloud_notify_activity_wire_json(ws, key, phase, missing, now_ms, seq)
+    }
+    None => ""
+  }
+}
+
+fn cloud_notify_silent_completed_if_needed(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  data : String,
+  notifier : CloudNotifier,
+  names : Array[(String, String)],
+  key : String,
+  now_ms : Int64,
+  outcome : String,
+  declared : String,
+  started_at : Int64,
+  seq : Int64,
+  covered~ : Array[String] = [],
+) -> Unit {
+  match cloud_notify_silent_completed_missing(db, data, names, key, outcome, declared, started_at, seq, covered) {
+    Some((phase, missing)) => notifier.enqueue_activity(db, cloud_notify_home_ws(w_opt, data), key, phase, missing, now_ms, seq)
+    None => ()
   }
 }
 

@@ -61,6 +61,9 @@ fn drop_pending(db : sql_db::Db, key : String, at : Int64, upto~ : Option[statio
   let (marked, left) = db.tx(fn(t : sql_db::Db) -> Result[(Int, Option[Int64]), sql_db::SqlError] {
     let done = station_store::mark_handed_delivered_with_pending_db(t, key, handed, at)?
     written_steers_let_go(t, key, upto=upto)?
+    if done.0 > 0 {
+      let _ = sql_db::bump_session_activity_seq(t, key, at)?
+    }
     Ok(done)
   })?
   match owner { Some(o) => if !written_held_waits(db, o, key) { written_unhold(o, key) }; None => () }
@@ -635,11 +638,10 @@ fn say_turn_stopped(db : sql_db::Db, key : String, said : String, at : Int64, al
   db.tx(fn(t : sql_db::Db) -> Result[Bool,sql_db::SqlError] {
     let thread = match session_notice_thread(t, key)? { Some(id) => id; None => return Ok(false) }
     let code = station_ops::notice_code("station.notice.stopped", args=[], failed=false)
-    let (n, _) = station_says_in_tx(t, key, thread, said, at, notice=Some(station_store::EntryNotice::coded(code)))?
+    let _ = station_says_in_tx(t, key, thread, said, at, notice=Some(station_store::EntryNotice::coded(code)))?
     if allocate_order {
-      let ord = station_store::next_event_order_in_tx(t, key, at)?
-      station_store::set_entry_turn_order_in_tx(t, thread, n, ord)?
-      match order_out { Some(xs) => xs.push(ord); None => () }
+      let ord = sql_db::bump_session_activity_seq(t, key, at)?
+      match order_out { Some(xs) if ord > 0L => xs.push(ord); _ => () }
     }
     Ok(true)
   })
@@ -676,15 +678,18 @@ fn finish_stopped_with(w_opt : Option[World], e : SessionEngine, db : sql_db::Db
     if owe && ended.is_err() { e.owed.owe_quiet(key,turn,"aborted",base_codec::json_str("other: stopped"),now_ms) }
     if say && ended.is_ok() {
       if let Some(o) = owner {
-        cloud_notify_silent_activity(w_opt, db, data, o, key, "done", now_ms, turn_order_of_turn(db, key, turn))
+        cloud_notify_silent_activity(w_opt, db, data, o, key, "done", now_ms, sql_db::read_session_activity_seq(db, key))
       }
     }
     ended
   } else {
     let ended = finish_with_length(lengths,db,key,clock_monotonic_us()/1000L,w_opt,fn() -> Result[Unit,String] { e.store("setRunning",[base_codec::json_str(key),base_codec::json_bool(false)]) })
-    if say && ended.is_ok() && stop_ord.length() > 0 {
-      if let Some(o) = owner {
-        cloud_notify_silent_activity(w_opt, db, data, o, key, "done", now_ms, stop_ord[0])
+    if say && ended.is_ok() {
+      let seq = { let cur = sql_db::read_session_activity_seq(db, key); if cur > 0L { cur } else if stop_ord.length() > 0 { stop_ord[0] } else { 0L } }
+      if seq > 0L {
+        if let Some(o) = owner {
+          cloud_notify_silent_activity(w_opt, db, data, o, key, "done", now_ms, seq)
+        }
       }
     }
     ended

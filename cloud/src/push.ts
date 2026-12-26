@@ -544,8 +544,13 @@ async function sendActivityPushes(
     const key = keys.find((k) => k.topic === push.app);
     if (!key) return;
     const result = await apnsActivity(key, push).catch(() => "failed");
-    if (result === "gone") await dir.dropActivity(push.token);
-    if (result === "failed") console.warn("ActivityKit push failed");
+    if (result === "sent" && push.aps.event === "end" && push.sub && push.sid && push.group) {
+      await dir.completeActivityEnd(push.sub, push.sid, push.group, push.aps.timestamp);
+    } else if (result === "gone") {
+      await dir.dropActivity(push.token);
+    } else if (result === "failed") {
+      console.warn("ActivityKit push failed");
+    }
   }));
 }
 

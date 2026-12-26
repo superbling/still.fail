@@ -1083,9 +1083,25 @@ pub fn turn_notices(
   let key = readops_core::js_text(readops_core::json_val_or_null(args, "key"))
   let since = readops_core::num(readops_core::json_val_or_null(args, "since"))
   let ended = readops_core::json_val_or_null(args, "ended")
-  let turn = match last_turn_ordered_of(db, key) {
-    Ok(t) => t
-    Err(e) => return Err(e)
+  let turn_id = readops_core::js_text(readops_core::json_val_or_null(args, "turnId"))
+  let turn = if turn_id != "" {
+    match readops_core::one(
+      db,
+      "SELECT * FROM turns WHERE id = ?1 AND session_key = ?2 LIMIT 1",
+      [base_codec::json_str(turn_id), base_codec::json_str(key)],
+    ) {
+      Ok(Some(r)) => {
+        r.set("turn_id", readops_core::field(r, "id"))
+        latest_turn(r)
+      }
+      Ok(None) => base_codec::json_null()
+      Err(e) => return Err(e)
+    }
+  } else {
+    match last_turn_of(db, key) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
   }
   let at = readops_core::json_val_or_null(turn, "endedAt")
   let turn_is_null = match turn {
@@ -1180,7 +1196,8 @@ pub fn turn_notices(
     } else {
       None
     }
-    let t_order = turn_notice_order(db, key, turn)?
+    let seq = sql_db::read_session_activity_seq(db, key)
+    let t_order = if seq > 0L { Some(seq) } else { None }
     match notice(
       db,
       known,
@@ -1232,7 +1249,7 @@ pub fn said_notices(
   }
   let mut last_person : Option[(base_codec::Json, Array[String])] = None
   let person_mentions : Array[(base_codec::Json, Array[String])] = []
-  let mut wrong : Option[(base_codec::Json, String, Option[base_codec::Json])] = None
+  let mut wrong : Option[(base_codec::Json, String, Option[base_codec::Json], String)] = None
   let agent_mentions : Array[(base_codec::Json, Array[String])] = []
   for i in 0..<entries.length() {
     let e = entries[i]
@@ -1254,7 +1271,7 @@ pub fn said_notices(
         match readops_core::json_val(e, "text") {
           Some(base_codec::Json::Str(t)) => {
             match went_wrong(t) {
-              Some(w) => wrong = Some((readops_core::json_val_or_null(e, "n"), w, entry_notice_for_push(e)))
+              Some(w) => wrong = Some((readops_core::json_val_or_null(e, "n"), w, entry_notice_for_push(e), readops_core::js_text(readops_core::json_val_or_null(e, "session"))))
               None => ()
             }
           }
@@ -1359,20 +1376,37 @@ pub fn said_notices(
     }
     None => ()
   }
-  let wrong = if no_wrong {
+  let wrong_resolved : Option[(base_codec::Json, String, Option[base_codec::Json], base_codec::Json)] = if no_wrong {
     None
   } else {
-    match is_led(db, session) {
-      Ok(led) => if led { None } else { wrong }
-      Err(e) => return Err(e)
+    match wrong {
+      Some((n, what, pushed, hint_sess)) => {
+        let target_sess = if hint_sess != "" {
+          base_codec::json_str(hint_sess)
+        } else {
+          match readops_core::one(db, "SELECT session_key FROM turns WHERE about_thread = ?1 AND about_n = ?2 LIMIT 1", [id, n])? {
+            Some(tr) => {
+              let sk = readops_core::js_text(readops_core::field(tr, "session_key"))
+              if sk != "" { base_codec::json_str(sk) } else { session }
+            }
+            None => session
+          }
+        }
+        match is_led(db, target_sess) {
+          Ok(led) => if led { None } else { Some((n, what, pushed, target_sess)) }
+          Err(e) => return Err(e)
+        }
+      }
+      None => None
     }
   }
-  match wrong {
-    Some((n, what, pushed)) => {
-      let w_order = warn_entry_order(db, readops_core::js_text(session), id, n)?
+  match wrong_resolved {
+    Some((n, what, pushed, target_sess)) => {
+      let seq = sql_db::read_session_activity_seq(db, readops_core::js_text(target_sess))
+      let w_order = if seq > 0L { Some(seq) } else { None }
       match starter_of(known, t) {
         Ok(Some(starter)) => {
-          match notice(db, known, untitled, id, n, session, "failed", "", what, None, only=Some(starter), notice_code=pushed, turn_order=w_order) {
+          match notice(db, known, untitled, id, n, target_sess, "failed", "", what, None, only=Some(starter), notice_code=pushed, turn_order=w_order) {
             Ok(Some(x)) => out.push(x)
             Ok(None) => ()
             Err(e) => return Err(e)
@@ -1423,4 +1457,77 @@ pub fn said_notices(
     }
   }
   Ok(base_codec::json_arr(out))
+}
+
+/// Resolves all participant email addresses for silent Live Activity updates on `session`
+/// (including muted viewers, because muting alert notifications must never freeze a Live Activity).
+pub fn activity_recipients(
+  db : sql_db::Db,
+  client : builders_core::ShellClient,
+  data : String,
+  sep : String,
+  ask : base_codec::Json,
+) -> Result[Array[String], readops_core::ReadError] {
+  let args = readops_core::json_val_or_null(ask, "args")
+  let known = readops_core::Known::of(db, client, data, sep, ask)
+  let key = readops_core::js_text(readops_core::json_val_or_null(args, "key"))
+  if key == "" || is_led(db, base_codec::json_str(key))? {
+    return Ok([])
+  }
+  let t_rows = match db.all(
+    "SELECT t.* FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ?1 AND t.surface = 'chat' AND t.hidden_at IS NULL ORDER BY ts.joined_at DESC, ts.rowid DESC LIMIT 8",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(rs) => rs
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+  let refs : Array[base_codec::Json] = []
+  for t in t_rows {
+    let tid = readops_core::field(t, "id")
+    let t_cb = readops_core::field(t, "created_by")
+    match t_cb {
+      base_codec::Json::Null => ()
+      _ => refs.push(known.named(t_cb, readops_core::field(t, "created_at"), session=readops_core::field(t, "home"))?)
+    }
+    let tp = thread_people(db, tid, readops_core::field(t, "surface"))?
+    for p in known.refs_of(tid, tp)? {
+      refs.push(p)
+    }
+    let ts_rows = match db.all("SELECT session FROM thread_sessions WHERE thread = ?1 ORDER BY joined_at, rowid", [tid]) {
+      Ok(rs) => rs
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+    for ts in ts_rows {
+      let s = readops_core::field(ts, "session")
+      match readops_core::one(db, "SELECT created_by, created_at FROM sessions WHERE key = ?1", [s])? {
+        Some(sr) => {
+          let r_cb = readops_core::field(sr, "created_by")
+          match r_cb {
+            base_codec::Json::Null => ()
+            _ => refs.push(known.named(r_cb, readops_core::field(sr, "created_at"), session=s)?)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  if refs.length() == 0 {
+    return Ok([])
+  }
+  let people = known.people(base_codec::json_arr(refs))?
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[String] = []
+  for p in people {
+    match readops_core::json_val(p, "email") {
+      Some(base_codec::Json::Str(raw)) => {
+        let lower = jscase::lower(raw)
+        if lower.contains("@") && !seen.contains(lower) {
+          seen.set(lower, true)
+          out.push(lower)
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(out)
 }

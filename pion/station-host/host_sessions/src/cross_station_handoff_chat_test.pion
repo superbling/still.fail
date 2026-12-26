@@ -1032,3 +1032,59 @@ test "p4c: handoff_chat_cleanup_prepared uses indexed letter_deliveries, pins, a
   debug_assert(cnt("SELECT COUNT(*) AS n FROM threads WHERE id=" + tid_b.to_string()) == 1L, "other thread preserved")
   db.close()
 }
+
+test "Live Activity activity_seq: lightweight chat handoff carries seq on fresh target, keeps MAX on bounce-back, and restores on abort" (w : World) {
+  station_sys::set_world(w)
+  let dir = csh_chat_dir("activity-seq")
+  csh_write_config(dir, true)
+  let db = csh_chat_db(dir)
+  csh_chat_seed_profile_ok(db)
+  let owner = csh_chat_owner(dir)
+  let cloud = base_codec::json_obj([("station", base_codec::json_str("station-b")), ("origin", base_codec::json_str("https://still.fail")), ("workspace", base_codec::json_str("ws-1"))])
+
+  // 1) Fresh target receives `sessions.activity_seq` from source prepare payload.
+  let key_fresh = "chat:c-seq-fresh"
+  let prep_fresh = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-1")), ("handoffId", base_codec::json_str("hid-seq-1")),
+    ("origin", base_codec::json_obj([("station", base_codec::json_str("station-a")), ("stationName", base_codec::json_str("A")), ("session", base_codec::json_str(key_fresh)), ("link", base_codec::json_str("https://still.fail/o/ws-1/station-a/" + key_fresh))])),
+    ("session", base_codec::json_obj([("key", base_codec::json_str(key_fresh)), ("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("claude-sonnet-4-6")), ("title", base_codec::json_str("Fresh Seq")), ("activity_seq", sql_db::int64_to_json(1_766_900_000_042L))])),
+    ("thread", base_codec::json_obj([("surface", base_codec::json_str("chat")), ("channel", base_codec::json_str("CHAT")), ("thread_ts", base_codec::json_str("t-" + key_fresh)), ("created_at", sql_db::int64_to_json(1000L))])),
+    ("reason", base_codec::json_str("manual")),
+    (HANDOFF_CHAT_OPENED_FLAG, base_codec::json_bool(true)),
+  ])
+  debug_assert(handoff_handle_chat_prepare(Some(w), db, owner, dir, cloud, "station-b", "B", "station-a", "ws-1", prep_fresh, 20000L).is_ok(), "fresh prepare ok")
+  debug_assert(sql_db::read_session_activity_seq(db, key_fresh) == 1_766_900_000_042L, "fresh lightweight handoff must preserve incoming activity_seq")
+
+  // 2) Bounce-back (`handed:ws-1`): higher incoming advances via MAX, abort restores previous activity_seq,
+  //    and Old Station (omitting activity_seq) preserves previous activity_seq!
+  let key_bb = "chat:c-seq-bb"
+  let _ = csh_chat_seed_native(db, dir, key_bb, "ws-1", 2)
+  debug_assert(db.run("UPDATE sessions SET ws='handed:ws-1', activity_seq=1766900000100 WHERE key=?1", [base_codec::json_str(key_bb)]).is_ok(), "seed handed seq")
+  let prep_hi = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-1")), ("handoffId", base_codec::json_str("hid-seq-bb-hi")),
+    ("origin", base_codec::json_obj([("station", base_codec::json_str("station-a")), ("stationName", base_codec::json_str("A")), ("session", base_codec::json_str(key_bb)), ("link", base_codec::json_str("https://still.fail/o/ws-1/station-a/" + key_bb))])),
+    ("session", base_codec::json_obj([("key", base_codec::json_str(key_bb)), ("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("claude-sonnet-4-6")), ("title", base_codec::json_str("BB Hi")), ("activity_seq", sql_db::int64_to_json(1_766_900_000_250L))])),
+    ("thread", base_codec::json_obj([("surface", base_codec::json_str("chat")), ("channel", base_codec::json_str("CHAT")), ("thread_ts", base_codec::json_str("t-" + key_bb)), ("created_at", sql_db::int64_to_json(1000L))])),
+    ("reason", base_codec::json_str("manual")),
+    (HANDOFF_CHAT_OPENED_FLAG, base_codec::json_bool(true)),
+  ])
+  debug_assert(handoff_handle_chat_prepare(Some(w), db, owner, dir, cloud, "station-b", "B", "station-a", "ws-1", prep_hi, 20001L).is_ok(), "bb hi prepare ok")
+  debug_assert(sql_db::read_session_activity_seq(db, key_bb) == 1_766_900_000_250L, "bounce-back takes MAX(prev, incoming)")
+  debug_assert(handoff_handle_abort(db, owner, dir, "station-a", "ws-1", base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-1")), ("handoffId", base_codec::json_str("hid-seq-bb-hi")), ("session", base_codec::json_str(key_bb)),
+  ])).is_ok(), "bb hi abort ok")
+  debug_assert(sql_db::read_session_activity_seq(db, key_bb) == 1_766_900_000_100L, "abort restores previous activity_seq")
+
+  // Bounce-back from Old Station (no activity_seq field in session payload) keeps existing 1766900000100!
+  let prep_old = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-1")), ("handoffId", base_codec::json_str("hid-seq-bb-old")),
+    ("origin", base_codec::json_obj([("station", base_codec::json_str("station-old")), ("stationName", base_codec::json_str("Old")), ("session", base_codec::json_str(key_bb)), ("link", base_codec::json_str("https://still.fail/o/ws-1/station-old/" + key_bb))])),
+    ("session", base_codec::json_obj([("key", base_codec::json_str(key_bb)), ("runtime", base_codec::json_str("claude")), ("model", base_codec::json_str("claude-sonnet-4-6")), ("title", base_codec::json_str("BB Old"))])),
+    ("thread", base_codec::json_obj([("surface", base_codec::json_str("chat")), ("channel", base_codec::json_str("CHAT")), ("thread_ts", base_codec::json_str("t-" + key_bb)), ("created_at", sql_db::int64_to_json(1000L))])),
+    ("reason", base_codec::json_str("manual")),
+    (HANDOFF_CHAT_OPENED_FLAG, base_codec::json_bool(true)),
+  ])
+  debug_assert(handoff_handle_chat_prepare(Some(w), db, owner, dir, cloud, "station-b", "B", "station-old", "ws-1", prep_old, 20002L).is_ok(), "bb old prepare ok")
+  debug_assert(sql_db::read_session_activity_seq(db, key_bb) == 1_766_900_000_100L, "Old Station bounce-back preserves prior activity_seq")
+  db.close()
+}

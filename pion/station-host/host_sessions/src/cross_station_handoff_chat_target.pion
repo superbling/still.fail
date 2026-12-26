@@ -252,6 +252,7 @@ fn handoff_handle_chat_prepare(
           ("context", sql_db::row_val(existing, "context")),
           ("runtime_session_id", sql_db::row_val(existing, "runtime_session_id")),
           ("afresh", sql_db::row_val(existing, "afresh")),
+          ("activity_seq", sql_db::int64_to_json(sql_db::read_session_activity_seq(db, session_key))),
         ])
       } else if ex_ws == "coming:" + ws {
         match handoff_read_json(handoff_in_path(data, session_key)) {
@@ -353,6 +354,12 @@ fn handoff_handle_chat_prepare(
       anchor_name, anchor_path, chain, origin_msg_count, origin_path~,
     )
   }
+  let incoming_activity_seq_raw = handoff_json_i64(sess, "activity_seq", 0L)
+  let incoming_activity_seq = if incoming_activity_seq_raw > 0L {
+    incoming_activity_seq_raw
+  } else {
+    handoff_json_i64(sess, "last_active_at", 0L)
+  }
   let coming_ws = "coming:" + ws
   let mut tid_out = 0L
   let write_res = db.tx_err(fn(t : sql_db::Db) -> Result[Unit, String] {
@@ -378,6 +385,10 @@ fn handoff_handle_chat_prepare(
         session_key,
         true,
       ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match sql_db::raise_session_activity_seq(t, session_key, incoming_activity_seq) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
@@ -413,6 +424,10 @@ fn handoff_handle_chat_prepare(
         "UPDATE sessions SET came_from=?1, began_on=?2, afresh=1, runtime_session_id=NULL WHERE key=?3",
         [base_codec::json_str(peer), base_codec::json_str(began_on), base_codec::json_str(session_key)],
       ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match sql_db::raise_session_activity_seq(t, session_key, incoming_activity_seq) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
@@ -885,6 +900,12 @@ fn handoff_chat_cleanup_prepared(
           "UPDATE sessions SET runtime_session_id=?1, afresh=?2 WHERE key=?3",
           [handoff_json_opt_val(prev, "runtime_session_id"), handoff_json_opt_val(prev, "afresh"), k],
         )
+      }
+      match base_codec::json_get(prev, "activity_seq") {
+        Some(Num(n, _)) => {
+          let _ = t.run("UPDATE sessions SET activity_seq=?1 WHERE key=?2", [sql_db::int64_to_json(n.to_int64()), k])
+        }
+        _ => ()
       }
       let _ = t.run("DELETE FROM moved_notes WHERE session=?1", [k])
       let _ = t.run(HANDOFF_DELETE_MESSAGES, [k])

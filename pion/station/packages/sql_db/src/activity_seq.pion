@@ -1,0 +1,116 @@
+// Single-source-of-truth monotonic per-session Live Activity version helpers (`sessions.activity_seq`).
+// Zero shadow tables, zero triggers, zero parity bits: every session state transition (queue,
+// cancel, turn start, compaction, turn end, failure/compaction notice) atomically advances
+// `sessions.activity_seq` inside its transaction via `MAX(COALESCE(activity_seq, 0) + 1, now_ms, 1)`.
+
+import "base_codec"
+
+pub let BUMP_SESSION_ACTIVITY_SEQ_SQL : String = "UPDATE sessions SET activity_seq = MAX(COALESCE(activity_seq, 0) + 1, ?2, 1) WHERE key = ?1 RETURNING activity_seq"
+
+pub let RAISE_SESSION_ACTIVITY_SEQ_SQL : String = "UPDATE sessions SET activity_seq = MAX(COALESCE(activity_seq, 0), ?2) WHERE key = ?1 AND COALESCE(activity_seq, 0) < ?2"
+
+/// Atomically bumps `sessions.activity_seq` inside any transaction callback (`actor_store` `StoreDb` or `sql_db::Db`).
+/// Gracefully degrades to `0L` on partial v13 databases that do not yet have `sessions.activity_seq`.
+pub fn bump_session_activity_seq_in(
+  all : (String, Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], SqlError],
+  key : base_codec::Json,
+  now_ms : Int64,
+) -> Result[Int64, SqlError] {
+  match all(BUMP_SESSION_ACTIVITY_SEQ_SQL, [key, int64_to_json(now_ms)]) {
+    Ok(rows) =>
+    if rows.length() > 0 {
+      match row_val(rows[0], "activity_seq") {
+        base_codec::Json::Num(n, _) => Ok(n.to_int64())
+        _ => Ok(0L)
+      }
+    } else {
+      Ok(0L)
+    }
+    Err(e) if e.message.contains("no such column") => Ok(0L)
+    Err(e) => Err(e)
+  }
+}
+
+/// Atomically bumps `sessions.activity_seq` on `db` (typically inside `db.tx(...)`).
+pub fn bump_session_activity_seq(
+  db : Db,
+  key : String,
+  now_ms : Int64,
+) -> Result[Int64, SqlError] {
+  if key == "" {
+    return Ok(0L)
+  }
+  bump_session_activity_seq_in(fn(sql, params) { db.all(sql, params) }, base_codec::json_str(key), now_ms)
+}
+
+/// Raises `sessions.activity_seq` to at least `floor` (no-op if already `>= floor` or column absent).
+pub fn raise_session_activity_seq(
+  db : Db,
+  key : String,
+  floor : Int64,
+) -> Result[Unit, SqlError] {
+  if key == "" || floor <= 0L {
+    return Ok(())
+  }
+  match db.run(RAISE_SESSION_ACTIVITY_SEQ_SQL, [base_codec::json_str(key), int64_to_json(floor)]) {
+    Ok(_) => Ok(())
+    Err(e) if e.message.contains("no such column") => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Reads `sessions.activity_seq` for a single session (`0L` if missing or column absent on partial v13 DB).
+pub fn read_session_activity_seq(db : Db, key : String) -> Int64 {
+  if key == "" {
+    return 0L
+  }
+  match db.first("SELECT COALESCE(activity_seq, 0) AS seq FROM sessions WHERE key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) =>
+    match row_val(r, "seq") {
+      base_codec::Json::Num(n, _) => n.to_int64()
+      _ => 0L
+    }
+    _ => 0L
+  }
+}
+
+/// Batch-reads positive `sessions.activity_seq` values (all sessions when `keys_json` is `None`,
+/// or only keys listed in a JSON string array when `Some`). Returns an empty map if `activity_seq`
+/// is absent on an unreconciled partial v13 DB.
+pub fn session_activity_seqs(
+  db : Db,
+  keys_json : Option[base_codec::Json],
+) -> Result[Map[String, Int64], SqlError] {
+  let out : Map[String, Int64] = Map::new()
+  let rows = match keys_json {
+    Some(kj) =>
+    match db.all(
+      "SELECT s.key, COALESCE(s.activity_seq, 0) AS seq FROM json_each(?1) j JOIN sessions s ON s.key = j.value WHERE s.activity_seq > 0",
+      [kj],
+    ) {
+      Ok(rs) => rs
+      Err(e) if e.message.contains("no such column") => return Ok(out)
+      Err(e) => return Err(e)
+    }
+    None =>
+    match db.all("SELECT key, COALESCE(activity_seq, 0) AS seq FROM sessions WHERE activity_seq > 0", []) {
+      Ok(rs) => rs
+      Err(e) if e.message.contains("no such column") => return Ok(out)
+      Err(e) => return Err(e)
+    }
+  }
+  for r in rows {
+    let k = match row_val(r, "key") {
+      base_codec::Json::Str(s) => s
+      _ => ""
+    }
+    let seq = match row_val(r, "seq") {
+      base_codec::Json::Num(n, _) => n.to_int64()
+      _ => 0L
+    }
+    if k != "" && seq > 0L {
+      out.set(k, seq)
+    }
+  }
+  Ok(out)
+}
