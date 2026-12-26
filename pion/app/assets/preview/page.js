@@ -523,17 +523,20 @@
   let next = 1;
   const say = (data) => native.marked(JSON.stringify(data));
   const box = (r) => ({ x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) });
-  // A redraw can replace a marked element. Prefer the original if it comes back.
-  // Only follow an identical, uniquely named replacement without a mark of its own.
+  const inPage = (el) => el?.isConnected && el.getRootNode() === document;
+  // A redraw can replace a marked button. Prefer the original when it returns
+  // unless the page reused it for another ID while its copy kept the selected ID.
+  const attached = (m) => {
+    if (inPage(m.copy) && m.copy.id === m.id && (!inPage(m.el) || m.el.id !== m.id)) return m.copy;
+    m.copy = null;
+    return inPage(m.el) ? m.el : null;
+  };
   const current = (m) => {
-    if (m.el.isConnected) {
-      m.copy = null;
-      return m.el;
-    }
-    if (!m.id) return null;
-    if (m.copy?.isConnected && m.copy.id === m.el.id) return m.copy;
-    const [copy, other] = document.querySelectorAll(m.id);
-    if (copy && !other && copy.isEqualNode(m.el) && !marks.some((x) => x.el === copy || x.copy === copy)) {
+    const live = attached(m);
+    if (live || !m.id) return live;
+    // Only follow an identical, uniquely named replacement without a mark of its own.
+    const [copy, other] = document.querySelectorAll("#" + CSS.escape(m.id));
+    if (copy && !other && copy.isEqualNode(m.el) && !marks.some((x) => x.el === copy || attached(x) === copy)) {
       m.copy = copy;
       return copy;
     }
@@ -557,10 +560,16 @@
   const pick = (el) => {
     const had = marks.find((m) => current(m) === el);
     if (had) { say({ event: "focus", n: had.n }); return; }
+    // Only give up the original for good if it gets a separate mark.
+    const previous = marks.find((m) => m.el === el && m.copy);
+    if (previous) {
+      previous.el = previous.copy;
+      previous.copy = null;
+    }
     const r = el.getBoundingClientRect();
     const n = next++;
     const css = selector(el);
-    const id = el.id && css === "#" + CSS.escape(el.id) ? css : null;
+    const id = el.id && css === "#" + CSS.escape(el.id) ? el.id : null;
     marks.push({ n, el, rect: r, id, copy: null });
     say({ event: "picked", mark: {
       n, path: location.pathname + location.search + location.hash, viewport: { width: innerWidth, height: innerHeight },
@@ -592,22 +601,26 @@
     async place(n, center) {
       const m = marks.find((x) => x.n === n);
       if (!m) return null;
-      const el = current(m);
+      let el = current(m);
       if (center) {
         const r = el?.getBoundingClientRect() ?? m.rect;
         scrollTo({ left: scrollX, top: Math.max(0, r.top + scrollY + r.height / 2 - innerHeight / 2), behavior: "instant" });
       }
-      let entry = el && await measure(el);
-      if (!marks.includes(m)) return null;
-      // The page can redraw while the observer measures the old element.
-      const now = current(m);
-      if (now && now !== el) {
-        entry = await measure(now);
+      // A redraw can replace even the replacement. Stop the capture if no
+      // measurement settles, so we never box a different button on a busy page.
+      let r = m.rect, clip = r;
+      for (let attempt = 0; el; attempt++) {
+        if (attempt === 3) return null;
+        const entry = await measure(el);
         if (!marks.includes(m)) return null;
+        const now = current(m);
+        if (now === el) {
+          r = entry.boundingClientRect;
+          clip = entry.intersectionRect;
+          break;
+        }
+        el = now;
       }
-      const live = entry && now?.isConnected;
-      const r = live ? entry.boundingClientRect : m.rect;
-      const clip = live ? entry.intersectionRect : r;
       // The app needs the vertical bounds to decide whether to center the mark.
       const rect = clip.width > 0 && clip.height > 0 ? { ...box(r), x: clip.left, width: clip.width } : undefined;
       return JSON.stringify({ ...box(r), width: innerWidth, scrollY, rect });

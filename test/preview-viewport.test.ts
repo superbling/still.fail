@@ -10,6 +10,7 @@ test("preview marks report a shorter viewport once without scrolling the page", 
     localName = "button";
     classList = [];
     isConnected = true;
+    getRootNode() { return page.document; }
     closest() { return null; }
     getAttribute() { return null; }
     hasAttribute() { return false; }
