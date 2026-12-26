@@ -1,5 +1,6 @@
 import "codec"
 import "collections"
+import "core"
 import "hostapi"
 import "settings"
 import "sf"
@@ -789,4 +790,106 @@ test "大屏: workspace_window_open omits restoreScreen for interactive opens an
   guard codec::parse_json(raw) is Ok(spec) else { panic("invalid restored spec json: \{raw}") }
   if settings::text(Some(spec), "role") != "workspace" { panic("wrong restored role: \{raw}") }
   if !(settings::field(Some(spec), "restoreScreen") is Some(codec::Json::True)) { panic("startup restore missing restoreScreen: true: \{raw}") }
+}
+
+///|
+fn wsw_sign_out(closes_on_update : Bool) -> Unit {
+  new_run()
+  let base = sffixture::fixture("home-accounts")
+  let sent : Array[String] = []
+  let client = core::Client::new(fn(s) { sent.push(s) })
+  let receive = fn(s : String) {
+    if !client.receive(s) { panic("unexpected reply " + s) }
+  }
+  receive("{\"id\":0,\"auth\":{\"conn\":1,\"global\":1,\"aggregate\":1,\"scopes\":{\"ws1\":1,\"ws2\":1}}}")
+  let accounts = client.subscribe("accounts")
+  let spaces = client.subscribe("workspaces")
+  let ask_accounts = sent[0]
+  let ask_workspaces = sent[1]
+  let a = "{\"sub\":\"u1\",\"email\":\"lin@example.com\"}"
+  let b = "{\"sub\":\"u2\",\"email\":\"lin@work.example\"}"
+  let work = fn(account : String, id : String) {
+    "{\"account\":" + account + ",\"loaded\":true,\"workspaces\":[{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"role\":\"owner\",\"stations\":1}],\"invitations\":[]}"
+  }
+  let tell = fn(id : Int, rows : String, gen : Int) {
+    receive("{\"id\":" + id.to_string() + ",\"value\":[" + rows + "],\"conn\":1,\"authGen\":" + gen.to_string() + "}")
+  }
+  let both = a + "," + b
+  tell(accounts.id, both, 1)
+  tell(spaces.id, work(a, "ws1") + "," + work(b, "ws2"), 1)
+  let logout = signals::ref_new(0)
+  let src = sfbase::shell_answers(sfbase::Source::{
+    ..base,
+    topic_read: fn(name, params) {
+      if name == "accounts" || name == "workspaces" {
+        let sub = client.follow_topic(name, params=params)
+        sfbase::Topic::{ value: sub.value, error: sub.error, version: sub.version }
+      } else {
+        (base.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      if name == "auth.signOut" {
+        if settings::text(Some(params), "account") != "u2" || logout.v != 0 { panic("wrong sign-out") }
+        logout.v = client.call(name, params=params, on_done=done)
+      } else {
+        (base.call)(name, params, done)
+      }
+    },
+  })
+  let t = wsw_tester(src, 60.0)
+  if ws_seen(t, src, 0).0 != "ws1" { panic("missing first workspace") }
+  sfbase::workspace_window_open("ws2") |> ignore
+  t.run_for(ui::move_most_ms)
+  let wid = t.windows_beside()[0].0
+  if ws_seen(t, src, wid).0 != "ws2" { panic("missing second workspace") }
+  t.in_window(wid, fn() { sfbase::open_setting("me") })
+  t.run_for(ui::move_most_ms)
+  let was = sfbase::mask_global.v
+  let process = settings::answer_process.v
+  sfbase::mask_global.v = fn() { client.mask_scope(.Global) }
+  t.in_window(wid, fn() {
+    let buttons = t.all(.Button, label=sf::t("android-settings.me.signOut"))
+    guard !buttons.is_empty() else { panic("no sign-out button") }
+    let (x, y, w, h) = buttons[0].rect
+    t.tap(x + w / 2.0, y + h / 2.0)
+  })
+  t.run_for(ui::move_most_ms)
+  t.in_window(wid, fn() { t.tap_text(sf::t("web-pages.settings.account.signOutAction")) })
+  t.frame()
+  sfbase::mask_global.v = was
+  if settings::answer_process.v != process { panic("sign-out changed the next call's reply routing") }
+  guard t.windows_beside().length() == 1 && logout.v != 0 && app_is(src) is .Starting && accounts.value.is_none() else { panic("expected masked accounts") }
+  if closes_on_update {
+    // The membership update can arrive a frame before the sign-out reply.
+    receive("{\"id\":0,\"auth\":{\"conn\":1,\"global\":1,\"aggregate\":2,\"scopes\":{\"ws1\":1,\"ws2\":2}}}")
+    tell(spaces.id, work(a, "ws1"), 2)
+  } else {
+    t.close_window_beside(wid)
+  }
+  t.run_for(ui::move_most_ms)
+  if !t.windows_beside().is_empty() || accounts.value.is_some() { panic("window must close before sign-out answers") }
+  sent.clear()
+  let answer = if closes_on_update { "\"ok\":null" } else { "\"error\":{\"code\":\"offline\",\"message\":\"offline\"}" }
+  receive("{\"id\":" + logout.v.to_string() + "," + answer + ",\"conn\":1,\"authGen\":1}")
+  if !sent.contains(ask_accounts) || accounts.value.is_some() { panic("main window did not ask for fresh accounts") }
+  if !closes_on_update {
+    if !sent.contains(ask_workspaces) { panic("missing workspace read after failure") }
+    tell(spaces.id, work(a, "ws1") + "," + work(b, "ws2"), 1)
+  }
+  let rows = if closes_on_update { a } else { both }
+  tell(accounts.id, rows, 1)
+  t.run_for(ui::move_most_ms)
+  guard accounts.value is Some(value) && value.stringify() == "[" + rows + "]" else { panic("wrong accounts after reply") }
+  guard app_is(src) is .SignedIn && ws_seen(t, src, 0).0 == "ws1" else { panic("main window stuck") }
+}
+
+///|
+test "signing out in a workspace window that closes on the workspace update before success" {
+  wsw_sign_out(true)
+}
+
+///|
+test "signing out in a workspace window closed by hand before failure" {
+  wsw_sign_out(false)
 }
