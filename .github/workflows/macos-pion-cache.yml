@@ -8,10 +8,23 @@
 # by the hourly run and by hand, never on a push.
 # A lightweight `ubuntu-24.04` `check` job probes all six keys with `lookup-only: true` so already-warm runs
 # spend 0 macOS VMs; only slots with a cache miss spawn `macos-26`.
+#
+# A branch that moves the station's compiler finds nothing here. Its queue run compiles every slot cold and runs every
+# host_sessions test, which does not always end within the job's 5 minutes, and no queue run reads what a branch's own
+# runs save. Run this by hand on main with `ref: <branch>` right before the branch is queued: `warm` fills the slots from
+# the branch's sources, then `sessions-reach` runs every host_sessions test and saves the snapshot the queue tests against.
+# These keys name the compiler, so main's own caches stay. The git checkouts and the compiler's archive are not saved for a
+# branch: `cache-prune` keeps the newest of each alone, and that must stay main's. It also deletes the caches of a compiler
+# which nothing read for an hour, so do not warm long before.
 name: macos-pion-cache
 
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "On main: a branch of this repository that moves the station's compiler, to warm main's caches for"
+        type: string
+        default: ''
   push:
     branches: [main]
     paths:
@@ -44,7 +57,7 @@ on:
     - cron: '23 * * * *'
 
 concurrency:
-  group: macos-pion-cache-${{ github.ref }}
+  group: macos-pion-cache-${{ inputs.ref || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -55,15 +68,39 @@ jobs:
     if: >-
       github.repository_owner == 'AFK-surf' &&
       (github.ref == 'refs/heads/main' ||
-       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/')))
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/') && inputs.ref == ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     outputs:
+      sha: ${{ steps.branch.outputs.sha }}
       slots: ${{ steps.plan.outputs.slots }}
     steps:
       - run: sudo -n sysctl -qw net.ipv4.tcp_syn_retries=3 || true
+      - name: Find the branch's commit
+        id: branch
+        if: inputs.ref != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          # What runs here runs with main's secrets and saves main's caches: only what a writer of this repository pushed
+          # to a branch of it, by its commit. A `fork-pr-*` branch holds a fork's code, whoever pushed it.
+          shopt -s nocasematch
+          if [[ ! "$REF" =~ ^[a-z0-9][a-z0-9._/-]*$ || "$REF" == *..* || "$REF" == fork-pr-* ]]; then
+            echo "::error::ref must name a branch of this repository, and none of a fork's (fork-pr-*)"
+            exit 1
+          fi
+          shopt -u nocasematch
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$REF" --jq '[.ref, .object.type, .object.sha] | join(" ")')
+          if [[ ! "$sha" =~ ^"refs/heads/$REF commit "([0-9a-f]{40})$ ]]; then
+            echo "::error::GitHub names no commit of the branch $REF"
+            exit 1
+          fi
+          echo "sha=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
+          ref: ${{ steps.branch.outputs.sha }}
           sparse-checkout: &station-host-paths |
             .github/actions
             scripts
@@ -73,6 +110,7 @@ jobs:
             vendor
             client
             pion/client-core/packages/core_abi/native
+            pion/app/scripts
             pion/station-host
             pion/station
             pion/station-main
@@ -161,6 +199,7 @@ jobs:
           lookup-only: true
       - id: plan
         env:
+          BRANCH_SHA: ${{ steps.branch.outputs.sha }}
           HIT_GIT: ${{ steps.hit-git.outputs.cache-hit }}
           HIT_TC: ${{ steps.hit-tc.outputs.cache-hit }}
           HIT_MACOS: ${{ steps.hit-macos.outputs.cache-hit }}
@@ -169,7 +208,8 @@ jobs:
           HIT_REACH_MACOS: ${{ steps.hit-reach-macos.outputs.cache-matched-key }}
         run: |
           slots=$(node -e '
-            const sharedMiss = process.env.HIT_GIT !== "true" || process.env.HIT_TC !== "true";
+            // (a branch saves neither)
+            const sharedMiss = !process.env.BRANCH_SHA && (process.env.HIT_GIT !== "true" || process.env.HIT_TC !== "true");
             const macosReachMiss = !process.env.HIT_REACH_MACOS;
             const out = [];
             if (process.env.HIT_MACOS !== "true" || macosReachMiss) {
@@ -205,7 +245,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.check.outputs.slots) }}
-    steps:
+    steps: &warm-steps
       - name: Record job start time
         run: |
           now=$(date +%s)
@@ -219,6 +259,7 @@ jobs:
           fi </dev/null >/dev/null 2>&1 &
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.check.outputs.sha }}
           sparse-checkout: *station-host-paths
       - uses: ./.github/actions/node
         with: { allow-preinstalled: 'true' }
@@ -234,6 +275,9 @@ jobs:
           path: ~/.cache/pion-station-toolchain
           key: pion-station-host-toolchain-${{ runner.os }}-${{ hashFiles('pion/station-host/pion.lock') }}
           restore-keys: pion-station-host-toolchain-${{ runner.os }}-
+      - name: Leave main's git checkouts as they are for a branch
+        if: needs.check.outputs.sha != ''
+        run: echo "PION_CAS_GIT_HIT=true" >> "$GITHUB_ENV"
       - id: install
         name: Install native Apple station shell and host tools
         if: steps.pion-cas.outputs.hit != 'true' || steps.pion-cas.outputs.git-hit != 'true' || steps.toolchain.outputs.cache-hit != 'true' || matrix.refresh_reach == true
@@ -259,6 +303,13 @@ jobs:
             if [ "$rrc" -ne 0 ]; then exit "$rrc"; fi
             if [ "$zrc" -ne 0 ]; then exit "$zrc"; fi
             echo "STILLFAIL_RUNNER=$(node scripts/native.ts path runner darwin-arm64)/stillfail-runner" >> "$GITHUB_ENV"
+          elif [ "${{ matrix.name }}" = "macos-sessions" ] && [ "${{ matrix.refresh_reach }}" = "true" ]; then
+            node scripts/native.ts fetch runner darwin-arm64 >/dev/null & p_runner=$!
+            node scripts/native.ts fetch cli darwin-arm64 >/dev/null & p_cli=$!
+            wait "$p_runner"
+            wait "$p_cli"
+            echo "STILLFAIL_RUNNER=$(node scripts/native.ts path runner darwin-arm64)/stillfail-runner" >> "$GITHUB_ENV"
+            echo "STILLFAIL_CLI=$(node scripts/native.ts path cli darwin-arm64)/stillfail-cli" >> "$GITHUB_ENV"
           fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Resolve host compiler and reach key (main)
@@ -401,6 +452,22 @@ jobs:
             reach_args+=(--affected-from "$prev_reach")
             echo "reach mode: incremental (${label}, prev=${prev_key:-unknown})"
           }
+          # Give the tests a temporary directory of their own. It goes, and every process of theirs, as this step ends.
+          test_pid=
+          cleanup() {
+            trap '' INT TERM
+            stop_tree "$test_pid" || return 1
+            find "$job_tmp" -type d ! -perm -0700 -exec chmod u+rwx {} \; 2>/dev/null || true
+            rm -rf "$job_tmp"
+          }
+          own_tmpdir() {
+            source scripts/station-host-macos-cleanup.sh
+            job_tmp=$(mktemp -d /private/tmp/sf-ci-XXXXXX)
+            trap cleanup EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            export TMPDIR="$job_tmp"
+          }
           case "${{ matrix.name }}" in
             macos)
               if [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
@@ -433,19 +500,7 @@ jobs:
                 prev_ext="$HOME/.cache/pion-reach/station-host-macos-darwin-arm64/ext.sha256"
                 reach_args=()
                 select_reach_args "station-host-macos" "$prev_reach" "$prev_ext" "$ext_now" "${PREV_REACH_KEY:-}"
-                source scripts/station-host-macos-cleanup.sh
-                job_tmp=$(mktemp -d /private/tmp/sf-ci-XXXXXX)
-                test_pid=
-                cleanup() {
-                  trap '' INT TERM
-                  stop_tree "$test_pid" || return 1
-                  find "$job_tmp" -type d ! -perm -0700 -exec chmod u+rwx {} \; 2>/dev/null || true
-                  rm -rf "$job_tmp"
-                }
-                trap cleanup EXIT
-                trap 'exit 130' INT
-                trap 'exit 143' TERM
-                export TMPDIR="$job_tmp"
+                own_tmpdir
                 pionc test --json --timings --exclude host_sessions pion/station-host --jobs 8 --write-reach "$reach_out" ${reach_args[@]+"${reach_args[@]}"} & test_pid=$!
                 rc=0
                 wait "$test_pid" || rc=$?
@@ -469,13 +524,33 @@ jobs:
               fi
               ;;
             macos-sessions)
-              # Compile and link the tests, and run none. `--write-reach` is for what it leaves in the CAS, not for the
-              # snapshot (which says nothing passed, and is not kept): the queue reads each package's reach from there,
-              # and what is not there it makes again from the package's source, in every job (a run of one test by
-              # `warm_package` leaves none: 37 s more a job).
-              PION_NO_PROVENANCE=1 pionc test --json --no-run --package host_sessions pion/station-host --jobs 8 \
-                --write-reach "$RUNNER_TEMP/host-sessions-built.json" > "$RUNNER_TEMP/host-sessions-build.out" 2>&1 ||
-                { tail -c 4000 "$RUNNER_TEMP/host-sessions-build.out"; exit 1; }
+              if [ "${{ matrix.refresh_reach }}" = "true" ]; then
+                # (`sessions-reach`: as `pipeline.yml`'s station-host-macos-sessions run by hand on main. A test that
+                # passed only when run again by itself leaves no snapshot)
+                shell_key=$(node scripts/native.ts key shell-apple-station darwin-arm64)
+                pionc_sha=$(shasum -a 256 "$compiler" | awk '{print $1}')
+                reach_dir="$HOME/.cache/pion-reach/host-sessions-darwin-arm64"
+                hs_out="$RUNNER_TEMP/host-sessions-test.out"
+                rm -rf "$reach_dir" && mkdir -p "$reach_dir"
+                bash scripts/host-sessions-made-with.sh > "$reach_dir/ext.sha256"
+                git rev-parse HEAD > "$reach_dir/commit"
+                own_tmpdir
+                ( set -o pipefail; PION_NO_PROVENANCE=1 pionc test --json --timings --package host_sessions pion/station-host --jobs 8 --write-reach "$reach_dir/reach.json" | tee "$hs_out" ) & test_pid=$!
+                rc=0
+                wait "$test_pid" || rc=$?
+                test_pid=
+                [ "$rc" -eq 0 ] || exit "$rc"
+                python3 -B pion/app/scripts/ci_core_reach.py check "$reach_dir/reach.json" "$hs_out"
+                echo "sessions_reach_prefix=pion-station-reach-host-sessions-darwin-arm64-v3-${tc_sha}-${shell_key}${pionc_sha}" >> "$GITHUB_OUTPUT"
+              else
+                # Compile and link the tests, and run none. `--write-reach` is for what it leaves in the CAS, not for the
+                # snapshot (which says nothing passed, and is not kept): the queue reads each package's reach from there,
+                # and what is not there it makes again from the package's source, in every job (a run of one test by
+                # `warm_package` leaves none: 37 s more a job).
+                PION_NO_PROVENANCE=1 pionc test --json --no-run --package host_sessions pion/station-host --jobs 8 \
+                  --write-reach "$RUNNER_TEMP/host-sessions-built.json" > "$RUNNER_TEMP/host-sessions-build.out" 2>&1 ||
+                  { tail -c 4000 "$RUNNER_TEMP/host-sessions-build.out"; exit 1; }
+              fi
               ;;
             macos-build)
               # Phase 1 build only (release host_main + 6 debug contract/integration binaries); skips Phase 2 test execution.
@@ -518,7 +593,7 @@ jobs:
               ;;
           esac
       - name: Save pinned host compiler
-        if: steps.install.outputs.ready == 'true' && steps.warm.outcome == 'success' && steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.install.outputs.ready == 'true' && steps.warm.outcome == 'success' && steps.toolchain.outputs.cache-hit != 'true' && needs.check.outputs.sha == ''
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -577,7 +652,7 @@ jobs:
           rm -rf "$reach_dir" && mkdir -p "$reach_dir"
           mv "$reach_out" "$reach_dir/reach.json"
           mv "$ext_out" "$reach_dir/ext.sha256"
-          printf '%s\n' "$GITHUB_SHA" > "$reach_dir/commit"
+          git rev-parse HEAD > "$reach_dir/commit"
           echo "Reach snapshot: $(du -sh "$reach_dir" | cut -f1) to save as ${{ steps.warm.outputs.reach_prefix }}-${{ github.run_id }}-${{ github.run_attempt }} (${left}s left)"
           echo "ok=true" >> "$GITHUB_OUTPUT"
       - name: Save darwin-arm64 reach cache (main)
@@ -588,3 +663,23 @@ jobs:
         with:
           path: ~/.cache/pion-reach/station-host-macos-darwin-arm64
           key: ${{ steps.warm.outputs.reach_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save host_sessions reach cache (a branch's compiler)
+        if: steps.warm.outputs.sessions_reach_prefix != ''
+        uses: actions/cache/save@v6
+        timeout-minutes: 1
+        with:
+          path: ~/.cache/pion-reach/host-sessions-darwin-arm64
+          key: ${{ steps.warm.outputs.sessions_reach_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Every host_sessions test, for a branch's compiler: apart from its slot in `warm`, whose cold compile takes too much of
+  # the 5 minutes, and after it, with what it saved.
+  sessions-reach:
+    needs: [check, warm]
+    if: ${{ !cancelled() && needs.check.outputs.sha != '' && contains(fromJSON('["success","skipped"]'), needs.warm.result) }}
+    runs-on: macos-26
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        include:
+          - { name: macos-sessions, slot: pipeline-station-host-macos-sessions, seed: pipeline-station-host-macos, refresh_reach: true }
+    steps: *warm-steps

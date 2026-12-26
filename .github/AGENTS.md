@@ -33,7 +33,8 @@
   and Cargo target; `plan.sh` selects Rust checks when inputs change.
 - Run Apple jobs on Macs. Queue `check-mac`, `helper-tests`, `station-host-macos*` and `desktop-build` on
   `macos-26` (main uses `macos-ci` unless `vars.MINI1 = 'off'`). Keep stable R2 `--hand` on hosted Macs.
-  Only `workflows/macos-pion-cache.yml` may save hosted CAS on `release/*` after a manual warm.
+  Only `workflows/macos-pion-cache.yml` saves hosted CAS on `release/*`, by hand. Run it on main with `ref` before you
+  queue a new station compiler.
   Keep `natives-mac*` separate for the 5m cap. Use `--publish` on main's hosted Macs. With the production token,
   use `--publish-store` on main's self-hosted Macs and stable's `station-natives-*` for faster uploads and reruns. Build Android on `ubuntu-24.04` and sign Mac builds on `macos-26`.
 - A job that needs another job's output says that job's result in its `if:` (`contains(fromJSON('["success","skipped"]'),
