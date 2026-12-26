@@ -2,7 +2,9 @@
 // Use the actual SQLite rows, subscriptions and writes for both inbox modes.
 import "base_codec"
 import "effect"
+import "i18n"
 import "present"
+import "views"
 
 fn cfn_core() -> ClientCore {
   let (core, _) = pcs_open(effect::Runtime::new(), 1)
@@ -286,10 +288,9 @@ test "chat failure notice: inbox dismisses and restores each stopped agent indep
   }
 }
 
-test "chat failure notice: no agent can dismiss a tie or take the key of a later interruption" {
+test "chat failure notice: neither agent can dismiss two failures at the same time" {
   let one = cfn_agent("k", 1, 5000)
   let tie = cfn_agent("other", 2, 5000)
-  let interrupted = cfn_agent("other", 2, 6000).replace("failed", "aborted").replace("network: reset", "other: cut off by restart")
   for agents in [one + "," + tie, tie + "," + one] {
     let core = cfn_core()
     cfn_seed(core, 2, agents)
@@ -298,13 +299,88 @@ test "chat failure notice: no agent can dismiss a tie or take the key of a later
     imt_must(messages.length() == 2, "both notices stay")
     for m in messages { cfn_absent(present::cj_at(m, "notice"), "stopped") }
   }
+}
+
+fn cfn_alert_line(other : String, seq : Int, ended : Int, detail : String) -> Unit {
+  let first = cfn_agent("k", 1, 3000)
+  for agents in [other + "," + first, first + "," + other] {
+    let core = cfn_core()
+    cfn_seed(core, 2, agents, owner="\"mine\":true")
+    let (list, row) = lf_open(core, 1)
+    let day = b6a_ix(present::cj_at(list, "days"), 0)
+    let why = views::failure_text(detail, core.lang)
+    let text = i18n::tr(core.lang, "core-views.present.failed", args=[("why", why)])
+    for item in [b6a_ix(present::cj_at(day, "items"), 0), row] {
+      imt_must(ch_s(item, "stateAbout") == seq.to_string() && ch_s(item, "stateText") == text, "wrong turn: " + b6a_json(item))
+    }
+    let bell = mis_view(core, false)
+    mfu_check(bell, DL_ST + "/c8@" + ended.to_string(), false)
+    imt_must(ch_s(imt_items(bell, OPS_WS)[0], "what") == why, "wrong reason: " + b6a_json(bell))
+  }
+}
+
+test "chat failure notice: both rows and the bell explain the failure even when the interrupted agent comes first" {
+  cfn_alert_line(cfn_agent("other", 2, 5000, outcome="aborted", detail="other: cut off by restart"), 1, 3000, "network")
+}
+
+test "chat failure notice: both rows and the bell explain the newer of two different failures in either order" {
+  cfn_alert_line(cfn_agent("other", 2, 5000, detail="context: too long"), 2, 5000, "context")
+}
+
+test "chat failure notice: interruptions alone still explain the first stop without an alert" {
   let core = cfn_core()
-  cfn_seed(core, 2, one + "," + interrupted)
-  cfn_entry(core, 1)
-  let page = cfn_open(core, 1)
-  cfn_check_turn(cfn_prior(page), "k", DL_ST + "/c8@5000", false)
-  cfn_absent(cfn_notice(page), "stopped")
-  mfu_check(mis_view(core, false), DL_ST + "/c8@6000", false)
+  let first = cfn_agent("k", 1, 3000, outcome="aborted", detail="other: stopped")
+  let other = cfn_agent("other", 2, 5000, outcome="aborted", detail="other: cut off by restart")
+  cfn_seed(core, 2, first + "," + other, owner="\"mine\":true")
+  let row = lf_open(core, 1).1
+  imt_must(ch_s(row, "stateAbout") == "1" && ch_s(row, "stateText") == i18n::tr(core.lang, "core-logic.format.status.aborted"), b6a_json(row))
+  mfu_check(mis_view(core, false), "", false)
+}
+
+test "chat failure notice: dismissing the failure clears the alert after another agent is interrupted" {
+  let key = DL_ST + "/c8@5000"
+  let interrupted = cfn_agent("other", 2, 6000, outcome="aborted", detail="other: cut off by restart")
+  for inbox in [false, true] {
+    let core = cfn_core()
+    cfn_seed(core, 2, cfn_agent("k", 1, 5000) + "," + interrupted, owner="\"mine\":true")
+    cfn_entry(core, 1)
+    if inbox { imt_ok(core, 2, "prefs.set", "{\"experimental\":{\"inbox\":true}}") }
+    let page = cfn_open(core, 1)
+    cfn_check_turn(cfn_prior(page), "k", key, false)
+    cfn_absent(cfn_notice(page), "stopped")
+    let bell = ch_topic(core, 3, "{\"topic\":\"workspaceMarks\"}")
+    mfu_check(bell, key, false)
+    let group = ch_topic(core, 4, lf_collapsed(core))
+    lf_counts(group, 1)
+    let rows = lf_open(core, 5)
+    lf_check(rows, false)
+    let _ = ops_frames(core)
+    cfn_write(core, 7, inbox, key)
+    let frames = ops_frames(core)
+    let after = b6a_follow(page, frames, 1)
+    cfn_check_turn(cfn_prior(after), "k", key, true)
+    cfn_absent(cfn_notice(after), "stopped")
+    mfu_check(b6a_follow(bell, frames, 3), "", false)
+    lf_counts(b6a_follow(group, frames, 4), 0)
+    lf_check((b6a_follow(rows.0, frames, 5), b6a_follow(rows.1, frames, 6)), true)
+  }
+}
+
+test "chat failure notice: an interruption cannot revive a dismissed alert, but a new failure can" {
+  let interrupted = cfn_agent("other", 2, 6000, outcome="aborted", detail="other: cut off by restart")
+  for inbox in [false, true] {
+    let core = cfn_core()
+    let page = cfn_with_other(core, interrupted, inbox, true)
+    cfn_still_dismissed(page)
+    cfn_absent(cfn_notice(page), "stopped")
+    mfu_check(mis_view(core, false), "", false)
+    let _ = psr_wire(core, "{\"id\":4,\"unsubscribe\":true}")
+    dns_ok(core.db.flush_soon())
+    cfn_seed(core, 3, interrupted + "," + cfn_agent("k", 3, 7000))
+    let next = DL_ST + "/c8@7000"
+    cfn_check(cfn_open(core, 5), next, false)
+    mfu_check(mis_view(core, false), next, false)
+  }
 }
 
 test "chat failure notice: a stale summary cannot give a previous message the current key" {

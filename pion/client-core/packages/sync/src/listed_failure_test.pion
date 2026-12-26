@@ -234,3 +234,39 @@ test "listed failure: grouped alerts read slim marks and fall back on a miss or 
   gp_must(read() == full && full.length() > 48000, "read the record on either miss")
   gp_must(hit == store::chat_marks_slim_json(full) && hit.length() < 1024, "group alert bytes: " + hit.length().to_string())
 }
+
+test "listed failure: an old cached interruption cannot bring back a dismissed failure" {
+  let rt = effect::Runtime::new()
+  let (core, shell) = pcs_open(rt, 1)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  let stopped = cfn_agent("other", 2, 6000, outcome="aborted", detail="other: cut off by restart")
+  cfn_seed(core, 2, stopped + "," + cfn_agent("k", 1, 5000), owner="\"mine\":true")
+  cfn_write(core, 1, false, DL_ST + "/c8@5000")
+  let _ = lf_open(core, 2)
+  let entries : Array[(String, Int64, Option[Int64])] = [(ikb_key(1, "c8"), 9000L, None)]
+  let _ = mis_view(core, false)
+  let want = mkst_same(core, entries, "fresh inbox item")
+  let _ = mkst_flush(core, "keep inbox reason")
+  core.rows_memo.flush_listed(core.db)
+  dns_ok(core.db.flush_soon())
+  // Version 5 kept an alert on this row and pointed to the interruption.
+  let suffix = store::LISTED_CHAT_KEY_PREFIX.length() + 1
+  let old = "UPDATE chat_row SET key='pion/5/'||substr(key, ?), state=json_set(state,'$.w','stopped'), " +
+  "sent=json_set(sent,'$.tone','alert','$.stage','wait','$.stateAbout',2) WHERE id='c8'"
+  ikb_run(core, old, [base_codec::json_int(suffix)])
+  imt_must(mkst_int(core.db, "SELECT count(*) FROM chat_row WHERE id='c8' AND key LIKE 'pion/5/%' AND json_extract(state,'$.w')='stopped'") == 1, "no cached row")
+  core.stop()
+  core.db.close()
+  let again = dk_open(rt, shell, FileStation::new())
+  again.set_viewer("lin@example.com", sub="u-alice")
+  mfu_check(mis_view(again, false), "", false)
+  let kept = mkst_same(again, entries, "inbox item after upgrade")
+  let pair = lf_open(again, 1)
+  lf_check(pair, true)
+  let day = b6a_ix(present::cj_at(pair.0, "days"), 0)
+  for item in [b6a_ix(present::cj_at(day, "items"), 0), pair.1] {
+    imt_must(ch_s(item, "stateAbout") == "1", "row points to the interruption")
+  }
+  imt_must(kept == want, "inbox kept the old stop reason")
+  shell.dispose()
+}
