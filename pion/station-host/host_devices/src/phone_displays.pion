@@ -99,8 +99,8 @@ struct PhoneDisplays {
   runner : DisplayRunner
   async_close : Option[(DisplayCleanupJob) -> Unit]
   held : Map[String, HeldDisplay]
-  closing_grants : Map[String, Bool]
-  closing_children : Map[String, DisplayChild]
+  closing_grants : Map[String, Int]
+  closing_children : Map[String, Array[DisplayChild]]
   pending_revokes : Map[String, (String, String)]
   opening_waiters : Map[String, Array[Channel[Result[String, String]]]]
   mut closed : Bool
@@ -512,7 +512,7 @@ fn PhoneDisplays::has(self : PhoneDisplays, grant : String) -> Bool {
 fn PhoneDisplays::gone(self : PhoneDisplays, h : HeldDisplay) -> Bool {
   match self.held.get(h.grant) {
     Some(cur) if !cur.closing => ()
-    _ => return self.closing_grants.contains(h.grant)
+    _ => return self.is_closing(h.grant)
   }
   self.held.remove(h.grant)
   h.closing = true
@@ -530,13 +530,13 @@ fn PhoneDisplays::gone(self : PhoneDisplays, h : HeldDisplay) -> Bool {
         serial: own_str(h.serial),
       }
       h.drain_handle = 0L
-      self.closing_grants.set(own_str(h.grant), true)
+      let closing_count = self.closing_grants.get(h.grant).unwrap_or(0) + 1
+      self.closing_grants.set(own_str(h.grant), closing_count)
       if h.child_stop.is_none() {
         match self.closing_children.get(h.grant) {
-          Some(prev) => (prev.kill)()
-          None => ()
+          Some(children) => children.push(h.child)
+          None => self.closing_children.set(own_str(h.grant), [h.child])
         }
-        self.closing_children.set(own_str(h.grant), h.child)
       }
       (self.changed_fn)(h.workspace, h.owner)
       dispatch(job)
@@ -578,12 +578,12 @@ fn PhoneDisplays::gone(self : PhoneDisplays, h : HeldDisplay) -> Bool {
 fn PhoneDisplays::close(self : PhoneDisplays, grant : String) -> Bool {
   match self.held.get(grant) {
     Some(h) => self.gone(h)
-    None => self.closing_grants.contains(grant)
+    None => self.is_closing(grant)
   }
 }
 
 fn PhoneDisplays::is_closing(self : PhoneDisplays, grant : String) -> Bool {
-  self.closing_grants.contains(grant)
+  self.closing_grants.get(grant).unwrap_or(0) > 0
 }
 
 fn PhoneDisplays::defer_revoke(self : PhoneDisplays, grant : String, owner_lc : String, workspace : String) -> Unit {
@@ -591,11 +591,16 @@ fn PhoneDisplays::defer_revoke(self : PhoneDisplays, grant : String, owner_lc : 
 }
 
 fn PhoneDisplays::finish_close(self : PhoneDisplays, grant : String) -> Option[(String, String)] {
+  let left = self.closing_grants.get(grant).unwrap_or(0) - 1
+  if left > 0 {
+    self.closing_grants.set(own_str(grant), left)
+    return None
+  }
   let _ = self.closing_grants.remove(grant)
   match self.closing_children.get(grant) {
-    Some(child) => {
+    Some(children) => {
       let _ = self.closing_children.remove(grant)
-      (child.kill)()
+      for child in children { (child.kill)() }
     }
     None => ()
   }
@@ -647,9 +652,9 @@ fn PhoneDisplays::close_all(self : PhoneDisplays) -> Unit {
   let ckeys = self.closing_children.keys()
   for k in ckeys {
     match self.closing_children.get(k) {
-      Some(child) => {
+      Some(children) => {
         let _ = self.closing_children.remove(k)
-        (child.kill)()
+        for child in children { (child.kill)() }
       }
       None => ()
     }

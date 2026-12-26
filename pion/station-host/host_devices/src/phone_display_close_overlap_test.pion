@@ -1,0 +1,129 @@
+import "host_runtime"
+
+fn pdco_runner() -> DisplayRunner {
+  DisplayRunner::{
+    run_adb: fn(_bin : String, _args : Array[String]) -> Result[String, String] { Ok("") },
+    spawn_adb: fn(_bin : String, _args : Array[String]) -> Result[DisplayChild, String] { Err("unused") },
+  }
+}
+
+fn pdco_held(
+  grant : String,
+  ws : String,
+  owner : String,
+  display_id : Int,
+  child_stop : Option[host_runtime::CancelToken],
+  child_exited : Option[AtomicInt],
+  on_kill : () -> Unit,
+) -> HeldDisplay {
+  HeldDisplay::{
+    grant: grant,
+    workspace: ws,
+    owner: owner,
+    title: "Chat",
+    display: PhoneDisplay::{ id: display_id, surface: "", width: 1080, height: 2400, density: 420 },
+    opened: 1000L,
+    child: DisplayChild::{
+      read_chunk: fn() -> String { "" },
+      is_exited: fn() -> Bool { false },
+      kill: on_kill,
+    },
+    child_stop: child_stop,
+    child_exited: child_exited,
+    drain_handle: 0L,
+    forward_port: 15000 + display_id,
+    adb_bin: "/fake/adb",
+    server_port: 41000,
+    serial: "127.0.0.1:37001",
+    server_args: ["-P", "41000", "-s", "127.0.0.1:37001"],
+    closing: false,
+  }
+}
+
+test "phone display close overlap: first finish_close keeps closing state and pending revoke until second cleanup finishes" {
+  let dispatched : Array[DisplayCleanupJob] = []
+  let killed : Array[String] = []
+  let pd = PhoneDisplays::new(
+    fn() -> Option[String] { Some("/fake/adb") },
+    "/fake/scrcpy.jar",
+    fn(_g : String) -> Option[Int64] { Some(1000L) },
+    fn(_ws : String, _owner : String) -> Unit {},
+    pdco_runner(),
+    async_close=Some(fn(job : DisplayCleanupJob) -> Unit { dispatched.push(job) }),
+  )
+
+  pd.held.set("g1", pdco_held("g1", "ws-1", "alice@x", 11, None, None, fn() { killed.push("c1") }))
+  if !pd.close("g1") { panic("first async close defers teardown") }
+  if pd.held.contains("g1") || !pd.is_closing("g1") { panic("grant marked closing after first close") }
+  if !(dispatched.length() == 1 && dispatched[0].display_id == 11) { panic("first cleanup job dispatched") }
+  if killed.length() != 0 { panic("first child stays alive while first cleanup runs") }
+
+  // Reopen a second virtual display for the same active grant before the first cleanup finishes, then revoke.
+  pd.held.set("g1", pdco_held("g1", "ws-1", "alice@x", 12, None, None, fn() { killed.push("c2") }))
+  if !pd.close("g1") { panic("second async close defers revoke teardown") }
+  pd.defer_revoke("g1", "alice@x", "ws-1")
+  if !(dispatched.length() == 2 && dispatched[1].display_id == 12) { panic("second cleanup job dispatched") }
+  if killed.length() != 0 { panic("overlapping second close must not kill first closing child early") }
+
+  // First cleanup finishes while second display's am stack remove is still running.
+  if !(pd.finish_close("g1") is None) {
+    panic("first finish_close must not fire deferred revoke while second cleanup is in flight")
+  }
+  if !pd.is_closing("g1") { panic("grant must remain closing while second cleanup is in flight") }
+  if killed.length() != 0 { panic("second child must stay alive while second cleanup is in flight") }
+
+  // Second cleanup finishes: now release closing state, reap both children, and return deferred revoke.
+  match pd.finish_close("g1") {
+    Some((owner, ws)) => if !(owner == "alice@x" && ws == "ws-1") { panic("second finish_close returns deferred revoke") }
+    None => panic("second finish_close must return deferred revoke")
+  }
+  if pd.is_closing("g1") { panic("grant no longer closing after both cleanups finish") }
+  if !(killed.length() == 2 && killed[0] == "c1" && killed[1] == "c2") {
+    panic("both closing children reaped once all cleanups finish")
+  }
+  pd.close_all()
+}
+
+test "phone display close overlap: cancel-token display defers revoke and single close leaves reopened display live" {
+  let dispatched : Array[DisplayCleanupJob] = []
+  let killed : Array[String] = []
+  let pd = PhoneDisplays::new(
+    fn() -> Option[String] { Some("/fake/adb") },
+    "/fake/scrcpy.jar",
+    fn(_g : String) -> Option[Int64] { Some(1000L) },
+    fn(_ws : String, _owner : String) -> Unit {},
+    pdco_runner(),
+    async_close=Some(fn(job : DisplayCleanupJob) -> Unit { dispatched.push(job) }),
+  )
+
+  // Production install_opened shape (child_stop = Some): overlapping close + revoke waits for both finish_close calls.
+  pd.held.set(
+    "g2",
+    pdco_held("g2", "ws-2", "bob@x", 21, Some(host_runtime::CancelToken::new()), Some(AtomicInt::new(0)), fn() {}),
+  )
+  if !pd.close("g2") { panic("first close on g2") }
+  pd.held.set(
+    "g2",
+    pdco_held("g2", "ws-2", "bob@x", 22, Some(host_runtime::CancelToken::new()), Some(AtomicInt::new(0)), fn() {}),
+  )
+  if !pd.close("g2") { panic("second close on g2") }
+  pd.defer_revoke("g2", "bob@x", "ws-2")
+  if !(pd.finish_close("g2") is None) || !pd.is_closing("g2") { panic("g2 stays closing after first finish_close") }
+  match pd.finish_close("g2") {
+    Some((owner, ws)) => if !(owner == "bob@x" && ws == "ws-2") { panic("g2 revoke fires on final finish_close") }
+    None => panic("g2 final finish_close must return deferred revoke")
+  }
+  if pd.is_closing("g2") { panic("g2 closing state cleared") }
+
+  // Single idle close followed by rapid reopen (no second close): first finish_close reaps only display 1 and keeps display 2 live.
+  pd.held.set("g3", pdco_held("g3", "ws-3", "carol@x", 31, None, None, fn() { killed.push("g3-c1") }))
+  if !pd.close("g3") { panic("idle close on g3") }
+  pd.held.set("g3", pdco_held("g3", "ws-3", "carol@x", 32, None, None, fn() { killed.push("g3-c2") }))
+  if !(pd.finish_close("g3") is None) { panic("no pending revoke on g3") }
+  if pd.is_closing("g3") || !pd.held.contains("g3") { panic("g3 reopened display remains live") }
+  if pd.held["g3"].display.id != 32 { panic("g3 keeps reopened display id") }
+  if dispatched.length() != 3 { panic("three async cleanup jobs dispatched") }
+  if !(killed.length() == 1 && killed[0] == "g3-c1") { panic("only closed display child reaped on g3") }
+  pd.close_all()
+  if !(killed.length() == 2 && killed[1] == "g3-c2") { panic("close_all reaps remaining live child") }
+}
