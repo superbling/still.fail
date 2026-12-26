@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, posix } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -3778,6 +3778,80 @@ test("pion-ui: cold-pin CAS prewarm probes cache-matched-key, uses 1d artifact, 
   assert.doesNotMatch(jobBlock(pionUi, "pion-app-pages-test"), /sfreplay_flows/);
   assert.match(jobBlock(pionUi, "pion-app-realsize"), /ci_run_replay_motion\.sh 2\/2/);
   assert.doesNotMatch(jobBlock(pionUi, "pion-app-pages-motion"), /sfreplay_flows/);
+});
+
+test("pion-ui-check: with no CAS of its own for the pin it takes pion-app-host-build's, and a run on main then saves its own", () => {
+  // A pin bump whose first run on main misses the save leaves pion-ui-cas-linux-x64-v10 empty while ui-motion's slot is
+  // full: plan's probe then says warm, no prewarm comes, and a job that knew its own slot alone built cold every run,
+  // too late to save each time. Of the other slots host-build's holds the most of what this job compiles (163 of the 179
+  // rows of its longest build; ui-motion's 44), and is saved by the same first run.
+  const steps = docs[".github/workflows/pion-ui.yml"]!.jobs!["pion-ui-check"]!.steps!;
+  const restore = steps.find((s) => s.id === "cas-cache")!;
+  const save = steps.find((s) => s.name?.startsWith("Save Pion CAS"))!;
+  const sha = "${{ steps.pin.outputs.pion_sha }}-";
+  const lock = "${{ hashFiles('pion/ui/pion.lock', 'pion/app/pion.lock') }}-";
+  const own = "pion-ui-cas-linux-x64-v10-";
+  const host = "pion-ui-cas-host-linux-x64-v2-";
+  assert.equal(restore.with!.key, `${own}${sha}${lock}\${{ steps.pin.outputs.src_hash }}`);
+  // (only the exact key makes cache-hit true, so a run that took host-build's still saves this job's own under that key)
+  assert.equal(save.with!.key, restore.with!.key);
+  assert.equal(save.with!.path, restore.with!.path);
+  const keys = String(restore.with!["restore-keys"]).trim().split("\n").map((k) => k.trim());
+  // host-build saves with --drop-ssa --drop-bin, so any slot of this job's own for the compiler, other lockfiles' too,
+  // goes before it: without ssa/ and bin/ the wasm32 builds start cold (~75 s). Its one key takes any lockfiles: one with
+  // these named would have to stand before `${own}${sha}` (test_cas_restore_takes_the_same_lockfiles_first).
+  assert.deepEqual(keys, [`${own}${sha}${lock}`, `${own}${sha}`, `${host}${sha}`]);
+  // Each slot is one some job of this workflow saves, at the same path: actions/cache keys a cache's version
+  // on its path, so another path would never match.
+  const saved = Object.values(docs[".github/workflows/pion-ui.yml"]!.jobs!).flatMap((j) => j.steps ?? [])
+    .filter((s) => s.uses === "actions/cache/save@v6");
+  for (const key of keys) {
+    assert.ok(key.includes(sha), `${key}: never another compiler's`);
+    const slot = key.slice(0, key.indexOf("${{"));
+    const writer = saved.filter((s) => String(s.with?.key).startsWith(`${slot}\${{`));
+    assert.ok(writer.length > 0 && writer.every((s) => s.with!.path === restore.with!.path), `${slot} is saved here`);
+  }
+});
+
+test("pion-ui-check: save-budget saves after another slot's restore or a prewarm, down to 15 s before the job's end", () => {
+  const step = docs[".github/workflows/pion-ui.yml"]!.jobs!["pion-ui-check"]!.steps!.find((s) => s.id === "save-budget")!;
+  const run = (c: { left: number; prewarmed?: boolean; built?: string }) => {
+    const dir = mkdtempSync(join(tmpdir(), "ui-check-budget-"));
+    try {
+      const cas = join(dir, ".cache/pion/cas");
+      for (const d of ["ssa", "bin", "obj", "sig", "ccver"]) mkdirSync(join(cas, d), { recursive: true });
+      const marker = join(dir, "pion-ui-cas-start");
+      writeFileSync(join(cas, "obj/restored"), "another job's row");
+      writeFileSync(marker, "");
+      if (c.built) writeFileSync(join(cas, c.built), "this run's row");
+      const at = (f: string, t: number) => utimesSync(join(dir, f), t, t);
+      at(".cache/pion/cas/obj/restored", 1000);
+      at("pion-ui-cas-start", 2000);
+      if (c.built) at(`.cache/pion/cas/${c.built}`, 3000);
+      writeFileSync(join(dir, "out"), "");
+      writeFileSync(join(dir, "pionc"), `#!/bin/sh\necho "$@" > "${dir}/packed"\n`, { mode: 0o755 });
+      const r = spawnSync("bash", ["-e", "-c", `date() { echo 1000000; }\n${step.run}`], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH!, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, "out"), PIONC: join(dir, "pionc"),
+          JOB_START_EPOCH: "999800", JOB_END: String(1000000 + c.left), PION_CACHE_MAX_MB: "1024",
+          COLD_CAS_PREWARMED: String(c.prewarmed ?? false) },
+      });
+      assert.equal(r.status, 0, r.stderr);
+      return { out: readFileSync(join(dir, "out"), "utf8").trim().split("\n"), packed: existsSync(join(dir, "packed")) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const saves = { out: ["ok=true"], packed: true };
+  const late = { out: ["skipped_budget=true", "ok=false"], packed: false };
+  // The restored rows are older than the marker; what this job built over them is what it saves for.
+  assert.deepEqual(run({ left: 24, built: "sig/new" }), saves);
+  assert.deepEqual(run({ left: 15, built: "ssa/new" }), saves);
+  assert.deepEqual(run({ left: 14, built: "sig/new" }), late);
+  assert.deepEqual(run({ left: 60 }), { out: ["ok=false"], packed: false });
+  // The prewarm's rows are not this slot's yet, whatever was built after them.
+  assert.deepEqual(run({ left: 24, prewarmed: true }), saves);
+  assert.deepEqual(run({ left: 14, prewarmed: true }), late);
 });
 
 test("pion-ui: merge_group cold-pin client-core CAS prewarm probes v2 prefix, writes reach sidecars, preserves testbin/.syms, and skips warm runs", () => {
