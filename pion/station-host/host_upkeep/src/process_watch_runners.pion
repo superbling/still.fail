@@ -1,0 +1,98 @@
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+// A runner records the child it started. For launch-socket this is the client of the spawn service.
+struct LiveRunner {
+  runner : Int
+  pid : Int
+  id : String
+  is_launch_socket : Bool
+}
+
+fn live_runner_of(j : base_codec::Json) -> LiveRunner {
+  let launch = match base_codec::json_get(j, "args") {
+    Some(Arr(args)) if args.length() > 0 => args[0] is Str("launch-socket")
+    _ => false
+  }
+  LiveRunner::{
+    runner: station_common::json_int_field(j, "runner").unwrap_or(0),
+    pid: station_common::json_int_field(j, "pid").unwrap_or(0),
+    id: station_common::json_str_field(j, "id").unwrap_or(""),
+    is_launch_socket: launch,
+  }
+}
+
+fn read_live_runners(w : World, data : String) -> Array[LiveRunner] {
+  let out : Array[LiveRunner] = []
+  let dir = data + "/run/runners"
+  for name in station_sys::read_dir(dir).unwrap_or([]) {
+    if !name.ends_with(".json") { continue }
+    let text = match fs_read(w, dir + "/" + name) { Ok(t) => t; Err(_) => continue }
+    let lr = match base_codec::json_parse(text) { Ok(j) => live_runner_of(j); Err(_) => continue }
+    if lr.runner <= 0 || station_sys::proc_kill(lr.runner, 0, false) != 0 || process_over(lr.runner) { continue }
+    out.push(lr)
+  }
+  out
+}
+
+fn runner_fd_link(pid : Int, fd : Int) -> Option[String] {
+  if station_sys::os_name() != "linux" { return None }
+  station_sys::readlink("/proc/" + pid.to_string() + "/fd/" + fd.to_string())
+}
+
+// launch_socket.c passes the runner's pipes to the service with SCM_RIGHTS. The agent keeps the
+// same ends as the client, even though the service starts it in a separate process tree.
+fn launch_socket_agents(
+  table : Array[WatchedProc],
+  live : Array[LiveRunner],
+  self_pid : Int,
+  fd_link : (Int, Int) -> Option[String],
+) -> Array[(LiveRunner, Int)] {
+  let sockets : Array[LiveRunner] = []
+  for lr in live { if lr.is_launch_socket && lr.pid > 1 { sockets.push(lr) } }
+  if sockets.length() == 0 { return [] }
+  let (by_pid, children) = proc_tree_of(table)
+  let skip : Map[Int, Bool] = Map::new()
+  for lr in live {
+    if lr.runner > 0 { skip.set(lr.runner, true) }
+    if lr.pid > 0 { skip.set(lr.pid, true) }
+  }
+  let roots : Array[Int] = []
+  for p in table {
+    if (p.pid == p.ppid || !by_pid.contains(p.ppid)) && !skip.contains(p.ppid) { roots.push(p.pid) }
+  }
+  let out : Array[(LiveRunner, Int)] = []
+  let found : Map[Int, Bool] = Map::new()
+  // Search once for all clients. Try stdout only for those whose stdin no longer identifies an agent.
+  for fd in 0..<2 {
+    let owners : Map[String, LiveRunner] = Map::new()
+    for lr in sockets {
+      if found.contains(lr.pid) { continue }
+      match fd_link(lr.pid, fd) {
+        Some(pipe) if pipe.starts_with("pipe:[") => owners.set(pipe, lr)
+        _ => ()
+      }
+    }
+    if owners.length() == 0 { continue }
+    // Walk from the roots. A command can inherit its agent's pipe, so stop at the first match on each path.
+    let stack = roots.copy()
+    while stack.length() > 0 {
+      let pid = match stack.pop() { Some(p) => p; None => break }
+      if skip.contains(pid) { continue }
+      if pid > 1 && pid != self_pid {
+        match fd_link(pid, fd) {
+          Some(pipe) => if let Some(lr) = owners.get(pipe) {
+            out.push((lr, pid))
+            found.set(lr.pid, true)
+            skip.set(pid, true)
+            continue
+          }
+          None => ()
+        }
+      }
+      match children.get(pid) { Some(cs) => { for c in cs { stack.push(c) } }; None => () }
+    }
+  }
+  out
+}

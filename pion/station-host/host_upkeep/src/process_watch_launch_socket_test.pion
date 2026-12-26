@@ -1,0 +1,136 @@
+import "base_codec"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn watch_runner(args : Array[String]) -> LiveRunner {
+  let values : Array[base_codec::Json] = []
+  for arg in args { values.push(base_codec::json_str(arg)) }
+  let id = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "video")
+  live_runner_of(base_codec::json_obj([
+    ("runner", base_codec::json_int(100)), ("pid", base_codec::json_int(101)),
+    ("id", base_codec::json_str(id)), ("args", base_codec::json_arr(values)),
+  ]))
+}
+
+test "process watch: launch-socket protects the agent and leaves its commands under pressure" (w : World) {
+  station_sys::set_world(w)
+  let (parent, data) = cp3_tmp_dir("watch-socket")
+  let st = match station_store::Store::open(data + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  pwd_insert(st.db, "video", "/sessions/video", 1L, None)
+  let table = [
+    mp_proc(100, 1, 100, 0L, "stillfail-runner"),
+    mp_proc(101, 100, 100, 0L, "launch-socket"),
+    // The shell inherited stdin. Put it first in the sample to exercise parent selection.
+    mp_proc(201, 200, 734, 1L, "bash"),
+    mp_proc(202, 201, 734, 20L, "ffmpeg"),
+    mp_proc(200, 734, 734, 10L, "claude"),
+    mp_proc(734, 1, 734, 10L, "cage"),
+  ]
+  let lr = watch_runner(["launch-socket", "/run/test.sock", "key", "claude"])
+  let seen = seen_of(w, data, table, [lr], fn() { Map::new() }, self_pid=10, fd_link=fn(pid, fd) {
+    if fd == 0 && (pid == 101 || pid == 200 || pid == 201) { Some("pipe:[9001]") } else { None }
+  })
+  st.db.close()
+  let _ = remove_tree_under_root(parent, data)
+  debug_assert(seen.runners.length() == 2 && seen.runners[0].pid == 101 && seen.runners[1].pid == 200, "only the agent joins the client")
+  debug_assert(seen.runners[1].runner == 100 && seen.runners[1].session == Some("video"), "both belong to one runner")
+  debug_assert(seen.own.contains(200) && !seen.own.contains(201), "only the agent is a runtime")
+  for pid in [100, 101, 200, 201, 202] { debug_assert(pwd_key(seen.whose, pid) == "chat:video", "session for " + pid.to_string()) }
+
+  let watch = MemoryPressureWatch::new()
+  watch.remembered.set(200, (Some("video"), "claude", "old"))
+  let units = pressure_units_of(table, [], seen.runners, 10, watch.remembered)
+  debug_assert(units.length() == 1 && units[0].pids == [201, 202], "only the command tree can be stopped")
+  let u = units[0]
+  debug_assert(u.key == "pid:201" && u.session == Some("video") && !u.orphan, "the shell owns a live command")
+  let signals : Array[(Int, Int)] = []
+  let signal = fn(pid : Int, sig : Int) -> Unit { signals.push((pid, sig)) }
+  watch.step(
+    1000L, Some("critical"), table, 16L * TEST_GIB, [], seen.runners, 10, ["/sessions"],
+    fn(_) { panic("no detached candidate to look up") }, fn(_) { None }, fn() { None },
+    fn(pids) { debug_assert(mp_sort_ints(pids) == [201, 202], "only command PIDs get OOM_FIRST") },
+    signal, None, fn(_) { () }, fn(_) { () }, fn(_, _) { () }, fn(_) { () }, fn(_, _) { () },
+  )
+  watch.flush_due_kills(1000L + STOP_GRACE_MS, signal)
+  debug_assert(signals == [(201, SIGTERM_NUM), (202, SIGTERM_NUM), (201, SIGKILL_NUM), (202, SIGKILL_NUM)], "only the command receives signals")
+
+  table.push(mp_proc(800, 734, 734, 20L, "python3"))
+  let claimed : Map[Int, Bool] = Map::new()
+  for pid in u.pids { claimed.set(pid, true) }
+  let dc = detached_orphan_candidates(table, seen.runners, 10, claimed, Map::new())
+  debug_assert(dc.protected_pids.contains(200) && dc.protected_pids.contains(734) && dc.candidates == [800], "a separate orphan under the same service is still eligible")
+  debug_assert(u.label == "command ffmpeg (pid 202)", u.label)
+}
+
+test "process watch: launch-socket matches pipes only, skips known trees and falls back to stdout" {
+  let lr = watch_runner(["launch-socket"])
+  let direct = watch_runner(["run", "launch-socket"])
+  let table = [
+    mp_proc(10, 1, 10, 0L, "station"),
+    mp_proc(100, 1, 100, 0L, "runner"),
+    mp_proc(101, 100, 100, 0L, "launch-socket"),
+    mp_proc(102, 101, 100, 0L, "helper"),
+    mp_proc(110, 1, 110, 0L, "runner"),
+    mp_proc(111, 110, 110, 0L, "agent"),
+    mp_proc(112, 111, 110, 0L, "sh"),
+    mp_proc(200, 734, 734, 0L, "agent"),
+    mp_proc(300, 734, 734, 0L, "other"),
+  ]
+  let no_read = fn(_ : Int, _ : Int) -> Option[String] { panic("ordinary runners need no fd lookup") }
+  debug_assert(launch_socket_agents(table, [direct, watch_runner([])], 10, no_read).length() == 0, "only args[0] selects the wrapper")
+  let ordinary = LiveRunner::{ ..direct, runner: 110, pid: 111 }
+  let found = launch_socket_agents(table, [lr, ordinary], 10, fn(pid, fd) {
+    if fd == 0 { Some("/dev/null") } else if pid == 300 { None } else { Some("pipe:[9002]") }
+  })
+  debug_assert(found.length() == 1 && found[0].1 == 200, "a shared device never identifies a runtime")
+}
+
+test "process watch: launch-socket shares the scan across sessions and retries only a missing match" {
+  let first = watch_runner(["launch-socket"])
+  let second = LiveRunner::{ ..first, runner: 110, pid: 111, id: "claude-other" }
+  let table = [
+    mp_proc(101, 100, 100, 0L, "launch-socket"),
+    mp_proc(111, 110, 110, 0L, "launch-socket"),
+    mp_proc(200, 734, 734, 0L, "agent"),
+    mp_proc(300, 734, 734, 0L, "agent"),
+    mp_proc(301, 300, 734, 0L, "sh"),
+    mp_proc(400, 1, 400, 0L, "other"),
+  ]
+  let mut reads = 0
+  let found = launch_socket_agents(table, [first, second], 10, fn(pid, fd) {
+    if pid == 400 { reads += 1 }
+    if pid == 101 || pid == 200 {
+      debug_assert(fd == 0, "stdin already matched")
+      return Some("pipe:[9001]")
+    }
+    if pid == 111 && fd == 0 { return Some("pipe:[9002]") }
+    if fd == 1 && (pid == 111 || pid == 300 || pid == 301) { return Some("pipe:[9003]") }
+    None
+  })
+  let owners : Map[Int, String] = Map::new()
+  for pair in found { owners.set(pair.1, pair.0.id) }
+  debug_assert(reads == 2, "one pass per fd")
+  debug_assert(found.length() == 2 && owners.get(200) == Some(first.id) && owners.get(300) == Some(second.id), "each agent once with its own runner")
+}
+
+test "memory pressure: detached and remembered orphan labels follow the largest process while the key stays with the shell" {
+  let table = [
+    WatchedProc::{ pid: 800, ppid: 1, pgid: 800, bytes: 100L * 1024L * 1024L, command: "sh" },
+    mp_proc(801, 800, 800, 20L, "python3"),
+  ]
+  let cwds : Map[Int, String] = Map::new()
+  cwds.set(800, "/sessions/video")
+  cwds.set(801, "/sessions/video")
+  let detached = detached_orphan_units(table, Map::new(), cwds, ["/sessions"], fn(_) { Some("video") })
+  let remembered : Map[Int, (Option[String], String, String)] = Map::new()
+  remembered.set(800, (None, "sh", "old"))
+  remembered.set(801, (Some("video"), "python3", "old"))
+  for units in [detached, pressure_units_of(table, [], [], 10, remembered)] {
+    debug_assert(units.length() == 1, "one orphan tree")
+    let u = units[0]
+    debug_assert(u.key == "orphan:800" && u.orphan && u.pids == [800, 801], "the shell remains the root")
+    debug_assert(u.session == Some("video") && u.bytes == table[0].bytes + table[1].bytes, "session and total for both processes")
+    debug_assert(u.label == "command python3 (pid 801, left running after its shell ended)", u.label)
+  }
+}

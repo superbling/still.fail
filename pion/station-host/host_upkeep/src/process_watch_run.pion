@@ -746,22 +746,6 @@ fn resolve_runner_sessions(db : sql_db::Db, runner_ids : Array[String], on_need_
   Ok(out)
 }
 
-// Reads live runner files in `<data>/run/runners`: `(runner_pid, child_pid, id)`.
-fn read_live_runners(w : World, data : String) -> Array[(Int, Int, String)] {
-  let out : Array[(Int, Int, String)] = []
-  let dir = data + "/run/runners"
-  for name in station_sys::read_dir(dir).unwrap_or([]) {
-    if !name.ends_with(".json") { continue }
-    let j = match fs_read(w, dir + "/" + name) { Ok(t) => match base_codec::json_parse(t) { Ok(j) => j; Err(_) => continue }; Err(_) => continue }
-    let num = fn(k : String) -> Int { match base_codec::json_get(j, k) { Some(Num(d, _)) => d.to_int(); _ => 0 } }
-    let runner = num("runner")
-    if runner <= 0 || station_sys::proc_kill(runner, 0, false) != 0 || process_over(runner) { continue }
-    let id = match base_codec::json_get(j, "id") { Some(Str(s)) => s; _ => "" }
-    out.push((runner, num("pid"), id))
-  }
-  out
-}
-
 fn read_mem_free_total() -> (Option[Int64], Int64) {
   let a = unsafe { ptr_alloc(8L) }
   let t = unsafe { ptr_alloc(8L) }
@@ -1066,13 +1050,15 @@ fn seen_of(
   w : World,
   data : String,
   table : Array[WatchedProc],
-  live_runners : Array[(Int, Int, String)],
+  live_runners : Array[LiveRunner],
   args_of : () -> Map[Int, String],
   is_app : (String) -> Bool = fn(_ : String) -> Bool { false },
   watch_db : Option[WatchDb] = None,
   on_need_dir : () -> Unit = fn() -> Unit { () },
   on_need_process_jobs : () -> Unit = fn() -> Unit { () },
   on_need_sandbox_names : () -> Unit = fn() -> Unit { () },
+  fd_link : (Int, Int) -> Option[String] = runner_fd_link,
+  self_pid : Int = unsafe { getpid() },
 ) -> Seen {
   let at = clock_now_ms(w)
   let mut jobs : Array[(String, Int)] = []
@@ -1080,17 +1066,22 @@ fn seen_of(
   let places : Array[(String, String)] = []
   let home = station_sys::env_homedir()
   let runner_ids : Array[String] = []
-  for lr in live_runners { if lr.2 != "" { runner_ids.push(lr.2) } }
+  for lr in live_runners { if lr.id != "" { runner_ids.push(lr.id) } }
   let mut runner_sessions : Map[String, String] = Map::new()
   let mut arg_owners : Option[Map[String, String]] = None
   let mut args : Map[Int, String] = Map::new()
   // (this process, and its launcher where its parent is one: a shell's or launchd's all under it is not the station's)
-  let station = [unsafe { getpid() }]
+  let station = [self_pid]
   let ppid = station_sys::proc_ppid()
   for p in table { if p.pid == ppid && ppid > 1 && program_of(p.command).starts_with("stillfail") { station.push(ppid) } }
+  let launched = launch_socket_agents(table, live_runners, self_pid, fd_link)
   let runners_of = fn(found : Map[String, String]) -> Array[RunnerSeen] {
     let out : Array[RunnerSeen] = []
-    for lr in live_runners { out.push(RunnerSeen::{ runner: lr.0, pid: lr.1, session: found.get(lr.2) }) }
+    for lr in live_runners { out.push(RunnerSeen::{ runner: lr.runner, pid: lr.pid, session: found.get(lr.id) }) }
+    for pair in launched {
+      let (lr, pid) = pair
+      out.push(RunnerSeen::{ runner: lr.runner, pid: pid, session: found.get(lr.id) })
+    }
     out
   }
   let mut seeded : Option[WhoseSeed] = None
