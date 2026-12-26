@@ -1,4 +1,5 @@
 import "base_codec"
+import "host_runtime"
 import "station_sys"
 
 // Each local account's own Chrome (chrome_account.pion): its screens named apart from another's, its profile its
@@ -244,4 +245,145 @@ test "account migration: never marked nor the old state removed unless all of it
   let _ = station_sys::mkdir_p(unwritten + "/" + ACCOUNT_PROFILE_DIR)
   debug_assert(account_migrate(fn(_c : Array[base_codec::Json]) -> Result[Unit, String] { Ok(()) }, unwritten, keys, false) is Ok(_), "moved")
   debug_assert(account_migrated(unwritten) && station_sys::lstat_raw(unwritten + "/" + LOGIN_BROWSER_STATE).is_none(), "marked, removed")
+}
+
+test "account x11 end: sweep_accounts and end_accounts_now check worker liveness instead of dummy pid 0" (w : World) {
+  station_sys::set_world(w)
+  let dir = account_test_dir("x11-live")
+  let users = UserBrowserScreens::load(dir, false)
+  let host = ChromeHost::new(dir, users, host_runtime::CancelToken::new())
+
+  // 1. Timed-out X11 close: worker still running (empty done channel) must NOT be cleared as Ok(()) on sweep_accounts.
+  let life1 = LoginPageLife::new()
+  if !life1.claim_own() { panic("claim life1 failed") }
+  let ep1 = life1.next_epoch()
+  life1.settle_open()
+  let done1 : Channel[Bool] = Channel::new(1)
+  let stop1 = host_runtime::CancelToken::new()
+  let home1 = dir + "/h1"
+  let dummy1 = ChromeProcess::{ ws: "", http: "", binary: "chrome", headless: false, stop: stop1, pid: 0, started: 0L, profile: dir + "/p1", child: None }
+  let acct1 = AccountChrome::{
+    seq: 1,
+    home: home1,
+    key: "k1",
+    generation: 1L,
+    workspace: "ws1",
+    pool: true,
+    x11: true,
+    process: dummy1,
+    context: "",
+    target: "",
+    startup: Map::new(),
+    life: life1,
+    epoch: ep1,
+    stop: stop1,
+    passkeys: Mutex::new(Map::new()),
+    keys_loaded: true,
+    kept: AtomicInt::new(1),
+    worker: Some(done1),
+    ended: true,
+    closing: true,
+  }
+  life1.settle_gone_of(ep1, Err("the X11 pool browser did not stop in time"))
+  host.accounts.set(home1, acct1)
+  scope(w, fn(s : Scope) -> Unit { host.sweep_accounts(w, s) })
+  if host.accounts.get(home1).is_none() {
+    bsv_rm(dir)
+    panic("sweep_accounts removed live X11 account using dummy pid 0")
+  }
+  if !(life1.browser_gone_of(ep1) is Some(Err(_))) {
+    bsv_rm(dir)
+    panic("sweep_accounts overwrote X11 timeout error while worker is still running")
+  }
+
+  // Once the X11 worker actually signals completion, sweep_accounts settles Ok(()) and releases the account home.
+  let _ = done1.send(true)
+  scope(w, fn(s : Scope) -> Unit { host.sweep_accounts(w, s) })
+  if host.accounts.get(home1).is_some() {
+    bsv_rm(dir)
+    panic("sweep_accounts must release X11 account once worker finishes")
+  }
+  if life1.browser_gone_of(ep1) != Some(Ok(())) {
+    bsv_rm(dir)
+    panic("sweep_accounts must settle Ok(()) once X11 worker finishes")
+  }
+
+  // 2. Station shutdown (`end_accounts_now`): live X11 worker must settle Err, stopped X11 worker settles Ok(()).
+  let life_live = LoginPageLife::new()
+  if !life_live.claim_own() { panic("claim life_live failed") }
+  let ep_live = life_live.next_epoch()
+  life_live.settle_open()
+  let done_live : Channel[Bool] = Channel::new(1)
+  let stop_live = host_runtime::CancelToken::new()
+  let acct_live = AccountChrome::{
+    seq: 2,
+    home: dir + "/h-live",
+    key: "k-live",
+    generation: 1L,
+    workspace: "ws1",
+    pool: true,
+    x11: true,
+    process: ChromeProcess::{ ws: "", http: "", binary: "chrome", headless: false, stop: stop_live, pid: 0, started: 0L, profile: dir + "/p-live", child: None },
+    context: "",
+    target: "",
+    startup: Map::new(),
+    life: life_live,
+    epoch: ep_live,
+    stop: stop_live,
+    passkeys: Mutex::new(Map::new()),
+    keys_loaded: true,
+    kept: AtomicInt::new(0),
+    worker: Some(done_live),
+    ended: false,
+    closing: false,
+  }
+  let life_done = LoginPageLife::new()
+  if !life_done.claim_own() { panic("claim life_done failed") }
+  let ep_done = life_done.next_epoch()
+  life_done.settle_open()
+  let done_done : Channel[Bool] = Channel::new(1)
+  let _ = done_done.send(true)
+  let stop_done = host_runtime::CancelToken::new()
+  let acct_done = AccountChrome::{
+    seq: 3,
+    home: dir + "/h-done",
+    key: "k-done",
+    generation: 1L,
+    workspace: "ws1",
+    pool: true,
+    x11: true,
+    process: ChromeProcess::{ ws: "", http: "", binary: "chrome", headless: false, stop: stop_done, pid: 0, started: 0L, profile: dir + "/p-done", child: None },
+    context: "",
+    target: "",
+    startup: Map::new(),
+    life: life_done,
+    epoch: ep_done,
+    stop: stop_done,
+    passkeys: Mutex::new(Map::new()),
+    keys_loaded: true,
+    kept: AtomicInt::new(1),
+    worker: Some(done_done),
+    ended: true,
+    closing: true,
+  }
+  host.accounts.set(acct_live.home, acct_live)
+  host.accounts.set(acct_done.home, acct_done)
+  host.end_accounts_now()
+  if !host_runtime::cancelled(stop_live) {
+    bsv_rm(dir)
+    panic("end_accounts_now must cancel unclosed X11 account stop token")
+  }
+  if !(life_live.browser_gone_of(ep_live) is Some(Err(_))) {
+    bsv_rm(dir)
+    panic("end_accounts_now must report Err for still-live X11 worker")
+  }
+  if life_done.browser_gone_of(ep_done) != Some(Ok(())) {
+    bsv_rm(dir)
+    panic("end_accounts_now must settle Ok(()) for stopped X11 worker")
+  }
+  if host.accounts.length() != 0 {
+    bsv_rm(dir)
+    panic("end_accounts_now must clear accounts map")
+  }
+  bsv_rm(dir)
 }
