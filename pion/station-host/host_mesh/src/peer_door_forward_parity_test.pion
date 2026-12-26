@@ -374,6 +374,48 @@ test "peer-http parity: gateway timeout produces 504 Gateway Timeout with offlin
   debug_assert(reply_502.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "502 status: " + reply_502)
 }
 
+test "peer-http: the gateway's connection is closed only once it was told why it is carried nowhere" {
+  let (p, _front) = pr_make_plane()
+  let ops : Array[String] = []
+  p.gate.shell_tap = Some(fn(op : String, args : String, bytes : Option[Bytes]) -> Unit {
+    if op.starts_with("tcp.") { ops.push(op + args + (match bytes { Some(b) => " " + b.to_string(); None => "" })) }
+  })
+  let ask = fn(tcp : Int64, station : String) -> Unit {
+    p.gate.calls.set(tcp, GateCall::GateRead(GateConn::{ tcp: tcp, buf: StringBuilder::new() }))
+    let line = "{\"station\":\"" + station + "\",\"port\":8080}\n"
+    debug_assert(p.gate_completed(host_shim::ShellDone::{ id: tcp, error: "", json: "{}", bytes: Some(line.to_bytes()) }, 1000L, WR_SECS), "asked")
+    pdf_flush_relays(p, "st-b")
+  }
+  let call = fn(which : (ForwardCall) -> Bool) -> Int64 {
+    for id in p.forwards.calls.keys() { if which(p.forwards.calls[id]) { return id } }
+    panic("no such call")
+  }
+  let dialing = fn(tcp : Int64) -> Int64 { call(fn(c : ForwardCall) -> Bool { match c { Tunneling(t) => t.tcp == tcp; _ => false } }) }
+  // (a close asked beside the write cuts it short: the door then answered with no reason, and 502 for a timeout)
+  let told = fn(tcp : Int64, said : String) -> Unit {
+    let at = "{\"id\":" + tcp.to_string() + "}"
+    debug_assert(ops.length() == 1 && ops[0].starts_with("tcp.write" + at + " " + said), "told, and no more yet: " + ops.join("; "))
+    let written = call(fn(c : ForwardCall) -> Bool { match c { LastSaid(id) => id == tcp; _ => false } })
+    debug_assert(p.forward_completed(host_shim::ShellDone::{ id: written, error: "", json: "{}", bytes: None }, 1000L, WR_SECS), "written")
+    debug_assert(ops.length() == 2 && ops[1] == "tcp.close" + at, "then closed: " + ops.join("; "))
+    ops.clear()
+  }
+  ask(66L, "st-b")
+  p.forwards_tick(1000L + TUNNEL_MS)
+  told(66L, "timeout station st-b did not answer")
+  ask(67L, "st-b")
+  debug_assert(p.forward_completed(host_shim::ShellDone::{ id: dialing(67L), error: "refused", json: "{}", bytes: None }, 1000L, WR_SECS), "refused")
+  told(67L, "no station st-b cannot be reached: refused")
+  ask(68L, "nobody")
+  told(68L, "no no station nobody")
+  ask(69L, "st-b")
+  if let Tunneling(t) = p.forwards.calls[dialing(69L)] { p.refuse_tunnel(t, RIG_NOT_BROUGHT) }
+  told(69L, GREET_UNSENT + RIG_NOT_BROUGHT)
+  p.net.endpoint = -1L
+  ask(70L, "st-b")
+  told(70L, "no this station is not on the mesh yet")
+}
+
 fn pdf_has_shell_op(ops : Array[String], prefix : String, needle : String) -> Bool {
   for entry in ops {
     if entry.starts_with(prefix) && entry.contains(needle) {
