@@ -109,21 +109,141 @@ pub enum PruneStep {
   Over
 }
 
-/// `closedPast`: what one step of letting go of the jobs over past the latest `CLOSED_JOBS_KEPT` written (by `rowid`)
-/// looks at: the oldest first, of those after `after` (the `rowid` the step before reached), at most `most`; none
-/// where none is left past them. Its reads walk the table's own order from either end, no index, and stop at once: of
-/// a database within them, one short look, and nothing written.
-pub fn closed_past(db : sql::Sql, after : Int64, most : Int) -> sql::SqlResult[Option[Array[ClosedFound]]] {
-  // (a newer core's database, held read-only: nothing let go of)
-  if db.is_read_only() {
-    return sql::SqlResult::Ok(None)
+pub let JOB_PRUNE_SCAN_PAGE_MAX : Int = 4096
+let JOB_PRUNE_INT64_MIN : Int64 = -9223372036854775807L - 1L
+let JOB_PRUNE_WATCH_KEY : String = "jobs_prune"
+
+let CLOSED_PAST_EDGE_SQL : String = "SELECT rowid FROM job NOT INDEXED WHERE open = 0 ORDER BY rowid DESC LIMIT 1 OFFSET ?"
+let CLOSED_PAST_RANGE_SQL : String = "SELECT rowid, station, id FROM job NOT INDEXED WHERE rowid > ? AND rowid < ? AND open = 0 ORDER BY rowid LIMIT ?"
+let CLOSED_PAST_MAX_ROWID_SQL : String = "SELECT MAX(rowid) FROM job"
+let CLOSED_PAST_EDGE_PAGE_SQL : String = "SELECT rowid, open FROM job NOT INDEXED WHERE rowid <= ? ORDER BY rowid DESC LIMIT ?"
+let CLOSED_PAST_RANGE_PAGE_SQL : String = "SELECT rowid, open, CASE WHEN open = 0 THEN station ELSE '' END, CASE WHEN open = 0 THEN id ELSE '' END FROM job NOT INDEXED WHERE rowid > ? AND rowid < ? ORDER BY rowid LIMIT ?"
+
+/// Clamps a `jobs.prune` batch size into `[1, CLOSED_JOBS_STEP]` (never negative `LIMIT`, never past 500 rows).
+pub fn clamp_prune_limit(n : Int) -> Int {
+  if n < 1 { 1 } else if n > CLOSED_JOBS_STEP { CLOSED_JOBS_STEP } else { n }
+}
+
+/// Cross-turn state machine for budgeted `jobs.prune` (`maint_prune_step`). Budgeted calls run at most one budgeted
+/// SQL statement per turn: Phase 1 finds the `CLOSED_JOBS_KEPT`-th newest closed `rowid` (`edge`), Phase 2 scans
+/// `(scan_after, edge)`, and Phase 3 deletes slices of `found`. If a fast-path `NOT INDEXED` scan hits `Out`,
+/// bounded physical `rowid` paging guarantees monotonic forward progress even across long runs of `open = 1` rows.
+pub struct JobPruneState {
+  pub mut delete_after : Int64
+  pub mut scan_after : Int64
+  guard_ : DbGuard
+  mut db_ref : Option[sql::Sql]
+  mut watch : Option[sql::WatchLease]
+  pub mut out_shrank : Bool
+  pub mut edge : Option[Int64]
+  pub mut edge_fallback : Bool
+  pub mut edge_before : Option[Int64]
+  pub mut edge_closed : Int
+  pub mut range_fallback : Bool
+  pub mut scan_page : Int
+  pub mut scan_ok : Int
+  pub mut found : Option[Array[ClosedFound]]
+}
+
+pub fn JobPruneState::new() -> JobPruneState {
+  JobPruneState::{
+    delete_after: 0L,
+    scan_after: 0L,
+    guard_: DbGuard::new(["job"], require_trusted=false),
+    db_ref: None,
+    watch: None,
+    out_shrank: false,
+    edge: None,
+    edge_fallback: false,
+    edge_before: None,
+    edge_closed: 0,
+    range_fallback: false,
+    scan_page: JOB_PRUNE_SCAN_PAGE_MAX,
+    scan_ok: 0,
+    found: None,
   }
-  let edge = match kept_num(db, "SELECT rowid FROM job NOT INDEXED WHERE open = 0 ORDER BY rowid DESC LIMIT 1 OFFSET ?", [sql::SqlParam::Int(CLOSED_JOBS_KEPT - 1)]) {
-    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(Some(v)) => v
-    sql::SqlResult::Ok(None) => return sql::SqlResult::Ok(None)
+}
+
+/// Returns `false` only when the last `Out` entered physical fallback paging or shrank `scan_page` (so `cc_maint.pion`
+/// skips backoff while fallback paging shrinks down to 1); returns `true` for `MAX(rowid)`, `scan_page` stuck at 1, and
+/// Phase 3 `DELETE` `Out`.
+pub fn JobPruneState::at_least(self : JobPruneState) -> Bool {
+  !self.out_shrank
+}
+
+fn JobPruneState::has_scan_state(self : JobPruneState) -> Bool {
+  self.edge.is_some() || self.edge_fallback || self.range_fallback || self.found.is_some()
+}
+
+fn JobPruneState::same_db(self : JobPruneState, db : sql::Sql) -> Bool {
+  match self.db_ref {
+    Some(prev) => physical_equal(prev, db)
+    None => true
   }
-  match rows_typed(db, "SELECT rowid, station, id FROM job NOT INDEXED WHERE rowid > ? AND rowid < ? AND open = 0 ORDER BY rowid LIMIT ?", [
+}
+
+pub fn JobPruneState::release_watch(self : JobPruneState) -> Unit {
+  match self.watch {
+    Some(w) => {
+      w.release()
+      self.watch = None
+    }
+    None => ()
+  }
+}
+
+fn JobPruneState::pin_guard(self : JobPruneState, db : sql::Sql) -> Unit {
+  self.release_watch()
+  match self.guard_.settle(db) {
+    DbSettle::Unusable => self.reset_scan()
+    _ => {
+      self.db_ref = Some(db)
+      self.watch = Some(db.watch_table("job", JOB_PRUNE_WATCH_KEY, false))
+    }
+  }
+}
+
+fn JobPruneState::reset_scan(self : JobPruneState) -> Unit {
+  self.release_watch()
+  self.db_ref = None
+  self.out_shrank = false
+  self.edge = None
+  self.edge_fallback = false
+  self.edge_before = None
+  self.edge_closed = 0
+  self.range_fallback = false
+  self.scan_page = JOB_PRUNE_SCAN_PAGE_MAX
+  self.scan_ok = 0
+  self.found = None
+  self.guard_.clear()
+  self.scan_after = self.delete_after
+}
+
+fn JobPruneState::reset_all(self : JobPruneState) -> Unit {
+  self.reset_scan()
+  self.delete_after = 0L
+  self.scan_after = 0L
+}
+
+fn JobPruneState::note_scan_ok(self : JobPruneState) -> Unit {
+  self.scan_ok += 1
+  if self.scan_ok >= MAINT_GROW_AFTER {
+    self.scan_ok = 0
+    let doubled = self.scan_page * 2
+    self.scan_page = if doubled > JOB_PRUNE_SCAN_PAGE_MAX { JOB_PRUNE_SCAN_PAGE_MAX } else { doubled }
+  }
+}
+
+fn JobPruneState::note_scan_out(self : JobPruneState) -> Unit {
+  self.scan_ok = 0
+  if self.scan_page > 1 {
+    let half = self.scan_page / 2
+    self.scan_page = if half < 1 { 1 } else { half }
+  }
+}
+
+fn closed_past_range(db : sql::Sql, after : Int64, edge : Int64, most : Int) -> sql::SqlResult[Option[Array[ClosedFound]]] {
+  match rows_typed(db, CLOSED_PAST_RANGE_SQL, [
     sql::SqlParam::Int64(after),
     sql::SqlParam::Int64(edge),
     sql::SqlParam::Int(most),
@@ -133,9 +253,91 @@ pub fn closed_past(db : sql::Sql, after : Int64, most : Int) -> sql::SqlResult[O
   }
 }
 
+fn closed_past_whole(db : sql::Sql, after : Int64, most : Int) -> sql::Within[Option[Array[ClosedFound]]] {
+  match closed_past(db, after, most) {
+    sql::SqlResult::Ok(rows) => sql::Within::Done(rows)
+    sql::SqlResult::Err(e) => sql::Within::Failed(e)
+  }
+}
+
+fn closed_past_range_whole(db : sql::Sql, after : Int64, edge : Int64, most : Int) -> sql::Within[Option[Array[ClosedFound]]] {
+  match closed_past_range(db, after, edge, most) {
+    sql::SqlResult::Ok(rows) => sql::Within::Done(rows)
+    sql::SqlResult::Err(e) => sql::Within::Failed(e)
+  }
+}
+
+/// `closedPast`: what one step of letting go of the jobs over past the latest `CLOSED_JOBS_KEPT` written (by `rowid`)
+/// looks at: the oldest first, of those after `after` (the `rowid` the step before reached), at most `most`; none
+/// where none is left past them. Its reads walk the table's own order from either end, no index, and stop at once: of
+/// a database within them, one short look, and nothing written.
+pub fn closed_past(db : sql::Sql, after : Int64, most : Int) -> sql::SqlResult[Option[Array[ClosedFound]]] {
+  // (a newer core's database, held read-only: nothing let go of)
+  if db.is_read_only() {
+    return sql::SqlResult::Ok(None)
+  }
+  let edge = match kept_num(db, CLOSED_PAST_EDGE_SQL, [sql::SqlParam::Int(CLOSED_JOBS_KEPT - 1)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(Some(v)) => v
+    sql::SqlResult::Ok(None) => return sql::SqlResult::Ok(None)
+  }
+  closed_past_range(db, after, edge, most)
+}
+
+/// `closed_past` as a step of the register reads it under `b` (outside any write transaction): both `NOT INDEXED`
+/// scans run under `all_within`, honoring `steps`, `ms`, and `give_way`, with no write lock held. Falls back to
+/// `closed_past` only when `b` is `None` or the host refuses budgets with `MAINT_NO_BUDGETS`; any other refusal is
+/// returned as-is.
+pub fn closed_past_within(db : sql::Sql, b : Option[sql::Budget], after : Int64, most : Int) -> sql::Within[Option[Array[ClosedFound]]] {
+  // (a newer core's database, held read-only: nothing let go of)
+  if db.is_read_only() {
+    return sql::Within::Done(None)
+  }
+  let limit = clamp_prune_limit(most)
+  let budget = match b {
+    Some(budget) => budget
+    None => return closed_past_whole(db, after, limit)
+  }
+  let edge = match db.all_within(budget, CLOSED_PAST_EDGE_SQL, [base_codec::json_int(CLOSED_JOBS_KEPT - 1)]) {
+    sql::Within::Done(rows) =>
+    if rows.length() == 0 {
+      return sql::Within::Done(None)
+    } else {
+      match sql::col_opt_int64(rows[0], 0) {
+        Some(v) => v
+        None => return sql::Within::Done(None)
+      }
+    }
+    sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => return closed_past_whole(db, after, limit)
+    sql::Within::Refused(why) => return sql::Within::Refused(why)
+    sql::Within::Out(j) => return sql::Within::Out(j)
+    sql::Within::Failed(e) => return sql::Within::Failed(e)
+  }
+  match db.all_within(budget, CLOSED_PAST_RANGE_SQL, [
+    base_codec::json_int64(after),
+    base_codec::json_int64(edge),
+    base_codec::json_int(limit),
+  ]) {
+    sql::Within::Done(rows) => {
+      if rows.length() == 0 {
+        return sql::Within::Done(None)
+      }
+      let out : Array[ClosedFound] = Array::with_capacity(rows.length())
+      for r in rows {
+        out.push(ClosedFound::{ rowid: sql::col_int64(r, 0), station: sql::col_text(r, 1), id: sql::col_text(r, 2) })
+      }
+      sql::Within::Done(Some(out))
+    }
+    sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => closed_past_range_whole(db, after, edge, limit)
+    sql::Within::Refused(why) => sql::Within::Refused(why)
+    sql::Within::Out(j) => sql::Within::Out(j)
+    sql::Within::Failed(e) => sql::Within::Failed(e)
+  }
+}
+
 /// `pruneClosed`: those `closed_past` found let go of, sparing those `spared` (shown), in a step of the caller's own
-/// (`maint_prune`): the `rowid` it reached. One statement lets go of them all (a step's 200 rows by one `DELETE` each
-/// took 199 statements on a phone), one row by its key, none none.
+/// (`maint_prune_step`): the `rowid` it reached. One statement lets go of them all (a step's 200 rows by one `DELETE`
+/// each took 199 statements on a phone), one row by its key, none none.
 pub fn prune_found(db : sql::Sql, found : Array[ClosedFound], spared : (String, String) -> Bool) -> sql::SqlResult[Int64] {
   let gone : Array[Int64] = []
   for r in found {
@@ -145,7 +347,7 @@ pub fn prune_found(db : sql::Sql, found : Array[ClosedFound], spared : (String, 
   }
   let g = JobGens::of(db)
   let res = if gone.length() == 1 {
-    db.run_typed("DELETE FROM job WHERE rowid = ?", params=[sql::SqlParam::Int64(gone[0])])
+    db.run_typed("DELETE FROM job WHERE rowid = ? AND open = 0", params=[sql::SqlParam::Int64(gone[0])])
   } else if gone.length() > 1 {
     let sb = StringBuilder::new()
     sb.write_string("[")
@@ -154,7 +356,7 @@ pub fn prune_found(db : sql::Sql, found : Array[ClosedFound], spared : (String, 
       sb.write_string(gone[i].to_string())
     }
     sb.write_string("]")
-    db.run_typed("DELETE FROM job WHERE rowid IN (SELECT value FROM json_each(?))", params=[sql::SqlParam::Text(sb.to_string())])
+    db.run_typed("DELETE FROM job WHERE rowid IN (SELECT value FROM json_each(?)) AND open = 0", params=[sql::SqlParam::Text(sb.to_string())])
   } else {
     sql::SqlResult::Ok(0)
   }

@@ -730,13 +730,328 @@ pub fn maint_remake(db : sql::Sql, b : Option[sql::Budget], n : Int) -> MaintSte
   )
 }
 
-/// The jobs over past what is kept let go of, `n` from `after` (account.ts `pruneTask`): the `rowid` reached, none
-/// where none is left (nothing written then), or how the step ended.
-pub fn maint_prune(db : sql::Sql, b : Option[sql::Budget], after : Int64, n : Int, spared : (String, String) -> Bool) -> (MaintStepped, Int64) {
-  let found = match closed_past(db, after, n) {
-    sql::SqlResult::Err(e) => return (maint_failed(e), after)
-    sql::SqlResult::Ok(None) => return (MaintStepped::More(false), after)
+fn maint_prune_unbudgeted(db : sql::Sql, state : JobPruneState, limit : Int, spared : (String, String) -> Bool) -> MaintStepped {
+  if !state.same_db(db) {
+    state.reset_all()
+  }
+  match db.flush_soon() {
+    sql::SqlResult::Err(e) => return maint_failed(e)
+    sql::SqlResult::Ok(_) => ()
+  }
+  if (state.has_scan_state() || state.delete_after > 0L) && state.guard_.is_valid() && !state.guard_.keep_watched(db, JOB_PRUNE_WATCH_KEY) {
+    state.reset_all()
+  }
+  let found = match closed_past(db, state.delete_after, limit) {
+    sql::SqlResult::Err(e) => return maint_failed(e)
+    sql::SqlResult::Ok(None) => {
+      state.reset_all()
+      return MaintStepped::More(false)
+    }
     sql::SqlResult::Ok(Some(rows)) => rows
+  }
+  match maint_within(db, None, fn(d : sql::Sql) -> sql::SqlResult[Int64] { prune_found(d, found, spared) }) {
+    sql::Within::Done(at) => {
+      if at > state.delete_after { state.delete_after = at }
+      state.reset_scan()
+      state.pin_guard(db)
+      MaintStepped::More(true)
+    }
+    sql::Within::Out(_) => MaintStepped::Out
+    sql::Within::Refused(why) => MaintStepped::Refused(why)
+    sql::Within::Failed(e) => maint_failed(e)
+  }
+}
+
+/// One step of `jobs.prune` using `state`. In budgeted mode (`b` is `Some`), executes at most one budgeted SQL
+/// statement per call: Phase 1 finds `edge`, Phase 2 scans `(scan_after, edge)`, and Phase 3 deletes a clamped slice
+/// of `found` under `maint_within`. Falls back to bounded physical `rowid` paging when a fast-path `NOT INDEXED` scan
+/// hits `Out`, keeps cached scan state across accounted-for in-place `open = 1` writes via `DbGuard::keep_watched`, and
+/// resets state conservatively whenever `job` changes in any unwatched way.
+pub fn maint_prune_step(db : sql::Sql, b : Option[sql::Budget], state : JobPruneState, n : Int, spared : (String, String) -> Bool) -> MaintStepped {
+  state.out_shrank = false
+  if db.is_read_only() {
+    state.reset_all()
+    return MaintStepped::More(false)
+  }
+  let limit = clamp_prune_limit(n)
+  let budget = match b {
+    Some(budget) => budget
+    None => return maint_prune_unbudgeted(db, state, limit, spared)
+  }
+  if !state.same_db(db) {
+    state.reset_all()
+  }
+  // Flush pending `soon` writes before checking `DbGuard` in Phase 3 so a `within_step` rollback refresh can never
+  // mask a queued write to `job` that `within_step` itself would have flushed first.
+  if state.found.is_some() {
+    match db.flush_soon() {
+      sql::SqlResult::Err(e) => return maint_failed(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  if (state.has_scan_state() || state.delete_after > 0L) && state.guard_.is_valid() && !state.guard_.keep_watched(db, JOB_PRUNE_WATCH_KEY) {
+    state.reset_all()
+  }
+  // Phase 3: delete a slice of `found` (re-checking `spared` inside the write transaction and guarding `open = 0`).
+  match state.found {
+    Some(rows) => {
+      if rows.length() == 0 {
+        state.found = None
+        return MaintStepped::More(true)
+      }
+      let take = if rows.length() < limit { rows.length() } else { limit }
+      let batch : Array[ClosedFound] = if take == rows.length() {
+        rows
+      } else {
+        let out : Array[ClosedFound] = Array::with_capacity(take)
+        for i in 0..<take { out.push(rows[i]) }
+        out
+      }
+      return match maint_within(db, Some(budget), fn(d : sql::Sql) -> sql::SqlResult[Int64] { prune_found(d, batch, spared) }) {
+        sql::Within::Done(at) => {
+          if at > state.delete_after { state.delete_after = at }
+          if take < rows.length() {
+            let rest : Array[ClosedFound] = Array::with_capacity(rows.length() - take)
+            for i in take..<rows.length() { rest.push(rows[i]) }
+            state.found = Some(rest)
+          } else {
+            state.found = None
+            if at > state.scan_after { state.scan_after = at }
+          }
+          // Deleting rows strictly below `edge` leaves the newest `CLOSED_JOBS_KEPT` closed rows untouched.
+          state.pin_guard(db)
+          MaintStepped::More(true)
+        }
+        sql::Within::Out(_) => {
+          // `within_step` rolled back (bumping `any_table_gen`); re-pin `guard_` so `found` stays alive and the halved
+          // `n` slices a smaller prefix next turn instead of restarting Phase 1. Keep `out_shrank` false so repeated
+          // Phase 3 `Out` enters backoff once `n` reaches 1.
+          state.pin_guard(db)
+          MaintStepped::Out
+        }
+        sql::Within::Refused(why) => MaintStepped::Refused(why)
+        sql::Within::Failed(e) => maint_failed(e)
+      }
+    }
+    None => ()
+  }
+  // Phase 1: locate the `CLOSED_JOBS_KEPT`-th newest closed rowid (`edge`).
+  let edge = match state.edge {
+    Some(e) => e
+    None =>
+    if !state.edge_fallback {
+      return match db.all_within(budget, CLOSED_PAST_EDGE_SQL, [base_codec::json_int(CLOSED_JOBS_KEPT - 1)]) {
+        sql::Within::Done(rows) =>
+        if rows.length() == 0 {
+          state.reset_all()
+          MaintStepped::More(false)
+        } else {
+          match sql::col_opt_int64(rows[0], 0) {
+            Some(v) => {
+              state.pin_guard(db)
+              state.edge = Some(v)
+              state.scan_after = state.delete_after
+              if v > JOB_PRUNE_INT64_MIN && state.delete_after < v - 1L {
+                MaintStepped::More(true)
+              } else {
+                state.reset_all()
+                MaintStepped::More(false)
+              }
+            }
+            None => {
+              state.reset_all()
+              MaintStepped::More(false)
+            }
+          }
+        }
+        sql::Within::Out(_) => {
+          state.edge_fallback = true
+          state.pin_guard(db)
+          state.edge_before = None
+          state.edge_closed = 0
+          state.scan_page = JOB_PRUNE_SCAN_PAGE_MAX
+          state.scan_ok = 0
+          state.out_shrank = true
+          MaintStepped::Out
+        }
+        sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => maint_prune_unbudgeted(db, state, limit, spared)
+        sql::Within::Refused(why) => MaintStepped::Refused(why)
+        sql::Within::Failed(e) => maint_failed(e)
+      }
+    } else {
+      match state.edge_before {
+        None =>
+        return match db.all_within(budget, CLOSED_PAST_MAX_ROWID_SQL, []) {
+          sql::Within::Done(rows) =>
+          if rows.length() == 0 {
+            state.reset_all()
+            MaintStepped::More(false)
+          } else {
+            match sql::col_opt_int64(rows[0], 0) {
+              Some(max_id) => {
+                state.pin_guard(db)
+                state.edge_before = Some(max_id)
+                MaintStepped::More(true)
+              }
+              None => {
+                state.reset_all()
+                MaintStepped::More(false)
+              }
+            }
+          }
+          sql::Within::Out(_) => MaintStepped::Out
+          sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => maint_prune_unbudgeted(db, state, limit, spared)
+          sql::Within::Refused(why) => MaintStepped::Refused(why)
+          sql::Within::Failed(e) => maint_failed(e)
+        }
+        Some(before) =>
+        return match db.all_within(budget, CLOSED_PAST_EDGE_PAGE_SQL, [base_codec::json_int64(before), base_codec::json_int(state.scan_page)]) {
+          sql::Within::Done(rows) => {
+            if rows.length() == 0 {
+              state.reset_all()
+              return MaintStepped::More(false)
+            }
+            for r in rows {
+              if sql::col_int(r, 1) == 0 {
+                state.edge_closed += 1
+                if state.edge_closed == CLOSED_JOBS_KEPT {
+                  let rowid = sql::col_int64(r, 0)
+                  state.edge_fallback = false
+                  state.edge_before = None
+                  state.edge_closed = 0
+                  state.range_fallback = false
+                  state.scan_page = JOB_PRUNE_SCAN_PAGE_MAX
+                  state.scan_ok = 0
+                  state.pin_guard(db)
+                  state.edge = Some(rowid)
+                  state.scan_after = state.delete_after
+                  return if rowid > JOB_PRUNE_INT64_MIN && state.delete_after < rowid - 1L {
+                    MaintStepped::More(true)
+                  } else {
+                    state.reset_all()
+                    MaintStepped::More(false)
+                  }
+                }
+              }
+            }
+            let last_rowid = sql::col_int64(rows[rows.length() - 1], 0)
+            if rows.length() < state.scan_page || last_rowid == JOB_PRUNE_INT64_MIN {
+              state.reset_all()
+              return MaintStepped::More(false)
+            }
+            state.edge_before = Some(last_rowid - 1L)
+            state.note_scan_ok()
+            MaintStepped::More(true)
+          }
+          sql::Within::Out(_) => {
+            let prev_page = state.scan_page
+            state.note_scan_out()
+            state.out_shrank = state.scan_page < prev_page
+            MaintStepped::Out
+          }
+          sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => maint_prune_unbudgeted(db, state, limit, spared)
+          sql::Within::Refused(why) => MaintStepped::Refused(why)
+          sql::Within::Failed(e) => maint_failed(e)
+        }
+      }
+    }
+  }
+  // Phase 2: scan closed rows in `(scan_after, edge)`.
+  if edge == JOB_PRUNE_INT64_MIN || state.scan_after >= edge - 1L {
+    state.reset_all()
+    return MaintStepped::More(false)
+  }
+  if !state.range_fallback {
+    return match db.all_within(budget, CLOSED_PAST_RANGE_SQL, [
+      base_codec::json_int64(state.scan_after),
+      base_codec::json_int64(edge),
+      base_codec::json_int(limit),
+    ]) {
+      sql::Within::Done(rows) => {
+        if rows.length() == 0 {
+          state.reset_all()
+          return MaintStepped::More(false)
+        }
+        let out : Array[ClosedFound] = Array::with_capacity(rows.length())
+        for r in rows {
+          out.push(ClosedFound::{ rowid: sql::col_int64(r, 0), station: sql::col_text(r, 1), id: sql::col_text(r, 2) })
+        }
+        state.found = Some(out)
+        MaintStepped::More(true)
+      }
+      sql::Within::Out(_) => {
+        state.range_fallback = true
+        state.scan_page = JOB_PRUNE_SCAN_PAGE_MAX
+        state.scan_ok = 0
+        state.out_shrank = true
+        MaintStepped::Out
+      }
+      sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => maint_prune_unbudgeted(db, state, limit, spared)
+      sql::Within::Refused(why) => MaintStepped::Refused(why)
+      sql::Within::Failed(e) => maint_failed(e)
+    }
+  }
+  match db.all_within(budget, CLOSED_PAST_RANGE_PAGE_SQL, [
+    base_codec::json_int64(state.scan_after),
+    base_codec::json_int64(edge),
+    base_codec::json_int(state.scan_page),
+  ]) {
+    sql::Within::Done(rows) => {
+      if rows.length() == 0 {
+        state.reset_all()
+        return MaintStepped::More(false)
+      }
+      let found : Array[ClosedFound] = []
+      let mut hit_limit = false
+      for r in rows {
+        if sql::col_int(r, 1) == 0 {
+          found.push(ClosedFound::{
+            rowid: sql::col_int64(r, 0),
+            station: sql::col_text(r, 2),
+            id: sql::col_text(r, 3),
+          })
+          if found.length() >= limit {
+            hit_limit = true
+            break
+          }
+        }
+      }
+      if found.length() > 0 {
+        state.found = Some(found)
+        state.scan_after = if hit_limit { found[found.length() - 1].rowid } else { sql::col_int64(rows[rows.length() - 1], 0) }
+        state.note_scan_ok()
+        return MaintStepped::More(true)
+      }
+      state.scan_after = sql::col_int64(rows[rows.length() - 1], 0)
+      if rows.length() < state.scan_page || state.scan_after >= edge - 1L {
+        state.reset_all()
+        return MaintStepped::More(false)
+      }
+      state.note_scan_ok()
+      MaintStepped::More(true)
+    }
+    sql::Within::Out(_) => {
+      let prev_page = state.scan_page
+      state.note_scan_out()
+      state.out_shrank = state.scan_page < prev_page
+      MaintStepped::Out
+    }
+    sql::Within::Refused(why) if why == MAINT_NO_BUDGETS => maint_prune_unbudgeted(db, state, limit, spared)
+    sql::Within::Refused(why) => MaintStepped::Refused(why)
+    sql::Within::Failed(e) => maint_failed(e)
+  }
+}
+
+/// Compatibility wrapper for callers without a persistent `JobPruneState`: runs `closed_past_within` and `prune_found`
+/// with `n` clamped to `[1, CLOSED_JOBS_STEP]`. New callers should use `maint_prune_step`.
+pub fn maint_prune(db : sql::Sql, b : Option[sql::Budget], after : Int64, n : Int, spared : (String, String) -> Bool) -> (MaintStepped, Int64) {
+  let limit = clamp_prune_limit(n)
+  let found = match closed_past_within(db, b, after, limit) {
+    sql::Within::Done(None) => return (MaintStepped::More(false), after)
+    sql::Within::Done(Some(rows)) => rows
+    sql::Within::Out(_) => return (MaintStepped::Out, after)
+    sql::Within::Refused(why) => return (MaintStepped::Refused(why), after)
+    sql::Within::Failed(e) => return (maint_failed(e), after)
   }
   match maint_within(db, b, fn(d : sql::Sql) -> sql::SqlResult[Int64] { prune_found(d, found, spared) }) {
     sql::Within::Done(at) => (MaintStepped::More(true), at)
