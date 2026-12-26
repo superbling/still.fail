@@ -1,0 +1,612 @@
+// Zero-sleep matrix tests for unlocked v1 legacy migration in `live_publish`:
+// 1. Same-gen (direct CAS) and cross-gen (bundle) v1 upgrades with multi-log stepping,
+//    `LIVE_STEP_YIELDED`, `live_stale` (`settled`), and `retained_logs` across N>=4 rounds,
+//    asserting 0 locked legacy head/file GETs, 0 locked inventory LIST/HEAD/bundle GETs,
+//    0 locked log PUTs, 0 locked verify_direct/verify_small ops, and 0 locked DELETEs.
+// 2. Concurrent non-conflicting writer (`seal_batch_commit` style `mod_seq` bump) commits
+//    in a single Phase 2 pass with 0 locked verify_direct/verify_small ops.
+// 3. Concurrent conflicting writers replacing/tampering `c:`, `b:s:`, or `p:` between
+//    unlocked `verify_legacy_reuse` and Phase 2 force `Retry(true)` and fail closed,
+//    leaving the v1 legacy head and objects intact.
+// 4. Concurrent writer racing `c:<stored>` while Phase 1B recovers raw CAS triggers
+//    `adopted_new` protection -> `Retry(true)` -> unlocked verification fails closed.
+import "crypto"
+import "host_runtime"
+import "station_replica"
+import "station_sys"
+
+struct LegacyHookCounts {
+  mut locked_legacy_gets : Int
+  mut locked_inv_ops : Int
+  mut locked_log_puts : Int
+  mut locked_verify_ops : Int
+  mut locked_deletes : Int
+  mut locked_non_idx_deletes : Int
+  mut unlocked_verify_ops : Int
+  mut log_puts : Int
+  mut head_puts : Int
+}
+
+fn LegacyHookCounts::new() -> LegacyHookCounts {
+  LegacyHookCounts::{
+    locked_legacy_gets: 0,
+    locked_inv_ops: 0,
+    locked_log_puts: 0,
+    locked_verify_ops: 0,
+    locked_deletes: 0,
+    locked_non_idx_deletes: 0,
+    unlocked_verify_ops: 0,
+    log_puts: 0,
+    head_puts: 0,
+  }
+}
+
+fn LegacyHookCounts::assert_zero_locked(self : LegacyHookCounts, label : String) -> Unit {
+  debug_assert(self.locked_legacy_gets == 0, label + ": locked_legacy_gets=" + self.locked_legacy_gets.to_string())
+  debug_assert(self.locked_inv_ops == 0, label + ": locked_inv_ops=" + self.locked_inv_ops.to_string())
+  debug_assert(self.locked_log_puts == 0, label + ": locked_log_puts=" + self.locked_log_puts.to_string())
+  debug_assert(self.locked_verify_ops == 0, label + ": locked_verify_ops=" + self.locked_verify_ops.to_string())
+  debug_assert(self.locked_deletes == 0, label + ": locked_deletes=" + self.locked_deletes.to_string())
+}
+
+fn llu_record(
+  counts : LegacyHookCounts,
+  old_key : String,
+  method : String,
+  url : String,
+  headers : Map[String, String],
+  body : Bytes = Bytes::new(0),
+) -> Unit {
+  let clean = ca_unquote(url.split("?")[0])
+  let query = if url.contains("?") { url.split("?")[1] } else { "" }
+  let locked = catalog_write_locks_held() > 0
+  let is_list = method == "GET" && (query.contains("list-type=") || query.contains("prefix="))
+  let is_delete = method == "DELETE" || (method == "POST" && query.contains("delete"))
+  let is_verify_cas = method == "HEAD" && clean.contains("/objects/cas/") && headers.contains("if-match")
+  let is_verify_bundle = method == "GET" && clean.contains("/objects/bundle/") && headers.contains("if-match")
+  if method == "PUT" && clean.contains("/objects/log/") { counts.log_puts += 1 }
+  if method == "PUT" && clean.contains("/objects/head/") { counts.head_puts += 1 }
+  if is_verify_cas || is_verify_bundle {
+    if locked { counts.locked_verify_ops += 1 } else { counts.unlocked_verify_ops += 1 }
+  }
+  if !locked { return }
+  if method == "GET" && (clean.ends_with("/" + old_key) || clean.contains("/files/")) {
+    counts.locked_legacy_gets += 1
+  }
+  if is_list || (method == "HEAD" && (clean.contains("/objects/cas/") || clean.contains("/objects/bundle/"))) ||
+  (method == "GET" && clean.contains("/objects/bundle/")) {
+    counts.locked_inv_ops += 1
+  }
+  if method == "PUT" && clean.contains("/objects/log/") { counts.locked_log_puts += 1 }
+  if is_delete {
+    counts.locked_deletes += 1
+    let body_text = body.to_string()
+    // Pre-existing `catalog.pion:696` deletes unconfirmed prior `idx/` pages pre-commit;
+    // post-commit retired heads/files/CAS/bundles/logs must never delete under write lock.
+    let only_idx = method == "POST" && body_text.contains("/idx/") &&
+    !body_text.contains(old_key) && !body_text.contains("/files/") &&
+    !body_text.contains("/objects/head/") && !body_text.contains("/objects/cas/") &&
+    !body_text.contains("/objects/bundle/") && !body_text.contains("/objects/log/")
+    if !only_idx { counts.locked_non_idx_deletes += 1 }
+  }
+}
+
+fn llu_next_batches(rig : V1Upgrade, gen : String, extra_count : Int) -> station_replica::Head {
+  let batches = rig.old.head.batches.copy()
+  let mut to = rig.old.head.to
+  let mut messages = rig.old.head.messages
+  let mut bytes_total = rig.old.head.bytes
+  let dir = rig.root + "/replica/own/" + rig.old.head.workspace + "/" + gen + "/log/"
+  debug_assert(station_sys::mkdir_p(dir), "mkdir log dir")
+  for b in batches {
+    debug_assert(station_sys::write_file_atomic(dir + b, rig.logs[b]), "write old batch")
+  }
+  for i in 0..<extra_count {
+    to += 1L
+    messages += 1
+    let body = w8h_bytes("legacy-unlock-" + i.to_string(), 10240)
+    let name = w8h_batch(to, to, body)
+    rig.logs.set(name, body)
+    batches.push(name)
+    debug_assert(station_sys::write_file_atomic(dir + name, body), "write extra batch")
+    bytes_total += body.length().to_int64()
+  }
+  station_replica::Head::{
+    ..rig.old.head,
+    gen: gen,
+    made: rig.old.head.made + extra_count.to_int64(),
+    to: to,
+    messages: messages,
+    bytes: bytes_total,
+    batches: batches,
+  }
+}
+
+fn llu_seed_reused(rig : V1Upgrade, bundle : Bool) -> (String, String, Bytes) {
+  let cat = live_ok(rig.open_writer())
+  let ref_val = if bundle {
+    live_ok(cat.stage_small(rig.hash, rig.payload.length(), "", fn() { Ok(rig.payload) }))
+    "b:s:" + rig.hash
+  } else {
+    let path = cat.allocate("cas")
+    let sealed = live_ok(station_replica::sfb1_seal(cat.key, cat.ctx("cas/" + rig.hash), rig.payload, live_ok(ca_nonce())))
+    live_ok(cat.upload(path, sealed))
+    live_ok(cat.set("c:" + rig.hash, Some(path)))
+    path
+  }
+  live_ok(cat.commit([]))
+  let lookup = live_ok(rig.open_writer())
+  let obj_key = if bundle {
+    let loc = live_ok(lookup.get(ref_val)).unwrap_or("")
+    let row = loc.split(" ")
+    debug_assert(row.length() == 4, "bundle locator")
+    lookup.base + "/objects/bundle/" + row[0] + ".enc"
+  } else {
+    ref_val
+  }
+  let saved = rig.bucket.objects[obj_key]
+  (ref_val, obj_key, saved)
+}
+
+fn llu_commit_unrelated(rig : V1Upgrade, tag : String) -> Unit {
+  let cat = live_ok(rig.open_writer())
+  let key = "m:" + crypto::sha256_hex(("unrelated-" + tag).to_bytes()).slice(0, 32)
+  live_ok(cat.set(key, Some(tag)))
+  live_ok(cat.commit([]))
+}
+
+fn llu_open_with(rig : V1Upgrade, client : station_replica::S3Client) -> Result[Catalog, String] {
+  let v = rig.legacy
+  let access = CatalogAccess::{
+    owner: v.origin, formerly: false, pin: rig.pin,
+    check: fn() { Ok(()) },
+    save: fn(p, _) { rig.pin = Some(p); Ok(()) },
+    replay: empty_catalog_replay,
+  }
+  Catalog::open(client, v.ws, v.origin, Some(access))
+}
+
+test "legacy-unlock: same-gen and cross-gen multi-log stepping preserves retained_logs across 4 rounds with zero locked S3 work" (w : World) {
+  station_sys::set_world(w)
+  for same_gen in [true, false] {
+    let label = if same_gen { "same-gen" } else { "cross-gen" }
+    let rig = V1Upgrade::new()
+    let (_, _, _) = llu_seed_reused(rig, !same_gen)
+    let next_gen = if same_gen { rig.old.head.gen } else { "abd-01234567" }
+    let next = llu_next_batches(rig, next_gen, 4)
+    debug_assert(next.batches.length() == 5, label + ": expected 5 batches")
+    let counts = LegacyHookCounts::new()
+    let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+    let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+      llu_record(counts, rig.old.key, method, url, headers, body)
+      base_send(method, url, headers, body)
+    })
+    let level = S3Level::{
+      client: client, key: rig.legacy.key, base: rig.legacy.base,
+      stop: host_runtime::CancelToken::new(), sink: None,
+    }
+    let retained : Map[String, LiveStagedLog] = Map::new()
+    let run_round = fn(yield_now : Bool, fail_settled : Bool) -> Result[Int, String] {
+      let mut settled_failed = false
+      live_publish(
+        level, rig.root, next, fn() { llu_open_with(rig, client) },
+        fn(_) { Ok(rig.paths) }, fn(_) {}, true, fn(_) {}, None, "v1-unlock-" + label,
+        fn(r) { rig.receipt = Some(r) },
+        settled=fn(f) {
+          if fail_settled && !settled_failed {
+            settled_failed = true
+            Err(live_stale)
+          } else {
+            f()
+          }
+        },
+        step_ms=3600000L, step_staged=15000L,
+        retained_logs=Some(retained),
+        has_newer_head=fn() { yield_now },
+      )
+    }
+    // Round 1: uploads 2 new 10KB batches after tiny v1 batch (Wait: batch 0 is 4 bytes, so batches 0+1+2 = 20KB >= 15KB -> 3 PUTs), yields.
+    debug_assert(run_round(true, false) == Err(LIVE_STEP_YIELDED), label + ": round 1 yields")
+    debug_assert(retained.length() == 3 && counts.log_puts == 3, label + ": round 1 kept 3 logs, got " + retained.length().to_string())
+    // Round 2: reuses 3 logs, uploads remaining 2 batches, hits settled -> live_stale without losing retained_logs.
+    debug_assert(run_round(true, true) == Err(live_stale), label + ": round 2 fails settled")
+    debug_assert(retained.length() == 5 && counts.log_puts == 5, label + ": round 2 kept all 5 logs, got " + retained.length().to_string())
+    // Round 3: yield gate still active on commit? Simulate another live_stale before commit to cover N=4 rounds idempotently.
+    debug_assert(run_round(false, true) == Err(live_stale), label + ": round 3 idempotent live_stale")
+    debug_assert(retained.length() == 5 && counts.log_puts == 5, label + ": round 3 zero re-PUTs")
+    // Round 4: reuses all 5 retained logs (0 new log PUTs), verifies reused proof unlocked, commits & retires v1 head.
+    debug_assert(live_ok(run_round(false, false)) == 0, label + ": round 4 commits")
+    debug_assert(counts.log_puts == 5, label + ": exact 5 log PUTs across 4 rounds")
+    let expected_head_puts = if same_gen { 3 } else { 4 }
+    debug_assert(counts.head_puts == expected_head_puts, label + ": expected head_puts=" + expected_head_puts.to_string() + ", got " + counts.head_puts.to_string())
+    debug_assert(counts.unlocked_verify_ops >= expected_head_puts, label + ": unlocked verify ran")
+    debug_assert(retained.length() == 0, label + ": retained_logs cleared after commit")
+    counts.assert_zero_locked(label)
+    debug_assert(!rig.bucket.objects.contains(rig.old.key) && !rig.bucket.objects.contains(rig.file_key), label + ": v1 retired")
+    rig.check_append(next, true)
+    debug_assert(catalog_write_locks_held() == 0, label + ": no lock leaked")
+    brd_rm_rf(rig.root)
+  }
+}
+
+test "legacy-unlock: concurrent non-conflicting writer commits in one Phase 2 pass with zero locked verify" (w : World) {
+  station_sys::set_world(w)
+  let rig = V1Upgrade::new()
+  let (_, _, _) = llu_seed_reused(rig, false)
+  let next = rig.next(rig.old.head, "abd-01234567")
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut bumped = false
+  let mut open_calls = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    let resp = base_send(method, url, headers, body)
+    let clean = ca_unquote(url.split("?")[0])
+    if !bumped && method == "HEAD" && clean.contains("/objects/cas/") && headers.contains("if-match") {
+      debug_assert(catalog_write_locks_held() == 0, "verify_direct runs unlocked")
+      bumped = true
+      let _ = live_ok(with_catalog_write_lock(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin, fn() { false }, fn() {
+        llu_commit_unrelated(rig, "seal-batch-unrelated")
+        Ok(())
+      }, op="seal_batch_commit"))
+    }
+    resp
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+    fn(_) { Ok(rig.paths) }, fn(_) {}, true, fn(_) {}, None, "v1-nonconflict",
+    fn(r) { rig.receipt = Some(r) },
+  )
+  debug_assert(bumped, "non-conflicting writer ran after unlocked verify_direct")
+  debug_assert(live_ok(res) == 0, "migration succeeds without retry")
+  // Cross-gen V1Upgrade publishes pass 0 (partial, reopened once for contention) + pass 1 (full, retires v1).
+  debug_assert(open_calls == 3, "no Phase 2 retry on unrelated writer, got open_calls=" + open_calls.to_string())
+  debug_assert(counts.head_puts == 2, "expected 2 head PUTs (partial + complete), got head_puts=" + counts.head_puts.to_string())
+  debug_assert(counts.unlocked_verify_ops == 2, "expected 2 unlocked verify_direct ops, got " + counts.unlocked_verify_ops.to_string())
+  debug_assert(counts.locked_verify_ops == 0, "0 locked verify_direct/verify_small")
+  debug_assert(counts.locked_non_idx_deletes == 0, "0 locked post-commit deletes of heads/files/objects")
+  debug_assert(!rig.bucket.objects.contains(rig.old.key) && !rig.bucket.objects.contains(rig.file_key), "v1 retired")
+  rig.check_append(next, true)
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(rig.root)
+}
+
+test "legacy-unlock: concurrent conflicting c:/b:s:/p: change forces Retry(true) and fails closed" (w : World) {
+  station_sys::set_world(w)
+  for mode in ["cas-tamper", "bundle-tamper", "proof-drop"] {
+    let rig = V1Upgrade::new()
+    let is_bundle = mode == "bundle-tamper"
+    let (_, orig_obj_key, _) = llu_seed_reused(rig, is_bundle)
+    let old_head_bytes = rig.bucket.objects[rig.old.key]
+    let old_file_bytes = rig.bucket.objects[rig.file_key]
+    let next = rig.next(rig.old.head, "abd-01234567")
+    let counts = LegacyHookCounts::new()
+    let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+    let mut logs_uploaded = false
+    let mut injected = false
+    let mut open_calls = 0
+    let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+      llu_record(counts, rig.old.key, method, url, headers, body)
+      let resp = base_send(method, url, headers, body)
+      let clean = ca_unquote(url.split("?")[0])
+      if method == "PUT" && clean.contains("/objects/log/") && resp.is_ok() { logs_uploaded = true }
+      let is_verify_hit = if is_bundle {
+        method == "GET" && clean.contains("/objects/bundle/") && headers.contains("if-match")
+      } else {
+        method == "HEAD" && clean.contains("/objects/cas/") && headers.contains("if-match")
+      }
+      if !injected && logs_uploaded && is_verify_hit {
+        debug_assert(catalog_write_locks_held() == 0, mode + ": verify runs unlocked")
+        injected = true
+        let _ = live_ok(with_catalog_write_lock(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin, fn() { false }, fn() {
+          let wcat = live_ok(rig.open_writer())
+          if mode == "cas-tamper" {
+            let p2 = wcat.allocate("cas")
+            let sealed = live_ok(station_replica::sfb1_seal(wcat.key, wcat.ctx("cas/" + rig.hash), rig.payload, live_ok(ca_nonce())))
+            live_ok(wcat.upload(p2, sealed))
+            live_ok(wcat.set("c:" + rig.hash, Some(p2)))
+            live_ok(wcat.commit([]))
+            let tampered = slice_bytes(rig.bucket.objects[p2], 0, rig.bucket.objects[p2].length())
+            tampered[0] = (tampered[0].to_int() ^ 1).to_byte()
+            rig.bucket.objects.set(p2, tampered)
+          } else if mode == "bundle-tamper" {
+            live_ok(wcat.forget_small(rig.hash))
+            live_ok(wcat.stage_small(rig.hash, rig.payload.length(), "", fn() { Ok(rig.payload) }, tier="T2"))
+            live_ok(wcat.commit([]))
+            let loc2 = live_ok(live_ok(rig.open_writer()).get("b:s:" + rig.hash)).unwrap_or("")
+            let b2 = wcat.base + "/objects/bundle/" + loc2.split(" ")[0] + ".enc"
+            debug_assert(b2 != orig_obj_key, "bundle-tamper replaced bundle object")
+            let tampered = slice_bytes(rig.bucket.objects[b2], 0, rig.bucket.objects[b2].length())
+            tampered[0] = (tampered[0].to_int() ^ 1).to_byte()
+            rig.bucket.objects.set(b2, tampered)
+          } else {
+            live_ok(wcat.set("p:" + orig_obj_key, None))
+            live_ok(wcat.commit([]))
+          }
+          Ok(())
+        }, op="concurrent_conflict"))
+      }
+      resp
+    })
+    let level = S3Level::{
+      client: client, key: rig.legacy.key, base: rig.legacy.base,
+      stop: host_runtime::CancelToken::new(), sink: None,
+    }
+    let res = live_publish(
+      level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+      fn(_) { Ok(rig.paths) }, fn(_) {}, true, fn(_) {}, None, "v1-conflict-" + mode,
+      fn(r) { rig.receipt = Some(r) },
+    )
+    debug_assert(injected, mode + ": conflict injected after unlocked verify")
+    debug_assert(open_calls >= 3, mode + ": Phase 2 must trigger Retry(true) and reopen, got open_calls=" + open_calls.to_string())
+    match res {
+      Err(e) if mode == "bundle-tamper" => debug_assert(e.starts_with("S3 412:"), mode + ": expected 412, got " + e)
+      Err(e) => debug_assert(e == catalog_bad, mode + ": expected catalog_bad, got " + e)
+      Ok(_) => panic(mode + ": published over tampered/unproven reused object")
+    }
+    debug_assert(counts.head_puts == 0, mode + ": must not publish head")
+    debug_assert(counts.locked_verify_ops == 0, mode + ": 0 locked verify ops")
+    debug_assert(rig.bucket.objects.get(rig.old.key) == Some(old_head_bytes), mode + ": v1 head preserved")
+    debug_assert(rig.bucket.objects.get(rig.file_key) == Some(old_file_bytes), mode + ": v1 file preserved")
+    let (view, h) = rig.restore(rig.old.head.gen)
+    debug_assert(h.legacy && live_ok(view.read(h, "", rig.hash)) == Some(rig.payload), mode + ": v1 still restores")
+    debug_assert(catalog_write_locks_held() == 0, mode + ": no lock leaked")
+    brd_rm_rf(rig.root)
+  }
+}
+
+test "legacy-unlock: concurrent c:<stored> race during recovery forces Retry(true) via adopted_new and fails closed" (w : World) {
+  station_sys::set_world(w)
+  let rig = V1Upgrade::new()
+  let old_head_bytes = rig.bucket.objects[rig.old.key]
+  let old_file_bytes = rig.bucket.objects[rig.file_key]
+  let next = rig.next(rig.old.head, "abd-01234567")
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut raced = false
+  let mut open_calls = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    let resp = base_send(method, url, headers, body)
+    let clean = ca_unquote(url.split("?")[0])
+    if !raced && method == "PUT" && clean.contains("/objects/cas/") && resp.is_ok() {
+      debug_assert(catalog_write_locks_held() == 0, "recovery PUT runs unlocked")
+      raced = true
+      let _ = live_ok(with_catalog_write_lock(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin, fn() { false }, fn() {
+        let wcat = live_ok(rig.open_writer())
+        let pb = wcat.allocate("cas")
+        let sealed = live_ok(station_replica::sfb1_seal(wcat.key, wcat.ctx("cas/" + rig.hash), rig.payload, live_ok(ca_nonce())))
+        live_ok(wcat.upload(pb, sealed))
+        live_ok(wcat.set("c:" + rig.hash, Some(pb)))
+        live_ok(wcat.commit([]))
+        let tampered = slice_bytes(rig.bucket.objects[pb], 0, rig.bucket.objects[pb].length())
+        tampered[0] = (tampered[0].to_int() ^ 1).to_byte()
+        rig.bucket.objects.set(pb, tampered)
+        Ok(())
+      }, op="race_cas_writer"))
+    }
+    resp
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+    fn(_) { Ok(rig.paths) }, fn(_) {}, true, fn(_) {}, None, "v1-race-adopted-new",
+    fn(r) { rig.receipt = Some(r) },
+  )
+  debug_assert(raced, "race writer injected c:<stored> during unlocked recovery")
+  debug_assert(open_calls >= 3, "Phase 2 must retry via adopted_new guard, got open_calls=" + open_calls.to_string())
+  let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
+  debug_assert(res == Err(catalog_bad), "next pass must fail closed on tampered P_B, got " + res_str)
+  debug_assert(counts.head_puts == 0, "must not publish head")
+  debug_assert(counts.locked_verify_ops == 0, "0 locked verify ops")
+  debug_assert(rig.bucket.objects.get(rig.old.key) == Some(old_head_bytes), "v1 head preserved")
+  debug_assert(rig.bucket.objects.get(rig.file_key) == Some(old_file_bytes), "v1 file preserved")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(rig.root)
+}
+
+fn llu_compressible_payload(total : Int) -> Bytes {
+  let pat = "%PDF-0123456789abcdef\n".to_bytes()
+  let out = Bytes::new(total)
+  for i in 0..<total { out[i] = pat[i % pat.length()] }
+  out
+}
+
+fn llu_setup_compressible_v1(bundle : Bool) -> (
+  V1Upgrade,
+  String,
+  Bytes,
+  station_replica::FileMeta,
+  Bytes,
+  String,
+  station_replica::Head,
+  Map[String, String],
+) {
+  let rig = V1Upgrade::new()
+  let total = if bundle { 32768 } else { 1048576 }
+  let payload = llu_compressible_payload(total)
+  debug_assert(station_replica::bundle_eligible(payload.length()) == bundle, "bundle eligibility matches mode")
+  let (meta, packed) = cas_pack(payload)
+  let hash = meta.orig_sha256
+  debug_assert(meta.codec != "raw" && meta.stored_sha256 != hash, "attachment must compress so stored != orig_hash")
+  let comp_file_key = rig.legacy.old_file(hash)
+  live_ok(rig.legacy.put(comp_file_key, "files/" + hash, payload))
+  let files = rig.old.head.files.copy()
+  files.set(hash, payload.length().to_int64())
+  let old_head = station_replica::Head::{ ..rig.old.head, files: files }
+  let sb = StringBuilder::new()
+  station_replica::write_head_fields(sb, old_head)
+  sb.write_string("}")
+  live_ok(rig.legacy.put(rig.old.key, "head/" + rig.old.head.gen, sb.to_bytes(), tagged=true, control=true))
+  let (_, fresh_old) = rig.restore(rig.old.head.gen)
+  debug_assert(fresh_old.legacy && fresh_old.head.files.get(hash) == Some(payload.length().to_int64()), "v1 head updated")
+  let next_base = llu_next_batches(rig, rig.old.head.gen, 1)
+  let next = station_replica::Head::{ ..next_base, files: files }
+  let att_path = rig.root + "/att-" + hash
+  debug_assert(station_sys::write_file_atomic(att_path, payload), "write local compressible attachment")
+  let paths = rig.paths.copy()
+  paths.set(hash, att_path)
+  (rig, hash, payload, meta, packed, comp_file_key, next, paths)
+}
+
+fn llu_seed_archive_stored(rig : V1Upgrade, stored : String, packed : Bytes, bundle : Bool) -> Unit {
+  let wcat = live_ok(rig.open_writer())
+  if bundle {
+    live_ok(wcat.stage_small(stored, packed.length(), "", fn() { Ok(packed) }))
+  } else {
+    let p = wcat.allocate("cas")
+    let sealed = live_ok(station_replica::sfb1_seal(wcat.key, wcat.ctx("cas/" + stored), packed, live_ok(ca_nonce())))
+    live_ok(wcat.upload(p, sealed))
+    live_ok(wcat.set("c:" + stored, Some(p)))
+  }
+  live_ok(wcat.commit([]))
+}
+
+fn llu_check_compressible_done(
+  label : String,
+  rig : V1Upgrade,
+  next : station_replica::Head,
+  comp_hash : String,
+  comp_payload : Bytes,
+  comp_file_key : String,
+  counts : LegacyHookCounts,
+  open_calls : Int,
+  expected_opens : Int,
+) -> Unit {
+  debug_assert(open_calls == expected_opens, label + ": expected open_calls=" + expected_opens.to_string() + ", got " + open_calls.to_string())
+  debug_assert(counts.head_puts == 1, label + ": expected 1 head PUT, got " + counts.head_puts.to_string())
+  debug_assert(counts.locked_verify_ops == 0, label + ": 0 locked verify ops")
+  debug_assert(!rig.bucket.objects.contains(rig.old.key) && !rig.bucket.objects.contains(rig.file_key) && !rig.bucket.objects.contains(comp_file_key), label + ": v1 retired")
+  let (view, h) = rig.restore(next.gen)
+  debug_assert(!h.legacy && h.head.to == next.to && h.head.batches == next.batches, label + ": head appended")
+  debug_assert(h.head.files.get(comp_hash) == Some(comp_payload.length().to_int64()), label + ": comp file listed")
+  debug_assert(live_ok(view.read(h, "", comp_hash)) == Some(comp_payload), label + ": comp attachment restores")
+  rig.check_append(next, true)
+  debug_assert(catalog_write_locks_held() == 0, label + ": no lock leaked")
+}
+
+fn llu_run_archive_case(bundle : Bool) -> Unit {
+  let label = if bundle { "archive-bundle" } else { "archive-cas" }
+  let (rig, comp_hash, comp_payload, comp_meta, comp_packed, comp_file_key, next, paths) = llu_setup_compressible_v1(bundle)
+  llu_seed_archive_stored(rig, comp_meta.stored_sha256, comp_packed, bundle)
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut open_calls = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    base_send(method, url, headers, body)
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+    fn(_) { Ok(paths) }, fn(_) {}, true, fn(_) {}, None, "v1-" + label,
+    fn(r) { rig.receipt = Some(r) },
+  )
+  let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
+  debug_assert(res == Ok(0), label + ": must converge without retry loop, got " + res_str)
+  llu_check_compressible_done(label, rig, next, comp_hash, comp_payload, comp_file_key, counts, open_calls, 1)
+  brd_rm_rf(rig.root)
+}
+
+test "legacy-unlock: compressible CAS attachment already in archive catalog converges" (w : World) {
+  station_sys::set_world(w)
+  llu_run_archive_case(false)
+}
+
+test "legacy-unlock: compressible bundle attachment already in archive catalog converges" (w : World) {
+  station_sys::set_world(w)
+  llu_run_archive_case(true)
+}
+
+test "legacy-unlock: concurrent archive c:<stored> write for compressible CAS attachment converges after retry" (w : World) {
+  station_sys::set_world(w)
+  let (rig, comp_hash, comp_payload, comp_meta, comp_packed, comp_file_key, next, paths) = llu_setup_compressible_v1(false)
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut raced = false
+  let mut open_calls = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    let resp = base_send(method, url, headers, body)
+    let clean = ca_unquote(url.split("?")[0])
+    if !raced && method == "PUT" && clean.contains("/objects/cas/") && resp.is_ok() {
+      debug_assert(catalog_write_locks_held() == 0, "upload runs unlocked")
+      raced = true
+      let _ = live_ok(with_catalog_write_lock(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin, fn() { false }, fn() {
+        llu_seed_archive_stored(rig, comp_meta.stored_sha256, comp_packed, false)
+        Ok(())
+      }, op="seal_batch_commit"))
+    }
+    resp
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+    fn(_) { Ok(paths) }, fn(_) {}, true, fn(_) {}, None, "v1-archive-race",
+    fn(r) { rig.receipt = Some(r) },
+  )
+  debug_assert(raced, "concurrent archive c:<stored> injected after Phase 1B PUT")
+  let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
+  debug_assert(res == Ok(0), "must converge after retry, got " + res_str)
+  llu_check_compressible_done("archive-race", rig, next, comp_hash, comp_payload, comp_file_key, counts, open_calls, 3)
+  brd_rm_rf(rig.root)
+}
+
+test "legacy-unlock: concurrent c:<stored> deletion before unlocked verify triggers Retry and recovers from v1 legacy" (w : World) {
+  station_sys::set_world(w)
+  let rig = V1Upgrade::new()
+  let (_, _, _) = llu_seed_reused(rig, false)
+  let next = llu_next_batches(rig, rig.old.head.gen, 1)
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut deleted = false
+  let mut open_calls = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    let resp = base_send(method, url, headers, body)
+    let clean = ca_unquote(url.split("?")[0])
+    if !deleted && method == "PUT" && clean.contains("/objects/log/") && resp.is_ok() {
+      debug_assert(catalog_write_locks_held() == 0, "log PUT runs unlocked")
+      deleted = true
+      let _ = live_ok(with_catalog_write_lock(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin, fn() { false }, fn() {
+        let wcat = live_ok(rig.open_writer())
+        live_ok(wcat.set("c:" + rig.hash, None))
+        live_ok(wcat.commit([]))
+        Ok(())
+      }, op="delete_batch"))
+    }
+    resp
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+    fn(_) { Ok(rig.paths) }, fn(_) {}, true, fn(_) {}, None, "v1-concurrent-delete-reuse",
+    fn(r) { rig.receipt = Some(r) },
+  )
+  debug_assert(deleted, "concurrent delete_batch removed c:<stored> before unlocked verify")
+  let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
+  debug_assert(res == Ok(0), "must retry and recover from v1 legacy instead of hard error, got " + res_str)
+  debug_assert(open_calls >= 3, "must refresh snapshot and retry publish, got open_calls=" + open_calls.to_string())
+  debug_assert(counts.head_puts == 1, "expected 1 head PUT, got " + counts.head_puts.to_string())
+  debug_assert(counts.locked_verify_ops == 0, "0 locked verify ops")
+  debug_assert(!rig.bucket.objects.contains(rig.old.key) && !rig.bucket.objects.contains(rig.file_key), "v1 retired")
+  rig.check_append(next, true)
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(rig.root)
+}

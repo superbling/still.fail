@@ -1,251 +1,390 @@
-// Legacy v1 migration path for `live_publish`. Re-entered under `with_catalog_write_lock`
-// (`op="live_publish_legacy"`) when Phase 1B's unlocked `all_heads` finds v1 heads, because
-// `recover_attachment` reads legacy heads/inventories across pages and `verify_legacy_reuse`
-// verifies `c:`/`p:` proofs before retiring v1 heads. All v2 publications (`legacy.length() == 0`)
-// run unlocked planning in `live_publish_plan.pion` and unlocked staging in `live_publish_stage.pion`.
+// Unlocked v1 legacy migration helpers for `live_publish`.
+// Keeps v1 head discovery, attachment recovery, and `p:` reuse verification outside
+// `with_catalog_write_lock`; Phase 2 guards reused objects against concurrent edits
+// with O(1) page-ID / `cat.get` checks and zero S3 I/O inside the write lock.
 import "crypto"
 import "host_runtime"
 import "station_replica"
 
-// Check reused objects before a new head can take over from a v1 copy.
-fn LiveView::verify_legacy_reuse(self : LiveView, legacy : Array[LiveHead],
-  meta : Map[String,station_replica::FileMeta], written : Map[String,Bool]) -> Result[Unit,String] {
-  let cat = self.cat
-  let small : Array[String] = []
-  for hash in meta.keys() {
-    let m = meta[hash]
-    let stored = m.stored_sha256
-    if written.contains(stored) { continue }
-    for h in legacy {
-      if h.head.files.get(hash) != Some(m.orig_size) { continue }
-      let key = cat.get("c:"+stored)?.unwrap_or("")
-      if key == "b:s:"+stored { small.push(key) }
-      else { cat.verify_direct(live_key(cat,"cas",key)?,fn() { () })? }
-      break
-    }
-  }
-  if small.length() > 0 { cat.verify_small(small,eviction=true)? }
-  Ok(())
+struct LegacyReuseEntry {
+  c_val : String
+  c_page : String
+  b_loc : String
+  b_page : String
+  obj_path : String
+  p_val : String
+  p_page : String
 }
 
-// Import a missing local attachment before the publication can retire its v1 source.
-fn LiveView::recover_attachment(self : LiveView, inv : LiveInventory, heads : Map[String,LiveHead],
-  legacy : Array[LiveHead], hash : String, size : Int64, written : Map[String,Bool]) -> Result[Option[station_replica::FileMeta],String] {
+struct LegacyReuseCheck {
+  entries : Map[String, LegacyReuseEntry]
+}
+
+enum LegacyReuseOutcome {
+  Verified(LegacyReuseCheck)
+  Retry
+}
+
+fn live_matches_legacy(legacy : Array[LiveHead], hash : String, size : Int64) -> Bool {
+  for h in legacy {
+    if h.head.files.get(hash) == Some(size) { return true }
+  }
+  false
+}
+
+// Pre-include native cross-generation `stored_sha256` candidates for attachments that
+// match any legacy head with the same size, plus any `stored` keys already staged in
+// `carry` (so compressed archive-written `c:<stored>` rows are inventoried on retry).
+fn live_add_legacy_wanted(
+  heads : Map[String, LiveHead],
+  legacy : Array[LiveHead],
+  head : station_replica::Head,
+  carry : LiveCarry,
+  wanted : Map[String, Bool],
+) -> Unit {
+  for hash in head.files.keys() {
+    let size = head.files[hash]
+    if !live_matches_legacy(legacy, hash, size) { continue }
+    for g in heads.keys() {
+      let p = heads[g]
+      if p.legacy || p.head.files.get(hash) != Some(size) { continue }
+      if let Some(m) = p.meta.get(hash) {
+        wanted.set(m.stored_sha256, true)
+      }
+    }
+  }
+  for keys in [carry.cas.keys(), carry.bundle_entries.keys()] { for stored in keys { wanted.set(stored, true) } }
+}
+
+// During Phase 2 contention, permit legacy heads iff the exact `(gen -> (key, digest))`
+// set matches what Phase 1B planned against (so unrelated writers like `seal_batch_commit`
+// never abort a v1 migration).
+fn live_legacy_heads_match(legacy : Array[LiveHead], heads : Map[String, LiveHead]) -> Bool {
+  if legacy.length() == 0 {
+    for g in heads.keys() {
+      if heads[g].legacy { return false }
+    }
+    return true
+  }
+  let expected : Map[String, (String, String)] = Map::new()
+  for lh in legacy { expected.set(lh.head.gen, (lh.key, lh.digest)) }
+  let mut matched = 0
+  for g in heads.keys() {
+    let h = heads[g]
+    if !h.legacy { continue }
+    match expected.get(g) {
+      Some((ek, ed)) if ek == h.key && ed == h.digest => matched += 1
+      _ => return false
+    }
+  }
+  matched == expected.length()
+}
+
+// Recover a missing local non-chunk attachment outside the write lock before retiring its v1 source.
+fn live_recover_attachment_unlocked(
+  plan : LivePlan,
+  stager : LiveStagedPass,
+  carry : LiveCarry,
+  hash : String,
+  size : Int64,
+) -> Result[Option[station_replica::FileMeta], String] {
   let sources : Array[LiveHead] = []
-  for h in legacy { if h.head.files.get(hash) == Some(size) { sources.push(h) } }
+  for h in plan.legacy {
+    if h.head.files.get(hash) == Some(size) { sources.push(h) }
+  }
   if sources.length() == 0 { return Ok(None) }
   if size < 0L || size > PLACE_MOST.to_int64() { return Err("Invalid S3 attachment size") }
-  if inv.present.contains(hash) { return Ok(Some(live_raw_meta(hash,size))) }
-  for gen in heads.keys() {
-    let h = heads[gen]
+  if stager.present.contains(hash) { return Ok(Some(live_raw_meta(hash, size))) }
+  for gen in plan.heads.keys() {
+    let h = plan.heads[gen]
     if h.legacy || h.head.files.get(hash) != Some(size) { continue }
     let m = match h.meta.get(hash) { Some(m) => m; None => continue }
-    let stored = m.stored_sha256
-    if inv.present.contains(stored) { return Ok(Some(m)) }
-    if inv.broken.contains(stored) { continue }
-    let wanted : Map[String,Bool] = Map::new()
-    wanted.set(stored,true)
-    let checked = self.inventory(wanted)?
-    if checked.present.contains(stored) {
-      inv.present.set(stored,true)
-      return Ok(Some(m))
-    }
-    if checked.broken.contains(stored) { inv.broken.set(stored,true) }
+    if stager.present.contains(m.stored_sha256) { return Ok(Some(m)) }
   }
-  let tried : Map[String,Bool] = Map::new()
+  let tried : Map[String, Bool] = Map::new()
   for h in sources {
-    // Legacy heads can share the same object. Try each storage format once.
-    let source = match h.meta.get(hash) { Some(m) => "cas:"+m.stored_sha256; None => "files:"+hash }
+    // Legacy heads can share the same object; try each storage format once.
+    let source = match h.meta.get(hash) { Some(m) => "cas:" + m.stored_sha256; None => "files:" + hash }
     if tried.contains(source) { continue }
-    tried.set(source,true)
-    let bytes = match self.read(h,"",hash)? { Some(b) => b; None => continue }
+    tried.set(source, true)
+    let bytes = match plan.view.read(h, "", hash)? { Some(b) => b; None => continue }
     if bytes.length().to_int64() != size || crypto::sha256_hex(bytes) != hash {
       return Err("Invalid S3 attachment")
     }
-    return Ok(Some(self.send_file(inv,"",hash,bytes,false,written=Some(written))?))
+    let meta = s3_step("pack", fn() { stager.send_file(carry, "", hash, bytes, false, false, None) })?
+    return Ok(Some(meta))
   }
   Ok(None)
 }
 
-fn live_publish_legacy_locked(
-  level : S3Level, data : String, head : station_replica::Head,
-  originals : Bool, light : Map[String,Int64], tf : Map[String,Int64],
-  sources : (Array[String]) -> Result[Map[String,String],String],
-  retire : Bool, cat : Catalog, view : LiveView, base : Option[LiveHead],
-  heads : Map[String,LiveHead], legacy : Array[LiveHead], single : Bool,
-  proven : Map[String,Bool], pass : Int,
-  settled : (() -> Result[Unit,String]) -> Result[Unit,String],
-  step_ms : Int64, step_staged : Int64,
-  prefetched_logs : Option[Map[String, Bytes]] = None,
-  on_chunk_miss : (String, String, String, String) -> Unit = fn(_, _, _, _) {},
-) -> Result[Option[LivePass],String] {
-  let gen = head.gen
-  let written : Option[Map[String,Bool]] = Some(Map::new())
-  let current = heads.get(gen)
-  let mut previous : Map[String,station_replica::FileMeta] = Map::new()
-  match current {
-    Some(h) => {
-      if h.head.to > head.to { return Err("S3 already holds a newer generation") }
-      if h.head.to == head.to {
-        if h.head.batches != head.batches { return Err("Conflicting S3 copy head") }
-        for hash in h.head.files.keys() { if h.head.files.get(hash) != head.files.get(hash) { return Err("Conflicting S3 copy head") } }
-      }
-      previous = if originals { h.meta } else { h.meta.copy() }
+fn live_stage_missing_attachment(
+  plan : LivePlan,
+  stager : LiveStagedPass,
+  carry : LiveCarry,
+  hash : String,
+  size : Int64,
+) -> Result[Unit, String] {
+  let recovered = if plan.legacy.length() > 0 {
+    live_recover_attachment_unlocked(plan, stager, carry, hash, size)?
+  } else {
+    None
+  }
+  match recovered {
+    Some(m) => stager.meta.set(hash, m)
+    None => stager.missing += 1
+  }
+  Ok(())
+}
+
+fn live_legacy_read_row(snap : LiveSnapshot, seq_before : Int, key : String) -> Result[Option[String], String] {
+  match snap.cat.get(key) {
+    Ok(v) => Ok(v)
+    Err(e) if live_is_stale_read_error(e) && (snap.has_changed() || snap.mod_seq != seq_before) => {
+      Err(LIVE_PLAN_RETRY_SENTINEL)
     }
-    None => ()
+    Err(e) => Err(e)
   }
-  if !originals {
-    for g in heads.keys() {
-      let prior = heads[g]
-      if prior.legacy || g == gen { continue }
-      for hash in prior.meta.keys() {
-        if head.files.contains(hash) && !previous.contains(hash) { previous.set(hash,prior.meta[hash]) }
+}
+
+// Check whether a `newly_written` stored hash already has a prior `c:<stored>` row
+// in the catalog, aliasing `plan`'s 7 inventory maps through a single `LiveInvState`
+// view so `live_recheck_entry` keeps `inv`, `verified_*`, and `confirmed_broken_*`
+// in sync for both uncontended and contended Phase 2 paths. Returns `Some(true)` when
+// a healthy prior exists, `Some(false)` when absent or missing/corrupt, and `None`
+// on snapshot retry exhaustion.
+fn live_keeps_prior(
+  plan : LivePlan,
+  snap : LiveSnapshot,
+  stored : String,
+) -> Result[Option[Bool], String] {
+  match snap.read_cat_get("c:" + stored) {
+    Ok(None) => return Ok(Some(false))
+    Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => return Ok(None)
+    Err(e) => return Err(e)
+    Ok(Some(_)) => ()
+  }
+  let plan_st = LiveInvState::{
+    inv: plan.inv,
+    verified_cas: plan.verified_cas,
+    verified_small: plan.verified_small,
+    verified_c_pages: plan.verified_c_pages,
+    verified_b_pages: plan.verified_b_pages,
+    confirmed_broken_paths: plan.confirmed_broken_paths,
+    confirmed_broken_locators: plan.confirmed_broken_locators,
+  }
+  match live_recheck_entry(snap, stored, plan_st) {
+    Ok(()) => Ok(Some(plan.inv.present.contains(stored)))
+    Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => Ok(None)
+    Err(e) if live_adopt_prior_pack_missing_or_corrupt(e) => {
+      live_clear_verified(plan_st, stored)
+      if snap.mod_seq == plan.mod_seq {
+        plan.inv.broken.set(stored, true)
+      }
+      Ok(Some(false))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+// Verify reused catalog objects and `p:` proofs outside `with_catalog_write_lock` before
+// a publication can claim them over or retire a v1 legacy head.
+// Only `NotFound` / `"Missing S3 copy head"` while `mod_seq` changed refreshes/retries;
+// integrity errors (`catalog_bad`, `S3 412:`, tampering) always fail closed immediately.
+fn live_verify_legacy_reuse_unlocked(
+  level : S3Level,
+  head : station_replica::Head,
+  open_catalog : () -> Result[Catalog, String],
+  plan : LivePlan,
+  stager : LiveStagedPass,
+) -> Result[LegacyReuseOutcome, String] {
+  let stop = fn() -> Bool { host_runtime::cancelled(level.stop) }
+  let snap = LiveSnapshot::{
+    cat: plan.cat, view: plan.view, mod_seq: plan.mod_seq,
+    level: level, ws: head.workspace, origin: head.origin, open_catalog: open_catalog,
+  }
+  let expected_meta : Map[String, station_replica::FileMeta] = plan.meta.copy()
+  for hash in stager.meta.keys() {
+    let m = stager.meta[hash]
+    if stager.present.contains(m.stored_sha256) { expected_meta.set(hash, m) }
+  }
+  let items : Array[station_replica::FileMeta] = []
+  let seen_stored : Map[String, Bool] = Map::new()
+  for hash in expected_meta.keys() {
+    let m = expected_meta[hash]
+    let stored = m.stored_sha256
+    if seen_stored.contains(stored) || !live_matches_legacy(plan.legacy, hash, m.orig_size) { continue }
+    if stager.newly_written.contains(stored) {
+      match live_keeps_prior(plan, snap, stored)? {
+        Some(true) => ()
+        Some(false) => continue
+        None => return Ok(LegacyReuseOutcome::Retry)
       }
     }
+    seen_stored.set(stored, true)
+    items.push(m)
   }
-  let wanted : Map[String,Bool] = Map::new()
-  for hash in head.files.keys() {
-    match previous.get(hash) { Some(m) => wanted.set(m.stored_sha256,true); None => wanted.set(hash,true) }
+  if items.length() == 0 {
+    return Ok(LegacyReuseOutcome::Verified(LegacyReuseCheck::{ entries: Map::new() }))
   }
-  for hash in tf.keys() { if !head.files.contains(hash) { wanted.set(hash,true) } }
-  let existing : Map[String,Bool] = if originals && base.is_some() { view.refs(heads).stored } else { Map::new() }
-  if proven.length() > 0 {
-    for hash in view.refs(heads).stored.keys() { if proven.contains(hash) { existing.set(hash,true) } }
+  let mut attempts = 0
+  if snap.has_changed() {
+    if attempts >= LIVE_MAX_SNAPSHOT_REFRESHES { return Ok(LegacyReuseOutcome::Retry) }
+    attempts += 1
+    snap.refresh()?
   }
-  for hash in existing.keys() { let _ = wanted.remove(hash) }
-  let inv = s3_step("inventory",fn() { view.inventory(wanted) })?
-  for hash in existing.keys() { inv.present.set(hash,true) }
-  let meta : Map[String,station_replica::FileMeta] = Map::new()
-  let need : Array[String] = []
-  for hash in head.files.keys() {
-    if !originals && !light.contains(hash) && !tf.contains(hash) {
-      match previous.get(hash) { Some(m) if m.orig_size == head.files[hash] && inv.present.contains(m.stored_sha256) => meta.set(hash,m); _ => () }
+  while true {
+    if stop() { return Err(S3_STOPPED) }
+    if catalog_sweep_seq(level.client.target, head.workspace, head.origin) != plan.sweep_seq {
+      return Ok(LegacyReuseOutcome::Retry)
+    }
+    let seq_before = snap.mod_seq
+    let moved_since_plan = seq_before != plan.mod_seq || snap.has_changed()
+    let entries : Map[String, LegacyReuseEntry] = Map::new()
+    let small : Array[String] = []
+    let mut restart = false
+    for m in items {
+      if stop() { return Err(S3_STOPPED) }
+      let stored = m.stored_sha256
+      let c_val = match live_legacy_read_row(snap, seq_before, "c:" + stored) {
+        Ok(Some(v)) => v
+        Ok(None) => {
+          if snap.has_changed() || snap.mod_seq != seq_before { restart = true; break }
+          if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
+          return Err("Invalid S3 copy key")
+        }
+        Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => { restart = true; break }
+        Err(e) if live_is_stale_read_error(e) && moved_since_plan => return Ok(LegacyReuseOutcome::Retry)
+        Err(e) => return Err(e)
+      }
+      let c_page = live_page_id(snap.cat, "c:" + stored)
+      if c_val == "b:s:" + stored {
+        let b_loc = match live_legacy_read_row(snap, seq_before, "b:s:" + stored) {
+          Ok(Some(v)) => v
+          Ok(None) => {
+            if snap.has_changed() || snap.mod_seq != seq_before { restart = true; break }
+            if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
+            return Err("Invalid S3 bundle reference")
+          }
+          Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => { restart = true; break }
+          Err(e) if live_is_stale_read_error(e) && moved_since_plan => return Ok(LegacyReuseOutcome::Retry)
+          Err(e) => return Err(e)
+        }
+        let b_page = live_page_id(snap.cat, "b:s:" + stored)
+        let obj_path = live_bundle_path(snap.cat, b_loc)?
+        let p_val = match live_legacy_read_row(snap, seq_before, "p:" + obj_path) {
+          Ok(Some(v)) => v
+          Ok(None) => {
+            if snap.has_changed() || snap.mod_seq != seq_before { restart = true; break }
+            if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
+            return Err(catalog_bad)
+          }
+          Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => { restart = true; break }
+          Err(e) if live_is_stale_read_error(e) && moved_since_plan => return Ok(LegacyReuseOutcome::Retry)
+          Err(e) => return Err(e)
+        }
+        let p_page = live_page_id(snap.cat, "p:" + obj_path)
+        entries.set(stored, LegacyReuseEntry::{
+          c_val: c_val, c_page: c_page, b_loc: b_loc, b_page: b_page,
+          obj_path: obj_path, p_val: p_val, p_page: p_page,
+        })
+        small.push(c_val)
+      } else {
+        let obj_path = live_key(snap.cat, "cas", c_val)?
+        let p_val = match live_legacy_read_row(snap, seq_before, "p:" + obj_path) {
+          Ok(Some(v)) => v
+          Ok(None) => {
+            if snap.has_changed() || snap.mod_seq != seq_before { restart = true; break }
+            if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
+            return Err(catalog_bad)
+          }
+          Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => { restart = true; break }
+          Err(e) if live_is_stale_read_error(e) && moved_since_plan => return Ok(LegacyReuseOutcome::Retry)
+          Err(e) => return Err(e)
+        }
+        let p_page = live_page_id(snap.cat, "p:" + obj_path)
+        match snap.cat.verify_direct(obj_path, fn() { () }, cancelled=stop) {
+          Ok(()) => entries.set(stored, LegacyReuseEntry::{
+            c_val: c_val, c_page: c_page, b_loc: "", b_page: "",
+            obj_path: obj_path, p_val: p_val, p_page: p_page,
+          })
+          Err(e) if stop() || e == CLOUD_STOPPED || e == S3_STOPPED => return Err(S3_STOPPED)
+          Err(e) if live_is_stale_read_error(e) => {
+            if snap.has_changed() || snap.mod_seq != seq_before { restart = true; break }
+            if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
+            return Err(e)
+          }
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    if !restart && small.length() > 0 {
+      // Bypass `self.opened` and `verified_packs` so `verified_tail` validates `p:` directly.
+      match snap.cat.verify_small(small, eviction=true, cancelled=stop) {
+        Ok(()) => ()
+        Err(e) if stop() || e == CLOUD_STOPPED || e == S3_STOPPED => return Err(S3_STOPPED)
+        Err(e) if live_is_stale_read_error(e) => {
+          if snap.has_changed() || snap.mod_seq != seq_before { restart = true }
+          else if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
+          else { return Err(e) }
+        }
+        Err(e) => return Err(e)
+      }
+    }
+    if restart {
+      if attempts >= LIVE_MAX_SNAPSHOT_REFRESHES { return Ok(LegacyReuseOutcome::Retry) }
+      if !snap.has_changed() { return Ok(LegacyReuseOutcome::Retry) }
+      attempts += 1
+      snap.refresh()?
       continue
     }
-    match previous.get(hash) {
-      Some(m) if m.orig_size == head.files[hash] && inv.present.contains(m.stored_sha256) => meta.set(hash,m)
-      _ => need.push(hash)
+    if catalog_sweep_seq(level.client.target, head.workspace, head.origin) != plan.sweep_seq {
+      return Ok(LegacyReuseOutcome::Retry)
     }
+    return Ok(LegacyReuseOutcome::Verified(LegacyReuseCheck::{ entries: entries }))
   }
-  let pending : Array[String] = []
-  for hash in tf.keys() { if !head.files.contains(hash) && !inv.present.contains(hash) { pending.push(hash) } }
-  let partial = pass == 0 && pending.length() > 0 && current.is_none()
-  let attachments = need.length()
-  let local : Array[String] = []
-  let shared : Array[String] = []
-  for hash in need { if tf.contains(hash) { shared.push(hash) } else { local.push(hash) } }
-  let paths : Map[String,String] = Map::new()
-  let ask = fn(batch : Array[String]) -> Result[Unit,String] {
-    if batch.length() == 0 { return Ok(()) }
-    let found = sources(batch)?
-    for h in batch { match found.get(h) { Some(p) => paths.set(h,p); None => () } }
-    Ok(())
+  Ok(LegacyReuseOutcome::Retry)
+}
+
+fn live_same_page_id(cat : Catalog, key : String, pid : String) -> Bool {
+  pid != "" && cat.pages.get(cat.bucket(key)) == Some(pid)
+}
+
+// Phase 2 zero-S3-I/O check guaranteeing every legacy-matching reused object still holds
+// the exact `c:`/`b:s:`/`p:` bindings verified unlocked in `live_verify_legacy_reuse_unlocked`.
+fn live_verify_contended_legacy_reuse(
+  cat : Catalog,
+  plan : LivePlan,
+  adopted_new : Map[String, Bool],
+  meta : Map[String, station_replica::FileMeta],
+  chk : Option[LegacyReuseCheck],
+  contended : Bool,
+  prev_set : Map[String, Bool],
+) -> Result[Bool, String] {
+  if plan.legacy.length() == 0 { return Ok(true) }
+  let entries = match chk {
+    Some(c) => c.entries
+    None => return Ok(false)
   }
-  let mut local_at = 0
-  let mut shared_at = 0
-  if !partial { for hash in pending { need.push(hash) } }
-  let hot = base.is_some()
-  if hot && attachments > 0 { cat.unpublished = Some([]) }
-  let mut missing = 0
-  let mut small = 0
-  let mut sent = 0
-  let mut staged = 0L
-  let mut stepped = false
-  let mut files_left = false
-  let steps = match current { Some(h) => !h.legacy && h.head.transcript_manifest.is_none(); None => true }
-  let step_at = clock_monotonic_us() + step_ms * 1000L
-  for i in 0..<need.length() {
-    if host_runtime::cancelled(level.stop) { return Err(S3_STOPPED) }
-    if i == attachments {
-      if hot && missing > 0 { break }
-      for h in pending {
-        if inv.present.contains(h) || tf[h] < 0L || tf[h] >= 524288L { continue }
-        small += 1
-        if small == 2 { break }
-      }
+  for hash in meta.keys() {
+    let m = meta[hash]
+    let stored = m.stored_sha256
+    if adopted_new.contains(stored) || !live_matches_legacy(plan.legacy, hash, m.orig_size) { continue }
+    let entry = match entries.get(stored) {
+      Some(e) => e
+      None => return Ok(false)
     }
-    if steps && sent > 0 && (staged >= step_staged || clock_monotonic_us() >= step_at) { stepped = true; files_left = i < attachments; break }
-    let hash = need[i]
-    let attachment = i < attachments
-    let chunk = tf.contains(hash)
-    if attachment && chunk {
-      if shared_at % CHUNK_SOURCE_BATCH == 0 {
-        let end = if shared_at + CHUNK_SOURCE_BATCH < shared.length() { shared_at + CHUNK_SOURCE_BATCH } else { shared.length() }
-        let batch : Array[String] = []
-        for j in shared_at..<end { batch.push(shared[j]) }
-        ask(batch)?
+    if prev_set.contains(entry.obj_path) { return Ok(false) }
+    if contended {
+      if !live_same_page_id(cat, "c:" + stored, entry.c_page) {
+        if cat.get("c:" + stored)? != Some(entry.c_val) { return Ok(false) }
       }
-      shared_at += 1
-    }
-    if attachment && !chunk {
-      if local_at % LOCAL_SOURCE_BATCH == 0 {
-        let end = if local_at + LOCAL_SOURCE_BATCH < local.length() { local_at + LOCAL_SOURCE_BATCH } else { local.length() }
-        let batch : Array[String] = []
-        for j in local_at..<end { batch.push(local[j]) }
-        ask(batch)?
+      if entry.b_loc != "" && !live_same_page_id(cat, "b:s:" + stored, entry.b_page) {
+        if cat.get("b:s:" + stored)? != Some(entry.b_loc) { return Ok(false) }
       }
-      local_at += 1
-    }
-    if !attachment && (i - attachments) % CHUNK_SOURCE_BATCH == 0 {
-      let batch : Array[String] = []
-      for j in i..<(if i + CHUNK_SOURCE_BATCH < need.length() { i + CHUNK_SOURCE_BATCH } else { need.length() }) {
-        if !inv.present.contains(need[j]) { batch.push(need[j]) }
-      }
-      ask(batch)?
-    }
-    if !attachment && inv.present.contains(hash) { continue }
-    let path = paths.get(hash).unwrap_or("")
-    let mut used = path
-    let mut miss_r = ""
-    let mut reloaded = false
-    let mut found = if path == "" { None } else { match s3_step("files",fn() { s3_try_read_chunk(path,hash) }) { Ok((v, r)) => { miss_r = r; v }; Err(e) => return Err(e.why) } }
-    if found is None && chunk && path != "" {
-      reloaded = true
-      match sources([hash])?.get(hash) {
-        Some(again) => { used = again; found = match s3_step("files",fn() { s3_try_read_chunk(again,hash) }) { Ok((v, r)) => { miss_r = r; v }; Err(e) => return Err(e.why) } }
-        None => miss_r = ""
-      }
-    }
-    match found {
-      Some(b) if chunk && b.length().to_int64() != tf[hash] => return s3_missing_chunk_opt(on_chunk_miss, "size_mismatch", hash, "size_changed", used)
-      Some(b) => {
-        let again = fn() -> Result[Option[String],String] { Ok(sources([hash])?.get(hash)) }
-        let m = s3_step("pack",fn() { view.send_file(inv,path,hash,b,attachment,pack_chunks=small >= 2,written=written,resolve=if chunk { Some(again) } else { None },on_chunk_miss=on_chunk_miss) })?
-        sent += 1
-        if cat.pending.contains("b:s:"+m.stored_sha256) { staged += m.stored_size }
-        if attachment { meta.set(hash,m) }
-      }
-      None if tf.contains(hash) => return s3_missing_chunk_opt(on_chunk_miss, if path == "" { "source_none" } else if reloaded && (miss_r == "hash_changed" || miss_r == "origin_not_file") { "reload_err" } else { "reload_none" }, hash, miss_r, used)
-      None => {
-        let recovered = match written {
-          Some(w) => view.recover_attachment(inv,heads,legacy,hash,head.files[hash],w)?
-          None => None
-        }
-        match recovered { Some(m) => meta.set(hash,m); None => missing += 1 }
+      if !live_same_page_id(cat, "p:" + entry.obj_path, entry.p_page) {
+        if cat.get("p:" + entry.obj_path)? != Some(entry.p_val) { return Ok(false) }
       }
     }
   }
-  if hot && missing > 0 {
-    cat.discard_unpublished()?
-    return Ok(None)
-  }
-  match current {
-    Some(old) if stepped && !old.head.partial => {
-      let (claimed,claims) = live_claimed(old,head,tf,meta,inv.present)
-      s3_step("head",fn() { view.publish(heads,claimed,claims,false,logs=old.logs,keep_ledger=true,settled=settled,defer_delete=true) })?
-      for hash in inv.present.keys() { proven.set(hash,true) }
-      return Ok(None)
-    }
-    _ => ()
-  }
-  if let Some(w) = written { view.verify_legacy_reuse(legacy,meta,w)? }
-  let transcripts : Map[String,Int64] = Map::new()
-  for hash in tf.keys() { if inv.present.contains(hash) || meta.contains(hash) { transcripts.set(hash,tf[hash]) } }
-  let wire = station_replica::Head::{..head,transcript_files:Some(transcripts),transcript_manifest:None,partial:head.partial || partial || stepped}
-  let retire_older = retire && !wire.partial && missing == 0
-  let logs = view.publish_logs(level,data,wire,heads,base,retire_older,prefetched_logs=prefetched_logs)?
-  s3_step("head",fn() { view.publish(heads,wire,meta,retire_older,logs=logs,settled=settled,defer_delete=true) })?
-  for hash in inv.present.keys() { proven.set(hash,true) }
-  if files_left { return Ok(None) }
-  Ok(Some(LivePass::{cat:cat,heads:heads,missing:missing,partial:partial || stepped,single:single,wire_partial:wire.partial}))
+  Ok(true)
 }

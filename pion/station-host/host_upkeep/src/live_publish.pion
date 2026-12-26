@@ -437,11 +437,6 @@ fn live_claimed(old : LiveHead, head : station_replica::Head, tf : Map[String,In
   (station_replica::Head::{..old.head,files:files,light_files:light,transcript_files:named},meta)
 }
 
-enum LegacyOutcome {
-  Step(Option[LivePass])
-  Gone
-}
-
 let LIVE_MAX_COMMIT_RETRIES : Int = 8
 
 // Unlocked `a:` archive reference precheck for CAS/chunk entries this pass expects to release.
@@ -576,7 +571,7 @@ fn live_publish(
       if init.cat.replayed { vp.clear() } else { vp.prepare(init.sweep_seq) }
     }
     // Phase 1B: unlocked head inspection, inventory (LIST/HEAD/verify_small), and in-place refresh on 404.
-    let planned = live_build_plan(level,head,originals,light,tf,retire,seen,open_catalog,prior,stamp,proven,pass,init,verified_packs,step_ms,has_newer_head,now_mono_ms)?
+    let planned = live_build_plan(level,head,originals,light,tf,retire,seen,open_catalog,prior,stamp,proven,pass,init,carry,verified_packs,step_ms,has_newer_head,now_mono_ms)?
     let passed = match planned {
       PlanRetry(clear_proven) => {
         if clear_proven {
@@ -587,53 +582,6 @@ fn live_publish(
         if retries > LIVE_MAX_COMMIT_RETRIES { return Err("S3 catalog changed repeatedly during upload") }
         pass -= 1
         None
-      }
-      LegacyFallback => {
-        // Rare v1 legacy migration path: re-acquire lock with fresh `cat` and `heads`.
-        let leg_cat : Array[Option[Catalog]] = [None]
-        let leg = s3_step("fence",fn() { with_catalog_write_lock(level.client.target,ws,head.origin,fn() { host_runtime::cancelled(level.stop) },
-          fn() -> Result[LegacyOutcome,String] { s3_step("publish",fn() {
-            let cat = s3_step("catalog",open_catalog)?
-            leg_cat[0] = Some(cat)
-            cat.loaded_limit = LIVE_LOADED_LIMIT
-            cat.opened_limit = CATALOG_WARM_OPENED_LIMIT
-            let view = LiveView::new(level.client,ws,head.origin,cat)?
-            let verified = if !retire && pass == 0 { s3_step("heads",fn() { view.previous_head(head,prior,stamp) })? } else { None }
-            let base = match verified { Some(h) if live_append(h,head,tf) => verified; _ => None }
-            let heads = match base {
-              Some(h) => {
-                let map : Map[String,LiveHead] = Map::new()
-                map.set(gen,h)
-                map
-              }
-              None => s3_step("heads",fn() { view.all_heads(verified=verified) })?
-            }
-            let single = heads.length() == 0 || (heads.length() == 1 && heads.contains(gen) && !heads[gen].legacy)
-            let gens : Array[station_replica::Holding] = []
-            let legacy : Array[LiveHead] = []
-            for g in heads.keys() {
-              seen(g)
-              let h = heads[g]
-              gens.push(station_replica::Holding::{gen:g,head:Some(h.head),batches:[]})
-              if h.legacy { legacy.push(h) }
-            }
-            let held = station_replica::Held::{gens:gens,files:[],has_unverified_head:false,unverified_gens:[]}
-            if behind(head,held) || cat.get("h:"+gen)? == Some("-") { return Err("S3 already holds a newer generation") }
-            if legacy.length() == 0 { return Ok(LegacyOutcome::Gone) }
-            Ok(LegacyOutcome::Step(live_publish_legacy_locked(level,data,head,originals,light,tf,sources,retire,cat,view,base,heads,legacy,single,proven,pass,settled,step_ms,step_staged,prefetched_logs=Some(prefetched_logs),on_chunk_miss=on_chunk_miss)?))
-          }) },op="live_publish_legacy") })
-        let leg_del = match leg_cat[0] { Some(c) => c.flush_deferred_delete(); None => Ok(()) }
-        let leg = leg?
-        leg_del?
-        match leg {
-          LegacyOutcome::Step(d) => { retries = 0; d }
-          LegacyOutcome::Gone => {
-            retries += 1
-            if retries > LIVE_MAX_COMMIT_RETRIES { return Err("S3 catalog changed repeatedly during upload") }
-            pass -= 1
-            None
-          }
-        }
       }
       Planned(plan) => {
         // Phase 1B (cont.): unlocked log upload first (if incomplete, step without touching h:<gen> or write lock),
@@ -658,6 +606,31 @@ fn live_publish(
           pass -= 1
           None
         } else {
+          // Phase 1B (cont.): unlocked `p:` reuse verification before retiring any v1 legacy head.
+          let stepped_on_whole = match plan.current {
+            Some(old) => stager.stepped && !old.head.partial
+            None => false
+          }
+          let legacy_reuse_check : Option[LegacyReuseCheck] = if plan.legacy.length() > 0 && !(plan.hot && stager.missing > 0) && !stepped_on_whole {
+            match live_verify_legacy_reuse_unlocked(level, head, open_catalog, plan, stager) {
+              Ok(LegacyReuseOutcome::Verified(chk)) => Some(chk)
+              Ok(LegacyReuseOutcome::Retry) => {
+                proven.clear()
+                if let Some(vp) = verified_packs { vp.clear() }
+                if let Some(rl) = retained_logs { let _ = live_retained_logs_sync(rl, gen, head.batches, carry.logs) }
+                retries += 1
+                if retries > LIVE_MAX_COMMIT_RETRIES { return Err("S3 catalog changed repeatedly during upload") }
+                pass -= 1
+                continue
+              }
+              Err(e) => {
+                if let Some(rl) = retained_logs { let _ = live_retained_logs_sync(rl, gen, head.batches, carry.logs) }
+                return Err(e)
+              }
+            }
+          } else {
+            None
+          }
           // Phase 1B (cont.): unlocked `a:` archive reference precheck for released stored entries.
           let archive_releases = live_precheck_releases(level,head,tf,open_catalog,plan,stager)?
           // Phase 1B (cont.): unlocked snapshot simulation + P1 leaf prewrite + bundle pack warm-up.
@@ -667,7 +640,7 @@ fn live_publish(
           let outcome = s3_step("fence",fn() { with_catalog_write_lock(level.client.target,ws,head.origin,fn() { host_runtime::cancelled(level.stop) },
             fn() -> Result[LiveCommitOutcome,String] {
               if host_runtime::cancelled(level.stop) { return Err(S3_STOPPED) }
-              s3_step("publish",fn() { live_commit_pass(level,head,originals,light,tf,retire,seen,open_catalog,plan,stager,carry,proven,settled,archive_releases=archive_releases,commit_stats=Some(cstats),retained_logs=retained_logs,prewrite=Some(prewrite),allow_contended_retry=retries < LIVE_MAX_COMMIT_RETRIES) })
+              s3_step("publish",fn() { live_commit_pass(level,head,originals,light,tf,retire,seen,open_catalog,plan,stager,carry,proven,settled,archive_releases=archive_releases,commit_stats=Some(cstats),retained_logs=retained_logs,prewrite=Some(prewrite),allow_contended_retry=retries < LIVE_MAX_COMMIT_RETRIES,legacy_reuse_check=legacy_reuse_check) })
             },op="live_publish_commit",slow_detail=fn() -> String { cstats.detail() }) })
           let del_res = match cstats.cat { Some(c) => c.flush_deferred_delete(); None => Ok(()) }
           live_finish_prewrite(level, prewrite, outcome.is_ok(), cstats.cat)
@@ -783,4 +756,26 @@ fn live_drop_carry_bundle(carry : LiveCarry, b : LiveStagedBundle) -> Unit {
       if cur.path == b.path { let _ = carry.bundle_entries.remove(h) }
     }
   }
+}
+
+fn LiveCarry::clear(self : LiveCarry) -> Unit {
+  self.cas.clear()
+  self.bundle_entries.clear()
+  self.bundles.clear()
+  self.logs.clear()
+  self.swept = false
+}
+
+fn LiveCarry::drop_paths(self : LiveCarry, paths : Array[String]) -> Unit {
+  let dropped : Map[String, Bool] = Map::new()
+  for p in paths { dropped.set(p, true) }
+  let drop_cas : Array[String] = []
+  for k in self.cas.keys() { if dropped.contains(self.cas[k].path) { drop_cas.push(k) } }
+  for k in drop_cas { let _ = self.cas.remove(k) }
+  let drop_bundles : Array[LiveStagedBundle] = []
+  for k in self.bundles.keys() { if dropped.contains(self.bundles[k].path) { drop_bundles.push(self.bundles[k]) } }
+  for b in drop_bundles { live_drop_carry_bundle(self, b) }
+  let drop_logs : Array[String] = []
+  for k in self.logs.keys() { if dropped.contains(self.logs[k].path) { drop_logs.push(k) } }
+  for k in drop_logs { let _ = self.logs.remove(k) }
 }

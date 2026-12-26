@@ -1,0 +1,199 @@
+// Zero-sleep regression tests for cross-gen >8-step compressible archive priors and
+// broken archive prior fallback in unlocked v1 legacy migration.
+import "crypto"
+import "host_runtime"
+import "station_replica"
+import "station_sys"
+
+fn llu_distinct_compressible_payload(index : Int, total : Int) -> Bytes {
+  let pat = ("%PDF-" + index.to_string() + "-0123456789abcdef\n").to_bytes()
+  let out = Bytes::new(total)
+  for i in 0..<total { out[i] = pat[i % pat.length()] }
+  out
+}
+
+fn llu_run_cross_gen_archive_steps(bundle : Bool, contend : Bool) -> Unit {
+  let label = if bundle {
+    if contend { "cross-gen-10step-bundle-contended" } else { "cross-gen-10step-bundle" }
+  } else {
+    if contend { "cross-gen-10step-cas-contended" } else { "cross-gen-10step-cas" }
+  }
+  let rig = V1Upgrade::new()
+  let total = if bundle { 32768 } else { 1048576 }
+  let files = rig.old.head.files.copy()
+  let paths = rig.paths.copy()
+  let payloads : Map[String, Bytes] = Map::new()
+  let legacy_file_keys : Array[String] = [rig.old.key, rig.file_key]
+  let seen_stored : Map[String, Bool] = Map::new()
+  for i in 0..<10 {
+    let payload = llu_distinct_compressible_payload(i, total)
+    debug_assert(station_replica::bundle_eligible(payload.length()) == bundle, label + ": bundle eligibility")
+    let (meta, packed) = cas_pack(payload)
+    let hash = meta.orig_sha256
+    debug_assert(meta.codec != "raw" && meta.stored_sha256 != hash, label + ": must compress")
+    debug_assert(!seen_stored.contains(meta.stored_sha256), label + ": distinct stored hash")
+    seen_stored.set(meta.stored_sha256, true)
+    let fk = rig.legacy.old_file(hash)
+    live_ok(rig.legacy.put(fk, "files/" + hash, payload))
+    legacy_file_keys.push(fk)
+    files.set(hash, payload.length().to_int64())
+    payloads.set(hash, payload)
+    let att_path = rig.root + "/step-att-" + hash
+    debug_assert(station_sys::write_file_atomic(att_path, payload), label + ": write local attachment")
+    paths.set(hash, att_path)
+    llu_seed_archive_stored(rig, meta.stored_sha256, packed, bundle)
+  }
+  let old_head = station_replica::Head::{ ..rig.old.head, files: files }
+  let sb = StringBuilder::new()
+  station_replica::write_head_fields(sb, old_head)
+  sb.write_string("}")
+  live_ok(rig.legacy.put(rig.old.key, "head/" + rig.old.head.gen, sb.to_bytes(), tagged=true, control=true))
+  let (_, fresh_old) = rig.restore(rig.old.head.gen)
+  debug_assert(fresh_old.legacy && fresh_old.head.files.length() == files.length(), label + ": v1 head updated")
+  let next_base = llu_next_batches(rig, "abd-01234567", 1)
+  let next = station_replica::Head::{ ..next_base, files: files }
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut bumps = 0
+  let mut locked_non_head_inv_ops = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    let clean = ca_unquote(url.split("?")[0])
+    let query = if url.contains("?") { url.split("?")[1] } else { "" }
+    let is_list = method == "GET" && (query.contains("list-type=") || query.contains("prefix="))
+    let mut is_head_list = false
+    if is_list {
+      for part in ca_unquote(query).split("&") {
+        if part == "prefix=" + rig.legacy.base + "head/" { is_head_list = true }
+      }
+    }
+    if catalog_write_locks_held() > 0 && ((is_list && !is_head_list) ||
+      (method == "HEAD" && (clean.contains("/objects/cas/") || clean.contains("/objects/bundle/"))) ||
+      (method == "GET" && clean.contains("/objects/bundle/"))) {
+      locked_non_head_inv_ops += 1
+    }
+    let resp = base_send(method, url, headers, body)
+    if contend && method == "PUT" && (clean.contains("/objects/cas/") || clean.contains("/objects/bundle/")) && resp.is_ok() {
+      debug_assert(catalog_write_locks_held() == 0, label + ": object PUT runs unlocked")
+      bumps += 1
+      let _ = live_ok(with_catalog_write_lock(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin, fn() { false }, fn() {
+        llu_commit_unrelated(rig, "seal-batch-step-" + bumps.to_string())
+        Ok(())
+      }, op="seal_batch_commit"))
+    }
+    resp
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { llu_open_with(rig, client) },
+    fn(_) { Ok(paths) }, fn(_) {}, true, fn(_) {}, None, "v1-" + label,
+    fn(r) { rig.receipt = Some(r) },
+    step_ms=0L, step_staged=1L,
+  )
+  let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
+  debug_assert(res == Ok(0), label + ": must complete >8 steps without retry exhaustion, got " + res_str)
+  if contend {
+    debug_assert(bumps >= 10, label + ": expected >=10 concurrent commits, got " + bumps.to_string())
+    // Under contention, `live_reopen_contended` (`live_publish_plan.pion:740`) intentionally lists
+    // `head/` once per commit pass and re-reads mutable v1 heads; all other locked inventory ops stay 0.
+    debug_assert(locked_non_head_inv_ops == 0, label + ": locked_non_head_inv_ops=" + locked_non_head_inv_ops.to_string())
+    debug_assert(counts.locked_inv_ops == counts.head_puts, label + ": expected 1 head/ LIST per contended step, got inv=" + counts.locked_inv_ops.to_string() + " head_puts=" + counts.head_puts.to_string())
+  } else {
+    debug_assert(counts.locked_legacy_gets == 0, label + ": locked_legacy_gets=" + counts.locked_legacy_gets.to_string())
+    debug_assert(counts.locked_inv_ops == 0, label + ": locked_inv_ops=" + counts.locked_inv_ops.to_string())
+  }
+  debug_assert(counts.head_puts >= 10, label + ": expected >=10 stepped head PUTs, got " + counts.head_puts.to_string())
+  debug_assert(counts.unlocked_verify_ops >= 10, label + ": expected >=10 unlocked verify ops, got " + counts.unlocked_verify_ops.to_string())
+  debug_assert(counts.locked_log_puts == 0, label + ": locked_log_puts=" + counts.locked_log_puts.to_string())
+  debug_assert(counts.locked_verify_ops == 0, label + ": locked_verify_ops=" + counts.locked_verify_ops.to_string())
+  debug_assert(counts.locked_non_idx_deletes == 0, label + ": locked_non_idx_deletes=" + counts.locked_non_idx_deletes.to_string())
+  for k in legacy_file_keys {
+    debug_assert(!rig.bucket.objects.contains(k), label + ": v1 object retired: " + k)
+  }
+  let (view, h) = rig.restore(next.gen)
+  debug_assert(!h.legacy && h.head.to == next.to && h.head.batches == next.batches, label + ": cross-gen head committed")
+  for hash in payloads.keys() {
+    debug_assert(live_ok(view.read(h, "", hash)) == Some(payloads[hash]), label + ": attachment restores byte-for-byte")
+  }
+  debug_assert(live_ok(view.read(h, "", rig.hash)) == Some(rig.payload), label + ": original v1 attachment restores")
+  debug_assert(catalog_write_locks_held() == 0, label + ": no lock leaked")
+  brd_rm_rf(rig.root)
+}
+
+fn llu_run_broken_archive_case(bundle : Bool, corrupt : Bool) -> Unit {
+  let label = if bundle {
+    if corrupt { "broken-bundle-corrupt" } else { "broken-bundle-missing" }
+  } else {
+    "broken-cas-missing"
+  }
+  let (rig, comp_hash, comp_payload, comp_meta, comp_packed, comp_file_key, next, paths) = llu_setup_compressible_v1(bundle)
+  llu_seed_archive_stored(rig, comp_meta.stored_sha256, comp_packed, bundle)
+  let wcat = live_ok(rig.open_writer())
+  let target_path = if bundle {
+    let loc = live_ok(wcat.get("b:s:" + comp_meta.stored_sha256)).unwrap_or("")
+    live_ok(live_bundle_path(wcat, loc))
+  } else {
+    let ck = live_ok(wcat.get("c:" + comp_meta.stored_sha256)).unwrap_or("")
+    live_ok(live_key(wcat, "cas", ck))
+  }
+  debug_assert(rig.bucket.objects.contains(target_path), label + ": target archive object exists before fault")
+  if corrupt {
+    let orig_len = rig.bucket.objects[target_path].length()
+    let bad = Bytes::new(orig_len)
+    let fill = "X".to_bytes()
+    for i in 0..<orig_len { bad[i] = fill[0] }
+    rig.bucket.objects.set(target_path, bad)
+  } else {
+    let _ = rig.bucket.objects.remove(target_path)
+  }
+  let counts = LegacyHookCounts::new()
+  let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
+  let mut open_calls = 0
+  let client = station_replica::S3Client::new(rig.legacy.client.target, fn() { 1700000000000L }, fn(method, url, headers, body) {
+    llu_record(counts, rig.old.key, method, url, headers, body)
+    base_send(method, url, headers, body)
+  })
+  let level = S3Level::{
+    client: client, key: rig.legacy.key, base: rig.legacy.base,
+    stop: host_runtime::CancelToken::new(), sink: None,
+  }
+  let res = live_publish(
+    level, rig.root, next, fn() { open_calls += 1; llu_open_with(rig, client) },
+    fn(_) { Ok(paths) }, fn(_) {}, true, fn(_) {}, None, "v1-" + label,
+    fn(r) { rig.receipt = Some(r) },
+  )
+  let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
+  debug_assert(res == Ok(0), label + ": must replace broken prior and converge, got " + res_str)
+  llu_check_compressible_done(label, rig, next, comp_hash, comp_payload, comp_file_key, counts, open_calls, 1)
+  brd_rm_rf(rig.root)
+}
+
+test "legacy-unlock: cross-gen 10-step compressible CAS attachments already in archive catalog converge" (w : World) {
+  station_sys::set_world(w)
+  llu_run_cross_gen_archive_steps(false, false)
+}
+
+test "legacy-unlock: cross-gen 10-step compressible bundle attachments already in archive catalog converge" (w : World) {
+  station_sys::set_world(w)
+  llu_run_cross_gen_archive_steps(true, false)
+}
+
+test "legacy-unlock: contended cross-gen 10-step compressible CAS attachments converge" (w : World) {
+  station_sys::set_world(w)
+  llu_run_cross_gen_archive_steps(false, true)
+}
+
+test "legacy-unlock: contended cross-gen 10-step compressible bundle attachments converge" (w : World) {
+  station_sys::set_world(w)
+  llu_run_cross_gen_archive_steps(true, true)
+}
+
+test "legacy-unlock: broken archive prior for compressible attachment falls back to fresh upload" (w : World) {
+  station_sys::set_world(w)
+  llu_run_broken_archive_case(false, false)
+  llu_run_broken_archive_case(true, false)
+  llu_run_broken_archive_case(true, true)
+}

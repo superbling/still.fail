@@ -32,7 +32,6 @@ struct LiveSnapshot {
 
 enum LivePlanOutcome {
   Planned(LivePlan)
-  LegacyFallback
   PlanRetry(Bool)
 }
 
@@ -371,6 +370,7 @@ fn live_build_plan(
   proven : Map[String, Bool],
   pass : Int,
   init : LiveInit,
+  carry : LiveCarry,
   verified_packs : Option[LiveVerifiedPacks],
   step_ms : Int64,
   has_newer_head : () -> Bool,
@@ -425,12 +425,12 @@ fn live_build_plan(
   }
   let single = heads.length() == 0 || (heads.length() == 1 && heads.contains(gen) && !heads[gen].legacy)
   let gens : Array[station_replica::Holding] = []
-  let mut has_legacy = false
+  let legacy : Array[LiveHead] = []
   for g in heads.keys() {
     seen(g)
     let h = heads[g]
     gens.push(station_replica::Holding::{ gen: g, head: Some(h.head), batches: [] })
-    if h.legacy { has_legacy = true }
+    if h.legacy { legacy.push(h) }
   }
   let held = station_replica::Held::{ gens: gens, files: [], has_unverified_head: false, unverified_gens: [] }
   let tombstone = match snap.read_cat_get("h:" + gen) {
@@ -439,7 +439,6 @@ fn live_build_plan(
     Err(e) => return Err(e)
   }
   if behind(head, held) || tombstone { return Err("S3 already holds a newer generation") }
-  if has_legacy { return Ok(LegacyFallback) }
   let current = heads.get(gen)
   let mut previous : Map[String, station_replica::FileMeta] = Map::new()
   match current {
@@ -468,6 +467,7 @@ fn live_build_plan(
   for hash in head.files.keys() {
     match previous.get(hash) { Some(m) => wanted.set(m.stored_sha256, true); None => wanted.set(hash, true) }
   }
+  if legacy.length() > 0 { live_add_legacy_wanted(heads, legacy, head, carry, wanted) }
   for hash in tf.keys() { if !head.files.contains(hash) { wanted.set(hash, true) } }
   let existing : Map[String, Bool] = if originals && base.is_some() { snap.view.refs(heads).stored } else { Map::new() }
   if proven.length() > 0 {
@@ -512,7 +512,7 @@ fn live_build_plan(
   let retire_planned = retire && !head.partial && !partial
   let (old_logs, log_prefix, log_check, log_required, prior_objects) = live_plan_logs(head, heads, base, retire_planned)?
   Ok(Planned(LivePlan::{
-    cat: snap.cat, view: snap.view, base: base, heads: heads, current: current, single: single, inv: inv,
+    cat: snap.cat, view: snap.view, base: base, heads: heads, legacy: legacy, current: current, single: single, inv: inv,
     meta: meta, need: need, pending: pending, partial: partial, attachments: attachments, local: local,
     shared: shared, hot: hot, steps: steps, retire_planned: retire_planned, prior_objects: prior_objects,
     old_logs: old_logs, log_prefix: log_prefix, log_check: log_check, log_required: log_required,
@@ -742,9 +742,10 @@ fn live_reopen_contended(
   for g in heads.keys() {
     seen(g)
     let h = heads[g]
-    if h.legacy { return Ok(None) }
+    if h.legacy && plan.legacy.length() == 0 { return Ok(None) }
     gens.push(station_replica::Holding::{ gen: g, head: Some(h.head), batches: [] })
   }
+  if !live_legacy_heads_match(plan.legacy, heads) { return Ok(None) }
   let held = station_replica::Held::{ gens: gens, files: [], has_unverified_head: false, unverified_gens: [] }
   if behind(head, held) || cat.get("h:" + gen)? == Some("-") { return Err("S3 already holds a newer generation") }
   let single = heads.length() == 0 || (heads.length() == 1 && heads.contains(gen) && !heads[gen].legacy)

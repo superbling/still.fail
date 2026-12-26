@@ -1,12 +1,7 @@
 // Three-phase unlocked planning, object staging, and CAS commit merge for `live_publish`.
-// Phase 1A (`op="live_publish_plan"`) acquires a short `with_catalog_write_lock` only to open
-// the initial catalog snapshot and record `(mod_seq, sweep_seq)`. Phase 1B (`live_publish_plan.pion`
-// and `live_run_stage` here) runs head checks, inventory (`LIST`/`HEAD`/`open_pack`), file reads,
-// compression, sealing, log checks, and immutable PUTs outside the write lock; rare v1 legacy heads
-// re-enter `op="live_publish_legacy"`. Phase 2 (`op="live_publish_commit"`) checks mod/sweep epochs,
-// skips leaf reads whose content-addressed page hash is unchanged, verifies contended dependencies
-// without bulk `LIST`/`HEAD`/`verify_small`, guards against `Catalog::sweep` and `cat.previous`,
-// and commits the head.
+// Phase 1A opens the catalog snapshot and records `(mod_seq, sweep_seq)`; Phase 1B runs
+// head checks, inventory, log uploads, attachment recovery, and legacy reuse verification
+// unlocked; Phase 2 verifies contended deps and legacy reuse bindings with zero S3 I/O.
 import "crypto"
 import "host_runtime"
 import "station_replica"
@@ -69,6 +64,7 @@ struct LiveStagedPass {
   verified_logs : Map[String, Bool]
   uploaded_paths : Array[String]
   present : Map[String, Bool]
+  newly_written : Map[String, Bool]
   meta : Map[String, station_replica::FileMeta]
   mut attachment_budget : Int
   mut staged_bytes : Int64
@@ -100,6 +96,7 @@ fn LiveStagedPass::new(view : LiveView) -> Result[LiveStagedPass, String] {
     verified_logs: Map::new(),
     uploaded_paths: [],
     present: Map::new(),
+    newly_written: Map::new(),
     meta: Map::new(),
     attachment_budget: 8388608,
     staged_bytes: 0L,
@@ -109,28 +106,6 @@ fn LiveStagedPass::new(view : LiveView) -> Result[LiveStagedPass, String] {
     files_left: false,
     logs_left: false,
   })
-}
-
-fn LiveCarry::clear(self : LiveCarry) -> Unit {
-  self.cas.clear()
-  self.bundle_entries.clear()
-  self.bundles.clear()
-  self.logs.clear()
-  self.swept = false
-}
-
-fn LiveCarry::drop_paths(self : LiveCarry, paths : Array[String]) -> Unit {
-  let dropped : Map[String, Bool] = Map::new()
-  for p in paths { dropped.set(p, true) }
-  let drop_cas : Array[String] = []
-  for k in self.cas.keys() { if dropped.contains(self.cas[k].path) { drop_cas.push(k) } }
-  for k in drop_cas { let _ = self.cas.remove(k) }
-  let drop_bundles : Array[LiveStagedBundle] = []
-  for k in self.bundles.keys() { if dropped.contains(self.bundles[k].path) { drop_bundles.push(self.bundles[k]) } }
-  for b in drop_bundles { live_drop_carry_bundle(self, b) }
-  let drop_logs : Array[String] = []
-  for k in self.logs.keys() { if dropped.contains(self.logs[k].path) { drop_logs.push(k) } }
-  for k in drop_logs { let _ = self.logs.remove(k) }
 }
 
 fn LiveStagedPass::allocate(self : LiveStagedPass, kind : String) -> String {
@@ -192,6 +167,7 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
       self.cas_by_stored.set(stored, c)
       self.cas_order.push(c)
     }
+    self.newly_written.set(stored, true)
     self.present.set(stored, true)
     return Ok(meta)
   }
@@ -200,6 +176,7 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
       self.bundles_seen.set(b.path, true)
       self.bundles.push(b)
     }
+    self.newly_written.set(stored, true)
     self.present.set(stored, true)
     return Ok(meta)
   }
@@ -243,6 +220,7 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
     self.cas_order.push(staged)
     carry.cas.set(stored, staged)
   }
+  self.newly_written.set(stored, true)
   self.sent += 1
   self.present.set(stored, true)
   Ok(meta)
@@ -309,7 +287,7 @@ fn LiveStagedPass::upload_logs(self : LiveStagedPass, level : S3Level, data : St
   let mut log_bytes = 0L
   for i in 0..<head.batches.length() {
     if host_runtime::cancelled(level.stop) { return Err(S3_STOPPED) }
-    if plan.steps && logs_sent > 0 && (self.staged_bytes + log_bytes >= step_staged || clock_monotonic_us() >= step_at) {
+    if logs_sent > 0 && (self.staged_bytes + log_bytes >= step_staged || clock_monotonic_us() >= step_at) {
       self.stepped = true
       self.logs_left = true
       break
@@ -353,6 +331,7 @@ struct LivePlan {
   view : LiveView
   base : Option[LiveHead]
   heads : Map[String, LiveHead]
+  legacy : Array[LiveHead]
   current : Option[LiveHead]
   single : Bool
   inv : LiveInventory
@@ -465,7 +444,7 @@ fn live_run_stage(level : S3Level, data : String, head : station_replica::Head,
         if attachment { stager.meta.set(hash, m) }
       }
       None if tf.contains(hash) => return s3_missing_chunk(on_chunk_miss, if path == "" { "source_none" } else if reloaded && (miss_r == "hash_changed" || miss_r == "origin_not_file") { "reload_err" } else { "reload_none" }, hash, miss_r, used)
-      None => stager.missing += 1
+      None => live_stage_missing_attachment(plan, stager, carry, hash, head.files[hash])?
     }
   }
   if plan.hot && stager.missing > 0 { return Ok(stager) }
@@ -483,7 +462,8 @@ fn live_run_stage(level : S3Level, data : String, head : station_replica::Head,
 }
 
 fn live_adopt_cas(cat : Catalog, inv : LiveInventory, c : LiveStagedCas, contended : Bool,
-  swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool]) -> Result[Bool, String] {
+  swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool],
+  adopted_new : Option[Map[String, Bool]] = None) -> Result[Bool, String] {
   if prev_set.contains(c.path) {
     let _ = carry.cas.remove(c.stored)
     return Ok(false)
@@ -515,13 +495,15 @@ fn live_adopt_cas(cat : Catalog, inv : LiveInventory, c : LiveStagedCas, contend
   cat.allocated.set(c.path, true)
   cat.uploaded(c.path, c.proof)?
   cat.set("c:" + c.stored, Some(c.path))?
+  if let Some(m) = adopted_new { m.set(c.stored, true) }
   inv.present.set(c.stored, true)
   Ok(true)
 }
 
 fn live_adopt_bundle(cat : Catalog, inv : LiveInventory, b : LiveStagedBundle, contended : Bool,
   swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool],
-  checked_broken : Option[Map[String, Bool]] = None) -> Result[Bool, String] {
+  checked_broken : Option[Map[String, Bool]] = None,
+  adopted_new : Option[Map[String, Bool]] = None) -> Result[Bool, String] {
   if prev_set.contains(b.path) {
     live_drop_carry_bundle(carry, b)
     return Ok(false)
@@ -556,6 +538,7 @@ fn live_adopt_bundle(cat : Catalog, inv : LiveInventory, b : LiveStagedBundle, c
     for stored in adopt {
       cat.set("b:s:" + stored, Some(b.locator))?
       cat.set("c:" + stored, Some("b:s:" + stored))?
+      if let Some(m) = adopted_new { m.set(stored, true) }
       inv.present.set(stored, true)
     }
   }
@@ -579,6 +562,7 @@ fn live_commit_pass(
   retained_logs : Option[Map[String, LiveStagedLog]] = None,
   prewrite : Option[LivePrewrite] = None,
   allow_contended_retry : Bool = false,
+  legacy_reuse_check : Option[LegacyReuseCheck] = None,
 ) -> Result[LiveCommitOutcome, String] {
   let t_enter = clock_monotonic_us() / 1000L
   let mut t_seg = t_enter
@@ -601,7 +585,8 @@ fn live_commit_pass(
     let mut inv = plan.inv
     let mut meta = plan.meta
     if let Some(cs) = commit_stats { cs.contended = contended; cs.cat = Some(cat) }
-    if round_swept && (plan.verified_cas.length() > 0 || plan.verified_small.length() > 0 || plan.existing.length() > 0 || stager.verified_logs.length() > 0) {
+    let has_legacy_reuse = match legacy_reuse_check { Some(c) => c.entries.length() > 0; None => false }
+    if round_swept && (plan.verified_cas.length() > 0 || plan.verified_small.length() > 0 || plan.existing.length() > 0 || stager.verified_logs.length() > 0 || has_legacy_reuse) {
       return Ok(Retry(true))
     }
     let mut prev_set : Map[String, Bool] = Map::new()
@@ -642,12 +627,13 @@ fn live_commit_pass(
       return Ok(Stepped)
     }
     let now_ms = cat.client.catalog_time()
+    let adopted_new : Map[String, Bool] = Map::new()
     for c in stager.cas_order {
-      if !live_adopt_cas(cat, inv, c, contended, obj_swept, now_ms, carry, prev_set)? { return Ok(Retry(false)) }
+      if !live_adopt_cas(cat, inv, c, contended, obj_swept, now_ms, carry, prev_set, adopted_new=Some(adopted_new))? { return Ok(Retry(false)) }
     }
     let pre_broken = live_precheck_adopt_small_priors(cat, inv, stager.bundles, contended, prev_set)?
     for b in stager.bundles {
-      if !live_adopt_bundle(cat, inv, b, contended, obj_swept, now_ms, carry, prev_set, checked_broken=Some(pre_broken))? { return Ok(Retry(false)) }
+      if !live_adopt_bundle(cat, inv, b, contended, obj_swept, now_ms, carry, prev_set, checked_broken=Some(pre_broken), adopted_new=Some(adopted_new))? { return Ok(Retry(false)) }
     }
     for hash in stager.meta.keys() {
       let m = stager.meta[hash]
@@ -700,6 +686,7 @@ fn live_commit_pass(
       }
       _ => ()
     }
+    if plan.legacy.length() > 0 && !live_verify_contended_legacy_reuse(cat, plan, adopted_new, meta, legacy_reuse_check, contended, prev_set)? { return Ok(Retry(true)) }
     t_seg = live_cs_lap(commit_stats, 2, t_seg)
     seg_kind = 3
     let transcripts : Map[String, Int64] = Map::new()
