@@ -478,15 +478,40 @@ fn ClientCore::call_composer_recall(self : ClientCore, id : Int64, params : base
   }
 }
 
+/// Releases any `blob.hostFile` handles listed in `composer.add` params when the call is rejected before
+/// `picked_sources` takes ownership of them.
+fn ClientCore::release_unclaimed_picked(self : ClientCore, params : base_codec::Json) -> Unit {
+  let host = match self.picked.host {
+    Some(h) => h
+    None => return
+  }
+  let files = match base_codec::json_get(params, "files") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return
+  }
+  for fj in files {
+    match picked_of(fj) {
+      Some((file, _)) => (host.release)(file)
+      None => ()
+    }
+  }
+}
+
 /// `composer.add`.
 fn ClientCore::call_composer_add(self : ClientCore, req : protocol::CoreRequest, id : Int64, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
   let key = match proto_str(params, "key") {
     Some(k) => k
-    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: "missing key" }))
+    None => {
+      self.release_unclaimed_picked(params)
+      return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: "missing key" }))
+    }
   }
   let st = match self.call_station_param(params) {
     Ok(station) => station
-    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+    Err(e) => {
+      self.release_unclaimed_picked(params)
+      return Some(protocol::CoreEvent::Err(id, e))
+    }
   }
   let files = match base_codec::json_get(params, "files") {
     Some(base_codec::Json::Arr(xs)) => xs
@@ -512,9 +537,13 @@ fn ClientCore::composer_add_now(
   let wait = self.composer_waits_for(key, st)
   let sources : Array[(String, UploadSource, String)] = []
   let held : Array[(String, UploadSource, String)] = []
+  let added_probes : Map[String, Bool] = Map::new()
   let pkeys = picked.keys()
   for i in 0..<pkeys.length() {
-    self.composer_uploads.probe_ids.set(pkeys[i], true)
+    if self.composer_uploads.probe_ids.get(pkeys[i]).is_none() {
+      added_probes.set(pkeys[i], true)
+      self.composer_uploads.probe_ids.set(pkeys[i], true)
+    }
   }
   let out = match self.composers.add(key, st, files, bytes=bytes, wait=wait, sources=sources, lang=self.lang, picked=picked, held=held) {
     Ok(v) => {
@@ -533,9 +562,17 @@ fn ClientCore::composer_add_now(
     let taken = upload_listed(sources, ids[i]) || upload_listed(held, ids[i])
     match out {
       protocol::CoreEvent::Ok(_, _, _) => if !taken {
+        if added_probes.get(ids[i]).is_some() {
+          self.composer_uploads.probe_ids.remove(ids[i])
+        }
         match picked.get(ids[i]) { Some(src) => (src.release)(); None => () }
       }
-      _ => match picked.get(ids[i]) { Some(src) => (src.release)(); None => () }
+      _ => {
+        if added_probes.get(ids[i]).is_some() {
+          self.composer_uploads.probe_ids.remove(ids[i])
+        }
+        match picked.get(ids[i]) { Some(src) => (src.release)(); None => () }
+      }
     }
   }
   out

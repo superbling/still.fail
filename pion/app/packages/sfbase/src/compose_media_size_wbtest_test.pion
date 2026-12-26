@@ -97,7 +97,20 @@ test "file_type includes mkv and avi video types" {
 
 test "writing_add sets optimistic width and height and preserves them across core snapshot handoff" {
   writings_reset()
-  let src = made_source()
+  let add_calls = signals::ref_new(0)
+  let src = made_source(call=fn(name, _, done) {
+    if name == "composer.add" {
+      add_calls.v += 1
+      done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+        ("version", codec::Json::Number(add_calls.v.to_double(), Option::None)),
+      ]))))
+    } else {
+      done(Err(codec::Json::Object(collections::ordered_map_from_array([
+        ("code", codec::Json::String("unknown_call")),
+        ("message", codec::Json::String("no " + name + " made up")),
+      ]))))
+    }
+  })
   let w = writing(src, "ws/st:7")
   let ftyp = cms_box("ftyp", "isom".to_bytes())
   let vid = cms_box("trak", cms_cat([
@@ -112,6 +125,9 @@ test "writing_add sets optimistic width and height and preserves them across cor
   png[18] = 0x03 as Byte; png[19] = 0x20 as Byte; png[22] = 0x02 as Byte; png[23] = 0x58 as Byte
   writing_add(src, w, "ws/st", "Shot.png", png)
   let files = w.state.files.get()
+  if add_calls.v != 2 {
+    panic("expected 2 composer.add calls")
+  }
   if files.length() != 2 {
     panic("expected 2 optimistic files")
   }
@@ -172,4 +188,89 @@ test "compose_mp4_size ignores unsupported track headers and uses stsd" {
   let trak = cms_box("trak", cms_cat([bad, mdia]))
   let mp4 = cms_cat([cms_box("ftyp", "isom".to_bytes()), cms_box("moov", trak)])
   if compose_mp4_size(mp4) != Some((640, 360)) { panic("used version 2 tkhd") }
+}
+
+test "writing_add failure clears optimistic file, quote own, sent_pictures, and guards reset generation" {
+  sent_reset()
+  writings_reset()
+  let hold_cb : signals::Ref[Option[(Result[codec::Json, codec::Json]) -> Unit]] = signals::ref_new(Option::None)
+  let fail_sync = signals::ref_new(true)
+  let src = made_source(call=fn(name, _, done) {
+    if name == "composer.add" {
+      match (fail_sync.v, hold_cb.v) {
+        (true, _) => done(Err(codec::Json::Object(collections::ordered_map_from_array([
+          ("code", codec::Json::String("sql_error")),
+          ("message", codec::Json::String("draft read failed")),
+        ]))))
+        (false, Option::None) => hold_cb.v = Some(done)
+        (false, Some(_)) => done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+          ("version", codec::Json::Number(1.0, Option::None)),
+        ]))))
+      }
+    } else if name == "composer.quote" {
+      done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+        ("version", codec::Json::Number(1.0, Option::None)),
+      ]))))
+    } else {
+      done(Ok(codec::Json::Object(collections::ordered_map_new())))
+    }
+  })
+  let w = writing(src, "ws/st:9")
+  let png = Bytes::new(24)
+  png[0] = 0x89 as Byte; png[1] = 80 as Byte; png[2] = 78 as Byte; png[3] = 71 as Byte
+  png[12] = 73 as Byte; png[13] = 72 as Byte; png[14] = 68 as Byte; png[15] = 82 as Byte
+  png[18] = 0x03 as Byte; png[19] = 0x20 as Byte; png[22] = 0x02 as Byte; png[23] = 0x58 as Byte
+  // 1) No composer topic snapshot (Waiting): failure must still remove optimistic file and all local maps including sent_pictures.
+  writing_add(src, w, "ws/st", "Shot.png", png)
+  if !w.state.files.get().is_empty() {
+    panic("expected failing writing_add to remove optimistic file even when topic is Waiting")
+  }
+  if writing_pictures.length() != 0 || writing_seeds.length() != 0 || writing_sizes.length() != 0 || writing_stations.length() != 0 || writing_went.length() != 0 {
+    panic("expected writing_drop_local to clear all local writing maps")
+  }
+  if sent_pictures.length() != 0 || sent_pictures_used.length() != 0 {
+    panic("expected writing_drop_local to remove upload key from sent_pictures and sent_pictures_used")
+  }
+  // 2) Quote attachment failure clears `own` while keeping the quote itself.
+  let quote_j = codec::Json::Object(collections::ordered_map_from_array([
+    ("author", codec::Json::String("a")),
+    ("text", codec::Json::String("excerpt")),
+    ("ts", codec::Json::String("1")),
+    ("role", codec::Json::String("page")),
+  ]))
+  writing_quote(src, w, quote_j, picture=("ws/st", "Mark.png", png))
+  if w.state.quotes.get().length() != 1 {
+    panic("expected quote to remain after its picture add failed")
+  }
+  if settings::field(Some(w.state.quotes.get()[0]), "own") is Some(_) {
+    panic("expected quote.own to be removed when its picture add failed")
+  }
+  // 3) Pre-reset late Err callback must NOT clear a post-reset upload reusing the same id.
+  writings_reset()
+  fail_sync.v = false
+  hold_cb.v = Option::None
+  let w_pre = writing(src, "ws/st:9")
+  writing_add(src, w_pre, "ws/st", "Same.png", png)
+  let old_id = settings::text(Some(w_pre.state.files.get()[0]), "id")
+  let late_err = match hold_cb.v {
+    Some(cb) => cb
+    Option::None => panic("expected held callback for Same.png")
+  }
+  writings_reset()
+  hold_cb.v = Some(fn(_) { })
+  let w2 = writing(src, "ws/st:9")
+  writing_add(src, w2, "ws/st", "Same.png", png)
+  let new_id = settings::text(Some(w2.state.files.get()[0]), "id")
+  if old_id != new_id {
+    panic("expected reset test to reproduce identical id, got old=" + old_id + " new=" + new_id)
+  }
+  late_err(Err(codec::Json::Object(collections::ordered_map_from_array([
+    ("code", codec::Json::String("sql_error")),
+    ("message", codec::Json::String("late")),
+  ]))))
+  if !collections::ordered_map_contains_mapkey(writing_pictures, new_id) || !collections::ordered_map_contains_mapkey(sent_pictures, "upload\u{1}" + new_id) {
+    panic("pre-reset late Err cleared post-reset upload maps sharing the same id")
+  }
+  sent_reset()
+  writings_reset()
 }

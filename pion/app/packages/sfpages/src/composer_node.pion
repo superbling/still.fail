@@ -327,6 +327,8 @@ pub fn chat_composer_node(v : view::View, src : sfbase::Source, r : sfbase::Chat
 
   // (what changes in it moves only for a cause said (a key typed, the cursor come or let go, a file or a quote put in
   // or taken out by a hand here): what the core answers is there at once, @view.transition)
+  // Hosts that survive sfbase::writings_reset() key their enclosing pick on sfbase::writings_gen so this composer
+  // rebuilds with a live Writing and draft_taker with zero extra wrapper nodes here.
   v.transitions_only() |> ignore
   composer_node_of(v, src, r, fn() { r.station }, Option::None, shows=shows, tips=tips, apart=apart, pane=pane, laid=laid, over_it?=over_it, over_full=over_full, over_tall=over_tall)
 }
@@ -3817,10 +3819,28 @@ fn take_in_node(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, stati
   let waits = match waits { Some(x) => x, None => fn() { false } }
 
   let take = fn() {
+    if signals::untracked(waits) {
+      return
+    }
     let off_files = signals::untracked(no_files)
     let station = signals::untracked(station_at)
     if off_files && r.session != "" && sfbase::chat_moving(src, r) {
-      if !sfbase::draft_taken(w.key).is_empty() { sfbase::moving_refused_said() }
+      let pending = sfbase::draft_taken(w.key)
+      if !pending.is_empty() {
+        for g in pending {
+          match g {
+            sfbase::Given::Picked(list) | .Shared(list) => {
+              for f in list {
+                if f.held > 0 {
+                  sfbase::release_held_file(src, f.held, f.name, f.size)
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+        sfbase::moving_refused_said()
+      }
       return
     }
     let mut refused = false
@@ -3850,8 +3870,17 @@ fn take_in_node(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, stati
       sfbase::toast_later(no_files_reason(src, r))
     }
   }
-  // (taking but while it `waits` (a new chat held with no station yet): what is given meanwhile waits for it, taken in
-  // as it stops waiting; its station another, taken on, what comes then going up to the one it is on)
+  // (taking while this composer's page stays active on the stack (including covered under Service/Drive on narrow
+  // stack via covered_park_lent, released on kept_left park, sheet close, or dispose) and !waits() (a new chat held
+  // with no station yet): what is given meanwhile goes to the newest active duplicate or waits until one enters again)
+  let park = v.lent(sfbase::covered_park_lent)
+  let is_active = signals::signal(false)
+  let active_now = fn() -> Bool {
+    match park {
+      Some(p) => p.stack_active.get()
+      Option::None => is_active.get()
+    }
+  }
   let off : signals::Ref[Option[() -> Unit]] = signals::ref_new(Option::None)
   let let_go = fn() {
     match off.v {
@@ -3862,14 +3891,54 @@ fn take_in_node(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, stati
       Option::None => ()
     }
   }
-  v.reacts(fn() { !waits() }, fn(on) {
+  let sync_taker = fn(on : Bool) {
     if !on {
       let_go()
     } else if off.v is Option::None {
-      off.v = Some(sfbase::draft_taker(w.key, take))
+      let unreg = sfbase::draft_taker(w.key, take)
+      // Guard against take() synchronously deactivating/destroying this view before draft_taker returns.
+      if signals::untracked(fn() { v.alive() && active_now() && !waits() }) {
+        off.v = Some(unreg)
+      } else {
+        unreg()
+      }
     }
-  })
-  v.owns(let_go) |> ignore
+  }
+  match park {
+    Some(p) => {
+      // Narrow stack covered_parked parks `m` under a pushed page (e.g. Service) while `outer` stays held on the
+      // active stack (keeps_holds). Track `outer`'s active state so marks/shares given from a covering page enter
+      // this draft immediately, while kept_left/pop unregisters and rebuild/dispose detaches via v.owns.
+      let stop_stack = (p.on_stack_active)(fn(on) {
+        if !on {
+          let_go()
+        } else {
+          sync_taker(!signals::untracked(waits))
+        }
+      })
+      v.owns(fn() {
+        stop_stack()
+        let_go()
+      })
+      |> ignore
+      sync_taker(signals::untracked(fn() { p.stack_active.get() && !waits() }))
+      v.reacts(fn() { p.stack_active.get() && !waits() }, sync_taker)
+    }
+    Option::None => {
+      // while_covered=false (default): stay active while covered on an active stack; exit on deep sleep (kept_left,
+      // shelf, unheld keeps park) or dispose.
+      v.when_active(fn() {
+        is_active.set(true)
+        sync_taker(!signals::untracked(waits))
+        fn() {
+          is_active.set(false)
+          let_go()
+        }
+      })
+      |> ignore
+      v.reacts(fn() { is_active.get() && !waits() }, sync_taker)
+    }
+  }
 }
 
 ///|
