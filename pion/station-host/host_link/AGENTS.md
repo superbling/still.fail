@@ -3,6 +3,9 @@
 One monoid.link room for one of this station's sessions: the agent's keys, the network and the reading, on the room's own
 thread. The sessions actor's side is host_sessions' `link_*.pion`.
 
+- No new room is taken (`LinkRooms.takes_new`): an agent goes into a chat by the public command line, for monoid.link must
+  not wait for this station's releases. The rooms there are go on as they are until the day their people were told of, once
+  and in their chats (`station.link.told.leaving`). Add nothing here: it goes on that day.
 - A room is like a Slack channel, not a connect plugin's thread: a member opened the chat for the room, and it keeps its
   own permissions, memory and tools. The rules for a plugin's external users stay as they are and do not apply here.
 - A room is entered only by a chat opened for it, never by one that was there before: there is no parameter for it, and
