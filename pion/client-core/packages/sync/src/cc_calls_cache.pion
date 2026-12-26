@@ -617,6 +617,12 @@ fn ClientCore::push_gone_k(
   })
 }
 
+/// All accounts on a device write the same saved address. A reply for an earlier
+/// registration must not put it back, even if a different account now answers the device.
+pub struct PushAddress {
+  mut revision : Int64
+}
+
 /// `push.register {kind, endpoint?, keys?, token?}` (`core/calls.ts` `push.register`, `attention.ts`
 /// `handlers.pushRegister`): a web push's `endpoint` and `keys.p256dh` / `keys.auth`, or an `fcm` / `apns` push's
 /// `token`, else refused; nothing done while notices are off here (`attend.on()`); else kept by the host as given
@@ -675,23 +681,31 @@ fn ClientCore::call_push_register(self : ClientCore, id : Int64, params : base_c
     Some(h) => h
     None => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
+  self.push_address.revision += 1L
+  let revision = self.push_address.revision
+  let ok_reply = fn() -> Unit { self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None)) }
   let kept = base_codec::json_obj([("registration", params), ("with", base_codec::json_arr([])), ("lang", base_codec::json_null())])
   // (a letting go meanwhile, `push.unregister` or `notify.set` off, moves `push_gen`: what this giving says after it
   // puts no `#pushing` back)
   let gen = self.push_gen
   // (kept whatever the host says of it: `Effect.ignore`)
   (host.kept.set_k)(PUSH_KEY, base_codec::json_stringify(kept).to_bytes(), fn(_r : Result[Unit, String]) -> Unit {
+    if self.push_address.revision != revision {
+      ok_reply()
+      return
+    }
     self.push_registered_k(fn(r : Result[Unit, protocol::CoreError]) -> Unit {
       // (`#registered`: given, the push says a notice while no page is in view)
       match r {
+        Ok(_) if self.push_address.revision != revision => ok_reply()
         Ok(_) => {
           if self.push_gen == gen {
             self.push_pushing = true
           }
-          self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          ok_reply()
         }
         Err(e) => {
-          self.push_pushing = false
+          if self.push_address.revision == revision { self.push_pushing = false }
           self.reply_later(protocol::CoreEvent::Err(id, e))
         }
       }
@@ -862,6 +876,7 @@ fn ClientCore::push_registered_k(
   k : (Result[Unit, protocol::CoreError]) -> Unit,
   signed_in? : String,
 ) -> Unit {
+  let revision = self.push_address.revision
   let (host, exec) = match (self.asks.host, self.cloud_op_exec) {
     (Some(h), Some(e)) => (h, e)
     _ => {
@@ -946,12 +961,13 @@ fn ClientCore::push_registered_k(
         left.push(s)
       }
     }
-    self.push_give_k(PushGiving::{ host, exec, reg, code, shows, with, left, at: 0, failed: None, gen, k })
+    self.push_give_k(PushGiving::{ host, exec, revision, reg, code, shows, with, left, at: 0, failed: None, gen, k })
   })
 }
 
 /// What `push_registered_k` carries from one account to the next.
 struct PushGiving {
+  revision : Int64
   host : AsksHost
   exec : (String, String, String, Option[base_codec::Json], Bool, () -> Bool, (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit
   reg : base_codec::Json
@@ -970,6 +986,10 @@ struct PushGiving {
 /// it, and the last refusal said.
 fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
   if self.push_gen != g.gen {
+    (g.k)(Ok(()))
+    return
+  }
+  if self.push_address.revision != g.revision {
     (g.k)(Ok(()))
     return
   }
@@ -1007,12 +1027,17 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
   (g.exec)(sub, "POST", "/v1/push", Some(g.reg), false, still, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
     match r {
       Ok(_) => {
+        if self.push_address.revision != g.revision {
+          (g.k)(Ok(()))
+          return
+        }
         g.with.push(sub)
         // Only the language update that preceded this registration belongs to the old row.
         if pending is Some(update) { update.replaced = true }
         if g.code != self.lang && self.push_gen == g.gen { owner.push_language_k(sub) }
         self.push_give_k(PushGiving::{ ..g, at: g.at + 1 })
       }
+      Err(e) if self.push_address.revision != g.revision => (g.k)(Err(e))
       Err(e) => self.push_give_k(PushGiving::{ ..g, at: g.at + 1, failed: Some(e) })
     }
   })

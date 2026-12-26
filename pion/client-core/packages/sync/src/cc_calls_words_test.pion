@@ -710,3 +710,60 @@ test "a language confirmation stops when a new registration for the same browser
   held[0](Ok(row("replacement")))
   ww_must(calls.join(",") == "language,language,web", calls.join(","))
 }
+
+fn ww_phone_address(first : Int) -> Unit {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+  let kept : Map[String, Bytes] = Map::new()
+  core.set_asks_host(ww_host(kept))
+  let replies : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+  let addresses : Array[String] = []
+  core.set_cloud_op_executor(fn(_, _, _, body, _, _, answer) {
+    guard body is Some(b) else { panic("missing registration") }
+    let token = j_str(b, "token")
+    if j_str(b, "kind") == "fcm" {
+      addresses.push(token)
+      replies.push(answer)
+    } else if j_str(b, "kind") == "language" && base_codec::json_get(b, "id").is_none() {
+      addresses.push("lookup " + token)
+      answer(Ok(base_codec::json_obj([("id", base_codec::json_str("row")), ("ticket", base_codec::json_str("ticket")), ("lang", base_codec::json_str("en"))])))
+    } else {
+      ww_must(j_str(b, "kind") == "language" && j_str(b, "id") == "row" && j_str(b, "lang") == "ja", "update the row in Japanese")
+      addresses.push("update " + token)
+      answer(Ok(base_codec::json_null()))
+    }
+  })
+  let _ = ww_ok(ww_now(core,
+    #|{"id":1,"call":"prefs.set","params":{"language":"en"}}
+  ))
+  let _ = ww_ok(ww_now(core,
+    #|{"id":2,"call":"notify.set","params":{"on":true}}
+  ))
+  ww_later(core,
+    #|{"id":3,"call":"push.register","params":{"kind":"fcm","token":"old"}}
+  )
+  ww_later(core,
+    #|{"id":4,"call":"push.register","params":{"kind":"fcm","token":"new"}}
+  )
+  ww_must(addresses == ["old", "new"] && replies.length() == 2, "both registrations in flight")
+  for i in [first, 1 - first] {
+    replies[i](Ok(base_codec::json_null()))
+    let frames = ops_frames(core)
+    ww_must(frames.length() == 1 && ok_value(frame_of(frames, 3 + i)) is Some(base_codec::Json::Null), "answer each registration once")
+    guard kept.get(PUSH_KEY) is Some(bytes) else { panic("no saved address") }
+    guard base_codec::json_parse(bytes_to_str(bytes)) is base_codec::JsonParseResult::Ok(doc) else { panic("bad registration") }
+    ww_must(j_str(present::cj_at(doc, "registration"), "token") == "new", "a reply restored the old address")
+  }
+  let _ = ww_ok(ww_now(core,
+    #|{"id":5,"call":"prefs.set","params":{"language":"ja"}}
+  ))
+  ww_must(addresses == ["old", "new", "lookup new", "update new"], "look up and update the new phone address")
+}
+
+test "when a phone reports a new push address, the first reply cannot restore the old one while the new one is pending" {
+  ww_phone_address(0)
+}
+
+test "when a phone reports a new push address, the last reply for the old one cannot redirect a language change" {
+  ww_phone_address(1)
+}
