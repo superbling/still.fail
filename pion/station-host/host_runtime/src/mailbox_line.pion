@@ -174,18 +174,18 @@ fn[T : Send] Mailbox::line_place(self : Mailbox[T]) -> Channel[Int] {
   match self.line_slots { Some(ch) => ch; None => self.slots }
 }
 
-// Under the lines' lock: the next message of the line `key`, which is in hand while it has more and else over (`over`
-// told).
-fn[T] MailLines::take(self : MailLines[T], key : String, line : MailLine[T], over : () -> Unit) -> Option[T] {
+// Under the lines' lock: the next message of the line `key`, which is in hand while it has more and else over, and
+// whether it is over.
+fn[T] MailLines::take(self : MailLines[T], key : String, line : MailLine[T]) -> (Option[T], Bool) {
   let msg = line.pop()
-  if line.left() == 0 {
+  let over = line.left() == 0
+  if over {
     let _ = self.open.remove(key)
     self.hand = None
-    over()
   } else {
     self.hand = Some(key)
   }
-  msg
+  (msg, over)
 }
 
 // A line that is over gives its place back.
@@ -196,11 +196,7 @@ fn[T : Send] Mailbox::line_over(self : Mailbox[T]) -> Unit {
 }
 
 fn[T : Send] Mailbox::line_first(self : Mailbox[T], key : String) -> Option[T] {
-  let mut over = false
-  let mut msg : Option[T] = None
-  self.lines.with_lock(fn(lines) -> Unit {
-    match lines.open.get(key) { Some(line) => { msg = lines.take(key, line, fn() -> Unit { over = true }) }; None => () }
-  })
+  let (msg, over) = self.lines.with_lock(fn(lines) -> (Option[T], Bool) { match lines.open.get(key) { Some(line) => lines.take(key, line); None => (None, false) } })
   if over { self.line_over() }
   msg
 }
@@ -208,16 +204,14 @@ fn[T : Send] Mailbox::line_first(self : Mailbox[T], key : String) -> Option[T] {
 // The next message of the line the last one received came from, where `pick` says so. What it leaves is received in its
 // turn, behind what stands in the queue by then.
 pub fn[T : Send] Mailbox::next_on(self : Mailbox[T], key : String, pick : (T) -> Bool) -> Option[T] {
-  let mut over = false
-  let mut msg : Option[T] = None
-  self.lines.with_lock(fn(lines) -> Unit {
-    if lines.hand != Some(key) { return }
+  let (msg, over) = self.lines.with_lock(fn(lines) -> (Option[T], Bool) {
+    if lines.hand != Some(key) { return (None, false) }
     match lines.open.get(key) {
       Some(line) => match line.items[line.head] {
-        Some(it) if pick(it.msg) => { msg = lines.take(key, line, fn() -> Unit { over = true }) }
-        _ => ()
+        Some(it) if pick(it.msg) => lines.take(key, line)
+        _ => (None, false)
       }
-      None => ()
+      None => (None, false)
     }
   })
   if over { self.line_over() }

@@ -28,7 +28,7 @@
 
 ## Processes a run/ file names
 
-- A pid in `<data>/run` (`hub.json`, `station.json`) names a process only as `station/src/ops/previous.ts` `judge` (Pion: `pion/station-main/packages/station_ops/src/previous.pion`) says: same boot and start ticks where Linux says them, else not started after the mark says (or the file was written); another user's (EPERM) never. Never `kill(pid, 0)` alone: after a reboot the pid is another program's, and whatever waits for it waits for good. What waits for the process before to exit is bounded (`PREVIOUS_EXIT_LIMIT_MS`), as a process stuck in the kernel outlives SIGKILL.
+- A pid in `<data>/run` (`hub.json`, `station.json`) names a process only as `station/src/ops/previous.ts` `judge` (Pion: `pion/station-main/packages/station_ops/src/previous.pion`) says: same boot and start ticks where Linux says them (Pion: on macOS and Windows the same recorded start, as Windows gives a pid out again at once), else not started after the mark says (or the file was written); another user's (EPERM) never. Never `kill(pid, 0)` alone: after a reboot the pid is another program's, and whatever waits for it waits for good. In Node what waits for the process before to exit is bounded (`PREVIOUS_EXIT_LIMIT_MS`), as a process stuck in the kernel outlives SIGKILL; the Pion station waits for as long as that process is there, so one taken for it wrongly keeps the station down.
 
 ## The station's cgroup and its agents' scopes (Linux)
 

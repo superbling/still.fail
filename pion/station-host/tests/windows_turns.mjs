@@ -1,8 +1,7 @@
 // A turn under way on Windows as its station goes and the next one comes, in real processes: handed over, stopped, killed,
 // its runner killed, its runner's pid a service's since, and an agent that a release from before left with no runner, whose
-// pid another process may have. One agent runs at a time, throughout:
-// each says as it starts whether another of its chat does (a mutex it holds for as long as it lives), so no moment is
-// between two looks.
+// pid another process may have, as the station's own. One agent runs at a time, throughout: each says as it starts whether
+// another of its chat does (a mutex it holds for as long as it lives), so no moment is between two looks.
 // Usage: node pion/station-host/tests/windows_turns.mjs <stillfail-station-pion.exe> <stillfail-runner.exe> [case]
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -346,9 +345,14 @@ const cases = {
   },
   // The same, and Windows gave the runner's pid out again within the second: a process that is no runner has it. The agent
   // left is ended first, then one begins. Were that process taken for the runner in the first alone, both would run.
+  // The station's own went to what that agent started: were it taken for the station before, the next one would wait for
+  // it, and end nothing.
   async "left by a release from before, its runner's pid another's"(at, late) {
     let parent;
     const both = await leftBy(at, late, (p) => { parent = p; });
+    const hub = join(at.data, "run", "hub.json");
+    // (by the clock it may be that station: only the start that Windows recorded tells them apart)
+    await writeFile(hub, JSON.stringify({ ...JSON.parse(await readFile(hub, "utf8")), pid: both.find((p) => p.kind === "child").pid, startedAt: Date.now() }));
     try {
       await endedFirst(at, both);
       assert.equal(parent.exitCode, null, "the process that has the runner's pid is let be");

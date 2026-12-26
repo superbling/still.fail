@@ -2182,26 +2182,24 @@ export function createPionRuntime(options = {}) {
     dv.setBigInt64(p, BigInt(len + encoded.length), true);
   }
 
-  function pion_strbuf_push_int(sb, v) {
+  // ASCII only: for a number's few characters TextEncoder costs more than this loop.
+  function strbufPushAscii(sb, text) {
     const p = pNum(sb);
-    const bytes = textEncoder.encode(BigInt(v).toString(10));
-    strbufEnsure(p, bytes.length);
+    const n = text.length;
+    strbufEnsure(p, n);
     syncViews();
     const len = Number(dv.getBigInt64(p, true));
-    const dp = Number(dv.getBigInt64(p + 16, true));
-    u8.set(bytes, dp + len);
-    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+    const dst = Number(dv.getBigInt64(p + 16, true)) + len;
+    for (let i = 0; i < n; i++) u8[dst + i] = text.charCodeAt(i);
+    dv.setBigInt64(p, BigInt(len + n), true);
+  }
+
+  function pion_strbuf_push_int(sb, v) {
+    strbufPushAscii(sb, BigInt(v).toString(10));
   }
 
   function pion_strbuf_push_double(sb, v) {
-    const p = pNum(sb);
-    const bytes = textEncoder.encode(fmtDoubleShort(v));
-    strbufEnsure(p, bytes.length);
-    syncViews();
-    const len = Number(dv.getBigInt64(p, true));
-    const dp = Number(dv.getBigInt64(p + 16, true));
-    u8.set(bytes, dp + len);
-    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+    strbufPushAscii(sb, fmtDoubleShort(v));
   }
 
   function pion_strbuf_reset(sb) {
@@ -3727,6 +3725,63 @@ export async function runPionTestBatch(argv, fs, timed = false) {
     } else {
       process.stdout.write(`${token}\t${idx}\t${code}\t${chunks.join(",")}\n`);
     }
+  }
+  return 0;
+}
+
+// Internal multi-module batch runner (not a user CLI):
+//   node pion_wasm_rt.mjs --pion-run-batch <token>
+// Reads one JSON object per line from stdin: {"wasm":"<path>","args":[...]}
+// Caches compiled WebAssembly.Module by (path, size, mtimeMs) while giving
+// every entry a fresh createPionRuntime + WebAssembly.Instance (fresh linear
+// memory, globals and data segments). Emits one receipt line per entry:
+//   <token>\t<index>\t<exit code>\t<chunks>\n
+// using the same `o<hex>` / `e<hex>` chunk encoding as `--pion-test-batch`.
+export async function runPionRunBatch(argv, fs) {
+  const [token] = argv;
+  if (!token) {
+    process.stderr.write("usage: node pion_wasm_rt.mjs --pion-run-batch <token>\n");
+    return 2;
+  }
+  const crypto = HAS_GET_BUILTIN ? undefined : await import("node:crypto");
+  const raw = fs.readFileSync(0, "utf8");
+  const lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
+  const modCache = new Map();
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  for (let i = 0; i < lines.length; i++) {
+    const chunks = [];
+    const out = (s) => { if (s.length > 0) chunks.push("o" + hex(s)); };
+    let code = 1;
+    try {
+      const spec = JSON.parse(lines[i]);
+      const wasmPath = spec.wasm;
+      const args = [wasmPath, ...(Array.isArray(spec.args) ? spec.args : [])];
+      const st = fs.statSync(wasmPath);
+      const cacheKey = `${wasmPath}\0${st.size}\0${st.mtimeMs}`;
+      let entry = modCache.get(cacheKey);
+      if (!entry) {
+        const wasmBytes = fs.readFileSync(wasmPath);
+        const mod = await WebAssembly.compile(wasmBytes);
+        entry = { wasmBytes, mod };
+        modCache.set(cacheKey, entry);
+      }
+      const rt = createPionRuntime({
+        fs, crypto, args, wasmBytes: entry.wasmBytes,
+        print: out,
+        println: (s) => out(s + "\n"),
+        eprintln: (s) => { chunks.push("e" + hex(s)); },
+      });
+      const instance = await WebAssembly.instantiate(entry.mod, rt.imports);
+      rt.bindExports(instance.exports);
+      const mainFn = instance.exports.main || instance.exports._start || instance.exports.pion_main;
+      if (typeof mainFn !== "function") throw new Error("Wasm module does not export main()");
+      const rc = mainFn(args.length | 0, 0n);
+      code = typeof rc === "number" ? rc | 0 : 0;
+    } catch (err) {
+      chunks.push("e" + hex(err && err.stack ? err.stack : String(err)));
+      code = 1;
+    }
+    process.stdout.write(`${token}\t${i}\t${code}\t${chunks.join(",")}\n`);
   }
   return 0;
 }

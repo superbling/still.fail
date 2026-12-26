@@ -5,6 +5,7 @@ import "base_codec"
 import "host_runtime"
 import "host_shim"
 import "sql_db"
+import "station_drivers"
 import "station_jobs"
 import "station_store"
 import "station_sys"
@@ -69,21 +70,31 @@ fn RunChangedFixture::chat_configure(self : RunChangedFixture, args : String) ->
 }
 
 test "whatever is changed for the next turn, the one under way reads follow-ups and replies" (w : World) {
-  for change in ["{\"fast\":true}", "{\"model\":\"gpt-other\",\"effort\":\"low\"}", "{\"repick\":true}", "{\"model\":\"sonnet\"}"] {
+  for c in [
+    ("{\"fast\":true}", "codex gpt-test high cc 1"), ("{\"effort\":\"low\"}", "codex gpt-test low cc 0"), ("{\"model\":\"gpt-other\",\"effort\":\"low\"}", "codex gpt-other low p-codex 0"),
+    ("{\"repick\":true}", "codex gpt-test high p-codex 0"), ("{\"model\":\"sonnet\"}", "claude sonnet  p-claude 0"),
+  ] {
+    let (change, next) = c
     let f = rch_fixture(w, "changed")
     debug_assert(f.db.exec("UPDATE sessions SET runtime='codex', model='gpt-test'").is_ok())
     f.owner.active_put(f.key, Running::{ ..f.owner.active[f.key], queue: steer_queue("codex") })
-    let run = fn() -> String { match f.db.first("SELECT runtime||' '||model||' '||profile||' '||COALESCE(fast,0) AS run FROM sessions", []) { Ok(Some(r)) => text_column(r, "run"); _ => panic("no session") } }
-    let before = run()
+    let sends = f.owner.failover.spans.sends
+    sends.waiting.push(SendSpan::{ ..SendSpan::of("", "", 0L, 0L, 0L), thread: 2L, n: 11L, targets: [f.key] })
     f.chat_configure(change)
-    debug_assert(run() != before, "saved for the next turn: " + change + ", " + before)
+    let saved = match f.db.first("SELECT runtime||' '||model||' '||COALESCE(effort,'')||' '||profile||' '||COALESCE(fast,0) AS run FROM sessions", []) { Ok(Some(r)) => text_column(r, "run"); _ => panic("no session") }
+    debug_assert(saved == next, change + " saved for the next turn: " + saved)
     debug_assert(cfgreg_notices(f.db).length() == (if change.contains("repick") { 0 } else { 1 }), "announced, but for the account alone: " + change)
+    let handed = with_changed_runs(f.owner, [left_snapshot(f.key, "codex", 0L, base_codec::json_obj([("id", base_codec::json_str("turn-1"))]), None)])
+    debug_assert(handed_reopen(handed).contains(f.key), "a hand-over starts the next turn anew: " + change)
+    debug_assert(posts_as(f.owner, f.key) == Some("{\"model\":\"gpt-test\",\"effort\":\"high\",\"runtime\":\"codex\"}"), "this one is on the run from before: " + change)
     for i in 1..<4 {
       let text = "follow-up " + i.to_string()
       f.said(i, text)
       match f.steered() { Some(line) => debug_assert(line.contains(text), line); None => panic("the follow-up waited for another turn: " + change) }
       debug_assert(batch_receipt(f.db, f.owner, f.key, "turn-1", i, BatchReceipt::Wrote, 2100L).is_ok())
     }
+    debug_assert(sends.waiting[0].turn == "turn-1" && sends.waiting[0].runtime == "codex", "its span names the runtime it was given to, not the next turn's: " + sends.waiting[0].runtime)
+    debug_assert(steered_runtime(f.db, f.owner, f.key) == station_drivers::runtime_label(station_drivers::RuntimeKind::Codex), "nor does the log of one refused")
     let held = f.hold("{\"to\":\"C777/1700.1\",\"text\":\"tested\"}")
     debug_assert(held.contains("unread messages") && held.contains("Held as held-1"), held)
     for i in 1..<4 {
