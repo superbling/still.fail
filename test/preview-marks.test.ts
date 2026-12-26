@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 
 const pageScript = new URL("../pion/app/assets/preview/page.js", import.meta.url);
@@ -178,3 +178,94 @@ for (const fixture of [
     assert.deepEqual(errors, []);
   });
 }
+
+async function markBuild(t: TestContext) {
+  const { chromium } = await import("playwright-core");
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH! });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 600 }, offline: true, serviceWorkers: "block" });
+  await page.setContent(`<!doctype html><style>
+    body { margin:0; padding:140px 20px; height:1200px }
+    button { display:block; width:118px; height:36px; margin-bottom:12px }
+  </style><div>${button}</div><button type="button" id="reset">Reset</button>`);
+  const events = await page.evaluateHandle(() => {
+    const seen = { y: 0, focused: [] as number[] };
+    const marked = (json: string) => {
+      const message = JSON.parse(json);
+      if (message.event === "at" && message.at.length) seen.y = message.at[0].y;
+      if (message.event === "focus") seen.focused.push(message.n);
+    };
+    Object.assign(window, { StillFailPreviewNative: { marked } });
+    return seen;
+  });
+  await page.addScriptTag({ content: await readFile(pageScript, "utf8") });
+  await page.evaluate(() => (window as Preview).__stillfailMarks.on(true));
+  await page.mouse.click(70, 158);
+  return { page, events };
+}
+
+const browserOnly = { skip: !process.env.CHROMIUM_PATH };
+for (const when of ["before", "during"]) {
+  test(`a preview mark follows an identical replacement ${when} measurement`, browserOnly, async (t) => {
+    const { page, events } = await markBuild(t);
+    const shot = await page.evaluate(async (when) => {
+      const marks = (window as Preview).__stillfailMarks;
+      marks.on(false);
+      const build = document.getElementById("build")!;
+      if (when === "before") build.replaceWith(build.cloneNode(true));
+      scrollTo(0, 48);
+      const placing = marks.place(1, false);
+      if (when === "during") build.replaceWith(build.cloneNode(true));
+      return JSON.parse((await placing)!);
+    }, when);
+    assert.equal(shot.scrollY, 48);
+    assert.equal(await page.evaluate(({ x, y, width, height }) =>
+      document.elementFromPoint(x + width / 2, y + height / 2)?.id, shot.rect), "build");
+    assert.deepEqual(shot.rect, { x: 20, y: 92, width: 118, height: 36 });
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+    assert.equal((await events.jsonValue()).y, 92);
+  });
+}
+
+test("a preview mark cannot take another marked button when its ID changes", browserOnly, async (t) => {
+  const { page, events } = await markBuild(t);
+  await page.locator("#reset").evaluate(el => { el.textContent = "Build"; });
+  await page.mouse.click(70, 206);
+  const tops = await page.evaluate(async () => {
+    const build = document.getElementById("build")!;
+    build.parentElement!.style.height = "48px";
+    build.remove();
+    document.getElementById("reset")!.id = "build";
+    const marks = (window as Preview).__stillfailMarks;
+    return Promise.all([1, 2].map(async n => JSON.parse((await marks.place(n, false))!).y));
+  });
+  assert.deepEqual(tops, [140, 188]);
+  await page.mouse.click(70, 206);
+  assert.deepEqual((await events.jsonValue()).focused, [2]);
+});
+
+test("a preview mark returns to the original button when it comes back", browserOnly, async (t) => {
+  const { page, events } = await markBuild(t);
+  const raw = await page.evaluate(async () => {
+    const marks = (window as Preview).__stillfailMarks;
+    const build = document.getElementById("build")!;
+    const copy = build.cloneNode(true) as HTMLElement;
+    build.replaceWith(copy);
+    await marks.place(1, false);
+    copy.id = "other";
+    copy.before(build);
+    return marks.place(1, false);
+  });
+  assert.equal(JSON.parse(raw!).y, 140);
+  await page.mouse.click(70, 158);
+  assert.deepEqual((await events.jsonValue()).focused, [1]);
+
+  // The previous copy now has a mark of its own.
+  await page.mouse.click(70, 206);
+  await page.evaluate(() => {
+    document.getElementById("build")!.replaceWith(document.createElement("button"));
+    document.getElementById("other")!.id = "build";
+  });
+  await page.mouse.click(70, 206);
+  assert.deepEqual((await events.jsonValue()).focused, [1, 2]);
+});
