@@ -20,6 +20,7 @@ struct CommaRig {
   lease : Array[Option[String]]
   read_next : Array[((effect::Exit[Option[Bytes]]) -> Unit)]
   closes : Array[Int]
+  open_statuses : Array[Int]
 }
 
 fn comma_test_must(ok : Bool, msg : String) -> Unit {
@@ -48,6 +49,7 @@ fn CommaRig::new(transport : Bool = false, kept : Bool = false, pending : Bool =
   let lease : Array[Option[String]] = [Some("sess-1")]
   let read_next : Array[((effect::Exit[Option[Bytes]]) -> Unit)] = []
   let closes = [0]
+  let open_statuses : Array[Int] = []
   let db = match open_and_migrate_account_db(h.sh, ":memory:") { Ok(d) => d; Err(e) => panic(e) }
   let core = sync::ClientCore::new("", "", h.rt, db, offline_transport(), fn() -> Unit {}, conn_seq=Some(1L))
   core.membership.set_unauthenticated(true)
@@ -66,8 +68,18 @@ fn CommaRig::new(transport : Bool = false, kept : Bool = false, pending : Bool =
         comma_test_must(url == TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations/events", "events route")
         for header in headers {
           let (key, _) = header comma_test_must(key != "authorization", "SSE host transport owns the bearer") }
+        let status = if open_statuses.length() > 0 {
+          let first = open_statuses[0]
+          let rest : Array[Int] = []
+          for i in 1..<open_statuses.length() { rest.push(open_statuses[i]) }
+          open_statuses.clear()
+          for s in rest { open_statuses.push(s) }
+          first
+        } else {
+          200
+        }
         k(effect::Exit::Succeeded(CommaStream::{
-          status: 200,
+          status: status,
           next_k: fn(next : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit { read_next.push(next) },
           close: fn() -> Unit { closes[0] += 1; read_next.clear() },
         }))
@@ -78,7 +90,7 @@ fn CommaRig::new(transport : Bool = false, kept : Bool = false, pending : Bool =
       match lease[0] { Some(value) => k(Ok(value)); None => k(Err("signed out")) }
     })
   }
-  let r = CommaRig::{ h: h, sess: sess, disk: disk, faults: [], lease: lease, read_next: read_next, closes: closes }
+  let r = CommaRig::{ h: h, sess: sess, disk: disk, faults: [], lease: lease, read_next: read_next, closes: closes, open_statuses: open_statuses }
   let provider = CommaProvider::new(CommaOptions::{ origin: TEST_COMMA_ORIGIN + "/", session: mode })
   sess.comma = Some(provider)
   setup(r)
@@ -556,5 +568,209 @@ test "B6e3b Comma R3: retrying explicit signout completes cleanup after a transi
   r.storage()
   comma_test_must(emitted("\"id\":62,\"ok\":null") == 1, "retry did not answer")
   comma_test_must(!r.disk.contains(COMMA_ACCOUNT_KEY) && r.h.deleted.contains(encode_account_db_name("usr_1")), "successful retry left persisted account=" + r.disk.contains(COMMA_ACCOUNT_KEY).to_string() + " and database deleted=" + r.h.deleted.contains(encode_account_db_name("usr_1")).to_string())
+  stop_runtime_session(r.sess)
+}
+
+fn CommaRig::tick(self : CommaRig, ms : Int) -> Unit {
+  self.h.rt.advance(ms)
+  self.storage()
+}
+
+fn CommaRig::answer_ok(self : CommaRig, me : String) -> Unit {
+  let _ = self.answer("/v1/comma/stations/me", me)
+  let _ = self.answer("/v1/comma/workspaces/ws1/stations", TEST_COMMA_STATIONS)
+}
+
+fn CommaRig::ws_401(self : CommaRig) -> Unit {
+  self.event("event: stations\ndata: {}\n\n")
+  let _ = self.answer("/v1/comma/workspaces/ws1/stations", "{\"error\":\"expired\"}", status=401)
+}
+
+fn comma_rig_sse_401() -> (CommaRig, CommaProvider) {
+  let r = CommaRig::new(transport=true, setup=fn(rig : CommaRig) -> Unit { rig.open_statuses.push(401) })
+  r.answer_ok(TEST_COMMA_ME)
+  (r, comma_test_some(r.sess.comma, "provider"))
+}
+
+fn comma_me_named(name : String) -> String {
+  "{\"user\":{\"id\":\"usr_1\",\"email\":\"ada@example.com\",\"name\":\"" + name + "\"},\"workspaces\":[{\"id\":\"ws1\",\"name\":\"Team\",\"role\":\"owner\"}],\"relay_urls\":[\"https://relay.comma.test\"]}"
+}
+
+test "B6e3b Comma state machine: SSE 401 re-identifies without arming a stale retry timer" {
+  let (r, _) = comma_rig_sse_401()
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  comma_test_must(r.closes[0] == 1 && r.h.fetches_of(me_url) == 1, "SSE 401 closes stream and starts immediate re-identify")
+  r.tick(sync::cloud_ws_backoff_ms(0) + 1000)
+  comma_test_must(r.h.fetches_of(me_url) == 1, "no retry timer fires before /me resolves")
+  r.answer_ok(TEST_COMMA_ME)
+  comma_test_must(r.read_next.length() == 1, "recovered SSE stream is reading")
+  r.tick(sync::cloud_ws_backoff_ms(0) + 1000)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "no stale retry timer fires after SSE 401 recovery")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma state machine: empty workspaces after SSE 401 waits the full five-minute reopen interval" {
+  let (r, _) = comma_rig_sse_401()
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  let empty_me = "{\"user\":{\"id\":\"usr_1\",\"email\":\"ada@example.com\",\"name\":\"Ada\"},\"workspaces\":[],\"relay_urls\":[]}"
+  comma_test_must(r.h.fetches_of(me_url) == 1, "SSE 401 started immediate re-identify")
+  let _ = r.answer("/v1/comma/stations/me", empty_me)
+  r.tick(299999)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "empty-workspace reopen waits a full five minutes")
+  r.tick(1)
+  comma_test_must(r.h.fetches_of(me_url) == 1, "empty-workspace reopen fires at five minutes")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma state machine: identify start and success cancel armed timers" {
+  let r = CommaRig::new(transport=true)
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  r.start()
+  r.event("event: stations\ndata: {}\n\n")
+  let dropped = r.read_next[0]
+  r.read_next.clear()
+  dropped(effect::Exit::Succeeded(None))
+  r.storage()
+  r.tick(sync::cloud_ws_backoff_ms(0) - 100)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "backoff timer has not fired yet")
+  let _ = r.answer("/v1/comma/workspaces/ws1/stations", "{\"error\":\"expired\"}", status=401)
+  comma_test_must(r.h.fetches_of(me_url) == 1, "workspace 401 started identify immediately")
+  r.tick(200)
+  r.answer_ok(TEST_COMMA_ME)
+  comma_test_must(r.read_next.length() == 1 && r.h.fetches_of(me_url) == 0, "stale timer did not discard in-flight identify")
+  r.ws_401()
+  comma_test_must(r.h.fetches_of(me_url) == 1, "second workspace 401 started identify")
+  let mid_drop = r.read_next[0]
+  r.read_next.clear()
+  mid_drop(effect::Exit::Succeeded(None))
+  r.storage()
+  r.answer_ok(TEST_COMMA_ME)
+  comma_test_must(r.read_next.length() == 1, "fresh stream opened after mid-identify drop")
+  r.tick(sync::cloud_ws_backoff_ms(0) + 1000)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "committed identify cancelled mid-flight retry timer")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma state machine: malformed /me 200 after SSE 401 retries and recovers" {
+  let (r, _) = comma_rig_sse_401()
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  comma_test_must(r.closes[0] == 1 && r.h.fetches_of(me_url) == 1, "SSE 401 re-identifying")
+  let _ = r.answer("/v1/comma/stations/me", "{}")
+  comma_test_must(r.read_next.length() == 0 && r.h.fetches_of(me_url) == 0, "malformed /me 200 arms backoff retry")
+  r.tick(sync::cloud_ws_backoff_ms(0) - 1)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "malformed /me retry waits full backoff")
+  r.tick(1)
+  comma_test_must(r.h.fetches_of(me_url) == 1, "backoff retry re-identifies after malformed /me")
+  r.answer_ok(TEST_COMMA_ME)
+  comma_test_must(r.read_next.length() == 1, "SSE stream recovered after malformed /me retry")
+  r.tick(sync::cloud_ws_backoff_ms(1) + 1000)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "no extra retry after malformed /me recovery")
+  r.ws_401()
+  let first = r.fetch("/v1/comma/stations/me")
+  r.ws_401()
+  r.h.reply(first, 200, "{}")
+  r.storage()
+  comma_test_must(r.h.fetches_of(me_url) == 0, "coalesced 401 backs off on malformed /me instead of spinning")
+  r.tick(sync::cloud_ws_backoff_ms(0) - 1)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "malformed /me retry waits full backoff after coalesced 401")
+  r.tick(1)
+  comma_test_must(r.h.fetches_of(me_url) == 1, "backoff retry fires after coalesced malformed /me")
+  r.answer_ok(TEST_COMMA_ME)
+  comma_test_must(r.read_next.length() == 1, "recovered after coalesced malformed /me retry")
+  r.tick(sync::cloud_ws_backoff_ms(1) + 1000)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "no stale retry after recovery")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma state machine: transient adopt storage and mount failures retry and sign-out preempts retry" {
+  let (r, comma) = comma_rig_sse_401()
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  let updated_me = comma_me_named("Ada 2")
+  comma_test_must(r.closes[0] == 1 && r.h.fetches_of(me_url) == 1, "SSE 401 re-identifying")
+  r.faults.push(("storage.get", COMMA_ACCOUNT_KEY))
+  let _ = r.answer("/v1/comma/stations/me", updated_me)
+  comma_test_must(r.read_next.length() == 0 && r.h.fetches_of(me_url) == 0, "comma_load_k failure arms backoff retry")
+  r.faults.clear()
+  r.faults.push(("storage.set", COMMA_ACCOUNT_KEY))
+  r.tick(sync::cloud_ws_backoff_ms(0))
+  comma_test_must(r.h.fetches_of(me_url) == 1, "first retry after comma_load_k failure")
+  let _ = r.answer("/v1/comma/stations/me", updated_me)
+  comma_test_must(r.read_next.length() == 0 && r.h.fetches_of(me_url) == 0, "account save failure arms backoff retry")
+  r.faults.clear()
+  r.tick(sync::cloud_ws_backoff_ms(1))
+  comma_test_must(r.h.fetches_of(me_url) == 1, "second retry after account save failure")
+  r.answer_ok(updated_me)
+  let mounted_name = match comma_account_now(r.sess) { Some(a) => a.name; None => "" }
+  comma_test_must(r.read_next.length() == 1 && mounted_name == "Ada 2", "SSE and profile recovered after adopt storage failures")
+  r.ws_401()
+  let pending_me = r.fetch("/v1/comma/stations/me")
+  r.h.reply(pending_me, 200, comma_me_named("Ada 3"))
+  comma_test_must(comma.identifying && !comma.reading_me, "adopt storage call is in flight")
+  r.faults.push(("storage.get", COMMA_PENDING_SIGNOUT_KEY))
+  send(r.h, r.sess, "{\"id\":70,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":70,\"ok\":null") == 1 && r.sess.core.db_account_sub.is_none(), "sign-out preempted retry on adopt failure")
+  r.tick(sync::cloud_ws_backoff_ms(0) + 5000)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "no retry fetch fires after sign-out")
+  stop_runtime_session(r.sess)
+  let r2 = CommaRig::new(transport=true, setup=fn(rig : CommaRig) -> Unit { rig.h.fail_open.push(encode_account_db_name("usr_1")) })
+  let _ = r2.answer("/v1/comma/stations/me", TEST_COMMA_ME)
+  comma_test_must(r2.sess.core.db_account_sub.is_none() && r2.h.fetches_of(me_url) == 0, "mount failure arms backoff retry")
+  r2.h.fail_open.clear()
+  r2.tick(sync::cloud_ws_backoff_ms(0))
+  comma_test_must(r2.h.fetches_of(me_url) == 1, "backoff retry fires after mount failure")
+  r2.answer_ok(TEST_COMMA_ME)
+  comma_test_must(r2.sess.core.db_account_sub == Some("usr_1") && r2.read_next.length() == 1, "mount and SSE recover")
+  stop_runtime_session(r2.sess)
+}
+
+test "B6e3b Comma state machine: sign-out cancels armed retry timer and clears stale recovery before unmount" {
+  let (r, comma) = comma_rig_sse_401()
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  let _ = r.answer("/v1/comma/stations/me", "{}")
+  comma_test_must(!comma.identifying, "malformed /me armed retry timer")
+  r.tick(sync::cloud_ws_backoff_ms(0) - 1)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "retry timer has not fired at 999ms")
+  send(r.h, r.sess, "{\"id\":72,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.h.rt.advance(2)
+  r.storage()
+  comma_test_must(emitted("\"id\":72,\"ok\":null") == 1 && r.sess.core.db_account_sub.is_none(), "sign-out succeeded")
+  comma_test_must(r.h.fetches_of(me_url) == 0, "stale retry timer must not resurrect /me after sign-out")
+  r.tick(sync::cloud_ws_backoff_ms(0) + 5000)
+  comma_test_must(r.h.fetches_of(me_url) == 0 && r.sess.core.db_account_sub.is_none(), "account remains signed out")
+  stop_runtime_session(r.sess)
+  let r2 = CommaRig::new(transport=true)
+  r2.start()
+  r2.event("event: stations\ndata: {}\n\n")
+  send(r2.h, r2.sess, "{\"id\":73,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  let ws_req = comma_test_some(r2.h.take_fetch(TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations"), "ws read")
+  r2.h.reply(ws_req, 401, "{}")
+  r2.storage()
+  comma_test_must(emitted("\"id\":73,\"ok\":null") == 1 && r2.sess.core.db_account_sub.is_none(), "sign-out completed after stale ws 401")
+  comma_test_must(r2.h.fetches_of(me_url) == 0, "unmount cleared stale recovery so no /me runs")
+  stop_runtime_session(r2.sess)
+}
+
+test "B6e3b Comma state machine: failed queued sign-out marker write restores backoff retry and recovers SSE" {
+  let (r, comma) = comma_rig_sse_401()
+  let me_url = TEST_COMMA_ORIGIN + "/v1/comma/stations/me"
+  let updated_me = comma_me_named("Ada 2")
+  let pending_me = r.fetch("/v1/comma/stations/me")
+  r.h.reply(pending_me, 200, updated_me)
+  comma_test_must(comma.identifying && !comma.reading_me, "adopt comma_load_k is in flight")
+  r.faults.push(("storage.get", COMMA_PENDING_SIGNOUT_KEY))
+  r.faults.push(("storage.set", COMMA_PENDING_SIGNOUT_KEY))
+  send(r.h, r.sess, "{\"id\":71,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":71,\"error\":{\"code\":\"storage_error\"") == 1, "failed marker write reports storage_error")
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1") && r.read_next.length() == 0, "failed sign-out preserves mounted account")
+  r.faults.clear()
+  r.tick(sync::cloud_ws_backoff_ms(0) - 1)
+  comma_test_must(r.h.fetches_of(me_url) == 0, "restored retry waits full backoff")
+  r.tick(1)
+  comma_test_must(r.h.fetches_of(me_url) == 1, "restored retry re-identifies after failed sign-out")
+  r.answer_ok(updated_me)
+  let mounted_name = match comma_account_now(r.sess) { Some(a) => a.name; None => "" }
+  comma_test_must(r.read_next.length() == 1 && mounted_name == "Ada 2", "live SSE stream and profile recovered")
   stop_runtime_session(r.sess)
 }

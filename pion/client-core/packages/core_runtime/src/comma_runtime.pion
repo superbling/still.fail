@@ -12,18 +12,82 @@ let COMMA_ACCOUNT_KEY : String = "comma/account"
 let COMMA_SESSION_KEY : String = "comma/session"
 let COMMA_PENDING_SIGNOUT_KEY : String = "comma/pending-signout"
 
+/// Why a deferred `/v1/comma/stations/me` identify was requested.
+enum CommaIdentifyCause {
+  HostRefresh
+  AccountRecovery
+}
+
+/// Deferred same-account recovery requested while a non-network lifecycle phase is in flight.
+enum CommaPendingRecovery {
+  Immediate(Int64)
+  Backoff(Int64)
+}
+
+/// Where Comma's single host-owned account stands between disk storage and the mounted RuntimeSession.
+enum CommaAccountState {
+  /// Disk identity is unknown (cold start before load, or after an incomplete sign-out/purge error).
+  Unknown
+  /// Disk storage holds no Comma account and none is mounted.
+  SignedOut
+  /// `comma/account` is persisted on disk for this account, but its SQLite DB is not mounted.
+  Persisted(AccountInfo)
+  /// The account is persisted on disk and mounted in `sess` (`sess.core.db_account_sub == Some(acct.sub)`).
+  Mounted(AccountInfo)
+}
+
+/// Why a scheduled Comma timer is armed.
+enum CommaTimerPurpose {
+  BackoffRetry
+  EmptyWorkspaceReopen
+  SignoutCleanup
+}
+
+/// An armed timer fiber with its explicit purpose, target account/causal seq, unique id, and absolute deadline (ms).
+struct CommaTimer {
+  id : Int64
+  fiber : effect::Fiber[Unit]
+  purpose : CommaTimerPurpose
+  deadline_ms : Int64
+  target_sub : Option[String]
+  origin_seq : Int64
+}
+
+/// Preempted recovery/timer state saved across a matching sign-out so a failed sign-out restores it intact.
+enum CommaPreempted {
+  Timer(CommaTimerPurpose, Int64, Option[String], Int64)
+  BackoffNeeded(Option[String], Int64)
+}
+
+fn comma_preempted_seq(restore : Option[CommaPreempted]) -> Int64 {
+  match restore {
+    Some(CommaPreempted::BackoffNeeded(_, seq)) => seq
+    Some(CommaPreempted::Timer(_, _, _, seq)) => seq
+    None => 0L
+  }
+}
+
 struct CommaProvider {
   options : CommaOptions
   mut initializing : Bool
   mut identifying : Bool
   mut reading_me : Bool
-  mut account_loaded : Bool
-  mut identify_again : Bool
+  mut account_state : CommaAccountState
+  mut event_seq : Int64
+  mut identify_seq : Int64
+  mut pending_host_refresh_seq : Option[Int64]
+  mut pending_recovery : Option[CommaPendingRecovery]
+  mut pending_cleanup : Bool
+  mut cleanup_due : Bool
+  mut cleanup_timer : Option[CommaTimer]
+  mut cleanup_retry : Int
+  signed_out_seq : Map[String, Int64]
+  ws_401_seen : Map[String, Bool]
   mut generation : Int64
   mut me : Option[sync::CloudMe]
-  mut reread : Option[effect::Fiber[Unit]]
+  mut timer : Option[CommaTimer]
   mut retry : Int
-  signouts : Array[(Int64, String)]
+  signouts : Array[(Int64, String, Int64)]
   streams : Map[String, CommaWatchedStream]
   opening : Map[String, Bool]
   credentials : Map[String, effect::Deferred[effect::Exit[sync::MemberCredential]]]
@@ -33,16 +97,134 @@ struct CommaProvider {
 }
 
 fn CommaProvider::new(options : CommaOptions) -> CommaProvider {
-  CommaProvider::{ options: options, initializing: true, identifying: false, reading_me: false, account_loaded: false, identify_again: false, generation: 1L, me: None, reread: None, retry: 0, signouts: [], streams: Map::new(), opening: Map::new(), credentials: Map::new(), owed: Map::new() }
+  CommaProvider::{
+    options: options,
+    initializing: true,
+    identifying: false,
+    reading_me: false,
+    account_state: CommaAccountState::Unknown,
+    event_seq: 0L,
+    identify_seq: 0L,
+    pending_host_refresh_seq: None,
+    pending_recovery: None,
+    pending_cleanup: false,
+    cleanup_due: false,
+    cleanup_timer: None,
+    cleanup_retry: 0,
+    signed_out_seq: Map::new(),
+    ws_401_seen: Map::new(),
+    generation: 1L,
+    me: None,
+    timer: None,
+    retry: 0,
+    signouts: [],
+    streams: Map::new(),
+    opening: Map::new(),
+    credentials: Map::new(),
+    owed: Map::new(),
+  }
+}
+
+fn CommaProvider::next_seq(self : CommaProvider) -> Int64 {
+  self.event_seq += 1L
+  self.event_seq
+}
+
+fn CommaProvider::is_account_loaded(self : CommaProvider) -> Bool {
+  match self.account_state {
+    CommaAccountState::SignedOut | CommaAccountState::Mounted(_) => true
+    CommaAccountState::Unknown | CommaAccountState::Persisted(_) => false
+  }
+}
+
+fn CommaProvider::is_account_unknown(self : CommaProvider) -> Bool {
+  match self.account_state {
+    CommaAccountState::Unknown => true
+    _ => false
+  }
+}
+
+fn CommaProvider::known_account(self : CommaProvider) -> Option[AccountInfo] {
+  match self.account_state {
+    CommaAccountState::Mounted(a) | CommaAccountState::Persisted(a) => Some(a)
+    CommaAccountState::Unknown | CommaAccountState::SignedOut => None
+  }
+}
+
+fn CommaProvider::known_sub(self : CommaProvider) -> Option[String] {
+  match self.known_account() {
+    Some(a) => Some(a.sub)
+    None => None
+  }
+}
+
+fn CommaProvider::is_superseded_by_signout(self : CommaProvider, sub : Option[String], seq : Int64) -> Bool {
+  match sub {
+    Some(s) => match self.signed_out_seq.get(s) {
+      Some(cut) => seq < cut
+      None => false
+    }
+    None => false
+  }
+}
+
+fn CommaProvider::record_signout(self : CommaProvider, sub : String, seq : Int64) -> Unit {
+  let prev = self.signed_out_seq.get(sub).unwrap_or(0L)
+  let cut = if seq > prev { seq } else { prev }
+  self.signed_out_seq.set(sub, cut)
+  match self.timer {
+    Some(t) if self.is_superseded_by_signout(t.target_sub, t.origin_seq) => {
+      let _ = self.cancel_timer()
+    }
+    _ => ()
+  }
+}
+
+fn CommaProvider::has_signout_for(self : CommaProvider, sub : String) -> Bool {
+  for call in self.signouts {
+    let (_, target, _) = call
+    if target == sub { return true }
+  }
+  false
+}
+
+fn CommaProvider::drop_stale_identifies(self : CommaProvider, signout_seq : Int64) -> Unit {
+  match self.pending_recovery {
+    Some(CommaPendingRecovery::Immediate(seq)) if seq < signout_seq => self.pending_recovery = None
+    Some(CommaPendingRecovery::Backoff(seq)) if seq < signout_seq => self.pending_recovery = None
+    _ => ()
+  }
+  match self.pending_host_refresh_seq {
+    Some(seq) if seq < signout_seq => self.pending_host_refresh_seq = None
+    _ => ()
+  }
+}
+
+fn CommaProvider::cancel_timer(self : CommaProvider) -> Option[(CommaTimerPurpose, Int64, Option[String], Int64)] {
+  match self.timer {
+    Some(t) => {
+      self.timer = None
+      t.fiber.interrupt()
+      Some((t.purpose, t.deadline_ms, t.target_sub, t.origin_seq))
+    }
+    None => None
+  }
+}
+
+fn CommaProvider::cancel_cleanup_timer(self : CommaProvider) -> Unit {
+  match self.cleanup_timer {
+    Some(t) => {
+      self.cleanup_timer = None
+      t.fiber.interrupt()
+    }
+    None => ()
+  }
 }
 
 fn CommaProvider::stop(self : CommaProvider) -> Unit {
   self.generation += 1L
   self.reading_me = false
-  match self.reread {
-    Some(timer) => { self.reread = None; timer.interrupt() }
-    None => ()
-  }
+  let _ = self.cancel_timer()
   for ws in self.streams.keys() {
     match self.streams.get(ws) {
       Some(stream) => { self.streams.remove(ws); stream.close() }
@@ -55,6 +237,13 @@ fn CommaProvider::stop(self : CommaProvider) -> Unit {
   for key in self.credentials.keys() {
     comma_finish_credential(self, key, effect::Exit::Interrupted)
   }
+}
+
+fn CommaProvider::stop_all(self : CommaProvider) -> Unit {
+  self.stop()
+  self.cancel_cleanup_timer()
+  self.pending_cleanup = false
+  self.cleanup_due = false
 }
 
 fn comma_account(doc : base_codec::Json, session : String) -> Option[AccountInfo] {
@@ -127,6 +316,8 @@ fn comma_unmount(sess : RuntimeSession, comma : CommaProvider, sub : String) -> 
     Err(e) => log_runtime_warn(e)
   }
   comma.stop()
+  comma.pending_recovery = None
+  comma.ws_401_seen.clear()
   sess.accounts.clear()
   sess.core.auth_store.accounts.clear()
   sess.core.account_sessions.remove(sub)
@@ -148,7 +339,10 @@ fn comma_counted_account(sess : RuntimeSession, comma : CommaProvider, me : sync
 
   match sess.core.accept_account_me(me, sid, req_seq=sess.core.membership.next_cloud_seq(), now_ms=sess.sh.rt.now()) {
     Ok(true) => ()
-    _ => { comma_retry(sess, comma); return }
+    _ => {
+      comma_retry(sess, comma, target_sub=Some(me.sub), origin_seq=Some(comma.identify_seq))
+      return
+    }
   }
   let kept : Map[String, Bool] = Map::new()
   for ws in me.workspaces { kept.set(ws.id, true) }
@@ -157,7 +351,14 @@ fn comma_counted_account(sess : RuntimeSession, comma : CommaProvider, me : sync
   for ws in comma.opening.keys() { if !kept.contains(ws) { removed = true } }
   for ws in comma.streams.keys() { if !kept.contains(ws) { removed = true } }
   if removed { comma.stop() }
-  comma.retry = 0
+  let _ = comma.cancel_timer()
+  comma.pending_recovery = None
+  for k in comma.ws_401_seen.keys() {
+    let at = k.index_of(":")
+    let ws = if at >= 0 { k.slice(at + 1, k.length()) } else { k }
+    if !kept.contains(ws) { comma.ws_401_seen.remove(k) }
+  }
+  if comma.ws_401_seen.length() == 0 { comma.retry = 0 }
   comma.me = Some(me)
   emit_refresh_for(sess, sync::RefreshCause::CloudCommit)
   let _ = reconcile_station_autodial(sess)
@@ -165,65 +366,192 @@ fn comma_counted_account(sess : RuntimeSession, comma : CommaProvider, me : sync
     comma_workspace_read_k(sess, comma, ws.id, fn() -> Unit {})
     comma_watch_workspace(sess, comma, ws.id)
   }
-  if me.workspaces.length() == 0 { comma_reopen_later(sess, comma, 300000) }
+  if me.workspaces.length() == 0 {
+    comma_arm_timer(sess, comma, CommaTimerPurpose::EmptyWorkspaceReopen, 300000, target_sub=Some(me.sub), origin_seq=comma.identify_seq)
+  }
 }
 
 /// Run the provider's identify step after startup and on reconnect. A host-side bearer error can serve the cache.
-fn comma_identify(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+fn comma_identify(
+  sess : RuntimeSession,
+  comma : CommaProvider,
+  cause : CommaIdentifyCause = CommaIdentifyCause::AccountRecovery,
+  origin_seq : Option[Int64] = None,
+) -> Unit {
   if sess.stopped { return }
   if comma.initializing || comma.identifying {
-    comma.identify_again = true
+    let seq = match origin_seq { Some(s) => s; None => comma.next_seq() }
+    match cause {
+      CommaIdentifyCause::HostRefresh => comma.pending_host_refresh_seq = Some(seq)
+      CommaIdentifyCause::AccountRecovery => if !comma.reading_me {
+        comma.pending_recovery = Some(CommaPendingRecovery::Immediate(seq))
+      }
+    }
     return
   }
+  let seq = match origin_seq { Some(s) => s; None => comma.next_seq() }
+  match cause {
+    CommaIdentifyCause::HostRefresh => {
+      comma.ws_401_seen.clear()
+      comma.retry = 0
+    }
+    CommaIdentifyCause::AccountRecovery => ()
+  }
+  comma.pending_host_refresh_seq = None
+  comma.pending_recovery = None
+  let _ = comma.cancel_timer()
   comma.identifying = true
   comma.reading_me = true
+  comma.identify_seq = seq
   let gen = comma.generation
   let valid = fn() -> Bool { !sess.stopped && comma.generation == gen }
   comma_fetch_k(sess, comma, "GET", "/v1/comma/stations/me", None, valid, fn(result : Result[base_codec::Json, (Int, protocol::CoreError)]) -> Unit {
     if !valid() { return }
     comma.reading_me = false
-    let done = fn() -> Unit {
+    let finish = fn(retry : Bool, target_sub : Option[String], restore : Option[CommaPreempted]) -> Unit {
       comma.identifying = false
-      comma_continue(sess, comma)
+      comma_continue(sess, comma, identify_failed=retry, failed_sub=target_sub, failed_seq=seq, restore=restore)
       let _ = drain_and_emit(sess)
     }
-    if comma.identify_again {
-      done()
+    if comma.pending_host_refresh_seq.is_some() {
+      finish(false, None, None)
       return
     }
     match result {
-      Err((401, _)) => comma_forget_k(sess, comma, fn(result : Result[Unit, String]) -> Unit { comma_log(result); done() })
-      Err(_) => { comma_retry(sess, comma); done() }
+      Err((401, _)) => {
+        // Immediately unmount in memory on confirmed 401 even if the pending-signout marker write fails.
+        match comma.account_state {
+          CommaAccountState::Mounted(acct) => {
+            comma_unmount(sess, comma, acct.sub)
+            comma.account_state = CommaAccountState::Persisted(acct)
+          }
+          _ => comma.stop()
+        }
+        comma.pending_cleanup = true
+        comma.cleanup_due = false
+        comma_forget_k(sess, comma, fn(res : Result[Unit, String]) -> Unit {
+          match res {
+            Ok(_) => {
+              comma.pending_cleanup = false
+              comma.cleanup_due = false
+              comma.cleanup_retry = 0
+              comma.cancel_cleanup_timer()
+              comma.ws_401_seen.clear()
+              comma.retry = 0
+              comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+              finish(false, None, None)
+            }
+            Err(e) => {
+              comma_log(Err(e))
+              comma_retry_cleanup(sess, comma)
+              finish(false, None, None)
+            }
+          }
+        })
+      }
+      Err(_) => finish(true, comma.known_sub(), None)
       Ok(answer) => match sync::comma_cloud_me(answer) {
-        None => done()
-        Some(me) => comma_adopt_k(sess, comma, me, done)
+        None => finish(true, comma.known_sub(), None)
+        Some(me) => if comma.is_superseded_by_signout(Some(me.sub), seq) {
+          finish(false, None, None)
+        } else if comma.pending_cleanup {
+          comma_forget_k(sess, comma, fn(res : Result[Unit, String]) -> Unit {
+            if sess.stopped { return }
+            match res {
+              Ok(_) => {
+                comma.pending_cleanup = false
+                comma.cleanup_due = false
+                comma.cleanup_retry = 0
+                comma.cancel_cleanup_timer()
+                comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+                if comma.pending_host_refresh_seq.is_some() || comma.is_superseded_by_signout(Some(me.sub), seq) {
+                  finish(false, None, None)
+                } else {
+                  comma_adopt_k(sess, comma, me, fn(retry : Bool) -> Unit {
+                    finish(retry, Some(me.sub), None)
+                  })
+                }
+              }
+              Err(e) => {
+                comma_log(Err(e))
+                comma_retry_cleanup(sess, comma)
+                finish(true, Some(me.sub), None)
+              }
+            }
+          })
+        } else {
+          comma_adopt_k(sess, comma, me, fn(retry : Bool) -> Unit {
+            finish(retry, Some(me.sub), None)
+          })
+        }
       }
     }
   })
 }
 
-fn comma_account_loaded(sess : RuntimeSession, comma : CommaProvider) -> Unit {
-  if comma.account_loaded { return }
-  comma.account_loaded = true
-  recover_account_credentials(sess)
+fn comma_run_cleanup(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if sess.stopped || comma.initializing || !comma.pending_cleanup { return }
+  if comma.identifying {
+    comma.cleanup_due = true
+    return
+  }
+  comma.cleanup_due = false
+  comma.cancel_cleanup_timer()
+  comma.identifying = true
+  comma.reading_me = false
+  comma_forget_k(sess, comma, fn(res : Result[Unit, String]) -> Unit {
+    if sess.stopped { return }
+    comma.identifying = false
+    match res {
+      Ok(_) => {
+        comma.pending_cleanup = false
+        comma.cleanup_due = false
+        comma.cleanup_retry = 0
+        comma.cancel_cleanup_timer()
+        comma.ws_401_seen.clear()
+        comma.retry = 0
+        comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+      }
+      Err(e) => {
+        comma_log(Err(e))
+        comma_retry_cleanup(sess, comma)
+      }
+    }
+    comma_continue(sess, comma)
+    let _ = drain_and_emit(sess)
+  })
+}
+
+fn comma_set_account_state(sess : RuntimeSession, comma : CommaProvider, next : CommaAccountState) -> Unit {
+  let was_loaded = comma.is_account_loaded()
+  comma.account_state = next
+  if !was_loaded && comma.is_account_loaded() {
+    recover_account_credentials(sess)
+  }
 }
 
 fn start_comma_session(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  let init_seq = comma.next_seq()
   comma_load_k(sess, fn(loaded : Result[Option[AccountInfo], String]) -> Unit {
     if sess.stopped { return }
     let loaded_done = fn() -> Unit {
       comma.initializing = false
-      comma.identify_again = true
+      if comma.pending_host_refresh_seq.is_none() {
+        comma.pending_host_refresh_seq = Some(init_seq)
+      }
       comma_continue(sess, comma)
     }
     match loaded {
-      Ok(Some(acct)) => comma_mount_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
-        if result.is_ok() { comma_account_loaded(sess, comma) }
-        comma_log(result)
-        loaded_done()
-      })
+      Ok(Some(acct)) => {
+        comma.account_state = CommaAccountState::Persisted(acct)
+        comma_mount_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
+          if result.is_ok() { comma_set_account_state(sess, comma, CommaAccountState::Mounted(acct)) }
+          comma_log(result)
+          loaded_done()
+        })
+      }
       Err(e) => { comma_log(Err(e)); loaded_done() }
-      Ok(None) => { comma_account_loaded(sess, comma); loaded_done() }
+      Ok(None) => { comma_set_account_state(sess, comma, CommaAccountState::SignedOut); loaded_done() }
     }
   })
 }
@@ -241,9 +569,10 @@ pub fn refresh_comma_runtime() -> Unit {
         if !comma.initializing && (!comma.identifying || comma.reading_me) {
           comma.stop()
           comma.identifying = false
-          comma.identify_again = false
+          comma.pending_host_refresh_seq = None
+          comma.pending_recovery = None
         }
-        comma_identify(sess, comma)
+        comma_identify(sess, comma, cause=CommaIdentifyCause::HostRefresh)
       }
       None => ()
     }
@@ -251,54 +580,144 @@ pub fn refresh_comma_runtime() -> Unit {
   }
 }
 
-fn comma_signout_finished(sess : RuntimeSession, comma : CommaProvider, waiting : Array[Int64], result : Result[Unit, String]) -> Unit {
+fn comma_merge_preempted(
+  needs_backoff : Bool,
+  target_sub : Option[String],
+  origin_seq : Int64,
+  cancelled_timer : Option[(CommaTimerPurpose, Int64, Option[String], Int64)],
+  prior : Option[CommaPreempted],
+) -> Option[CommaPreempted] {
+  if needs_backoff {
+    Some(CommaPreempted::BackoffNeeded(target_sub, origin_seq))
+  } else {
+    match cancelled_timer {
+      Some((purpose, deadline_ms, sub, seq)) => Some(CommaPreempted::Timer(purpose, deadline_ms, sub, seq))
+      None => prior
+    }
+  }
+}
+
+fn comma_signout_finished(
+  sess : RuntimeSession,
+  comma : CommaProvider,
+  waiting : Array[Int64],
+  signout_sub : Option[String],
+  signout_seq : Int64,
+  result : Result[Unit, String],
+  restore : Option[CommaPreempted],
+) -> Unit {
   if sess.stopped { return }
   comma.identifying = false
-  if result.is_ok() { comma_account_loaded(sess, comma) }
-  for id in waiting {
+  let kept_active = comma.known_account().is_some()
+  let mut effective_seq = signout_seq
+  let all_waiting = waiting.copy()
+  if result.is_ok() {
+    match signout_sub {
+      Some(target_sub) => {
+        let remaining : Array[(Int64, String, Int64)] = []
+        for call in comma.signouts {
+          let (cid, csub, cseq) = call
+          if csub == target_sub {
+            all_waiting.push(cid)
+            if cseq > effective_seq { effective_seq = cseq }
+          } else {
+            remaining.push(call)
+          }
+        }
+        comma.signouts.clear()
+        for call in remaining { comma.signouts.push(call) }
+      }
+      None => ()
+    }
+  }
+  let effective_restore = if effective_seq > 0L {
+    if result.is_ok() || !kept_active {
+      match signout_sub {
+        Some(target_sub) => comma.record_signout(target_sub, effective_seq)
+        None => ()
+      }
+      comma.drop_stale_identifies(effective_seq)
+      comma.pending_recovery = None
+      comma.ws_401_seen.clear()
+      if result.is_ok() { comma.retry = 0 }
+      None
+    } else {
+      restore
+    }
+  } else {
+    restore
+  }
+  for id in all_waiting {
     match result {
       Ok(_) => emit_reply(sess, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
       Err(e) => emit_call_err(sess, id, "storage_error", e)
     }
   }
-  comma_continue(sess, comma)
+  comma_continue(sess, comma, restore=effective_restore)
 }
 
-fn comma_signout_targets(sess : RuntimeSession, pending : Array[(Int64, String)], active : Option[String]) -> Array[Int64] {
+fn comma_signout_targets(
+  sess : RuntimeSession,
+  comma : CommaProvider,
+  pending : Array[(Int64, String, Int64)],
+  active : Option[String],
+) -> (Array[Int64], Int64) {
   let waiting : Array[Int64] = []
+  let mut max_seq = 0L
   for call in pending {
-    let (id, sub) = call
-    if active == Some(sub) { waiting.push(id) } else { emit_reply(sess, protocol::CoreEvent::Ok(id, base_codec::json_null(), None)) }
+    let (id, sub, seq) = call
+    if active == Some(sub) {
+      waiting.push(id)
+      if seq > max_seq { max_seq = seq }
+    } else {
+      comma.record_signout(sub, seq)
+      emit_reply(sess, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    }
   }
-  waiting
+  (waiting, max_seq)
 }
 
 /// A failed cold read leaves the identity unknown. Check the kept account before honoring a local sign-out.
-fn comma_signout_unloaded_k(sess : RuntimeSession, comma : CommaProvider, pending : Array[(Int64, String)]) -> Unit {
+fn comma_signout_unloaded_k(sess : RuntimeSession, comma : CommaProvider, pending : Array[(Int64, String, Int64)], restore : Option[CommaPreempted]) -> Unit {
   comma_load_k(sess, fn(loaded : Result[Option[AccountInfo], String]) -> Unit {
     if sess.stopped { return }
     match loaded {
       Err(e) => {
         let waiting : Array[Int64] = []
-        for call in pending { let (id, _) = call; waiting.push(id) }
-        comma_retry(sess, comma)
-        comma_signout_finished(sess, comma, waiting, Err(e))
+        for call in pending { let (id, _, _) = call; waiting.push(id) }
+        comma_signout_finished(sess, comma, waiting, None, 0L, Err(e), restore)
       }
       Ok(None) => {
-        let _ = comma_signout_targets(sess, pending, None)
-        comma_signout_finished(sess, comma, [], Ok(()))
+        let _ = comma_signout_targets(sess, comma, pending, None)
+        comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+        comma_signout_finished(sess, comma, [], None, 0L, Ok(()), restore)
       }
       Ok(Some(acct)) => {
-        let waiting = comma_signout_targets(sess, pending, Some(acct.sub))
+        comma.account_state = CommaAccountState::Persisted(acct)
+        let (waiting, signout_seq) = comma_signout_targets(sess, comma, pending, Some(acct.sub))
         if waiting.length() > 0 {
           comma_purge_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
-            comma_signout_finished(sess, comma, waiting, result)
+            if result.is_ok() {
+              comma.pending_cleanup = false
+              comma.cleanup_due = false
+              comma.cleanup_retry = 0
+              comma.cancel_cleanup_timer()
+              comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+            }
+            comma_signout_finished(sess, comma, waiting, Some(acct.sub), signout_seq, result, restore)
+          }, before_delete=fn() -> Unit {
+            comma.account_state = CommaAccountState::Unknown
           })
         } else {
+          let inherited_seq = comma_preempted_seq(restore)
           comma_mount_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
-            comma.identify_again = true
+            if result.is_ok() {
+              comma_set_account_state(sess, comma, CommaAccountState::Mounted(acct))
+              comma.pending_recovery = Some(CommaPendingRecovery::Immediate(inherited_seq))
+            }
             comma_log(result)
-            comma_signout_finished(sess, comma, [], result)
+            let next_restore = if result.is_ok() { None } else { Some(CommaPreempted::BackoffNeeded(Some(acct.sub), inherited_seq)) }
+            comma_signout_finished(sess, comma, [], None, 0L, result, next_restore)
           })
         }
       }
@@ -307,33 +726,126 @@ fn comma_signout_unloaded_k(sess : RuntimeSession, comma : CommaProvider, pendin
 }
 
 /// Lifecycle storage changes run one at a time. Only the identify network phase is preemptible.
-fn comma_continue(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+fn comma_continue(
+  sess : RuntimeSession,
+  comma : CommaProvider,
+  identify_failed : Bool = false,
+  failed_sub : Option[String] = None,
+  failed_seq : Int64 = 0L,
+  restore : Option[CommaPreempted] = None,
+) -> Unit {
   if sess.stopped || comma.initializing || (comma.identifying && !comma.reading_me) { return }
   if comma.signouts.length() > 0 {
     let pending = comma.signouts.copy()
     comma.signouts.clear()
-    let active = sess.core.db_account_sub
-    if active.is_none() && !comma.account_loaded {
+    if comma.is_account_unknown() {
+      let cancelled_timer = comma.cancel_timer()
+      let backoff_sub = if identify_failed { failed_sub } else { comma.known_sub() }
+      let backoff_seq = if comma.reading_me { comma.identify_seq } else if identify_failed { failed_seq } else { 0L }
+      let next_restore = comma_merge_preempted(
+        comma.reading_me || comma.pending_recovery.is_some() || identify_failed,
+        backoff_sub,
+        backoff_seq,
+        cancelled_timer,
+        restore,
+      )
       comma.stop()
       comma.identifying = true
-      comma.identify_again = false
-      comma_signout_unloaded_k(sess, comma, pending)
+      comma.pending_recovery = None
+      comma_signout_unloaded_k(sess, comma, pending, next_restore)
       return
     }
-    let waiting = comma_signout_targets(sess, pending, active)
+    let active_sub = comma.known_sub()
+    let (waiting, signout_seq) = comma_signout_targets(sess, comma, pending, active_sub)
     if waiting.length() > 0 {
-      // Fence a pending identify before waiting for the sign-out marker write.
+      // Fence a pending identify or armed timer before waiting for the sign-out marker write.
+      let cancelled_timer = comma.cancel_timer()
+      let backoff_sub = if identify_failed && failed_sub.is_some() { failed_sub } else { active_sub }
+      let backoff_seq = if comma.reading_me { comma.identify_seq } else if identify_failed { failed_seq } else { 0L }
+      let next_restore = comma_merge_preempted(
+        comma.reading_me || comma.pending_recovery.is_some() || identify_failed,
+        backoff_sub,
+        backoff_seq,
+        cancelled_timer,
+        restore,
+      )
       if comma.reading_me { comma.stop() }
       comma.identifying = true
-      comma.identify_again = false
+      comma.pending_recovery = None
       comma_forget_k(sess, comma, fn(result : Result[Unit, String]) -> Unit {
-        comma_signout_finished(sess, comma, waiting, result)
-      }, local=true)
+        if result.is_ok() {
+          comma.pending_cleanup = false
+          comma.cleanup_due = false
+          comma.cleanup_retry = 0
+          comma.cancel_cleanup_timer()
+          comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+        }
+        comma_signout_finished(sess, comma, waiting, active_sub, signout_seq, result, next_restore)
+      })
       return
     }
   }
-  if !comma.identifying && comma.identify_again {
-    comma.identify_again = false
-    comma_identify(sess, comma)
+  if !comma.identifying {
+    if comma.pending_cleanup && comma.cleanup_due {
+      comma_run_cleanup(sess, comma)
+      return
+    }
+    match comma.pending_host_refresh_seq {
+      Some(seq) => {
+        comma.pending_host_refresh_seq = None
+        comma_identify(sess, comma, cause=CommaIdentifyCause::HostRefresh, origin_seq=Some(seq))
+        return
+      }
+      None => ()
+    }
+    match comma.pending_recovery {
+      Some(CommaPendingRecovery::Immediate(seq)) => {
+        comma.pending_recovery = None
+        comma_identify(sess, comma, cause=CommaIdentifyCause::AccountRecovery, origin_seq=Some(seq))
+        return
+      }
+      Some(CommaPendingRecovery::Backoff(seq)) => {
+        comma.pending_recovery = None
+        match restore {
+          Some(CommaPreempted::Timer(CommaTimerPurpose::BackoffRetry, _, _, _)) => ()
+          _ => {
+            comma_retry(sess, comma, target_sub=comma.known_sub(), origin_seq=Some(seq))
+            return
+          }
+        }
+      }
+      None => ()
+    }
+    if identify_failed {
+      comma_retry(sess, comma, target_sub=failed_sub, origin_seq=Some(failed_seq))
+      return
+    }
+    match restore {
+      Some(CommaPreempted::BackoffNeeded(sub, seq)) =>
+      comma_retry(sess, comma, target_sub=sub, origin_seq=Some(seq))
+      Some(CommaPreempted::Timer(purpose, deadline_ms, sub, seq)) => {
+        let now = sess.sh.rt.now()
+        match purpose {
+          CommaTimerPurpose::SignoutCleanup => comma_run_cleanup(sess, comma)
+          CommaTimerPurpose::BackoffRetry =>
+          if !comma.is_superseded_by_signout(sub, seq) {
+            if deadline_ms <= now {
+              comma_identify(sess, comma, origin_seq=Some(seq))
+            } else {
+              comma_arm_timer(sess, comma, purpose, (deadline_ms - now).to_int(), target_sub=sub, origin_seq=seq)
+            }
+          }
+          CommaTimerPurpose::EmptyWorkspaceReopen =>
+          if !comma.is_superseded_by_signout(sub, seq) {
+            if deadline_ms <= now {
+              comma_identify(sess, comma, origin_seq=Some(seq))
+            } else {
+              comma_arm_timer(sess, comma, purpose, (deadline_ms - now).to_int(), target_sub=sub, origin_seq=seq)
+            }
+          }
+        }
+      }
+      None => ()
+    }
   }
 }

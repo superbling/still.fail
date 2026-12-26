@@ -27,6 +27,30 @@ fn comma_workspace_commit(sess : RuntimeSession, view : sync::CloudWorkspace, se
   }
 }
 
+fn comma_workspace_ok(comma : CommaProvider, key : String) -> Unit {
+  if comma.ws_401_seen.contains(key) {
+    comma.ws_401_seen.remove(key)
+    if comma.ws_401_seen.length() == 0 { comma.retry = 0 }
+  }
+}
+
+fn comma_workspace_unauthorized(sess : RuntimeSession, comma : CommaProvider, ws : String, kind : String) -> Unit {
+  let key = kind + ":" + ws
+  let repeat = comma.ws_401_seen.contains("stations:" + ws) || comma.ws_401_seen.contains("events:" + ws)
+  comma.ws_401_seen.set(key, true)
+  if repeat {
+    if comma.identifying {
+      if !comma.reading_me {
+        comma.pending_recovery = Some(CommaPendingRecovery::Backoff(comma.identify_seq))
+      }
+    } else {
+      comma_retry(sess, comma, origin_seq=Some(comma.identify_seq))
+    }
+  } else {
+    comma_identify(sess, comma, origin_seq=Some(comma.identify_seq))
+  }
+}
+
 fn comma_workspace_read_k(sess : RuntimeSession, comma : CommaProvider, ws : String, done : () -> Unit) -> Unit {
   let me = match comma.me { Some(me) => me; None => { done(); return } }
   let gen = comma.generation
@@ -36,8 +60,11 @@ fn comma_workspace_read_k(sess : RuntimeSession, comma : CommaProvider, ws : Str
   comma_fetch_k(sess, comma, "GET", comma_workspace_path(ws) + "/stations", None, still, fn(res : Result[base_codec::Json, (Int, protocol::CoreError)]) -> Unit {
     if still() {
       match res {
-        Ok(raw) => comma_workspace_commit(sess, sync::comma_cloud_workspace(ws, raw, me.raw), seq, epoch, true)
-        Err((401, _)) => comma_identify(sess, comma)
+        Ok(raw) => {
+          comma_workspace_ok(comma, "stations:" + ws)
+          comma_workspace_commit(sess, sync::comma_cloud_workspace(ws, raw, me.raw), seq, epoch, true)
+        }
+        Err((401, _)) => comma_workspace_unauthorized(sess, comma, ws, "stations")
         _ => ()
       }
     }
@@ -46,24 +73,84 @@ fn comma_workspace_read_k(sess : RuntimeSession, comma : CommaProvider, ws : Str
   })
 }
 
-fn comma_retry(sess : RuntimeSession, comma : CommaProvider) -> Unit {
-  if sess.stopped || comma.reread.is_some() { return }
+fn comma_retry(
+  sess : RuntimeSession,
+  comma : CommaProvider,
+  target_sub : Option[String] = None,
+  origin_seq : Option[Int64] = None,
+) -> Unit {
+  if sess.stopped || comma.timer.is_some() { return }
+  let sub = match target_sub { Some(s) => Some(s); None => comma.known_sub() }
+  let seq = match origin_seq { Some(s) => s; None => comma.next_seq() }
+  if comma.is_superseded_by_signout(sub, seq) { return }
   let wait = sync::cloud_ws_backoff_ms(comma.retry)
   if comma.retry < 6 { comma.retry += 1 }
-  comma_reopen_later(sess, comma, wait)
+  comma_arm_timer(sess, comma, CommaTimerPurpose::BackoffRetry, wait, target_sub=sub, origin_seq=seq)
 }
 
-fn comma_reopen_later(sess : RuntimeSession, comma : CommaProvider, delay : Int) -> Unit {
-  if sess.stopped || comma.reread.is_some() { return }
-  comma.reread = Some(sess.sh.rt.fork_quiet_named("comma:reopen", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    effect::sleep_k(delay, fn(ex : effect::Exit[Unit]) -> Unit {
+fn comma_retry_cleanup(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if sess.stopped || !comma.pending_cleanup || comma.cleanup_timer.is_some() { return }
+  let wait = sync::cloud_ws_backoff_ms(comma.cleanup_retry)
+  if comma.cleanup_retry < 6 { comma.cleanup_retry += 1 }
+  let wait_ms = if wait < 0 { 0 } else { wait }
+  let timer_id = comma.next_seq()
+  let deadline_ms = sess.sh.rt.now() + wait_ms.to_int64()
+  let fiber = sess.sh.rt.fork_quiet_named("comma:cleanup", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    effect::sleep_k(wait_ms, fn(ex : effect::Exit[Unit]) -> Unit {
       match ex {
-        effect::Exit::Succeeded(_) if !sess.stopped => { comma.reread = None; comma_identify(sess, comma) }
+        effect::Exit::Succeeded(_) if !sess.stopped => match comma.cleanup_timer {
+          Some(cur) if cur.id == timer_id => {
+            comma.cleanup_timer = None
+            comma_run_cleanup(sess, comma)
+          }
+          _ => ()
+        }
         _ => ()
       }
       fk(effect::Exit::Succeeded(()))
     })
-  }))
+  })
+  comma.cleanup_timer = Some(CommaTimer::{ id: timer_id, fiber: fiber, purpose: CommaTimerPurpose::SignoutCleanup, deadline_ms: deadline_ms, target_sub: None, origin_seq: 0L })
+}
+
+fn comma_arm_timer(
+  sess : RuntimeSession,
+  comma : CommaProvider,
+  purpose : CommaTimerPurpose,
+  delay_ms : Int,
+  target_sub : Option[String] = None,
+  origin_seq : Int64 = 0L,
+) -> Unit {
+  if sess.stopped || comma.timer.is_some() { return }
+  let wait_ms = if delay_ms < 0 { 0 } else { delay_ms }
+  let timer_id = comma.next_seq()
+  let deadline_ms = sess.sh.rt.now() + wait_ms.to_int64()
+  let fiber = sess.sh.rt.fork_quiet_named("comma:reopen", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    effect::sleep_k(wait_ms, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) if !sess.stopped => match comma.timer {
+          Some(cur) if cur.id == timer_id => {
+            comma.timer = None
+            match cur.purpose {
+              CommaTimerPurpose::SignoutCleanup => comma_run_cleanup(sess, comma)
+              CommaTimerPurpose::BackoffRetry =>
+              if !comma.is_superseded_by_signout(cur.target_sub, cur.origin_seq) {
+                comma_identify(sess, comma, origin_seq=Some(cur.origin_seq))
+              }
+              CommaTimerPurpose::EmptyWorkspaceReopen =>
+              if !comma.is_superseded_by_signout(cur.target_sub, cur.origin_seq) {
+                comma_identify(sess, comma, origin_seq=Some(cur.origin_seq))
+              }
+            }
+          }
+          _ => ()
+        }
+        _ => ()
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  comma.timer = Some(CommaTimer::{ id: timer_id, fiber: fiber, purpose: purpose, deadline_ms: deadline_ms, target_sub: target_sub, origin_seq: origin_seq })
 }
 
 fn comma_workspace_event(sess : RuntimeSession, comma : CommaProvider, ws : String, event : wire::Event) -> Unit {
@@ -143,6 +230,16 @@ fn comma_stream_chunk_k(comma : CommaProvider, watch : CommaWatchedStream, k : (
   }
 }
 
+fn comma_stream_backoff(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if comma.identifying {
+    if !comma.reading_me {
+      comma.pending_recovery = Some(CommaPendingRecovery::Backoff(comma.identify_seq))
+    }
+  } else {
+    comma_retry(sess, comma, origin_seq=Some(comma.identify_seq))
+  }
+}
+
 fn comma_watch_next_k(sess : RuntimeSession, comma : CommaProvider, ws : String, gen : Int64, watch : CommaWatchedStream, parser : wire::Sse, done : (effect::Exit[Unit]) -> Unit) -> Unit {
   comma_stream_chunk_k(comma, watch, fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
     watch.pull = None
@@ -170,7 +267,7 @@ fn comma_watch_next_k(sess : RuntimeSession, comma : CommaProvider, ws : String,
     }
     comma.streams.remove(ws)
     watch.close()
-    comma_retry(sess, comma)
+    comma_stream_backoff(sess, comma)
     done(effect::Exit::Succeeded(()))
   })
 }
@@ -190,7 +287,7 @@ fn comma_watch_workspace(sess : RuntimeSession, comma : CommaProvider, ws : Stri
       match headers {
         Err(_) => {
           comma.opening.remove(ws)
-          comma_retry(sess, comma)
+          comma_stream_backoff(sess, comma)
           fk(effect::Exit::Succeeded(()))
         }
         Ok(h) => comma_open_k(sess.sh, comma, comma_base(comma.options.origin) + comma_workspace_path(ws) + "/stations/events", h,
@@ -198,6 +295,7 @@ fn comma_watch_workspace(sess : RuntimeSession, comma : CommaProvider, ws : Stri
             if comma.generation == gen { comma.opening.remove(ws) }
             match result {
               effect::Exit::Succeeded(stream) if current() && stream.status == 200 => {
+                comma_workspace_ok(comma, "events:" + ws)
                 let watch = CommaWatchedStream::{ stream: stream, pull: None }
                 comma.streams.set(ws, watch)
                 comma_watch_next_k(sess, comma, ws, gen, watch, wire::Sse::new(), fk)
@@ -205,11 +303,15 @@ fn comma_watch_workspace(sess : RuntimeSession, comma : CommaProvider, ws : Stri
               }
               effect::Exit::Succeeded(stream) => {
                 (stream.close)()
-                if current() && stream.status == 401 { comma_identify(sess, comma) }
+                if current() && stream.status == 401 {
+                  comma_workspace_unauthorized(sess, comma, ws, "events")
+                  fk(effect::Exit::Succeeded(()))
+                  return
+                }
               }
               _ => ()
             }
-            if current() { comma_retry(sess, comma) }
+            if current() { comma_stream_backoff(sess, comma) }
             fk(effect::Exit::Succeeded(()))
           },
         )

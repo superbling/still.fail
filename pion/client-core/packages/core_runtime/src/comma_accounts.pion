@@ -41,6 +41,25 @@ fn comma_clear_completed_signout_k(sess : RuntimeSession, k : (Result[Unit, Stri
   })
 }
 
+fn comma_drop_matching_session_k(sess : RuntimeSession, sub : String, sid : String, k : (Result[Unit, String]) -> Unit) -> Unit {
+  if sess.stopped { return }
+  storage_get_json_k(sess.sh, COMMA_SESSION_KEY, fn(saved : Result[Option[base_codec::Json], String]) -> Unit {
+    if sess.stopped { return }
+    match saved {
+      Err(e) => k(Err(e))
+      Ok(Some(doc)) if opt_str_param(doc, "sub") == Some(sub) && (sid == "" || opt_str_param(doc, "session").unwrap_or("") == sid) =>
+      storage_put_json_k(sess.sh, COMMA_SESSION_KEY, None, fn(cleared : Result[Unit, String]) -> Unit {
+        if sess.stopped { return }
+        match cleared {
+          Err(e) => k(Err(e))
+          Ok(_) => comma_clear_completed_signout_k(sess, k)
+        }
+      })
+      Ok(_) => comma_clear_completed_signout_k(sess, k)
+    }
+  })
+}
+
 fn comma_drop_kept_k(sess : RuntimeSession, sub : String, sid : String, k : (Result[Unit, String]) -> Unit) -> Unit {
   if sess.stopped { return }
   comma_read_account_k(sess, fn(result : Result[Option[AccountInfo], String]) -> Unit {
@@ -61,6 +80,7 @@ fn comma_drop_kept_k(sess : RuntimeSession, sub : String, sid : String, k : (Res
           })
         }
       })
+      Ok(None) => comma_drop_matching_session_k(sess, sub, sid, k)
       Ok(_) => comma_clear_completed_signout_k(sess, k)
     }
   })
@@ -139,80 +159,113 @@ fn comma_load_k(sess : RuntimeSession, k : (Result[Option[AccountInfo], String])
   })
 }
 
-fn comma_forget_k(sess : RuntimeSession, comma : CommaProvider, finish : (Result[Unit, String]) -> Unit, local : Bool = false) -> Unit {
-  let done = fn(result : Result[Unit, String]) -> Unit {
-    if result.is_err() && sess.core.db_account_sub.is_none() { comma.account_loaded = false }
-    finish(result)
-  }
-  match comma_account_now(sess) {
-    Some(acct) => {
-      if !local { comma_unmount(sess, comma, acct.sub) }
-      comma_purge_k(sess, acct, done, before_delete=fn() -> Unit {
-        if local { comma_unmount(sess, comma, acct.sub) }
-      })
-    }
-    None => comma_drain_signout_k(sess, fn(drained : Result[Unit, String]) -> Unit {
+fn comma_forget_k(sess : RuntimeSession, comma : CommaProvider, finish : (Result[Unit, String]) -> Unit) -> Unit {
+  match comma.account_state {
+    CommaAccountState::Mounted(acct) => comma_purge_k(sess, acct, finish, before_delete=fn() -> Unit {
+      comma_unmount(sess, comma, acct.sub)
+      comma.account_state = CommaAccountState::Unknown
+    })
+    CommaAccountState::Persisted(acct) => comma_purge_k(sess, acct, finish, before_delete=fn() -> Unit {
+      comma.account_state = CommaAccountState::Unknown
+    })
+    CommaAccountState::SignedOut | CommaAccountState::Unknown => comma_drain_signout_k(sess, fn(drained : Result[Unit, String]) -> Unit {
       if sess.stopped { return }
-      match drained { Err(e) => { done(Err(e)); return }; Ok(_) => () }
+      match drained { Err(e) => { finish(Err(e)); return }; Ok(_) => () }
       comma_read_account_k(sess, fn(result : Result[Option[AccountInfo], String]) -> Unit {
         if sess.stopped { return }
         match result {
-          Ok(Some(acct)) => comma_purge_k(sess, acct, done)
-          Ok(None) => done(Ok(()))
-          Err(_) => storage_put_json_k(sess.sh, COMMA_PENDING_SIGNOUT_KEY, Some(base_codec::json_obj([("kind", base_codec::json_str("unknown"))])), done)
+          Ok(Some(acct)) => {
+            comma.account_state = CommaAccountState::Persisted(acct)
+            comma_purge_k(sess, acct, finish, before_delete=fn() -> Unit {
+              comma.account_state = CommaAccountState::Unknown
+            })
+          }
+          Ok(None) => storage_put_json_k(sess.sh, COMMA_SESSION_KEY, None, finish)
+          Err(_) => storage_put_json_k(sess.sh, COMMA_PENDING_SIGNOUT_KEY, Some(base_codec::json_obj([("kind", base_codec::json_str("unknown"))])), finish)
         }
       })
     })
   }
 }
 
-fn comma_save_and_mount_k(sess : RuntimeSession, comma : CommaProvider, acct : AccountInfo, me : sync::CloudMe, done : () -> Unit) -> Unit {
-  if comma.identify_again { done(); return }
+fn comma_save_and_mount_k(sess : RuntimeSession, comma : CommaProvider, acct : AccountInfo, me : sync::CloudMe, done : (Bool) -> Unit) -> Unit {
+  if comma.pending_host_refresh_seq.is_some() { done(false); return }
+  if comma.has_signout_for(acct.sub) || comma.is_superseded_by_signout(Some(acct.sub), comma.identify_seq) {
+    done(comma.known_account().is_some())
+    return
+  }
   let account = account_view_json(acct)
   let sid = if acct.session == "" { None } else { Some(comma_session_doc(acct.sub, acct.session)) }
   storage_put_json_k(sess.sh, COMMA_SESSION_KEY, sid, fn(session_write : Result[Unit, String]) -> Unit {
     if sess.stopped { return }
     match session_write {
-      Err(e) => { comma_log(Err(e)); done(); return }
+      Err(e) => { comma_log(Err(e)); done(true); return }
       Ok(_) => ()
+    }
+    let rollback_session = fn(retry : Bool) -> Unit {
+      if sid.is_some() {
+        storage_put_json_k(sess.sh, COMMA_SESSION_KEY, None, fn(_ : Result[Unit, String]) -> Unit {
+          if sess.stopped { return }
+          done(retry)
+        })
+      } else {
+        done(retry)
+      }
+    }
+    if comma.pending_host_refresh_seq.is_some() { rollback_session(false); return }
+    if comma.has_signout_for(acct.sub) || comma.is_superseded_by_signout(Some(acct.sub), comma.identify_seq) {
+      rollback_session(comma.known_account().is_some())
+      return
     }
     storage_put_json_k(sess.sh, COMMA_ACCOUNT_KEY, Some(account), fn(account_write : Result[Unit, String]) -> Unit {
       if sess.stopped { return }
       match account_write {
-        Err(e) => { comma_log(Err(e)); done(); return }
+        Err(e) => { comma_log(Err(e)); rollback_session(true); return }
         Ok(_) => ()
       }
-      if comma.identify_again { done(); return }
+      if sess.core.db_account_sub == Some(acct.sub) {
+        comma.account_state = CommaAccountState::Mounted(acct)
+      } else {
+        comma.account_state = CommaAccountState::Persisted(acct)
+      }
+      if comma.pending_host_refresh_seq.is_some() { done(false); return }
+      if comma.has_signout_for(acct.sub) { done(true); return }
       comma_mount_k(sess, acct, fn(mounted : Result[Unit, String]) -> Unit {
         if sess.stopped { return }
         match mounted {
-          Err(e) => comma_log(Err(e))
+          Err(e) => {
+            comma_log(Err(e))
+            done(true)
+          }
           Ok(_) => {
-            comma_account_loaded(sess, comma)
+            comma_set_account_state(sess, comma, CommaAccountState::Mounted(acct))
             comma_counted_account(sess, comma, me)
+            done(false)
           }
         }
-        done()
       })
     })
   })
 }
 
-fn comma_adopt_k(sess : RuntimeSession, comma : CommaProvider, me : sync::CloudMe, done : () -> Unit) -> Unit {
+fn comma_adopt_k(sess : RuntimeSession, comma : CommaProvider, me : sync::CloudMe, done : (Bool) -> Unit) -> Unit {
   let mounted = comma_account_now(sess)
   match mounted {
     Some(acct) if acct.sub == me.sub && acct.name == me.name && acct.email == me.email => {
       comma_counted_account(sess, comma, me)
-      done()
+      done(false)
       return
     }
-    Some(acct) if acct.sub != me.sub => comma_unmount(sess, comma, acct.sub)
+    Some(acct) if acct.sub != me.sub => {
+      comma_unmount(sess, comma, acct.sub)
+      comma.account_state = CommaAccountState::Persisted(acct)
+    }
     _ => ()
   }
   comma_load_k(sess, fn(loaded : Result[Option[AccountInfo], String]) -> Unit {
     if sess.stopped { return }
     let before = match loaded {
-      Err(e) => { comma_log(Err(e)); done(); return }
+      Err(e) => { comma_log(Err(e)); done(true); return }
       Ok(a) => a
     }
     let sid = match before {
@@ -225,9 +278,14 @@ fn comma_adopt_k(sess : RuntimeSession, comma : CommaProvider, me : sync::CloudM
       Some(old) if old.sub != me.sub => comma_purge_k(sess, old, fn(purged : Result[Unit, String]) -> Unit {
         if sess.stopped { return }
         match purged {
-          Err(e) => { comma_log(Err(e)); done() }
-          Ok(_) => comma_save_and_mount_k(sess, comma, acct, me, done)
+          Err(e) => { comma_log(Err(e)); done(true) }
+          Ok(_) => {
+            comma_set_account_state(sess, comma, CommaAccountState::SignedOut)
+            comma_save_and_mount_k(sess, comma, acct, me, done)
+          }
         }
+      }, before_delete=fn() -> Unit {
+        comma.account_state = CommaAccountState::Unknown
       })
       _ => comma_save_and_mount_k(sess, comma, acct, me, done)
     }
