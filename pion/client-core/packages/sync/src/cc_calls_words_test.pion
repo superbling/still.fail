@@ -862,3 +862,45 @@ test "a new push address cannot hide an earlier account's registration failure" 
   ww_must(older.length() == 1 && err_code(frame_of(older, 1)) == "http_504", "report the first account's error: " + base_codec::json_stringify(base_codec::json_arr(older)))
   ww_must(core.push_pushing && b10p_with(kept) == "[\"u-alice\",\"u-bob\"]", "both accounts still have the new registration")
 }
+
+test "only a language choice made after re-enabling push can queue a new lookup" {
+  for change_after in [false, true] {
+    let core = ww_web_push([])
+    let calls : Array[String] = []
+    let held : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+    core.set_cloud_op_executor(fn(_, method, _, body, _, _, answer) {
+      let b = body.unwrap_or(base_codec::json_null())
+      let kind = j_str(b, "kind")
+      calls.push(method + " " + kind)
+      if kind == "language" {
+        ww_must(method == "POST" && j_str(b, "channel") == "web" && j_str(b, "endpoint") == "https://example.invalid/push", "same web subscription")
+        for key in ["id", "ticket", "from", "lang"] {
+          ww_must(base_codec::json_get(b, key).is_none(), "lookup must omit " + key)
+        }
+        held.push(answer)
+      } else {
+        answer(Ok(base_codec::json_null()))
+      }
+    })
+    let choose = fn(id : Int, lang : String) -> Unit {
+      let _ = ww_ok(ww_now(core, "{\"id\":" + id.to_string() + ",\"call\":\"prefs.set\",\"params\":{\"language\":\"" + lang + "\"}}"))
+    }
+    choose(4, "ja")
+    choose(5, "en")
+    ww_later(core,
+      #|{"id":6,"call":"notify.set","params":{"on":false}}
+    )
+    let _ = ww_ok(ww_now(core,
+      #|{"id":7,"call":"notify.set","params":{"on":true}}
+    ))
+    ww_later(core,
+      #|{"id":8,"call":"push.register","params":{"kind":"web","endpoint":"https://example.invalid/push","keys":{"p256dh":"test","auth":"test"}}}
+    )
+    if change_after { choose(9, "ja") }
+    ww_must(calls.join(",") == "POST language,DELETE web,POST web" && held.length() == 1, "only the original lookup and the two settings changes: " + calls.join(","))
+    held[0](Ok(base_codec::json_null()))
+    ww_must(held.length() == (if change_after { 2 } else { 1 }), "only a new choice needs another lookup: " + calls.join(","))
+    if change_after { held[1](Ok(base_codec::json_null())) }
+    ww_must(calls.length() == (if change_after { 4 } else { 3 }), "no more requests after the lookup")
+  }
+}

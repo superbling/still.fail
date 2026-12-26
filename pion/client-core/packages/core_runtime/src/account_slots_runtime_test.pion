@@ -1242,6 +1242,18 @@ test "multi-account: the calls routed to a slot are pruned as their order double
 }
 
 test "a promoted account keeps its own change of push language" {
+  sl_promoted_language(false)
+}
+
+test "a promoted account checks its push language when registration finishes after sign-out" {
+  sl_promoted_language(true)
+}
+
+test "a promoted account waits for its pending language lookup before checking the new registration" {
+  sl_promoted_language(true, lookup_pending=true)
+}
+
+fn sl_promoted_language(registration_pending : Bool, lookup_pending~ : Bool = false) -> Unit {
   let h = Harness::new()
   let a = sl_account("a")
   let b = sl_account("b")
@@ -1255,42 +1267,80 @@ test "a promoted account keeps its own change of push language" {
     let _ = drain_and_emit(slot)
     rat_storage(h, kept)
   }
-  let take = fn(slot : RuntimeSession) -> HeldCall {
+  let take = fn(slot : RuntimeSession, phase : String) -> HeldCall {
     settle(slot)
-    guard h.take_fetch(IT_ORIGIN + "/v1/push") is Some(call) else { panic("missing push") }
+    guard h.take_fetch(IT_ORIGIN + "/v1/push") is Some(call) else { panic("missing push: " + phase) }
     call
+  }
+  let lookup_for = fn(c : HeldCall, acct : AccountInfo) -> Unit {
+    sl_must(call_header(c, "authorization") == "Bearer " + acct.access && opt_str_param(c.args, "method") == Some("POST"), "language lookup for " + acct.sub)
+    let body = match base_codec::json_parse(bytes_to_str(c.bytes.unwrap_or(Bytes::new(0)))) {
+      base_codec::JsonParseResult::Ok(j) => j
+      _ => panic("missing language lookup")
+    }
+    sl_must(opt_str_param(body, "kind") == Some("language") && opt_str_param(body, "channel") == Some("web") && opt_str_param(body, "endpoint") == Some("https://example.invalid/push"), "same subscription")
+    for key in ["keys", "id", "ticket", "lang", "from"] {
+      sl_must(base_codec::json_get(body, key).is_none(), "lookup must omit " + key)
+    }
   }
   send(h, dev, "{\"id\":31,\"call\":\"prefs.set\",\"params\":{\"language\":\"en\"}}")
   send(h, dev, "{\"id\":32,\"call\":\"notify.set\",\"params\":{\"on\":true}}")
   settle(dev)
   send(h, dev, "{\"id\":33,\"call\":\"push.register\",\"params\":{\"kind\":\"web\",\"endpoint\":\"https://example.invalid/push\",\"keys\":{\"p256dh\":\"p\",\"auth\":\"a\"}}}")
-  for acct in [a, b] {
-    let initial = take(dev)
-    sl_must(call_header(initial, "authorization") == "Bearer " + acct.access, "registration owner")
-    h.reply(initial, 204, "")
-  }
+  let a_reg = take(dev, "A registration")
+  sl_must(call_header(a_reg, "authorization") == "Bearer " + a.access, "A registers")
+  h.reply(a_reg, 204, "")
+  let b_reg = take(dev, "B registration")
+  sl_must(call_header(b_reg, "authorization") == "Bearer " + b.access, "B registers")
+  if !registration_pending { h.reply(b_reg, 204, "") }
   settle(dev)
   let original = kept.get(sync::PUSH_KEY)
   send(h, dev, "{\"id\":34,\"call\":\"prefs.set\",\"params\":{\"language\":\"ja\"}}")
-  let first = take(dev)
-  let second = take(dev)
+  let first = take(dev, "first language lookup")
+  let second = take(dev, "second language lookup")
   let b_first = call_header(first, "authorization") == "Bearer " + b.access
   let a_read = if b_first { second } else { first }
   let b_read = if b_first { first } else { second }
-  sl_must(call_header(a_read, "authorization") == "Bearer " + a.access && call_header(b_read, "authorization") == "Bearer " + b.access, "both accounts")
+  lookup_for(a_read, a)
+  lookup_for(b_read, b)
+  if registration_pending && !lookup_pending {
+    h.reply(b_read, 200, "null")
+    settle(dev)
+    sl_must(h.fetches_of(IT_ORIGIN + "/v1/push") == 0, "B has no row yet")
+  }
   send(h, dev, "{\"id\":35,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + a.sub + "\"}}")
   h.reply(so_logout(h), 204, "")
   settle(peer)
   sl_must(dev.stopped && is_primary_slot(peer), "promotion")
-  h.reply(b_read, 200, "{\"ticket\":\"t\",\"id\":\"registration-b\",\"lang\":\"en\"}")
-  let update = take(peer)
+  let lookup = if registration_pending {
+    sl_must(h.fetches_of(IT_ORIGIN + "/v1/push") == 0, "still waiting for B")
+    h.reply(b_reg, 204, "")
+    if lookup_pending {
+      settle(peer)
+      sl_must(h.fetches_of(IT_ORIGIN + "/v1/push") == 0, "wait for B's first lookup")
+      h.reply(b_read, 200, "null")
+    }
+    settle(peer)
+    sl_must(h.fetches_of(IT_ORIGIN + "/v1/push") == 1, "one language recheck for B")
+    let again = take(peer, "B language recheck")
+    lookup_for(again, b)
+    again
+  } else {
+    b_read
+  }
+  h.reply(lookup, 200, "{\"ticket\":\"t\",\"id\":\"registration-b\",\"lang\":\"en\"}")
+  let update = take(peer, "B language change")
   let body = bytes_to_str(update.bytes.unwrap_or(Bytes::new(0)))
-  sl_must(call_header(update, "authorization") == "Bearer " + b.access && body.contains("\"lang\":\"ja\"") && body.contains("registration-b") && !body.contains("keys"), "only B updates language: " + body)
+  sl_must(call_header(update, "authorization") == "Bearer " + b.access && body.contains("\"lang\":\"ja\"") && body.contains("\"id\":\"registration-b\"") && body.contains("\"from\":\"en\"") && body.contains("\"ticket\":\"t\"") && !body.contains("keys"), "only B updates language: " + body)
   h.reply(update, 204, "")
   h.reply(a_read, 200, "{\"ticket\":\"t\",\"id\":\"registration-a\",\"lang\":\"en\"}")
   settle(peer)
   sl_must(h.fetches_of(IT_ORIGIN + "/v1/push") == 0, "no stale write")
-  sl_must(kept.get(sync::PUSH_KEY) == original, "no local push writes")
+  if registration_pending {
+    sl_must(emitted("\"id\":33,\"error\":{\"code\":\"session_invalidated\"") == 1 && emitted("\"id\":33,") == 1, "original registration reply: " + emitted_text())
+  } else {
+    sl_must(kept.get(sync::PUSH_KEY) == original, "no local push writes")
+  }
   sl_must(emitted("\"id\":34,\"ok\"") == 1 && emitted("\"id\":34,") == 1, "one preference reply")
 }
 
