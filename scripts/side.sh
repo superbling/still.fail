@@ -100,7 +100,9 @@ for part in $parts; do
       E2E_PORT=28780 E2E_RELAY=28789 bash scripts/e2e-local.sh locks-all) || status=1 ;;
     # A rig end to end (e2e/rigs.ts): a machine enrolled as alice's rig beside the test station, asked for by
     # a chat's agent, granted, used, taken back (scripts/e2e-local.sh rigs-all), on ports and directories of its own.
-    rigs) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs E2E_STATION=/tmp/side-rigs-$(id -u) E2E_PORT=28720 \
+    # First what its stand-in agent does where the run comes to it by chance.
+    rigs) node --test e2e/fake/claude.test.mjs || status=1
+      (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-rigs E2E_STATION=/tmp/side-rigs-$(id -u) E2E_PORT=28720 \
       E2E_RELAY=28729 bash scripts/e2e-local.sh rigs-all) || status=1 ;;
     # A station added by a code of six characters: the core's end, the cloud's mailbox and the Pion station's `enroll`.
     pair) (E2E_WORK=${RUNNER_TEMP:-/tmp}/side-pair E2E_STATION=/tmp/side-pair-$(id -u) E2E_PORT=28960 \

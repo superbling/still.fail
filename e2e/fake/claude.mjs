@@ -105,11 +105,31 @@ async function tool(name, args) {
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     }).then((r) => r.json());
   await call(1, "initialize", { protocolVersion: "2025-06-18" });
-  const answer = await call(2, "tools/call", { name, arguments: args });
-  const said = answer.result?.content?.[0]?.text ?? JSON.stringify(answer.error ?? answer);
-  note("tools", { tool: name, args: JSON.stringify(args).slice(0, 2000), answer: said.slice(0, 2000) });
-  return said;
+  moved = new Map();
+  try {
+    const answer = await call(2, "tools/call", { name, arguments: args });
+    let said = answer.result?.content?.[0]?.text ?? JSON.stringify(answer.error ?? answer);
+    note("tools", { tool: name, args: JSON.stringify(args).slice(0, 2000), answer: said.slice(0, 2000) });
+    const n = /^Moved to the background as #(\d+),/.exec(said)?.[1];
+    if (n !== undefined) {
+      // (what came is read now, as the real one does once a call is answered; what is done next needs the answer itself)
+      requesting();
+      said = await movedAs(n).promise;
+      note("tools", { tool: name, moved: n, answer: said.slice(0, 2000) });
+    }
+    return said;
+  } finally {
+    moved = undefined;
+  }
 }
+
+// A call the station moves to the background, as a message comes while it goes on (host_sessions message_first.pion),
+// is told a number alone, and a later message of the station's says the answer under it. The two come on two ways, so
+// either may be read first: what was read while the one call under way goes on is kept here, by number. With none under
+// way an answer is nobody's: it was said twice.
+let moved;
+const movedAs = (n) => moved.get(n) ?? moved.set(n, Promise.withResolvers()).get(n);
+const MOVED = /^#(\d+) \([\w-]+\), moved to the background before, (?:ended|failed):\n([^]*?)\n<\/message>/gm;
 
 /// A line of $FAKE_DUMP.<what>: when, by which process and in which session.
 function note(what, fields) {
@@ -195,11 +215,11 @@ async function turn(first) {
 }
 
 // What the station tells a chat of a request its agent made, by the request's id: the vault's `r_…` (host_vault
-// told.pion), a rig's or a device's `rq_…` (station_rig rigs_requests.pion), and how a remote task went (pion/station's
-// sessions_remote remote_source.pion).
+// told.pion), a rig's or a device's `rq_…` (station_rig rigs_requests.pion), how a remote task went (pion/station's
+// sessions_remote remote_source.pion), and what a call moved to the background answered (`MOVED`).
 const GRANTED = /Granted: 「[^」]*」, grant (rq?_[\w-]+)/;
 const DENIED = /\(rq?_[\w-]+\) was (refused|let go)/;
-const NOTICE = /Your (?:request|grant) rq?_[\w-]+ (?:for|of) |Remote task \S+ on /;
+const NOTICE = /Your (?:request|grant) rq?_[\w-]+ (?:for|of) |Remote task \S+ on |^#\d+ \([\w-]+\), moved to the background before, /m;
 
 // One message of a turn: what it posted.
 async function handle(text) {
@@ -333,8 +353,9 @@ async function handle(text) {
     record("assistant", [{ type: "text", text: started }]);
     said = await post(to, { text: words ?? name, kind: "all_done", done: "started the service that was asked for" });
   } else if (NOTICE.test(text)) {
-    // A rig or device grant, refusal or end, or how a remote task went: ended here with chat_state, since still.fail's
-    // fake answers it with no MCP call, which the station takes for its tools lost and restarts it mid-session.
+    // A rig or device grant, refusal or end, how a remote task went, or a moved call's answer (taken as it came): ended
+    // here with chat_state, since still.fail's fake answers it with no MCP call, which the station takes for its tools
+    // lost and restarts it mid-session.
     said = await tool("chat_state", { kind: "all_done", done: "noted the station notice" });
   } else {
     // steps: a command and what it printed, an edit, then the answer
@@ -404,10 +425,17 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const text = msg?.type === "user" ? (msg.message?.content ?? []).map((c) => c.text ?? "").join("") : "";
   if (msg?.type === "user") {
     note("turns", { resumed: args.includes("--resume"), cwd: process.cwd(), text: text.slice(0, 8000) });
+    if (moved) for (const [, n, answer] of text.matchAll(MOVED)) movedAs(n).resolve(answer);
     if (busy || (theirs && ours(text))) return void steered.push(text);
     if (ours(text)) return void begin(text);
     theirs = child !== null;
   }
   if (child) child.stdin.write(line + "\n");
 });
-process.stdin.on("end", () => (child ? child.stdin.end() : process.exit(0)));
+process.stdin.on("end", () => {
+  // (no message comes any more: a turn that waits for the answer of a moved call fails, and says so first)
+  const cut = [...(moved ?? [])];
+  for (const [n, { reject }] of cut) reject(new Error(`the call moved to the background as #${n} was never answered`));
+  if (child) child.stdin.end();
+  else setImmediate(() => process.exit(cut.length === 0 ? 0 : 1));
+});

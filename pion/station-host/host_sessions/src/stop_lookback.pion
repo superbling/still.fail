@@ -22,14 +22,34 @@ struct StationStop {
   updated : Bool
 }
 
+// How long a stop waits for another process that holds the store, which may do so for as long as it likes, to keep when
+// it began. Not kept, what it cuts off goes on as after a crash.
+let STOP_KEPT_WAIT_MS : Int = 250
+
 // The stop that began at `mono`: one kept, the last. Written once no turn begins here any more: one may still have as the
-// stop began.
-fn station_stop_kept(db : sql_db::Db, mono : Int64, updated~ : Bool) -> Result[Unit, sql_db::SqlError] {
-  db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    t.exec(STOP_LOOK_BACK_DDL)?
-    let _ = t.run("INSERT OR REPLACE INTO station_stop(one,mono,updated,newest) VALUES(1,?1,?2,(SELECT ifnull(max(rowid),0) FROM turns))", [sql_db::int64_to_json(mono), base_codec::json_int(if updated { 1 } else { 0 })])?
-    Ok(())
-  })
+// stop began. `unseen`: the one before was not looked back at, this process told to stop first. It stands then for the next
+// (what is kept of its turns is told by it alone), unless a turn began since.
+fn station_stop_kept(db : sql_db::Db, mono : Int64, updated~ : Bool, unseen~ : Bool = false, wait_ms~ : Int = STOP_KEPT_WAIT_MS) -> Result[Unit, sql_db::SqlError] {
+  if unseen && station_stopped(db)?.is_some() { return Ok(()) }
+  station_store::try_now_db(
+    db,
+    fn() -> Result[Unit, sql_db::SqlError] {
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        t.exec(STOP_LOOK_BACK_DDL)?
+        let _ = t.run("INSERT OR REPLACE INTO station_stop(one,mono,updated,newest) VALUES(1,?1,?2,(SELECT ifnull(max(rowid),0) FROM turns))", [sql_db::int64_to_json(mono), base_codec::json_int(if updated { 1 } else { 0 })])?
+        Ok(())
+      })
+    },
+    wait_ms~,
+  )
+}
+
+// `step` of a start, given up at once as this process is told to stop, whatever it waits for: `word` is said then
+// (host_main's, `sql_db::stop_word_id`). Only one the next process does whole again, however far it came here.
+fn till_stopped(db : sql_db::Db, word : Option[Int64], step : () -> Unit) -> Unit {
+  if let Some(id) = word { let _ = unsafe { db.stop_on(sql_db::stop_word_from_id(id)) } }
+  step()
+  let _ = db.stop_off()
 }
 
 // The stop the process before kept: None after a crash, and where a station from before ran since, which keeps none and
@@ -139,11 +159,16 @@ fn stop_turn_back(db : sql_db::Db, key : String, turn : String, said : Int64, le
 }
 
 // Those taken back whose chats are not told yet, here or by a process killed before it told them; one whose chat went on
-// to another turn is let go of.
+// to another turn is let go of. (Nothing is written where there is none of those: a write waits for whoever holds the
+// store.)
 fn stopped_back_read(db : sql_db::Db, owner : TurnOwner) -> Result[Unit, sql_db::SqlError] {
   if !db.has_schema("table", "stopped_back")? { return Ok(()) }
-  let _ = db.run("DELETE FROM stopped_back WHERE turn IS NOT (SELECT u.id FROM turns u WHERE u.session_key=stopped_back.session AND u.kind!='title' ORDER BY u.started_at DESC,u.rowid DESC LIMIT 1)", [])?
-  for r in db.all("SELECT session,turn,restated FROM stopped_back", [])? { owner.failover.crash_resumes.back.set(text_column(r, "session"), (text_column(r, "turn"), int_column(r, "restated") != 0L)) }
+  let mut went_on = false
+  for r in db.all("SELECT session,turn,restated,turn IS (SELECT u.id FROM turns u WHERE u.session_key=stopped_back.session AND u.kind!='title' ORDER BY u.started_at DESC,u.rowid DESC LIMIT 1) latest FROM stopped_back", [])? {
+    if int_column(r, "latest") == 0L { went_on = true; continue }
+    owner.failover.crash_resumes.back.set(text_column(r, "session"), (text_column(r, "turn"), int_column(r, "restated") != 0L))
+  }
+  if went_on { let _ = db.run("DELETE FROM stopped_back WHERE turn IS NOT (SELECT u.id FROM turns u WHERE u.session_key=stopped_back.session AND u.kind!='title' ORDER BY u.started_at DESC,u.rowid DESC LIMIT 1)", [])? }
   Ok(())
 }
 
@@ -158,14 +183,19 @@ fn chat_touched_since(t : sql_db::Db, key : String, said : Int64, lettered : Int
   Ok(t.first("SELECT 1 FROM letter_deliveries d JOIN letters l ON l.thread=d.thread AND l.n=d.n WHERE d.session=?1 AND l.rowid>?2 LIMIT 1", [k, sql_db::int64_to_json(lettered)])?.is_some())
 }
 
-// What was kept of the last stop let go of, once what it cut off is taken up: a process killed before that looks again.
-fn stop_looked_back(db : sql_db::Db, marks : Array[(String, String)]) -> Result[Unit, sql_db::SqlError] {
+// What was kept of the last stop let go of, once what it cut off is taken up: the next process looks again after one
+// killed, or told to stop, before that. `under_way`: whether any turn was as this process started. With none, and no
+// agent gone, that stop cut nothing off and nothing is written: it says no more once a turn begins (`station_stopped`).
+fn stop_looked_back(db : sql_db::Db, marks : Array[(String, String)], under_way~ : Bool) -> Result[Unit, sql_db::SqlError] {
+  let stop = under_way && db.has_schema("table", "station_stop")? && db.first("SELECT 1 FROM station_stop", [])?.is_some()
+  if stop || (db.has_schema("table", "agents_gone")? && db.first("SELECT 1 FROM agents_gone LIMIT 1", [])?.is_some()) {
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      t.exec(STOP_LOOK_BACK_DDL)?
+      let _ = t.run("DELETE FROM station_stop", [])?
+      let _ = t.run("DELETE FROM agents_gone", [])?
+      Ok(())
+    })?
+  }
   for m in marks { let _ = station_sys::unlink(m.0) }
-  if !db.has_schema("table", "station_stop")? && !db.has_schema("table", "agents_gone")? { return Ok(()) }
-  db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    t.exec(STOP_LOOK_BACK_DDL)?
-    let _ = t.run("DELETE FROM station_stop", [])?
-    let _ = t.run("DELETE FROM agents_gone", [])?
-    Ok(())
-  })
+  Ok(())
 }

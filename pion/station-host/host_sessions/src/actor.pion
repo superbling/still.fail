@@ -191,7 +191,8 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
   }
   let db = match engine.app.gen().resources.db { Some(db) => db; None => { engine.close(); signal_ready(false); return Err("sessions database closed") } }
   // Interrupt startup SQLite write-lock waits within 2 ms if SIGTERM arrives before the actor enters its main loop;
-  // disarmed before `scope(w, fn(s) ...)` (`settle_owed_ends` / normal run / handover).
+  // disarmed before `scope(w, fn(s) ...)` (`settle_owed_ends` / normal run / handover), but for the steps `till_stopped`
+  // does.
   if let Some(id) = startup_db_stop { let _ = unsafe { db.stop_on(sql_db::stop_word_from_id(id)) } }
   if host_runtime::cancelled(stop) {
     let _ = db.stop_off()
@@ -528,7 +529,7 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
       seed_handed_tools_unheard(owner,handed)
       // (an afresh owed on the station before, owed here: done before anything starts in it)
       for k in handed.afresh_pending.keys() { owner.afresh_pending.set(k, true) }
-      if let Err(e) = crash_waits_left(db) { io_eprintln(w, "handover: turns that waited to go on not read: " + e.message) }
+      till_stopped(db, startup_db_stop, fn() -> Unit { if let Err(e) = crash_waits_left(db) { if !owner.leaving() { io_eprintln(w, "handover: turns that waited to go on not read: " + e.message) } } })
       seed_cut_off_kept(db,owner,owner.wall_ms(w))
       // (a restart no update made: what it cut off taken up by itself unless the station is set not to, once: hub.ts `recover`)
       let crash_resume = !auto_resume_cut_off && resumes_after_crash(config_now(w,data))
@@ -556,23 +557,33 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
       engine.owed.take_up(handed.owed_ends)
       settle_owed_ends(Some(w), engine, db, owner, owner.mono_ms(), slack_live~, lengths=Some(lengths))
       let marks = runner_marks_left(data)
-      match last_stop {
-        // (once every end is written and every stop a person asked for is known. Not on Windows, whose runners mark nothing
-        // and whose way of ending them at a shutdown was not measured)
-        Some(st) if eff_crash_resume && station_sys::os_name() != "win32" => {
-          let runs : Array[String] = []
-          for m in marks { runs.push(m.1) }
-          let _ = stop_turns_back(db, st, runs, merged_stop_requested, host_upkeep::config_lang(w, data), owner.wall_ms(w), fn(why : String) -> Unit { io_eprintln(w, "handover: " + why) })
+      let mut looked_back = true
+      let not_looked = fn(why : String) -> Unit { looked_back = false; if !owner.leaving() { io_eprintln(w, "handover: " + why) } }
+      till_stopped(db, startup_db_stop, fn() -> Unit {
+        match last_stop {
+          // (once every end is written and every stop a person asked for is known. Not on Windows, whose runners mark nothing
+          // and whose way of ending them at a shutdown was not measured)
+          Some(st) if eff_crash_resume && station_sys::os_name() != "win32" => {
+            let runs : Array[String] = []
+            for m in marks { runs.push(m.1) }
+            let _ = stop_turns_back(db, st, runs, merged_stop_requested, host_upkeep::config_lang(w, data), owner.wall_ms(w), not_looked)
+          }
+          _ => ()
         }
-        _ => ()
-      }
-      if let Err(e) = stopped_back_read(db, owner) { io_eprintln(w, "handover: the turns taken back not read: " + e.message) }
+        if let Err(e) = stopped_back_read(db, owner) { not_looked("the turns taken back not read: " + e.message) }
+      })
       let turns_open = turns_left(db)
       adopt_left_turns(w,s,engine,db,owner,handed.turns,auto_resume_cut_off=eff_auto_resume,crash_resume=eff_crash_resume,stop_requested=merged_stop_requested,has_snapshot=handed.has_snapshot,switching=handed.switching,interrupt_pending=handed.interrupt_pending,afresh=handed.afresh,mid_waiting=handed.mid_waiting,compacting=handed.compacting,reopen=handed.reopen,by_stop=last_stop.is_some())
-      match stop_looked_back(db, marks) { Ok(_) => (); Err(e) => io_eprintln(w, "handover: the stop before not let go of: " + e.message) }
+      if looked_back || !owner.leaving() {
+        let under_way = match turns_open { Ok(l) => l.open.length() > 0; Err(_) => true }
+        looked_back = true
+        till_stopped(db, startup_db_stop, fn() -> Unit { if let Err(e) = stop_looked_back(db, marks, under_way~) { not_looked("the stop before not let go of: " + e.message) } })
+      }
+      // (this process told to stop before it was through: that stop is the next one's to look back at, as it was kept)
+      let unseen = !looked_back && last_stop.is_some() && owner.leaving()
       take_up_changed_runs(owner,handed.changed_runs)
       starting.to(SUB_START_WAITS)
-      settle_and_restore_handed(db,owner,handed,owner.wall_ms(w),owner.mono_ms(),owed=Some(engine.owed))
+      settle_and_restore_handed(db,owner,handed,owner.wall_ms(w),owner.mono_ms(),owed=Some(engine.owed),db_stop=startup_db_stop)
       starting.to(SUB_START_INBOX)
       say_handover(w,db,owner,handed,turns_open)
       // Slots may already be free after a restart, with no future release to wake the queue.
@@ -2446,7 +2457,7 @@ pub fn run(w : World, data : String, assets : String, port : Int, admin : host_r
       }
       let began_ms = if stop_began_us > 0L { (clock_monotonic_us() - stop_began_us) / 1000L } else { 0L }
       match handover_flag {
-        Some(f) => match station_stop_kept(db, owner.mono_ms() - began_ms, updated=f.load() != 0) { Ok(_) => (); Err(e) => io_eprintln(w, "the stop not kept for the next start: " + e.message) }
+        Some(f) => match station_stop_kept(db, owner.mono_ms() - began_ms, updated=f.load() != 0, unseen~) { Ok(_) => (); Err(e) => io_eprintln(w, "the stop not kept for the next start: " + e.message) }
         None => ()
       }
       let plugin_ms = sessions_stop_step_budget_ms(stop_began_us, clock_monotonic_us(), host_plugins::STOP_BUDGET_MS, 5000L, min_ms=250L)

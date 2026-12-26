@@ -18,9 +18,9 @@ fn StopWindowRig::fails(self : StopWindowRig, key : String, error : String, run 
   slb_must(self.told(key).starts_with("failed "), key + " failed: " + self.told(key))
 }
 
-// The next process, after a stop at `at`: whose turns go on, by name.
-fn StopWindowRig::next(self : StopWindowRig, at : Int64, runs~ : Array[String] = [], stopped~ : Map[String, String] = Map::new()) -> String {
-  slb_must(station_stop_kept(self.db, at, updated=false).is_ok(), "the stop kept")
+// The next process, after a stop at `at`, whether it was kept or one before it stands: whose turns go on, by name.
+fn StopWindowRig::next(self : StopWindowRig, at : Int64, runs~ : Array[String] = [], stopped~ : Map[String, String] = Map::new(), kept~ : Bool = true) -> String {
+  slb_must(!kept || station_stop_kept(self.db, at, updated=false).is_ok(), "the stop kept")
   let stop = match station_stopped(self.db) { Ok(Some(s)) => s; _ => panic("no stop") }
   let _ = stop_turns_back(self.db, stop, runs, stopped, failover_words_for(None, self.dir), at + 1000L, fn(why : String) -> Unit { panic(why) })
   slb_must(stopped_back_read(self.db, self.owner).is_ok(), "read")
@@ -32,12 +32,25 @@ fn StopWindowRig::next(self : StopWindowRig, at : Int64, runs~ : Array[String] =
     fn(why : String) -> Unit { panic(why) },
     crash_resume=true, by_stop=true,
   )
-  slb_must(stop_looked_back(self.db, []).is_ok(), "let go of")
+  slb_must(stop_looked_back(self.db, [], under_way=true).is_ok(), "let go of")
   went.sort()
   let mut said = ""
   for key in went { said = said + " " + key }
   said
 }
+
+// `f` while another process holds the store of `rig`: what asks for its lock is refused at once.
+fn StopWindowRig::held(self : StopWindowRig, f : () -> Unit) -> Unit {
+  let other = match sql_db::Db::attach(self.dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  slb_must(self.db.set_busy_timeout_ms(0).is_ok(), "no waiting")
+  slb_must(other.tx(fn(_ : sql_db::Db) -> Result[Unit, sql_db::SqlError] { f(); Ok(()) }).is_ok(), "held")
+  other.close()
+}
+
+fn slb_locked(r : Result[Unit, sql_db::SqlError]) -> Bool { match r { Err(e) => sql_db::is_busy(e); Ok(_) => false } }
+
+// When the stop kept began.
+fn StopWindowRig::stop_at(self : StopWindowRig) -> Int64 { match station_stopped(self.db) { Ok(Some(s)) => s.mono; _ => -1L } }
 
 test "stop look back: a turn its stop ended goes on, one that failed of itself stands" (w : World) {
   station_sys::set_world(w)
@@ -239,5 +252,69 @@ test "stop look back: what is said in a chat its agent left counts for nothing" 
   rig.fails("a", SLB_TERM, None)
   slb_must(rig.db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(2,'a','chat',1000,1500);INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,90,'message','9.1','person','lin@example.com','hello',2100);UPDATE turns SET ended_at=1900,outcome='completed' WHERE id='t-other'").is_ok(), "left")
   slb_must(rig.next(2200L) == " a", "goes on")
+  rig.close()
+}
+
+test "stop look back: a start with nothing to look back at asks for no lock" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-idle", ["a"])
+  rig.says("a", "all_done")
+  rig.ends("a", None)
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "a clean stop")
+  let mark = rig.dir + "/left.told"
+  slb_must(station_sys::write_file_atomic(mark, "9 9".to_bytes()), "mark")
+  slb_must(rig.db.exec(CRASH_WAITS_DDL).is_ok(), "a crash was gone on after here once")
+  rig.held(fn() -> Unit {
+    slb_must(crash_waits_left(rig.db).is_ok(), "no turn waits to go on")
+    slb_must(stopped_back_read(rig.db, rig.owner).is_ok(), "no chat to tell")
+    slb_must(stop_looked_back(rig.db, [(mark, "9 9")], under_way=false).is_ok() && station_sys::lstat_raw(mark).is_none(), "nothing to let go of but the marks")
+    // (a turn under way may still end under this process, no stop of its: the one before is let go of then)
+    slb_must(slb_locked(stop_looked_back(rig.db, [], under_way=true)), "let go of in a write")
+  })
+  slb_must(rig.stop_at() == 2005L, "says the same till a turn begins")
+  slb_must(rig.db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','a',1,'message',4000)").is_ok(), "begun")
+  slb_must(station_stopped(rig.db) is Ok(None), "and nothing after")
+  rig.close()
+}
+
+test "stop look back: a process told to stop before it was through leaves it whole to the next" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-again", ["a", "b"])
+  for key in ["a", "b"] { rig.fails(key, SLB_QUIET, Some("1 1")) }
+  let mark = rig.dir + "/left.told"
+  slb_must(station_sys::write_file_atomic(mark, "1 1".to_bytes()), "mark")
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "kept")
+  let word = sql_db::stop_word()
+  let id = Some(unsafe { sql_db::stop_word_id(word) })
+  unsafe { sql_db::stop_word_say(word) }
+  let mut left = ""
+  till_stopped(rig.db, id, fn() -> Unit {
+    let _ = stop_turns_back(rig.db, StationStop::{ mono: 2005L, updated: false }, ["1 1"], Map::new(), failover_words_for(None, rig.dir), 2500L, fn(_ : String) -> Unit { left = left + " turns" })
+    if stopped_back_read(rig.db, rig.owner).is_err() { left = left + " told" }
+    if stop_looked_back(rig.db, [(mark, "1 1")], under_way=true).is_err() { left = left + " kept" }
+  })
+  slb_must(left == " turns told kept", "each given up:" + left)
+  slb_must(station_sys::lstat_raw(mark).is_some() && rig.told("a").starts_with("failed "), "as it was: " + rig.told("a"))
+  // (its own stop, long after: by that one no turn failed just before)
+  slb_must(station_stop_kept(rig.db, 90000L, updated=false, unseen=true).is_ok() && rig.stop_at() == 2005L, "the stop before stands")
+  let next = StopWindowRig::{ ..rig, owner: wt_test_owner(rig.dir) }
+  slb_must(next.next(90000L, runs=["1 1"], kept=false) == " a b", "both go on")
+  // (nor does one before stand once a turn began after it)
+  slb_must(station_stop_kept(rig.db, 91000L, updated=false).is_ok(), "kept")
+  slb_must(rig.db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('n-1','a',1,'message',4000)").is_ok(), "begun")
+  slb_must(station_stop_kept(rig.db, 92000L, updated=false, unseen=true).is_ok() && rig.stop_at() == 92000L, "its own")
+  rig.close()
+}
+
+test "stop look back: a stop goes without its record where another process holds the store" (w : World) {
+  station_sys::set_world(w)
+  let rig = sw_rig(w, "slb-held", ["a"])
+  slb_must(station_stop_kept(rig.db, 2005L, updated=false).is_ok(), "kept")
+  rig.held(fn() -> Unit {
+    slb_must(rig.db.set_busy_timeout_ms(5000).is_ok(), "waits as the actor does")
+    slb_must(slb_locked(station_stop_kept(rig.db, 3000L, updated=false, wait_ms=0)), "not kept")
+    slb_must(match rig.db.first("PRAGMA busy_timeout", []) { Ok(Some(r)) => int_column(r, "timeout") == 5000L; _ => false }, "and waits so after")
+  })
+  slb_must(rig.stop_at() == 2005L, "the one before says what it said")
   rig.close()
 }
