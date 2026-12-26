@@ -1,0 +1,156 @@
+// Push language checks must stay fenced to the push address revision they started under.
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+
+fn plr_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+fn plr_setup(
+  kept : Map[String, Bytes],
+  calls : Array[String],
+  held_reads : Array[() -> Unit],
+  hold_first_read : Bool,
+  held_writes : Array[() -> Unit],
+  hold_first_write : Bool,
+  held_regs : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit],
+  hold_reg : Bool,
+) -> ClientCore {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+  let base = ww_host(kept)
+  let read_held = [false]
+  let write_held = [false]
+  let storage = KeptHost::{
+    ..base.kept,
+    get_k: fn(key : String, done : (Result[Option[Bytes], String]) -> Unit) -> Unit {
+      if key == PUSH_KEY && hold_first_read && !read_held[0] {
+        read_held[0] = true
+        held_reads.push(fn() -> Unit { (base.kept.get_k)(key, done) })
+      } else {
+        (base.kept.get_k)(key, done)
+      }
+    },
+    set_k: fn(key : String, bytes : Bytes, done : (Result[Unit, String]) -> Unit) -> Unit {
+      if key == PUSH_KEY && hold_first_write && !write_held[0] {
+        write_held[0] = true
+        held_writes.push(fn() -> Unit { (base.kept.set_k)(key, bytes, done) })
+      } else {
+        (base.kept.set_k)(key, bytes, done)
+      }
+    },
+  }
+  core.set_asks_host(AsksHost::{ ..base, kept: storage })
+  core.set_cloud_op_executor(fn(_, method, path, body, _, may, answer) {
+    plr_must(method == "POST" && path == "/v1/push" && may(), "unexpected push call")
+    let b = body.unwrap_or(base_codec::json_null())
+    let kind = present::cj_string(b, "kind").unwrap_or("")
+    let token = present::cj_string(b, "token").unwrap_or("")
+    if kind == "language" {
+      if base_codec::json_get(b, "id").is_none() {
+        calls.push("lookup " + token)
+        answer(Ok(base_codec::json_obj([
+          ("id", base_codec::json_str("one")),
+          ("ticket", base_codec::json_str("first")),
+          ("lang", base_codec::json_str("en")),
+        ])))
+      } else {
+        calls.push("update " + token + " " + present::cj_string(b, "lang").unwrap_or(""))
+        answer(Ok(base_codec::json_null()))
+      }
+    } else {
+      calls.push(kind + " " + token + " " + present::cj_string(b, "lang").unwrap_or(""))
+      if hold_reg {
+        held_regs.push(answer)
+      } else {
+        answer(Ok(base_codec::json_null()))
+      }
+    }
+  })
+  core
+}
+
+test "a delayed push storage read from an earlier language choice cannot race push.register" {
+  let kept : Map[String, Bytes] = Map::new()
+  let calls : Array[String] = []
+  let held_reads : Array[() -> Unit] = []
+  let held_writes : Array[() -> Unit] = []
+  let held_regs : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+  let core = plr_setup(kept, calls, held_reads, true, held_writes, false, held_regs, true)
+  let _ = ww_ok(ww_now(core,
+    #|{"id":1,"call":"prefs.set","params":{"language":"en"}}
+  ))
+  let _ = ww_ok(ww_now(core,
+    #|{"id":2,"call":"notify.set","params":{"on":true}}
+  ))
+  ww_later(core,
+    #|{"id":3,"call":"push.register","params":{"kind":"fcm","token":"phone-test"}}
+  )
+  plr_must(held_reads.length() == 1 && held_regs.length() == 1 && calls == ["fcm phone-test en"], "registration in flight before delayed read: " + calls.join(", "))
+  // PUSH_KEY now contains phone-test while the registration POST is still in flight; call 1's read predates push.register.
+  held_reads[0]()
+  plr_must(calls == ["fcm phone-test en"], "stale read must not send lookup: " + calls.join(", "))
+  held_regs[0](Ok(base_codec::json_null()))
+  plr_must(ok_value(frame_of(ops_frames(core), 3)) is Some(base_codec::Json::Null), "registration completed")
+  let _ = ww_ok(ww_now(core,
+    #|{"id":4,"call":"prefs.set","params":{"language":"ja"}}
+  ))
+  plr_must(calls == ["fcm phone-test en", "lookup phone-test", "update phone-test ja"], "subsequent language change updates row: " + calls.join(", "))
+}
+
+test "a language choice after push.register still runs after an earlier delayed storage read finishes" {
+  let kept : Map[String, Bytes] = Map::new()
+  let calls : Array[String] = []
+  let held_reads : Array[() -> Unit] = []
+  let held_writes : Array[() -> Unit] = []
+  let held_regs : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+  let core = plr_setup(kept, calls, held_reads, true, held_writes, false, held_regs, false)
+  let _ = ww_ok(ww_now(core,
+    #|{"id":1,"call":"prefs.set","params":{"language":"en"}}
+  ))
+  let _ = ww_ok(ww_now(core,
+    #|{"id":2,"call":"notify.set","params":{"on":true}}
+  ))
+  ww_later(core,
+    #|{"id":3,"call":"push.register","params":{"kind":"fcm","token":"phone-test"}}
+  )
+  let _ = ww_ok(ww_now(core,
+    #|{"id":4,"call":"prefs.set","params":{"language":"ja"}}
+  ))
+  plr_must(held_reads.length() == 1 && calls == ["fcm phone-test en"], "queued behind stale read: " + calls.join(", "))
+  held_reads[0]()
+  plr_must(calls == ["fcm phone-test en", "lookup phone-test", "update phone-test ja"], "queued choice must run once stale read completes: " + calls.join(", "))
+}
+
+test "a language choice made while push.register writes storage does not emit a redundant lookup" {
+  let kept : Map[String, Bytes] = Map::new()
+  let calls : Array[String] = []
+  let held_reads : Array[() -> Unit] = []
+  let held_writes : Array[() -> Unit] = []
+  let held_regs : Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit] = []
+  let core = plr_setup(kept, calls, held_reads, true, held_writes, true, held_regs, true)
+  let _ = ww_ok(ww_now(core,
+    #|{"id":1,"call":"prefs.set","params":{"language":"en"}}
+  ))
+  let _ = ww_ok(ww_now(core,
+    #|{"id":2,"call":"notify.set","params":{"on":true}}
+  ))
+  ww_later(core,
+    #|{"id":3,"call":"push.register","params":{"kind":"fcm","token":"phone-test"}}
+  )
+  let _ = ww_ok(ww_now(core,
+    #|{"id":4,"call":"prefs.set","params":{"language":"ja"}}
+  ))
+  plr_must(held_writes.length() == 1 && calls.is_empty(), "waiting for storage write: " + calls.join(", "))
+  held_writes[0]()
+  plr_must(held_regs.length() == 1 && calls == ["fcm phone-test ja"], "registered in Japanese: " + calls.join(", "))
+  held_reads[0]()
+  plr_must(calls == ["fcm phone-test ja"], "no redundant lookup while registration is in flight: " + calls.join(", "))
+  held_regs[0](Ok(base_codec::json_null()))
+  plr_must(calls == ["fcm phone-test ja"], "no redundant lookup after registration finished: " + calls.join(", "))
+}
