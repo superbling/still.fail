@@ -1,6 +1,7 @@
 import "base_codec"
 import "host_runtime"
 import "host_vault"
+import "sql_db"
 import "station_sys"
 
 fn fb156_make_cookie(name : String, domain : String, expires : Option[Int64]) -> base_codec::Json {
@@ -235,4 +236,383 @@ test "FB-156 invariant 4 (Pion): ChromeHost stop disposes context mapping and co
   debug_assert(tab_string(reloaded.session_rows("chat:s1")[0], "request") == "r_active", "preserved grant is r_active")
 
   bsv_rm(data)
+}
+
+fn fb156_seed_plain_browser_grant(
+  db : sql_db::Db,
+  ws : String,
+  req_id : String,
+  session : String,
+  item_id : String,
+  site : String,
+  cookie_val : String,
+  until : Int64,
+  now_s : Int64,
+) -> Unit {
+  let old_state = base_codec::json_stringify(base_codec::json_obj([
+    ("cookies", base_codec::json_arr([
+      base_codec::json_obj([
+        ("name", base_codec::json_str("sid")),
+        ("value", base_codec::json_str(cookie_val)),
+        ("domain", base_codec::json_str(site)),
+        ("path", base_codec::json_str("/")),
+        ("secure", base_codec::json_bool(true)),
+        ("httpOnly", base_codec::json_bool(true)),
+      ]),
+    ])),
+    ("passkeys", base_codec::json_arr([])),
+  ]))
+  let item = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str(item_id)),
+    ("owner", base_codec::json_str("lin@example.com")),
+    ("kind", base_codec::json_str("browser")),
+    ("name", base_codec::json_str("Site")),
+    ("notes", base_codec::json_str("")),
+    ("at", base_codec::json_int64(now_s - 3600L)),
+    ("version", base_codec::json_int64(0L)),
+    ("fields", base_codec::json_obj([("cookies", base_codec::json_str(old_state))])),
+    ("listing", base_codec::json_obj([
+      ("name", base_codec::json_str("Site")),
+      ("kind", base_codec::json_str("browser")),
+      ("modes", base_codec::json_arr([base_codec::json_str("browser")])),
+      ("hosts", base_codec::json_arr([base_codec::json_str(site)])),
+    ])),
+  ]))
+  let req = base_codec::json_obj([
+    ("ws", base_codec::json_str(ws)),
+    ("id", base_codec::json_str(req_id)),
+    ("session", base_codec::json_str(session)),
+    ("chat", base_codec::json_str(session)),
+    ("vault", base_codec::json_str("plain")),
+    ("item", base_codec::json_str(item_id)),
+    ("mode", base_codec::json_str("browser")),
+    ("owner", base_codec::json_str("lin@example.com")),
+    ("status", base_codec::json_str("granted")),
+    ("hosts", base_codec::json_arr([base_codec::json_str(site)])),
+    ("reason", base_codec::json_str("test")),
+    ("box", base_codec::json_str("")),
+    ("at", base_codec::json_int64(now_s - 3600L)),
+  ])
+  let grant = base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", base_codec::json_str(ws)),
+    ("request", base_codec::json_str(req_id)),
+    ("vault", base_codec::json_str("plain")),
+    ("item", base_codec::json_str(item_id)),
+    ("mode", base_codec::json_str("browser")),
+    ("hosts", base_codec::json_arr([base_codec::json_str(site)])),
+    ("scope", base_codec::json_str("chat")),
+    ("exp", base_codec::json_int64(until)),
+    ("at", base_codec::json_int64(now_s - 3600L)),
+  ])
+  let stored = base_codec::json_obj([
+    ("request", req),
+    ("grant", grant),
+    ("uses", base_codec::json_int(0)),
+    ("until", base_codec::json_int64(until)),
+  ])
+  if db.run("INSERT OR REPLACE INTO vault_plain(ws,id,owner,version,body) VALUES(?1,?2,'lin@example.com',0,?3)", [base_codec::json_str(ws), base_codec::json_str(item_id), base_codec::json_str(item)]).is_err() {
+    panic("insert vault_plain failed")
+  }
+  if db.run("INSERT OR REPLACE INTO vault_grants(ws,id,session,body) VALUES(?1,?2,?3,?4)", [base_codec::json_str(ws), base_codec::json_str(req_id), base_codec::json_str(session), base_codec::json_str(base_codec::json_stringify(stored))]).is_err() {
+    panic("insert vault_grants failed")
+  }
+  if db.run("INSERT OR REPLACE INTO vault_requests(ws,id,session,status,body) VALUES(?1,?2,?3,'granted',?4)", [base_codec::json_str(ws), base_codec::json_str(req_id), base_codec::json_str(session), base_codec::json_str(base_codec::json_stringify(req))]).is_err() {
+    panic("insert vault_requests failed")
+  }
+}
+
+fn fb156_run_cdp_sweep(
+  w : World,
+  mgr : BrowserManager,
+  site : String,
+  fresh_val : String,
+) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  if listener < 0 { panic("tcp_listen failed") }
+  let ws = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string() + "/devtools/browser/follow-end"
+  let pid = unsafe { host_proc_self_pid() }
+  let started = station_sys::proc_start_time_ms(pid).unwrap_or(0L)
+  mgr.chrome.process = Some(ChromeProcess::{
+    ws,
+    http: "http://127.0.0.1:1",
+    binary: "/usr/bin/chromium",
+    headless: true,
+    stop: host_runtime::CancelToken::new(),
+    pid,
+    started,
+    profile: mgr.data_dir + "/browser/profile",
+    child: None,
+  })
+  mgr.chrome.contexts.set("chat:s1", "ctx-follow")
+  let changes : host_runtime::Mailbox[SiteKeyChange] = match host_runtime::Mailbox::new(4) {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  let auth_stop = host_runtime::CancelToken::new()
+  mgr.chrome.site_auth = Some(ChromeSiteAuthenticator::{ stop: auth_stop, live: AtomicInt::new(1), changes })
+  let cookies_reply = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_int(1)),
+    ("result", base_codec::json_obj([
+      ("cookies", base_codec::json_arr([
+        base_codec::json_obj([
+          ("name", base_codec::json_str("sid")),
+          ("value", base_codec::json_str(fresh_val)),
+          ("domain", base_codec::json_str(site)),
+          ("path", base_codec::json_str("/")),
+          ("secure", base_codec::json_bool(true)),
+          ("httpOnly", base_codec::json_bool(true)),
+        ]),
+      ])),
+    ])),
+  ]))
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      for _ in 0..<2 {
+        if (unsafe { hc_watch_wait_readable(listener, 5000) }) != 1 { return () }
+        let peer = tcp_accept(w, listener)
+        if peer < 0 { return () }
+        if cve_ws_handshake(w, peer) {
+          let msg = cve_ws_read_text(w, peer)
+          if msg.contains("Storage.getCookies") {
+            cve_ws_send_text(w, peer, cookies_reply)
+          } else if msg.contains("Storage.setCookies") {
+            cve_ws_send_text(w, peer, "{\"id\":1,\"result\":{}}")
+          }
+        }
+        tcp_close(w, peer)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      while true {
+        match changes.recv_timeout(5000L) {
+          Ok(Some(req)) => {
+            let empty_keys : Array[String] = []
+            let _ = req.done.send(Ok(empty_keys.to_imm()))
+          }
+          Ok(None) => return ()
+          Err(_) => return ()
+        }
+      }
+    })
+    let _ = mgr.sweep_browser_grants(w, s)
+    changes.stop()
+  })
+  mgr.chrome.site_auth = None
+  changes.release(w)
+  tcp_close(w, listener)
+}
+
+test "shortened browser sign-in grant that has already expired renews cookies instead of being misread as revoked" (w : World) {
+  station_sys::set_world(w)
+  let data = bsv_tmp("follow-end")
+  if !station_sys::mkdir_p(data + "/browser") {
+    bsv_rm(data)
+    panic("mkdir browser failed")
+  }
+  let cfg = base_codec::json_stringify(base_codec::json_obj([
+    ("cloud", base_codec::json_obj([("homeWorkspace", base_codec::json_str("ws1"))])),
+    ("browser", base_codec::json_obj([("engine", base_codec::json_str("chrome"))])),
+  ]))
+  if !station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes()) {
+    bsv_rm(data)
+    panic("write config.json failed")
+  }
+  let db_path = data + "/stillfail.db"
+  let init_db = match sql_db::Db::create(db_path) {
+    Ok(db) => db
+    Err(e) => {
+      bsv_rm(data)
+      panic(e.message)
+    }
+  }
+  if init_db.exec("CREATE TABLE sessions(key TEXT PRIMARY KEY,ws TEXT,token TEXT,created_by TEXT,archived_at INTEGER); CREATE TABLE handed_over(session TEXT PRIMARY KEY); INSERT INTO sessions VALUES('chat:s1','ws1','tok1','lin@example.com',NULL);").is_err() {
+    init_db.close()
+    bsv_rm(data)
+    panic("seed sessions failed")
+  }
+  init_db.close()
+
+  let now_s = clock_now_ms(w) / 1000L
+  let orig_until = now_s + 3600L
+  let short_until = now_s - 5L
+  let item_short = "i_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  let item_rev = "i_01ARZ3NDEKTSV4RRFFQ69G5FBW"
+  let mut test_err : Option[String] = None
+  let vr = host_vault::with_vault(w, db_path, fn(vactor : host_vault::VaultActor) -> Unit {
+    let tok = host_runtime::CancelToken::new()
+    let door = host_vault::VaultDoor::{ actor: vactor, station: "st1", stop: tok, data }
+    let db = match sql_db::Db::attach(db_path) {
+      Ok(d) => d
+      Err(e) => {
+        test_err = Some("attach seed: " + e.message)
+        return
+      }
+    }
+    fb156_seed_plain_browser_grant(db, "ws1", "req-short", "chat:s1", item_short, "example.com", "old_val", orig_until, now_s)
+    fb156_seed_plain_browser_grant(db, "ws1", "req-rev", "chat:s1", item_rev, "revoked.example.com", "rev_old", orig_until, now_s)
+    db.close()
+
+    let mgr = BrowserManager::new(data, "", None, stop=tok, vault=Some(door))
+    // 1. Install req-short with orig_until, then shorten vault_grants.until to short_until (already expired).
+    let claim_short = match door.approved_browser_use(w, "ws1", "req-short", "chat:s1") {
+      Ok(Some(c)) => c
+      Ok(None) => {
+        test_err = Some("approved_browser_use req-short returned None")
+        return
+      }
+      Err(e) => {
+        test_err = Some("approved_browser_use req-short: " + e)
+        return
+      }
+    }
+    let grant_short = BrowserGrant::{
+      request: "req-short",
+      session: "chat:s1",
+      workspace: "ws1",
+      sites: claim_short.sites(),
+      state: claim_short.state(),
+      until: orig_until,
+      door,
+      claim: claim_short,
+    }
+    let key_short = browser_grant_key("chat:s1", "req-short", "chrome")
+    let held_short = InstalledBrowserGrant::{ grant: grant_short, engine: "chrome", context: "ctx-follow", retry_at: 0L }
+    mgr.vault_sign_ins.set(key_short, held_short)
+    match browser_grant_ledger(data) {
+      Ok(ledger) => {
+        ledger.change("chat:s1", "req-short", "chrome", Some(held_short.record()))
+        if ledger.save(data).is_err() {
+          test_err = Some("save ledger short failed")
+          return
+        }
+      }
+      Err(e) => {
+        test_err = Some("ledger short: " + e)
+        return
+      }
+    }
+    let db_amend = match sql_db::Db::attach(db_path) {
+      Ok(d) => d
+      Err(e) => {
+        test_err = Some("attach amend: " + e.message)
+        return
+      }
+    }
+    if db_amend.run("UPDATE vault_grants SET body=json_set(body,'$.until',?1,'$.grant.exp',?1) WHERE ws='ws1' AND id='req-short'", [base_codec::json_int64(short_until)]).is_err() {
+      db_amend.close()
+      test_err = Some("shorten vault_grants.until failed")
+      return
+    }
+    db_amend.close()
+
+    fb156_run_cdp_sweep(w, mgr, "example.com", "fresh_val")
+    if mgr.vault_sign_ins.get(key_short).is_some() {
+      test_err = Some("shortened expired grant must be removed from vault_sign_ins")
+      return
+    }
+    let db_chk1 = match sql_db::Db::attach(db_path) {
+      Ok(d) => d
+      Err(e) => {
+        test_err = Some("attach chk1: " + e.message)
+        return
+      }
+    }
+    let short_body = match db_chk1.first("SELECT body FROM vault_plain WHERE ws='ws1' AND id=?1", [base_codec::json_str(item_short)]) {
+      Ok(Some(row)) => match sql_db::row_val(row, "body") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    let short_audit = db_chk1.first("SELECT 1 FROM vault_audit WHERE ws='ws1' AND request='req-short' AND kind='renewed'", [])
+    db_chk1.close()
+    if !short_body.contains("fresh_val") || short_body.contains("old_val") {
+      test_err = Some("shortened expired grant must renew cookies into vault_plain, got: " + short_body)
+      return
+    }
+    if !(short_audit is Ok(Some(_))) {
+      test_err = Some("shortened expired grant must record a renewal audit row")
+      return
+    }
+
+    // 2. Control: a truly revoked grant (deleted from vault_grants) must NOT renew cookies.
+    let claim_rev = match door.approved_browser_use(w, "ws1", "req-rev", "chat:s1") {
+      Ok(Some(c)) => c
+      Ok(None) => {
+        test_err = Some("approved_browser_use req-rev returned None")
+        return
+      }
+      Err(e) => {
+        test_err = Some("approved_browser_use req-rev: " + e)
+        return
+      }
+    }
+    let grant_rev = BrowserGrant::{
+      request: "req-rev",
+      session: "chat:s1",
+      workspace: "ws1",
+      sites: claim_rev.sites(),
+      state: claim_rev.state(),
+      until: orig_until,
+      door,
+      claim: claim_rev,
+    }
+    let key_rev = browser_grant_key("chat:s1", "req-rev", "chrome")
+    let held_rev = InstalledBrowserGrant::{ grant: grant_rev, engine: "chrome", context: "ctx-follow", retry_at: 0L }
+    mgr.vault_sign_ins.set(key_rev, held_rev)
+    match browser_grant_ledger(data) {
+      Ok(ledger) => {
+        ledger.change("chat:s1", "req-rev", "chrome", Some(held_rev.record()))
+        if ledger.save(data).is_err() {
+          test_err = Some("save ledger rev failed")
+          return
+        }
+      }
+      Err(e) => {
+        test_err = Some("ledger rev: " + e)
+        return
+      }
+    }
+    let db_rev = match sql_db::Db::attach(db_path) {
+      Ok(d) => d
+      Err(e) => {
+        test_err = Some("attach rev: " + e.message)
+        return
+      }
+    }
+    if db_rev.run("DELETE FROM vault_grants WHERE ws='ws1' AND id='req-rev'", []).is_err() {
+      db_rev.close()
+      test_err = Some("delete vault_grants req-rev failed")
+      return
+    }
+    db_rev.close()
+
+    fb156_run_cdp_sweep(w, mgr, "revoked.example.com", "rev_fresh")
+    if mgr.vault_sign_ins.get(key_rev).is_some() {
+      test_err = Some("revoked grant must be removed from vault_sign_ins")
+      return
+    }
+    let db_chk2 = match sql_db::Db::attach(db_path) {
+      Ok(d) => d
+      Err(e) => {
+        test_err = Some("attach chk2: " + e.message)
+        return
+      }
+    }
+    let rev_body = match db_chk2.first("SELECT body FROM vault_plain WHERE ws='ws1' AND id=?1", [base_codec::json_str(item_rev)]) {
+      Ok(Some(row)) => match sql_db::row_val(row, "body") { Str(s) => s; _ => "" }
+      _ => ""
+    }
+    let rev_audit = db_chk2.first("SELECT 1 FROM vault_audit WHERE ws='ws1' AND request='req-rev' AND kind='renewed'", [])
+    db_chk2.close()
+    if !rev_body.contains("rev_old") || rev_body.contains("rev_fresh") {
+      test_err = Some("revoked grant must not renew cookies into vault_plain, got: " + rev_body)
+      return
+    }
+    if rev_audit is Ok(Some(_)) {
+      test_err = Some("revoked grant must not record a renewal audit row")
+      return
+    }
+  })
+  bsv_rm(data)
+  if let Err(e) = vr { panic("with_vault failed: " + e) }
+  if let Some(msg) = test_err { panic(msg) }
 }
