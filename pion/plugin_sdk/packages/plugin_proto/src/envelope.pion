@@ -57,6 +57,7 @@ pub let OP_RUNTIME_COMPACT : Int = 0x0905
 pub let OP_RUNTIME_CLOSE : Int = 0x0906
 pub let OP_RUNTIME_CHUNK_RAW : Int = 0x0907
 pub let OP_RUNTIME_CHUNK_BATCH : Int = 0x0908
+pub let OP_RUNTIME_STREAM_EOF : Int = 0x0909
 pub let OP_RUNTIME_TIMER : Int = 0x090A
 
 pub let MAX_EFFECTS_PER_STEP : Int = 64
@@ -97,7 +98,7 @@ pub fn op_class(op : Int) -> OpClass {
     OpClass::Stt
   } else if hi == 8 && op >= OP_CHAT_BIND && op <= OP_CHAT_ASK {
     OpClass::Chat
-  } else if hi == 9 && op >= OP_RUNTIME_OPEN && op <= OP_RUNTIME_TIMER && op != 0x0909 {
+  } else if hi == 9 && op >= OP_RUNTIME_OPEN && op <= OP_RUNTIME_TIMER {
     OpClass::Runtime
   } else {
     OpClass::Unknown
@@ -155,6 +156,8 @@ pub enum Effect {
   EmitTranscript(Int64, Int64, String, Bool) // id, segment, text, final
   RuntimeIoWrite(Int64, String) // id, raw frame written to external runtime transport
   RuntimeEmit(Int64, Json) // id, normalized monoid-runtime-v1 event object
+  RuntimeHttpStreamOpen(Int64, String, String, Array[Header], String, String, String) // id, method, url, headers, body, secret_ref, body_encoding
+  RuntimeHttpStreamClose(Int64, Int64) // id, stream
 }
 
 pub enum InvokeResult {
@@ -171,6 +174,7 @@ pub enum AsyncResult {
   Ack(Int64) // timers set, sends, puts, emits: the effect was applied
   RpcReply(Int64, Json)
   Failed(Int64, String, String) // id, code, message
+  RuntimeHttpStreamOpened(Int64, Int64, Int, Array[Header]) // id, stream, status, headers
 }
 
 pub fn effect_id(e : Effect) -> Int64 {
@@ -199,6 +203,8 @@ pub fn effect_id(e : Effect) -> Int64 {
     Effect::EmitTranscript(id, _, _, _) => id
     Effect::RuntimeIoWrite(id, _) => id
     Effect::RuntimeEmit(id, _) => id
+    Effect::RuntimeHttpStreamOpen(id, _, _, _, _, _, _) => id
+    Effect::RuntimeHttpStreamClose(id, _) => id
   }
 }
 
@@ -228,6 +234,8 @@ pub fn effect_kind(e : Effect) -> String {
     Effect::EmitTranscript(_, _, _, _) => "emit_transcript"
     Effect::RuntimeIoWrite(_, _) => "runtime_io_write"
     Effect::RuntimeEmit(_, _) => "runtime_emit"
+    Effect::RuntimeHttpStreamOpen(_, _, _, _, _, _, _) => "runtime_http_stream_open"
+    Effect::RuntimeHttpStreamClose(_, _) => "runtime_http_stream_close"
   }
 }
 
@@ -240,6 +248,7 @@ pub fn effect_awaits(e : Effect) -> Bool {
     Effect::ChatKvGet(_, _) => true
     Effect::UiStationRpc(_, _, _) => true
     Effect::UiSignin(_, _, _) => true
+    Effect::RuntimeHttpStreamOpen(_, _, _, _, _, _, _) => true
     _ => false
   }
 }
@@ -253,7 +262,7 @@ pub fn effect_awaits(e : Effect) -> Bool {
 pub fn effect_allowed_in(c : OpClass, e : Effect) -> Bool {
   match e {
     Effect::EmitTranscript(_, _, _, _) => return c == OpClass::Stt
-    Effect::RuntimeIoWrite(_, _) | Effect::RuntimeEmit(_, _) => return c == OpClass::Runtime
+    Effect::RuntimeIoWrite(_, _) | Effect::RuntimeEmit(_, _) | Effect::RuntimeHttpStreamOpen(_, _, _, _, _, _, _) | Effect::RuntimeHttpStreamClose(_, _) => return c == OpClass::Runtime
     Effect::ChatKvGet(_, _) | Effect::ChatKvPut(_, _, _) | Effect::ChatKvDel(_, _) | Effect::ChatWake(_, _) | Effect::ChatShow(_, _) => return c == OpClass::Tool || c == OpClass::Chat
     _ => ()
   }
@@ -409,6 +418,22 @@ pub fn effect_json(e : Effect) -> Json {
     obj([("id", ji(id)), ("kind", kind), ("segment", ji(segment)), ("text", js(text)), ("final", Json::Bool(fin))])
     Effect::RuntimeIoWrite(_, data) => obj([("id", ji(id)), ("kind", kind), ("data", js(data))])
     Effect::RuntimeEmit(_, ev) => obj([("id", ji(id)), ("kind", kind), ("event", ev)])
+    Effect::RuntimeHttpStreamOpen(_, method, url, hs, body, secret, enc) => {
+      let fs = [
+        ("id", ji(id)),
+        ("kind", kind),
+        ("method", js(method)),
+        ("url", js(url)),
+        ("headers", headers_json(hs)),
+        ("body", js(body)),
+        ("secretRef", js(secret)),
+      ]
+      if enc != BODY_UTF8 && enc.length() > 0 {
+        fs.push(("bodyEncoding", js(enc)))
+      }
+      obj(fs)
+    }
+    Effect::RuntimeHttpStreamClose(_, stream) => obj([("id", ji(id)), ("kind", kind), ("stream", ji(stream))])
   }
 }
 
@@ -538,6 +563,23 @@ pub fn effect_of_json(j : Json) -> Result[Effect, String] {
     }
     return Ok(Effect::RuntimeEmit(id, ev))
   }
+  if kind == "runtime_http_stream_open" {
+    let hs = match headers_of(jget(j, "headers").unwrap_or(Json::Null)) {
+      Some(h) => h
+      None => return Err("effect field `headers` must be [[name, value]...]")
+    }
+    let enc = match jget(j, "bodyEncoding") {
+      None => BODY_UTF8
+      Some(Json::Str(e)) if e == BODY_UTF8 || e == BODY_BASE64 => e
+      Some(_) => return Err("effect field `bodyEncoding` is `utf8` or `base64`")
+    }
+    return Ok(
+      Effect::RuntimeHttpStreamOpen(id, need_s(j, "method")?, need_s(j, "url")?, hs, jstr_or(j, "body", ""), jstr_or(j, "secretRef", ""), enc),
+    )
+  }
+  if kind == "runtime_http_stream_close" {
+    return Ok(Effect::RuntimeHttpStreamClose(id, need_i(j, "stream")?))
+  }
   if kind == "ui_rpc" {
     return Ok(Effect::UiStationRpc(id, need_s(j, "op")?, jget(j, "payload").unwrap_or(Json::Null)))
   }
@@ -629,6 +671,7 @@ pub fn async_result_id(r : AsyncResult) -> Int64 {
     AsyncResult::Ack(id) => id
     AsyncResult::RpcReply(id, _) => id
     AsyncResult::Failed(id, _, _) => id
+    AsyncResult::RuntimeHttpStreamOpened(id, _, _, _) => id
   }
 }
 
@@ -652,6 +695,8 @@ pub fn async_result_json(r : AsyncResult) -> Json {
     AsyncResult::Ack(id) => obj([("id", ji(id)), ("kind", js("ack"))])
     AsyncResult::RpcReply(id, p) => obj([("id", ji(id)), ("kind", js("rpc")), ("payload", p)])
     AsyncResult::Failed(id, code, msg) => obj([("id", ji(id)), ("kind", js("error")), ("code", js(code)), ("message", js(msg))])
+    AsyncResult::RuntimeHttpStreamOpened(id, stream, status, hs) =>
+    obj([("id", ji(id)), ("kind", js("runtime_http_stream")), ("stream", ji(stream)), ("status", ji(status.to_int64())), ("headers", headers_json(hs))])
   }
 }
 
@@ -679,6 +724,10 @@ pub fn async_result_of_json(j : Json) -> Result[AsyncResult, String] {
   }
   if kind == "error" {
     return Ok(AsyncResult::Failed(id, jstr_or(j, "code", "error"), jstr_or(j, "message", "")))
+  }
+  if kind == "runtime_http_stream" {
+    let hs = headers_of(jget(j, "headers").unwrap_or(Json::Null)).unwrap_or([])
+    return Ok(AsyncResult::RuntimeHttpStreamOpened(id, jint_or(j, "stream", 0L), jint_or(j, "status", 0L).to_int(), hs))
   }
   Err("unknown result kind `" + kind + "`")
 }

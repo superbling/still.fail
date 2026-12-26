@@ -9,7 +9,7 @@ policy core, the guest SDK, the deterministic test host, the `monoid-plugin` CLI
 - Depend on no other part of the repository (`pion/app`, `pion/station`, `pion/client-core`, `cloud/`, any Wasm engine). Hosts depend on
   this workspace, not the other way round.
 - No Node, no JIT, no C: every package is pure Pion. Plugins are written in Pion and built with
-  `pionc build --release --target wasm32 --wasm-plugin`.
+  `pionc build --release --target wasm32 --wasm-plugin`. `templates/runtime_rust/` is an optional zero-WASI Rust template outside `packages/` and `examples/`.
 
 ## Guest code (`packages/plugin_proto`, `packages/plugin_sdk`, `examples/`)
 
@@ -47,6 +47,7 @@ policy core, the guest SDK, the deterministic test host, the `monoid-plugin` CLI
   no version is its point's first (`api_default_of`, frozen apart from what hosts speak). Changing a point's wire
   changes its version and `surface_api_test.pion`'s frozen table in the same change; a host speaks an old major beside
   a new one until no plugin needs it. A point no host of this build runs speaks nothing (`UnsupportedPoint`).
+  While `provider.runtime` stays at `v1alpha1` behind `STILLFAIL_PLUGIN_ALPHA` with no installed plugins, it evolves in place.
 - Each operation's top-level request and answer keys, op ids and every effect's wire are `wire.pion`'s one table,
   frozen by `wire_contract_test.pion`: a key renamed or taken away is a new version of its point. The op that begins a
   surface's work tells it `hostApi` and `capabilities` (`handshake_fields`), fields a plugin built before ignores.
@@ -82,7 +83,7 @@ policy core, the guest SDK, the deterministic test host, the `monoid-plugin` CLI
   `sched_model_router.wasm` to `pion/sched/packages/sched_plugin/testdata/`. Copy `tool_linear_demo.wasm`, `tool_crypto_demo.wasm`,
   `chat_store_demo.wasm`, `chat_relay_demo.wasm`,
   `kv_counter.wasm`, `hook_audit.wasm`, `connect_echo_demo.wasm`, `provider_cred_demo.wasm`,
-  `provider_stt_stream_demo.wasm`, `provider_stt_batch_demo.wasm` and `runtime_acp_demo.wasm` to `pion/station-host/host_plugins/testdata/`.
+  `provider_stt_stream_demo.wasm`, `provider_stt_batch_demo.wasm`, `runtime_acp_demo.wasm`, `runtime_http_sse_demo.wasm` and `runtime_rust_demo.wasm` (built from the standalone `#![no_std]` zero-WASI template in `templates/runtime_rust/`, kept outside `packages/` and `examples/`) to `pion/station-host/host_plugins/testdata/`.
   Run `scripts/check-app-fixture.py <out> --write` for the app and client core. Keep each example test's manifest
   in sync with its example, with a zero hash.
 - A scheduler with `decide` must declare `apiVersions.sched` at least `v2.1`. Protocol 2 alone means `v2.0`.

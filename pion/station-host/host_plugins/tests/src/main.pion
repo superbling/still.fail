@@ -133,6 +133,191 @@ fn stop_at(world : World, tools : host_plugins::PluginTools, get : String, secre
   Ok((out.0, head, out.1))
 }
 
+fn http_sse_shell_e2e(world : World, data : String, cert_pem : String, key_pem : String, ca_pem : String, now : Int64) -> Result[Unit, String] {
+  let manifest = fs_read(world, "pion/plugin_sdk/examples/runtime_http_sse_demo/manifest.json")?
+  let wasm = fs_read_bytes(world, "pion/station-host/host_plugins/testdata/runtime_http_sse_demo.wasm")?
+  let sse_ws = "ws_http_sse_tls"
+  let e = reg::entry_of_request(reg::build_approval_request(sse_ws, manifest, wasm)?, "sub_member", None)
+  host_plugins::write_blob(data, sse_ws, e.wasm_sha256, wasm)?
+  host_plugins::save_registry(data, reg::install_entry(reg::empty_registry(sse_ws), e)?)?
+  let tools = host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+  let drv = host_plugins::RuntimeDriver::new(tools)
+  let cfg = proto::obj([("endpoint", proto::js("https://runtime.example.com/v1/stream"))])
+
+  // 1. Silent 200 text/event-stream chunked response: poll_stream(0) must NOT block indefinitely (< 500 ms).
+  let (l1, p1) = host_native::sock_listen_local()?
+  let hold = host_runtime::CancelToken::new()
+  let mut poll0_ms = -1L
+  let mut poll0_err = ""
+  scope(world, fn(s : Scope) -> Unit {
+    let (cert, key, stop_srv) = (cert_pem, key_pem, hold)
+    spawn(s, fn() -> Unit {
+      match accept_tls(l1, cert, key) {
+        Some(c) => {
+          let _ = heard_head(c)
+          let _ = host_native::sock_write(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n".to_bytes(), -1, 5000)
+          let _ = stop_srv.wait_ms(5000L)
+          host_native::sock_close(c)
+        }
+        None => ()
+      }
+    })
+    let env = host_plugins::CallEnv::{
+      secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+      net: net_to(p1, ca_pem, []),
+      stop: host_runtime::CancelToken::new(),
+      now_ms: now,
+      clock: host_plugins::wall_clock,
+    }
+    let wire = host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () })
+    match drv.open_session(sse_ws, fn() { reg::SafeModePolicy::Open }, "monoid.example.runtime-http-sse", "s-poll0", "/work", "demo", wire, env, host_plugins::RuntimeHooks::{ io_write: fn(_s) { Err("no stdio") }, emit: fn(_e) { () } }, plugin_config=Some(cfg)) {
+      Ok(sess) => {
+        match sess.turn_start("t1", "hi") {
+          Ok(_) => {
+            let t0 = clock_monotonic_us()
+            let pr = sess.poll_stream(0)
+            poll0_ms = (clock_monotonic_us() - t0) / 1000L
+            match pr {
+              Ok(false) => ()
+              other => poll0_err = "unexpected poll_stream(0) result: " + (match other { Ok(true) => "Ok(true)"; Ok(false) => "Ok(false)"; Err(x) => "Err(" + x + ")" })
+            }
+          }
+          Err(x) => poll0_err = "turn_start: " + x
+        }
+        let _ = sess.close()
+        sess.release()
+      }
+      Err((_, x)) => poll0_err = "open_session: " + x
+    }
+    host_runtime::cancel(hold)
+  })
+  host_native::sock_listen_close(l1)
+  if poll0_err != "" || poll0_ms < 0L || poll0_ms >= 500L {
+    return Err("read_poll(0) took " + poll0_ms.to_string() + " ms err=" + poll0_err)
+  }
+
+  // 2. 200 application/json on sse framing goes through NonStream and closes handle without keeping active_stream.
+  let (l2, p2) = host_native::sock_listen_local()?
+  let evs2 : Array[proto::Json] = []
+  let mut active2 = true
+  let mut err2 = ""
+  scope(world, fn(s : Scope) -> Unit {
+    let (cert, key) = (cert_pem, key_pem)
+    spawn(s, fn() -> Unit {
+      match accept_tls(l2, cert, key) {
+        Some(c) => {
+          let _ = heard_head(c)
+          let body = "{\"error\":\"bad_req\"}"
+          let _ = host_native::sock_write(c, ("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\n\r\n" + body).to_bytes(), -1, 5000)
+          host_native::sock_end(c)
+          host_native::sock_close(c)
+        }
+        None => ()
+      }
+    })
+    let env = host_plugins::CallEnv::{
+      secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+      net: net_to(p2, ca_pem, []),
+      stop: host_runtime::CancelToken::new(),
+      now_ms: now,
+      clock: host_plugins::wall_clock,
+    }
+    let wire = host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () })
+    match drv.open_session(sse_ws, fn() { reg::SafeModePolicy::Open }, "monoid.example.runtime-http-sse", "s-json", "/work", "demo", wire, env, host_plugins::RuntimeHooks::{ io_write: fn(_s) { Err("no stdio") }, emit: fn(e) { evs2.push(e) } }, plugin_config=Some(cfg)) {
+      Ok(sess) => {
+        match sess.turn_start("t1", "hi") {
+          Ok(_) => active2 = sess.has_active_stream()
+          Err(x) => err2 = "turn_start: " + x
+        }
+        let _ = sess.close()
+        sess.release()
+      }
+      Err((_, x)) => err2 = "open_session: " + x
+    }
+  })
+  host_native::sock_listen_close(l2)
+  let mut saw_200_json = false
+  for ev in evs2 {
+    if proto::jstr_or(ev, "type", "") == "error" && proto::jstr_or(ev, "code", "") == "http_200" && proto::jstr_or(ev, "message", "").contains("bad_req") {
+      saw_200_json = true
+    }
+  }
+  if err2 != "" || active2 || !saw_200_json {
+    return Err("sse 200 application/json failed: active=" + active2.to_string() + " saw=" + saw_200_json.to_string() + " err=" + err2)
+  }
+
+  // 3. Round 3 P1-3: TLS server stalls on response headers; cancelling abort_stop wakes turn_start in < 500 ms
+  //    without invoking OP_RUNTIME_STREAM_EOF.
+  let (l3, p3) = host_native::sock_listen_local()?
+  let abort3 = host_runtime::CancelToken::new()
+  let evs3 : Array[proto::Json] = []
+  let mut wake3_ms = -1L
+  let mut err3 = ""
+  let mut eof3 = false
+  scope(world, fn(s : Scope) -> Unit {
+    let (cert, key, ab) = (cert_pem, key_pem, abort3)
+    spawn(s, fn() -> Unit {
+      match accept_tls(l3, cert, key) {
+        Some(c) => {
+          let _ = heard_head(c)
+          let _ = host_runtime::CancelToken::new().wait_ms(80L)
+          host_runtime::cancel(ab)
+          while (host_native::sock_read(c, -1, 2000).unwrap_or(Bytes::new(0))).length() > 0 {
+          }
+          host_native::sock_close(c)
+        }
+        None => ()
+      }
+    })
+    let env = host_plugins::CallEnv::{
+      secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+      net: net_to(p3, ca_pem, []),
+      stop: host_runtime::CancelToken::new(),
+      now_ms: now,
+      clock: host_plugins::wall_clock,
+    }
+    let wire = host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () })
+    let open_res = drv.open_session(
+      sse_ws,
+      fn() { reg::SafeModePolicy::Open },
+      "monoid.example.runtime-http-sse",
+      "s-abort-head",
+      "/work",
+      "demo",
+      wire,
+      env,
+      host_plugins::RuntimeHooks::{ io_write: fn(_s) { Err("no stdio") }, emit: fn(e) { evs3.push(e) } },
+      plugin_config=Some(cfg),
+      net_for_wake=Some(fn(wake : Int) { Ok(net_to(p3, ca_pem, [], wake)) }),
+    )
+    match open_res {
+      Ok(sess) => {
+        let t0 = clock_monotonic_us()
+        let tr = sess.turn_start("t1", "hi", turn_stop=Some(host_runtime::CancelToken::new()), abort_stop=Some(abort3))
+        wake3_ms = (clock_monotonic_us() - t0) / 1000L
+        match tr {
+          Err(x) if x == "stopped: the station is stopping" => ()
+          Err(x) => err3 = "unexpected err: " + x
+          Ok(_) => err3 = "expected stopped error"
+        }
+        for ev in evs3 {
+          if proto::jstr_or(ev, "type", "") == "error" && proto::jstr_or(ev, "code", "") == "stream_eof" {
+            eof3 = true
+          }
+        }
+        let _ = sess.close()
+        sess.release()
+      }
+      Err((_, x)) => err3 = "open_session: " + x
+    }
+  })
+  host_native::sock_listen_close(l3)
+  if err3 != "" || eof3 || wake3_ms < 0L || wake3_ms >= 500L {
+    return Err("abort_stop header wake failed: wake3_ms=" + wake3_ms.to_string() + " eof3=" + eof3.to_string() + " err3=" + err3)
+  }
+  Ok(())
+}
+
 fn run(world : World) -> Result[String, String] {
   let data = station_sys::tmpdir() + "/host-plugins-tls-" + clock_monotonic_us().to_string()
   let manifest = fs_read(world, "pion/plugin_sdk/examples/tool_linear_demo/manifest.json")?
@@ -207,6 +392,8 @@ fn run(world : World) -> Result[String, String] {
       return Err("the station stopping at " + until.to_string() + ": " + text + " in " + took.to_string() + " ms, heard: " + head)
     }
   }
+  let sse_leaf = station_vault::make_leaf(ca, "runtime.example.com", now - 60000L, "plugin-sse-test-leaf-key-bytes!!".to_bytes(), "sse-leaf-serial!".to_bytes())?
+  http_sse_shell_e2e(world, data, sse_leaf.cert_pem(), sse_leaf.key_pem(), ca.cert_pem(), now)?
   Ok(ok.text)
 }
 

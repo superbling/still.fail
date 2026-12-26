@@ -36,11 +36,82 @@ pub fn valid_acp_plugin_id(raw : String) -> Bool {
   dots >= 1
 }
 
+/// Parses a strict JSON integer fitting `Int64` (no fractional part, exponent, leading zero, or `-0`).
+pub fn acp_plugin_config_int64(n : Double, repr : String) -> Option[Int64] {
+  if repr == "" {
+    if n != n || (n - n) != 0.0 || n < -9007199254740991.0 || n > 9007199254740991.0 { return None }
+    let i = n.to_int64()
+    if i.to_double() != n { return None }
+    return Some(i)
+  }
+  if repr.contains(".") || repr.contains("e") || repr.contains("E") { return None }
+  let len = repr.length()
+  if len == 0 { return None }
+  let mut i = 0
+  let mut neg = false
+  if repr.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+  }
+  if i >= len { return None }
+  if repr.code_unit_at(i) == 48 {
+    // Reject `-0` and leading zeros such as `01`.
+    return if !neg && len == 1 { Some(0L) } else { None }
+  }
+  let mut acc : Int64 = 0L
+  let limit : Int64 = if neg { -9223372036854775808L } else { -9223372036854775807L }
+  let cut : Int64 = limit / 10L
+  let cut_digit : Int64 = -(limit % 10L)
+  while i < len {
+    let c = repr.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    let d = (c - 48).to_int64()
+    if acc < cut || (acc == cut && d > cut_digit) { return None }
+    acc = acc * 10L - d
+    i = i + 1
+  }
+  Some(if neg { acc } else { -acc })
+}
+
+/// Validates a flat `acp.config` object (string/bool/int/null values, no NUL bytes, unique non-empty keys, <= 1024 B).
+pub fn acp_plugin_config(v : base_codec::Json) -> Option[base_codec::Json] {
+  match v {
+    Obj(fields) => {
+      let seen : Array[String] = []
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fields {
+        if kv.0 == "" || kv.0.contains("\u{0000}") || seen.contains(kv.0) { return None }
+        seen.push(kv.0)
+        let cleaned = match kv.1 {
+          Str(s) if !s.contains("\u{0000}") => base_codec::json_str(s)
+          Bool(b) => base_codec::json_bool(b)
+          Null => base_codec::json_null()
+          Num(n, repr) =>
+          match acp_plugin_config_int64(n, repr) {
+            Some(i) => base_codec::json_int64(i)
+            None => return None
+          }
+          _ => return None
+        }
+        out.push((kv.0, cleaned))
+      }
+      let obj = base_codec::json_obj(out)
+      if base_codec::json_stringify(obj).to_bytes().length() > 1024 { return None }
+      Some(obj)
+    }
+    _ => None
+  }
+}
+
 pub fn acp_spec(v : base_codec::Json) -> Option[AcpSpec] {
   // A new request sends the edition alone. Older stations also need command and args on disk.
   match base_codec::json_get(v,"builtin") {
     Some(Str(id)) => {
       match base_codec::json_get(v,"plugin") {
+        None | Some(Null) => ()
+        Some(_) => return None
+      }
+      match base_codec::json_get(v,"config") {
         None | Some(Null) => ()
         Some(_) => return None
       }
@@ -51,7 +122,7 @@ pub fn acp_spec(v : base_codec::Json) -> Option[AcpSpec] {
         Some(Arr(xs)) if xs.length() == 1 && xs[0] is Str("--acp") => ()
         _ => return None
       }
-      return Some(AcpSpec::{builtin:Some(id),command:command,args:["--acp"],plugin:None})
+      return Some(AcpSpec::{builtin:Some(id),command:command,args:["--acp"],plugin:None,config:None})
     }
     Some(_) => return None
     None => ()
@@ -60,9 +131,27 @@ pub fn acp_spec(v : base_codec::Json) -> Option[AcpSpec] {
   if raw.contains("\u{0000}") || raw.contains("\r") || raw.contains("\n") { return None }
   let command = raw.trim()
   let mut bytes = command.to_bytes().length()
-  if bytes == 0 || bytes > 1024 { return None }
-  let absolute = nodepath::is_absolute("/",command) || nodepath::is_absolute("\\",command)
-  if !absolute && !command.starts_with("~/") && !command.starts_with("~\\") && (command.contains("/") || command.contains("\\")) { return None }
+  if bytes > 1024 { return None }
+  let plugin : Option[String] = match base_codec::json_get(v,"plugin") {
+    None | Some(Null) => None
+    Some(Str(raw_pid)) => if valid_acp_plugin_id(raw_pid) { Some(raw_pid) } else { return None }
+    Some(_) => return None
+  }
+  let config : Option[base_codec::Json] = match base_codec::json_get(v,"config") {
+    None | Some(Null) => None
+    Some(cfg_v) => {
+      if plugin.is_none() { return None }
+      match acp_plugin_config(cfg_v) {
+        Some(c) => Some(c)
+        None => return None
+      }
+    }
+  }
+  if bytes == 0 && plugin.is_none() { return None }
+  if bytes > 0 {
+    let absolute = nodepath::is_absolute("/",command) || nodepath::is_absolute("\\",command)
+    if !absolute && !command.starts_with("~/") && !command.starts_with("~\\") && (command.contains("/") || command.contains("\\")) { return None }
+  }
   let args : Array[String] = []
   match base_codec::json_get(v,"args") {
     None => ()
@@ -81,17 +170,25 @@ pub fn acp_spec(v : base_codec::Json) -> Option[AcpSpec] {
     }
     _ => return None
   }
-  let plugin : Option[String] = match base_codec::json_get(v,"plugin") {
-    None | Some(Null) => None
-    Some(Str(raw)) => if valid_acp_plugin_id(raw) { Some(raw) } else { return None }
-    Some(_) => return None
-  }
-  let spec = AcpSpec::{builtin:None,command:command,args:args,plugin:plugin}
+  if command == "" && args.length() > 0 { return None }
+  let spec = AcpSpec::{builtin:None,command:command,args:args,plugin:plugin,config:config}
   if base_codec::json_stringify(acp_spec_json(spec)).to_bytes().length() > 2048 { return None }
   Some(spec)
 }
 
-pub fn acp_spec_digest(command : String, args : Array[String], env~ : Array[(String,String)] = [], plugin~ : String = "") -> String {
+/// Derives the `provider.runtime` transport from a generic ACP launch spec (`"stdio"` when a command is given,
+/// `"http_sse"` for zero-subprocess plugin profiles with an empty command).
+pub fn acp_runtime_transport(program : String, plugin : Option[String]) -> Option[String] {
+  if program != "" {
+    Some("stdio")
+  } else if plugin is Some(_) {
+    Some("http_sse")
+  } else {
+    None
+  }
+}
+
+pub fn acp_spec_digest(command : String, args : Array[String], env~ : Array[(String,String)] = [], plugin~ : String = "", config~ : Option[base_codec::Json] = None) -> String {
   let dedup : Array[(String,String)] = []
   for kv in env {
     let mut found = false
@@ -119,6 +216,23 @@ pub fn acp_spec_digest(command : String, args : Array[String], env~ : Array[(Str
   }
   let items : Array[base_codec::Json] = [base_codec::json_str(command), station_common::json_str_arr(args), base_codec::json_arr(pairs)]
   if plugin != "" { items.push(base_codec::json_str(plugin)) }
+  match config {
+    Some(Obj(fs)) => {
+      let sorted = fs.copy()
+      for i in 1..<sorted.length() {
+        let cur = sorted[i]
+        let mut j = i - 1
+        while j >= 0 && sorted[j].0 > cur.0 {
+          sorted[j + 1] = sorted[j]
+          j = j - 1
+        }
+        sorted[j + 1] = cur
+      }
+      items.push(base_codec::json_obj(sorted))
+    }
+    Some(other) => items.push(other)
+    None => ()
+  }
   fx_instructions_hash(base_codec::json_stringify(base_codec::json_arr(items)))
 }
 
@@ -126,6 +240,7 @@ pub fn acp_spec_json(spec : AcpSpec) -> base_codec::Json {
   let fields = [("command",base_codec::json_str(spec.command)),("args",station_common::json_str_arr(spec.args))]
   if spec.builtin is Some(id) { fields.push(("builtin",base_codec::json_str(id))) }
   if spec.plugin is Some(pid) { fields.push(("plugin",base_codec::json_str(pid))) }
+  if spec.config is Some(cfg) { fields.push(("config",cfg)) }
   base_codec::json_obj(fields)
 }
 
@@ -189,8 +304,9 @@ pub fn build_generic_acp_launch(opts : OpenOptions) -> Result[DriverLaunchSpec,S
   let program = if spec.command.starts_with("~/") || spec.command.starts_with("~\\") {
     nodepath::join(opts.sep,[opts.home_dir,spec.command.slice(2,spec.command.length())])
   } else { spec.command }
-  let setup_fields : Array[(String,base_codec::Json)] = [("acpSpec",base_codec::json_str(acp_spec_digest(spec.command,spec.args,env=p.env,plugin=spec.plugin.unwrap_or(""))))]
+  let setup_fields : Array[(String,base_codec::Json)] = [("acpSpec",base_codec::json_str(acp_spec_digest(spec.command,spec.args,env=p.env,plugin=spec.plugin.unwrap_or(""),config=spec.config)))]
   if spec.plugin is Some(pid) { setup_fields.push(("runtimePlugin",base_codec::json_str(pid))) }
+  if spec.config is Some(cfg) { setup_fields.push(("runtimePluginConfig",cfg)) }
   Ok(DriverLaunchSpec::{
     runtime: RuntimeKind::Acp,
     program: program,

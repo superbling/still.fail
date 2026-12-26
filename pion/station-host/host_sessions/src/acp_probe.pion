@@ -258,10 +258,164 @@ fn plugin_runtime_probe(
   if !host_plugins::station_alpha_enabled() {
     return Err("runtime plugin `" + plugin_id + "` requires plugin alpha mode")
   }
-  let eff_ws = if ws != "" && ws != host_mesh::LOCAL_WORKSPACE {
-    ws
-  } else {
-    home_workspace(w, data).unwrap_or("")
+  let eff_ws = plugin_runtime_workspace(Some(w), data, ws)
+  let transport = match station_drivers::acp_runtime_transport(spec.program, Some(plugin_id)) {
+    Some(t) => t
+    None => return Err("runtime plugin (" + "unsupported_transport" + "): missing runtime transport")
+  }
+  let policy_check = match tools.policy(w, eff_ws) {
+    Some(p) => p
+    None => reg::SafeModePolicy::Locked([])
+  }
+  let driver = host_plugins::RuntimeDriver::new(tools)
+  if driver.fingerprint(eff_ws, plugin_id, policy=Some(policy_check)) != "" && !driver.has_transport(eff_ws, plugin_id, transport, policy=Some(policy_check)) {
+    return Err("runtime plugin (unsupported_transport): plugin `" + plugin_id + "` does not declare `" + transport + "`")
+  }
+  let extract_models = fn(ev : proto::Json) -> Array[String] {
+    let out : Array[String] = []
+    for item in proto::jarr(ev, "models") {
+      let mid = match item {
+        proto::Json::Str(s) => s
+        _ => proto::jstr_or(item, "id", "")
+      }
+      if mid.trim() != "" && !out.contains(mid) {
+        out.push(mid)
+      }
+    }
+    out
+  }
+  if transport == "http_sse" {
+    let hard_stop = host_runtime::CancelToken::new()
+    let wake = host_runtime::subscribe(hard_stop)
+    let events_buf : Array[proto::Json] = []
+    let net = match host_plugins::system_net(wake, plugin_way_out) {
+      Ok(n) => n
+      Err(e) => host_plugins::Net::{ via: fn(_u) { "" }, resolve: fn(_h, _ms) { Err(e) }, send: fn(_a, _ms) { Err(e) } }
+    }
+    let secret = fn(key : String, host : String) {
+      tools.connect_secret(w, eff_ws, plugin_id, key, host, fn(item, h) { connect_vault(w, vault, eff_ws, item, h) }, net, hard_stop, fn(msg) { io_eprintln(w, "plugins: " + msg) })
+    }
+    let wire = host_plugins::station_wire(wake, plugin_way_out, secret, host_plugins::wall_clock, fn(_conn : Int64, _h : Int64, _first : String) -> Unit { () })
+    let env = host_plugins::CallEnv::{
+      secret: fn(_p, k, h) { secret(k, h) },
+      net,
+      stop,
+      now_ms: clock_now_ms(w),
+      clock: host_plugins::wall_clock,
+    }
+    let policy_now = fn() -> reg::SafeModePolicy {
+      match tools.policy(w, eff_ws) {
+        Some(p) => p
+        None => reg::SafeModePolicy::Locked([])
+      }
+    }
+    let hooks = host_plugins::RuntimeHooks::{
+      io_write: fn(_line : String) -> Result[Unit, String] { Err("no subprocess stdin for http_sse transport") },
+      emit: fn(ev : proto::Json) -> Unit { events_buf.push(ev) },
+    }
+    let cleanup_wake = fn() -> Unit {
+      host_runtime::cancel(hard_stop)
+      if wake >= 0 { host_runtime::unsubscribe(w, hard_stop, wake) }
+    }
+    let session = match driver.open_session(
+      eff_ws,
+      policy_now,
+      plugin_id,
+      "probe-" + plugin_id,
+      home,
+      "",
+      wire,
+      env,
+      hooks,
+      plugin_config=generic_runtime_plugin_config(spec),
+      transport=Some(transport),
+      hard_stop=Some(hard_stop),
+      via=Some(plugin_way_out),
+    ) {
+      Ok(s) => s
+      Err((code, msg)) => {
+        cleanup_wake()
+        return Err("runtime plugin (" + code + "): " + msg)
+      }
+    }
+    let mut answer_http : Option[(String, base_codec::Json)] = None
+    let mut http_err = ""
+    let check_http_events = fn() -> Result[Bool, String] {
+      if events_buf.length() == 0 { return Ok(false) }
+      let batch = events_buf.copy()
+      events_buf.clear()
+      for ev in batch {
+        let typ = proto::jstr_or(ev, "type", "")
+        if typ == "session.ready" {
+          let models = extract_models(ev)
+          let check = check_result(w, "ok", words.tr("station.profile.works", [("n", models.length().to_string())]), Some(models), None)
+          answer_http = Some((label, check))
+          return Ok(true)
+        }
+        if typ == "error" {
+          let code = proto::jstr_or(ev, "code", "error")
+          let msg = proto::jstr_or(ev, "message", failed)
+          http_err = "runtime plugin (" + code + "): " + msg
+          return Err(http_err)
+        }
+      }
+      Ok(false)
+    }
+    let finish_http = fn(res : Result[Unit, String]) -> Result[(String, base_codec::Json), String] {
+      let _ = session.close(reason="probe_end")
+      session.release()
+      cleanup_wake()
+      match (res, answer_http) {
+        (Ok(_), Some(v)) => Ok(v)
+        (Err(e), _) => Err(if http_err != "" { http_err } else { e })
+        _ => Err(if http_err != "" { http_err } else { failed })
+      }
+    }
+    match check_http_events() {
+      Ok(true) => return finish_http(Ok(()))
+      Err(e) => return finish_http(Err(e))
+      Ok(false) => ()
+    }
+    while !host_runtime::cancelled(stop) && clock_monotonic_us() / 1000L < deadline {
+      let due = session.next_due()
+      if due >= 0L && host_plugins::wall_clock() >= due {
+        let _ = session.fire_due()
+        match check_http_events() {
+          Ok(true) => return finish_http(Ok(()))
+          Err(e) => return finish_http(Err(e))
+          Ok(false) => ()
+        }
+        if session.is_closed() {
+          return finish_http(Err(if http_err != "" { http_err } else { failed }))
+        }
+      }
+      let mut wait_ms : Int64 = deadline - clock_monotonic_us() / 1000L
+      let due2 = session.next_due()
+      if due2 >= 0L {
+        let t_rem = due2 - host_plugins::wall_clock()
+        if t_rem < wait_ms {
+          wait_ms = t_rem
+        }
+      }
+      if wait_ms <= 0L {
+        continue
+      }
+      if !session.has_active_stream() {
+        let _ = stop.wait_ms(wait_ms)
+        continue
+      }
+      match session.poll_stream(wait_ms.to_int()) {
+        Ok(_) =>
+        match check_http_events() {
+          Ok(true) => return finish_http(Ok(()))
+          Err(e) => return finish_http(Err(e))
+          Ok(false) => ()
+        }
+        Err(e) => return finish_http(Err(e))
+      }
+    }
+    let why = if http_err != "" { http_err } else if host_runtime::cancelled(stop) { "probe cancelled" } else { failed }
+    return finish_http(Err(why))
   }
   let argv = [spec.program]
   for a in spec.args { argv.push(a) }
@@ -316,12 +470,15 @@ fn plugin_runtime_probe(
         wire,
         env,
         hooks,
+        plugin_config=generic_runtime_plugin_config(spec),
+        transport=Some(transport),
         hard_stop=Some(hard_stop),
+        via=Some(plugin_way_out),
       ) {
         Ok(s) => s
         Err((code, msg)) => {
           cleanup_wake()
-          probe_err = code + ": " + msg
+          probe_err = "runtime plugin (" + code + "): " + msg
           return Err(probe_err)
         }
       }
@@ -338,7 +495,8 @@ fn plugin_runtime_probe(
         for ev in batch {
           let typ = proto::jstr_or(ev, "type", "")
           if typ == "session.ready" {
-            let check = check_result(w, "ok", words.tr("station.profile.works", [("n", "0")]), Some([]), None)
+            let models = extract_models(ev)
+            let check = check_result(w, "ok", words.tr("station.profile.works", [("n", models.length().to_string())]), Some(models), None)
             answer = Some((label, check))
             return Ok(true)
           }

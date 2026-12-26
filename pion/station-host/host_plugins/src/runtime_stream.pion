@@ -1,0 +1,635 @@
+// Streaming HTTP (`http_sse` with `sse` or `ndjson` framing) and batched NDJSON line delivery for `RuntimeSession`.
+//
+// SSE frames reach the guest as `"<event_type>\t<data>"` (with `\t`, `\r`, `\n` stripped from `event:`; default `""`
+// gives `"\t<data>"`):
+// - `:comment` lines are ignored while reporting activity so the caller's stall guard resets.
+// - Single-line events <= 32 KiB coalesce into `OP_RUNTIME_CHUNK_BATCH` (up to 16 lines / 64 KiB).
+// - Multi-line `data:` events flush any pending batch and go via `OP_RUNTIME_CHUNK_RAW`.
+// - Events > 32 KiB split at the first `\t`, run `stage_large_json_strings` ONLY on `data`, and prepend `event\t` back.
+//
+// On clean EOF, any trailing NDJSON line or uncommitted SSE event flushes first, the stream handle closes and clears
+// before invoking `OP_RUNTIME_STREAM_EOF(stream)` (so the guest can open the next stream inside the callback).
+// On error or cancellation, partial state is discarded, the stream handle closes and clears, and `OP_RUNTIME_STREAM_EOF`
+// carries the redacted error string.
+
+import "host_runtime"
+import "plugin_proto" as proto
+
+struct LineSplitter {
+  buf : StringBuilder
+  mut buf_len : Int
+  mut saw_cr : Bool
+  mut overflowed : Bool
+}
+
+fn LineSplitter::new() -> LineSplitter {
+  LineSplitter::{ buf: StringBuilder::new(), buf_len: 0, saw_cr: false, overflowed: false }
+}
+
+fn LineSplitter::push_bytes_marked(self : LineSplitter, chunk : Bytes) -> (Array[Option[String]], Bool) {
+  let out : Array[Option[String]] = []
+  let mut overflow = false
+  let n = chunk.length()
+  let mut seg_start = 0
+  let mut i = 0
+  while i < n {
+    let b = chunk[i].to_int()
+    if self.saw_cr {
+      self.saw_cr = false
+      if b == 10 {
+        seg_start = i + 1
+        i = i + 1
+        continue
+      }
+    }
+    if b == 10 || b == 13 {
+      if !self.overflowed {
+        let piece_len = i - seg_start
+        if piece_len > 0 {
+          if self.buf_len + piece_len > MAX_RUNTIME_RAW_LINE_BYTES {
+            self.overflowed = true
+            overflow = true
+            self.buf.reset()
+            self.buf_len = 0
+          } else {
+            self.buf.write_string(chunk.slice(seg_start, i).to_string())
+            self.buf_len = self.buf_len + piece_len
+          }
+        }
+        if !self.overflowed {
+          out.push(Some(self.buf.to_string()))
+          self.buf.reset()
+          self.buf_len = 0
+        } else {
+          out.push(None)
+          self.overflowed = false
+        }
+      } else {
+        out.push(None)
+        self.overflowed = false
+      }
+      if b == 13 {
+        self.saw_cr = true
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  if seg_start < n && !self.overflowed {
+    let tail_len = n - seg_start
+    if self.buf_len + tail_len > MAX_RUNTIME_RAW_LINE_BYTES {
+      self.overflowed = true
+      overflow = true
+      self.buf.reset()
+      self.buf_len = 0
+    } else {
+      self.buf.write_string(chunk.slice(seg_start, n).to_string())
+      self.buf_len = self.buf_len + tail_len
+    }
+  }
+  (out, overflow)
+}
+
+fn LineSplitter::push_bytes(self : LineSplitter, chunk : Bytes) -> (Array[String], Bool) {
+  let (marked, overflow) = self.push_bytes_marked(chunk)
+  let out : Array[String] = []
+  for item in marked {
+    match item {
+      Some(s) => out.push(s)
+      None => ()
+    }
+  }
+  (out, overflow)
+}
+
+fn LineSplitter::finish(self : LineSplitter) -> (Option[String], Bool) {
+  let was_overflow = self.overflowed
+  self.saw_cr = false
+  self.overflowed = false
+  if was_overflow {
+    self.buf.reset()
+    self.buf_len = 0
+    return (None, true)
+  }
+  if self.buf_len == 0 {
+    return (None, false)
+  }
+  let s = self.buf.to_string()
+  self.buf.reset()
+  self.buf_len = 0
+  (Some(s), false)
+}
+
+struct SseStreamParser {
+  splitter : LineSplitter
+  mut event_type : String
+  data_lines : Array[String]
+  mut data_bytes : Int
+  mut has_data : Bool
+  mut overflowed : Bool
+}
+
+fn SseStreamParser::new() -> SseStreamParser {
+  SseStreamParser::{
+    splitter: LineSplitter::new(),
+    event_type: "",
+    data_lines: [],
+    data_bytes: 0,
+    has_data: false,
+    overflowed: false,
+  }
+}
+
+fn sanitize_sse_event_name(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i) & 0xFF
+    if c != 9 && c != 10 && c != 13 {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+fn strip_single_space(s : String) -> String {
+  if s.length() > 0 && s.code_unit_at(0) == 32 {
+    s.slice(1, s.length())
+  } else {
+    s
+  }
+}
+
+fn SseStreamParser::take_event(self : SseStreamParser) -> Option[String] {
+  let ev = self.event_type
+  let has = self.has_data
+  let ov = self.overflowed
+  self.event_type = ""
+  self.has_data = false
+  self.data_bytes = 0
+  self.overflowed = false
+  if ov || !has {
+    self.data_lines.clear()
+    return None
+  }
+  let data = self.data_lines.join("\n")
+  self.data_lines.clear()
+  Some(ev + "\t" + data)
+}
+
+fn SseStreamParser::invalidate_event(self : SseStreamParser) -> Unit {
+  self.overflowed = true
+  self.event_type = ""
+  self.data_lines.clear()
+  self.data_bytes = 0
+  self.has_data = false
+}
+
+fn SseStreamParser::push_line(self : SseStreamParser, line : String, out : Array[String]) -> Bool {
+  if line.length() == 0 {
+    match self.take_event() {
+      Some(ev) => out.push(ev)
+      None => ()
+    }
+    return false
+  }
+  if self.overflowed {
+    return false
+  }
+  if line.code_unit_at(0) == 58 {
+    // Comment line (`:keep-alive`): ignored by parser, still counts as stream activity.
+    return false
+  }
+  let colon = line.index_of(":")
+  let (field, value) = if colon < 0 {
+    (line, "")
+  } else {
+    (line.slice(0, colon), strip_single_space(line.slice(colon + 1, line.length())))
+  }
+  if field == "event" {
+    self.event_type = sanitize_sse_event_name(value)
+  } else if field == "data" {
+    if self.data_lines.length() >= MAX_SSE_DATA_LINES {
+      self.invalidate_event()
+      return true
+    }
+    let add = if self.has_data { value.length() + 1 } else { value.length() }
+    if self.data_bytes + add > MAX_RUNTIME_RAW_LINE_BYTES {
+      self.invalidate_event()
+      return true
+    }
+    self.data_lines.push(value)
+    self.data_bytes = self.data_bytes + add
+    self.has_data = true
+  }
+  false
+}
+
+fn SseStreamParser::push_bytes(self : SseStreamParser, chunk : Bytes) -> (Array[String], Bool) {
+  let (items, ov0) = self.splitter.push_bytes_marked(chunk)
+  let mut overflow = ov0
+  let out : Array[String] = []
+  for item in items {
+    match item {
+      None => {
+        self.invalidate_event()
+        overflow = true
+      }
+      Some(line) =>
+      if self.push_line(line, out) {
+        overflow = true
+      }
+    }
+  }
+  // If an oversized line is still buffered without its trailing newline, poison the current event immediately.
+  if self.splitter.overflowed {
+    self.invalidate_event()
+    overflow = true
+  }
+  (out, overflow)
+}
+
+fn SseStreamParser::finish(self : SseStreamParser) -> (Array[String], Bool) {
+  let (tail, ov0) = self.splitter.finish()
+  let mut overflow = ov0
+  let out : Array[String] = []
+  if ov0 {
+    self.invalidate_event()
+  } else {
+    match tail {
+      Some(line) =>
+      if line.length() > 0 {
+        if self.push_line(line, out) {
+          overflow = true
+        }
+      }
+      None => ()
+    }
+  }
+  match self.take_event() {
+    Some(ev) => out.push(ev)
+    None => ()
+  }
+  (out, overflow)
+}
+
+struct RuntimeHttpStream {
+  id : Int64
+  framing : String
+  answer : HttpAnswer
+  sse : SseStreamParser
+  ndjson : LineSplitter
+  mut saw_bytes : Bool
+}
+
+fn RuntimeHttpStream::new(id : Int64, framing : String, answer : HttpAnswer) -> RuntimeHttpStream {
+  RuntimeHttpStream::{
+    id,
+    framing,
+    answer,
+    sse: SseStreamParser::new(),
+    ndjson: LineSplitter::new(),
+    saw_bytes: false,
+  }
+}
+
+pub fn RuntimeSession::has_active_stream(self : RuntimeSession) -> Bool {
+  self.active_stream.is_some()
+}
+
+/// Closes and clears the session's active HTTP stream if any, then releases any deferred turn cancel wake.
+pub fn RuntimeSession::close_active_stream(self : RuntimeSession) -> Unit {
+  match self.active_stream {
+    Some(s) => {
+      self.active_stream = None
+      (s.answer.close)()
+    }
+    None => ()
+  }
+  if !self.turn_cancel_end_pending && (self.wake_detach_pending || self.current_turn.is_none()) {
+    if self.turn_wake >= 0 && self.active_stream.is_none() {
+      self.end_turn_cancel_force()
+    }
+  }
+}
+
+fn RuntimeSession::flush_batch(
+  self : RuntimeSession,
+  batch : Array[String],
+  stop_tok : host_runtime::CancelToken,
+  net : Net,
+  io_stop~ : Option[host_runtime::CancelToken] = None,
+  io_net~ : Option[Net] = None,
+) -> Result[Unit, String] {
+  if batch.length() == 0 {
+    return Ok(())
+  }
+  let (op, payload) = if batch.length() == 1 {
+    (proto::OP_RUNTIME_CHUNK_RAW, batch[0])
+  } else {
+    (proto::OP_RUNTIME_CHUNK_BATCH, batch.join("\n"))
+  }
+  batch.clear()
+  let _ = self.drive_invoke(op, payload, RUNTIME_OP_MS, stop_tok, net, self.fuel_for_raw(payload.length()), io_stop=io_stop, io_net=io_net)?
+  Ok(())
+}
+
+fn RuntimeSession::feed_large_line_with_prefix(
+  self : RuntimeSession,
+  prefix : String,
+  body : String,
+  stop_tok : host_runtime::CancelToken,
+  net : Net,
+  io_stop~ : Option[host_runtime::CancelToken] = None,
+  io_net~ : Option[Net] = None,
+) -> Result[Unit, String] {
+  let seq = [self.next_blob_seq]
+  let (compact_body, staged) = stage_large_json_strings(body, RUNTIME_SPLIT_THRESHOLD, self.blob_prefix, seq, RUNTIME_MAX_SLOTS)
+  self.next_blob_seq = seq[0]
+  let full_len = prefix.length() + (if staged.length() > 0 { compact_body.length() } else { body.length() })
+  if full_len > RUNTIME_LINE_REST_MOST {
+    let why = "runtime line exceeds " + RUNTIME_LINE_REST_MOST.to_string() + " bytes beside its long strings"
+    self.emit_error("line_too_large", why)
+    return Err("line_too_large: " + why)
+  }
+  if staged.length() > 0 {
+    if proto::echoes_secret(self.given, prefix) || proto::echoes_secret(self.given, compact_body) {
+      self.emit_error("secret_echo_blocked", "runtime frame carried a secret and was dropped")
+      return Ok(())
+    }
+    for tok in staged.keys() {
+      let staged_val = staged.get(tok).unwrap_or("")
+      if proto::echoes_secret(self.given, staged_val) {
+        self.emit_error("secret_echo_blocked", "runtime frame carried a secret and was dropped")
+        return Ok(())
+      }
+    }
+    for tok in staged.keys() {
+      self.body_slots.set(tok, staged.get(tok).unwrap_or(""))
+    }
+    let payload = prefix + compact_body
+    let _ = self.drive_invoke(proto::OP_RUNTIME_CHUNK_RAW, payload, RUNTIME_OP_MS, stop_tok, net, self.fuel_for_raw(payload.length()), io_stop=io_stop, io_net=io_net)?
+    return Ok(())
+  }
+  let full = prefix + body
+  let _ = self.drive_invoke(proto::OP_RUNTIME_CHUNK_RAW, full, RUNTIME_OP_MS, stop_tok, net, self.fuel_for_raw(full.length()), io_stop=io_stop, io_net=io_net)?
+  Ok(())
+}
+
+fn RuntimeSession::feed_large_line(self : RuntimeSession, line : String) -> Result[Unit, String] {
+  self.feed_large_line_with_prefix("", line, self.env.stop, self.env.net, io_stop=Some(self.turn_stop_tok()), io_net=Some(self.turn_net_now()))
+}
+
+fn RuntimeSession::feed_large_sse_event(
+  self : RuntimeSession,
+  ev : String,
+  stop_tok : host_runtime::CancelToken,
+  net : Net,
+  io_stop~ : Option[host_runtime::CancelToken] = None,
+  io_net~ : Option[Net] = None,
+) -> Result[Unit, String] {
+  let tab = ev.index_of("\t")
+  if tab < 0 {
+    return self.feed_large_line_with_prefix("", ev, stop_tok, net, io_stop=io_stop, io_net=io_net)
+  }
+  self.feed_large_line_with_prefix(ev.slice(0, tab + 1), ev.slice(tab + 1, ev.length()), stop_tok, net, io_stop=io_stop, io_net=io_net)
+}
+
+fn keep_err(errs : Array[String], r : Result[Unit, String]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => errs.push(e)
+  }
+}
+
+/// Delivers framed lines (`ndjson` or `sse` `"<event>\t<data>"`) with zero wait timers:
+/// - lines > 4 MiB emit visible `error` and return `Err` without trapping
+/// - lines echoing a secret emit visible `error` and are dropped without closing the session
+/// - multi-line SSE `data:` (containing `\n`) flushes any pending batch and uses `OP_RUNTIME_CHUNK_RAW`
+/// - single-line frames <= 32 KiB coalesce into `OP_RUNTIME_CHUNK_BATCH` (max 16 lines / 64 KiB)
+/// - frames > 32 KiB stage > 32 KiB JSON string values (for SSE, on `data` only) behind session placeholders.
+fn RuntimeSession::feed_frames(
+  self : RuntimeSession,
+  lines : Array[String],
+  is_sse : Bool,
+  stop_tok : host_runtime::CancelToken,
+  net : Net,
+  io_stop~ : Option[host_runtime::CancelToken] = None,
+  io_net~ : Option[Net] = None,
+) -> Result[Unit, String] {
+  if self.closed {
+    return Err("closed: the runtime session is closed")
+  }
+  let errs : Array[String] = []
+  let batch : Array[String] = []
+  let mut batch_bytes = 0
+  for line in lines {
+    if self.closed {
+      break
+    }
+    if line.length() == 0 {
+      continue
+    }
+    if line.length() > MAX_RUNTIME_RAW_LINE_BYTES {
+      keep_err(errs, self.flush_batch(batch, stop_tok, net, io_stop=io_stop, io_net=io_net))
+      batch_bytes = 0
+      if !self.closed {
+        let why = "runtime line exceeds " + MAX_RUNTIME_RAW_LINE_BYTES.to_string() + " bytes"
+        self.emit_error("line_too_large", why)
+        errs.push("line_too_large: " + why)
+      }
+      continue
+    }
+    if proto::echoes_secret(self.given, line) {
+      keep_err(errs, self.flush_batch(batch, stop_tok, net, io_stop=io_stop, io_net=io_net))
+      batch_bytes = 0
+      if !self.closed {
+        self.emit_error("secret_echo_blocked", "runtime frame carried a secret and was dropped")
+      }
+      continue
+    }
+    let has_nl = is_sse && line.contains("\n")
+    if line.length() > RUNTIME_SPLIT_THRESHOLD {
+      keep_err(errs, self.flush_batch(batch, stop_tok, net, io_stop=io_stop, io_net=io_net))
+      batch_bytes = 0
+      if !self.closed {
+        let r = if is_sse {
+          self.feed_large_sse_event(line, stop_tok, net, io_stop=io_stop, io_net=io_net)
+        } else {
+          self.feed_large_line_with_prefix("", line, stop_tok, net, io_stop=io_stop, io_net=io_net)
+        }
+        keep_err(errs, r)
+      }
+    } else if has_nl {
+      keep_err(errs, self.flush_batch(batch, stop_tok, net, io_stop=io_stop, io_net=io_net))
+      batch_bytes = 0
+      if !self.closed {
+        match self.drive_invoke(proto::OP_RUNTIME_CHUNK_RAW, line, RUNTIME_OP_MS, stop_tok, net, self.fuel_for_raw(line.length()), io_stop=io_stop, io_net=io_net) {
+          Ok(_) => ()
+          Err(e) => errs.push(e)
+        }
+      }
+    } else {
+      let add_bytes = if batch.length() == 0 { line.length() } else { line.length() + 1 }
+      if batch.length() >= RUNTIME_BATCH_MAX_LINES || (batch.length() > 0 && batch_bytes + add_bytes > RUNTIME_BATCH_MAX_BYTES) {
+        keep_err(errs, self.flush_batch(batch, stop_tok, net, io_stop=io_stop, io_net=io_net))
+        batch_bytes = 0
+      }
+      batch_bytes = batch_bytes + (if batch.length() == 0 { line.length() } else { line.length() + 1 })
+      batch.push(line)
+    }
+  }
+  if !self.closed {
+    keep_err(errs, self.flush_batch(batch, stop_tok, net, io_stop=io_stop, io_net=io_net))
+  }
+  if errs.length() > 0 { Err(errs[0]) } else { Ok(()) }
+}
+
+/// Feeds already-delimited NDJSON lines without wait timers.
+/// Keeps `call_export` on `self.env.stop` so graceful slot stop halts `feed_lines` while per-turn Stop still lets
+/// trailing `stopReason: "cancelled"` frames reach the guest; `HttpRequest` effects honor `turn_stop`/`turn_net`.
+pub fn RuntimeSession::feed_lines(self : RuntimeSession, lines : Array[String]) -> Result[Unit, String] {
+  self.feed_frames(lines, false, self.env.stop, self.env.net, io_stop=Some(self.turn_stop_tok()), io_net=Some(self.turn_net_now()))
+}
+
+fn RuntimeSession::finish_stream_eof(self : RuntimeSession, stream_id : Int64, err : String) -> Result[Unit, String] {
+  // Always close and clear the active handle BEFORE notifying the guest so it can open the next stream in EOF.
+  self.close_active_stream()
+  if self.closed || host_runtime::cancelled(self.hard_stop) {
+    return Ok(())
+  }
+  let fs : Array[(String, proto::Json)] = [
+    ("sessionId", proto::js(self.session_id)),
+    ("stream", proto::ji(stream_id)),
+  ]
+  if err.length() > 0 {
+    fs.push(("error", proto::js(proto::redact_secrets(self.given, err))))
+  }
+  let aborted = self.is_turn_aborted()
+  let stop_cancelled = host_runtime::cancelled(self.turn_stop_tok())
+  let (budget, eff_stop, eff_net) = if aborted || stop_cancelled {
+    (STOP_BUDGET_MS, self.hard_stop, self.env.net)
+  } else {
+    (RUNTIME_OP_MS, self.turn_stop_tok(), self.turn_net_now())
+  }
+  self.reopen_limited = false
+  self.in_eof_callback = true
+  let res = self.control_op(proto::OP_RUNTIME_STREAM_EOF, fs, budget, eff_stop, eff_net)
+  let limited = self.reopen_limited
+  self.in_eof_callback = false
+  self.reopen_limited = false
+  if limited {
+    return Err("stream_reopen_limit: exceeded max stream reopens per turn")
+  }
+  match res {
+    Ok(_) => Ok(())
+    // The person's Stop cut the callback short: the session stays, and the exchange loop tells the guest by CANCEL.
+    Err(_) if !self.closed && !self.is_turn_aborted() && host_runtime::cancelled(self.turn_stop_tok()) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+fn is_stream_poll_timeout(e : String) -> Bool {
+  e == "timeout" || e.contains("nothing more came within")
+}
+
+/// Polls the active HTTP stream for up to `wait_ms` milliseconds.
+/// Returns `Ok(true)` when bytes (including `:keep-alive` comments) or user-cancelled EOF arrived so callers reset
+/// their stall guard, `Ok(false)` when no stream is active, `wait_ms` elapsed cleanly, an abort (`hard_stop` /
+/// `env.stop` / `turn_abort_stop`) closed the stream without calling EOF, or a zero-byte EOF/error occurred, and `Err`
+/// only on fatal session closure or stream reopen limits.
+pub fn RuntimeSession::poll_stream(self : RuntimeSession, wait_ms : Int) -> Result[Bool, String] {
+  if self.closed {
+    return Err("closed: the runtime session is closed")
+  }
+  let stream = match self.active_stream {
+    Some(s) => s
+    None => return Ok(false)
+  }
+  let stop_tok = self.turn_stop_tok()
+  if self.is_turn_aborted() {
+    self.close_active_stream()
+    return Ok(false)
+  }
+  if host_runtime::cancelled(stop_tok) {
+    self.finish_stream_eof(stream.id, "cancelled")?
+    return Ok(true)
+  }
+  let net = self.turn_net_now()
+  match (stream.answer.read_poll)(wait_ms) {
+    Ok(Some(chunk)) => {
+      if chunk.length() == 0 {
+        return Ok(false)
+      }
+      stream.saw_bytes = true
+      let is_sse = stream.framing == "sse"
+      let (items, overflow) = if is_sse {
+        stream.sse.push_bytes(chunk)
+      } else {
+        stream.ndjson.push_bytes(chunk)
+      }
+      if overflow && !self.closed {
+        self.emit_error("line_too_large", "runtime line exceeds " + MAX_RUNTIME_RAW_LINE_BYTES.to_string() + " bytes")
+      }
+      if items.length() > 0 && !self.closed {
+        match self.feed_frames(items, is_sse, stop_tok, net) {
+          Ok(_) => ()
+          Err(e) if self.closed => return Err(e)
+          Err(_) => ()
+        }
+      }
+      Ok(true)
+    }
+    Ok(None) => {
+      let is_sse = stream.framing == "sse"
+      let (tail, overflow) = if is_sse {
+        stream.sse.finish()
+      } else {
+        let (t, ov) = stream.ndjson.finish()
+        (match t { Some(s) => [s]; None => [] }, ov)
+      }
+      if overflow && !self.closed {
+        self.emit_error("line_too_large", "runtime line exceeds " + MAX_RUNTIME_RAW_LINE_BYTES.to_string() + " bytes")
+      }
+      if tail.length() > 0 && !self.closed {
+        match self.feed_frames(tail, is_sse, stop_tok, net) {
+          Ok(_) => ()
+          Err(e) if self.closed => {
+            self.close_active_stream()
+            return Err(e)
+          }
+          Err(_) => ()
+        }
+      }
+      if self.is_turn_aborted() {
+        self.close_active_stream()
+        return Ok(false)
+      }
+      match self.active_stream {
+        Some(cur) if cur.id == stream.id => self.finish_stream_eof(stream.id, "")?
+        _ => ()
+      }
+      Ok(stream.saw_bytes)
+    }
+    Err(e) => {
+      if self.is_turn_aborted() {
+        self.close_active_stream()
+        return Ok(false)
+      }
+      if host_runtime::cancelled(stop_tok) {
+        match self.active_stream {
+          Some(cur) if cur.id == stream.id => self.finish_stream_eof(stream.id, "cancelled")?
+          _ => ()
+        }
+        return Ok(true)
+      }
+      if is_stream_poll_timeout(e) {
+        return Ok(false)
+      }
+      match self.active_stream {
+        Some(cur) if cur.id == stream.id => self.finish_stream_eof(stream.id, e)?
+        _ => ()
+      }
+      Ok(stream.saw_bytes)
+    }
+  }
+}

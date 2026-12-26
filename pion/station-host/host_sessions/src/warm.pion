@@ -1078,8 +1078,7 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
     let plugin_fp = match generic_runtime_plugin(spec) {
       Some(pid) => match owner.failover.handoff_plugins {
         Some(pt) => {
-          let raw_ws = text_column(row, "ws")
-          let eff_ws = if raw_ws != "" && raw_ws != host_mesh::LOCAL_WORKSPACE { raw_ws } else { home_workspace(w, owner.data).unwrap_or("") }
+          let eff_ws = plugin_runtime_workspace(Some(w), owner.data, text_column(row, "ws"))
           match pt.policy(w, eff_ws) {
             Some(pol) => "|fp:" + host_plugins::RuntimeDriver::new(pt).fingerprint(eff_ws, pid, policy=Some(pol))
             None => "|fp:"
@@ -1305,6 +1304,59 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
                   }
                   return (WarmSessionResult::Done(Ok(())), ex)
                 }
+              }
+            }
+            if attempt_spec.runtime is Acp && attempt_spec.program == "" {
+              match generic_runtime_plugin(attempt_spec) {
+                Some(plugin_id) => {
+                  let eff_ws = plugin_runtime_workspace(Some(w), data, turn.input.ws)
+                  let agent = match agent_opened(turn, plugin_runtime_http_agent(w, attempt_spec, plugin_id, eff_ws, turn, stop, leave, profile_id=profile_id, plugins=plugins, vault=vault)) {
+                    Ok(a) => a
+                    Err(e) => return (WarmSessionResult::Done(Err(e)), true)
+                  }
+                  let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+                  let wait = match reactor {
+                    Ok(r) => r
+                    Err(err) => {
+                      let _ = (agent.close)(false)
+                      return (WarmSessionResult::Done(Err(err)), true)
+                    }
+                  }
+                  if !wait.add(w, box.fd, 1, net::EV_READ) {
+                    wait.close(w)
+                    let _ = (agent.close)(false)
+                    return (WarmSessionResult::Done(Err("cannot register warm HTTP runtime")), true)
+                  }
+                  let res = warm_session_run(
+                    stop,
+                    leave,
+                    turn,
+                    agent,
+                    told,
+                    fn() -> Bool {
+                      match wait.wait(w, -1) {
+                        Ok(events) => {
+                          for ev in events {
+                            if ev is Source(1, _) { return true }
+                          }
+                          false
+                        }
+                        Err(_) => false
+                      }
+                    },
+                    fn() -> Option[WarmTurn] { box.receive() },
+                    fn() -> Unit { box.stop() },
+                    fn(inbox : host_runtime::Mailbox[String]) -> Unit { inbox.release(w) },
+                    fn() -> Unit { () },
+                    fn() -> Bool { true },
+                    retry_open=can_retry,
+                    force_fold=fold_now,
+                    stamp=stamp,
+                  )
+                  wait.close(w)
+                  return (res.0, res.2)
+                }
+                None => ()
               }
             }
             let (argv, options) = warm_spawn_params(prepare_runner_binary(w, binary), runners, id, attempt_spec)

@@ -1,21 +1,16 @@
-// Resident `provider.runtime` session driver (`contributes.provider` of kind `runtime`, `stdio` + `ndjson`).
+// Resident `provider.runtime` session driver (`contributes.provider` of kind `runtime`, `stdio`/`ndjson` and
+// `http_sse`/`sse` or `ndjson`).
 //
 // Each `RuntimeSession` owns one thread-local `wasm_vm::WasmModule` (compiled once; never shared across threads because
 // `WasmModule` lazy lowering is lock-free and `!Send`), one resident `WasmInstance`, and calls `monoid_plugin_init` once
 // so session state lives in guest linear memory across turns and frames.
 //
-// Hot-path framing avoids JSON-in-JSON wrapping and artificial wait timers:
-// - 1 line <= 32 KiB -> `OP_RUNTIME_CHUNK_RAW`
-// - consecutive lines <= 32 KiB (up to 16 lines and 64 KiB per batch) -> `OP_RUNTIME_CHUNK_BATCH` (`\n`-joined)
-// - 1 line > 32 KiB -> host replaces every > 32 KiB JSON string value (never object keys, up to 16 slots) with a
-//   session-unique placeholder `$monoid_blob:<nonce>:<seq>$`, passes the compact line to `OP_RUNTIME_CHUNK_RAW`,
-//   restores placeholders into emitted non-`type` strings (capped at 4 MiB, re-validated and secret-checked), rejects
-//   any unresolved session placeholder in emitted events or outbound I/O/HTTP, and unconditionally clears all slots
-//   after the call.
+// Effect execution lives in `runtime_effects.pion`; streaming HTTP/SSE/NDJSON parsing and line batching live in
+// `runtime_stream.pion`; large >32 KiB string staging lives in `runtime_split.pion`.
 //
 // `cancel` keeps the session alive for trailing frames and later turns. `close` and fatal errors (`fail_and_release`)
-// unconditionally release guest linear memory (`release_memory`); traps are tracked in `local_traps.pion` and only a
-// clean non-error `turn.ended` or clean `close` clears the consecutive trap count.
+// unconditionally close any active HTTP stream and release guest linear memory (`release_memory`); traps are tracked in
+// `local_traps.pion` and only a clean non-error `turn.ended` or clean `close` clears the consecutive trap count.
 
 import "host_runtime"
 import "plugin_proto" as proto
@@ -31,9 +26,15 @@ pub let RUNTIME_SPLIT_THRESHOLD : Int = 32768
 pub let RUNTIME_BATCH_MAX_LINES : Int = 16
 /// Most total bytes coalesced into one `OP_RUNTIME_CHUNK_BATCH` call.
 pub let RUNTIME_BATCH_MAX_BYTES : Int = 65536
-/// Hard cap on a single raw NDJSON line or restored runtime event (4 MiB).
+/// Hard cap on a single raw line or restored runtime event (4 MiB).
 pub let MAX_RUNTIME_RAW_LINE_BYTES : Int = 4194304
 pub let RUNTIME_OP_MS : Int64 = 15000L
+/// Response-header wait budget for `RuntimeHttpStreamOpen` (thinking models may stall before headers arrive).
+pub let RUNTIME_STREAM_OPEN_MS : Int64 = 60000L
+/// Maximum number of `data:` lines allowed in a single SSE event before discarding it.
+pub let MAX_SSE_DATA_LINES : Int = 4096
+/// Maximum consecutive EOF-triggered stream reopens allowed in a single turn without a business event.
+pub let MAX_STREAM_REOPENS_PER_TURN : Int = 8
 pub let RUNTIME_TIMERS_MOST : Int = 4
 pub let RUNTIME_EMITS_PER_OP : Int = 64
 pub let RUNTIME_MAX_SLOTS : Int = 16
@@ -132,6 +133,20 @@ pub fn RuntimeDriver::has_capability(
   }
 }
 
+/// Fail-closed check whether `plugin_id` in `ws` is installed, usable, and declares runtime transport `transport`.
+pub fn RuntimeDriver::has_transport(
+  self : RuntimeDriver,
+  ws : String,
+  plugin_id : String,
+  transport : String,
+  policy~ : Option[reg::SafeModePolicy] = None,
+) -> Bool {
+  match self.resolve_info(ws, plugin_id, policy) {
+    Some((_, m)) => proto::runtime_has_transport(m, transport)
+    None => false
+  }
+}
+
 /// Stable warm-pool signature digest over `wasm_sha256`, `manifest_sha256`, and `granted_caps` (empty when unusable).
 pub fn RuntimeDriver::fingerprint(
   self : RuntimeDriver,
@@ -157,13 +172,27 @@ pub struct RuntimeSession {
   granted_caps : String
   wire : Wire
   env : CallEnv
+  plugin_config : proto::Json
   hard_stop : host_runtime::CancelToken
+  net_for_wake : Option[(Int) -> Result[Net, String]]
   hooks : RuntimeHooks
   given : Array[String]
   timers : Array[RuntimeTimer]
   body_slots : Map[String, String]
   blob_prefix : String
   mut next_blob_seq : Int64
+  mut next_stream_id : Int64
+  mut active_stream : Option[RuntimeHttpStream]
+  mut in_eof_callback : Bool
+  mut stream_reopens : Int
+  mut reopen_limited : Bool
+  mut turn_abort_stop : Option[host_runtime::CancelToken]
+  mut turn_stop : Option[host_runtime::CancelToken]
+  mut turn_net : Option[Net]
+  mut turn_wake : Int
+  mut wake_detach_pending : Bool
+  mut turn_cancel_end_pending : Bool
+  mut on_turn_dispatch : Option[() -> Unit]
   mut inst : Option[wasm_vm::WasmInstance]
   mut current_turn : Option[String]
   mut seq : Int64
@@ -197,7 +226,11 @@ pub fn RuntimeDriver::open_session(
   hooks : RuntimeHooks,
   resume_id~ : String = "",
   mcp_servers~ : Option[proto::Json] = None,
+  plugin_config~ : Option[proto::Json] = None,
+  transport~ : Option[String] = None,
   hard_stop~ : Option[host_runtime::CancelToken] = None,
+  via~ : Option[(String) -> String] = None,
+  net_for_wake~ : Option[(Int) -> Result[Net, String]] = None,
 ) -> Result[RuntimeSession, (String, String)] {
   let rk = match reckon(self.tools.data, ws, (policy_now)(), tally=Some(self.tools.tally)) {
     Ok(r) => r
@@ -209,6 +242,19 @@ pub fn RuntimeDriver::open_session(
     Err(why) => {
       let (code, detail) = runtime_refusal_code(rk, entry)
       return Err((if code != "" { code } else { "unauthorized" }, if detail != "" { detail } else { why }))
+    }
+  }
+  let chosen_transport = match transport {
+    Some(t) if t != "" => {
+      if !proto::runtime_has_transport(m, t) {
+        return Err(("unsupported_transport", "plugin `" + plugin_id + "` does not declare `" + t + "`"))
+      }
+      t
+    }
+    _ =>
+    match m.contributes.runtime {
+      Some(rt) if rt.transports.length() > 0 => rt.transports[0]
+      _ => "stdio"
     }
   }
   let (_, wasm) = match load_entry(self.tools.data, rk, plugin_id) {
@@ -251,13 +297,33 @@ pub fn RuntimeDriver::open_session(
     granted_caps: entry.granted_caps,
     wire,
     env,
+    plugin_config: plugin_config.unwrap_or(proto::obj([])),
     hard_stop: hard_stop.unwrap_or(env.stop),
+    net_for_wake: match net_for_wake {
+      Some(f) => Some(f)
+      None => match via {
+        Some(via_fn) => Some(fn(wake : Int) { system_net(wake, via_fn) })
+        None => None
+      }
+    },
     hooks,
     given: [],
     timers: [],
     body_slots: Map::new(),
     blob_prefix: BLOB_PREFIX + session_nonce + ":",
     next_blob_seq: 0L,
+    next_stream_id: 1L,
+    active_stream: None,
+    in_eof_callback: false,
+    stream_reopens: 0,
+    reopen_limited: false,
+    turn_abort_stop: None,
+    turn_stop: None,
+    turn_net: None,
+    turn_wake: -1,
+    wake_detach_pending: false,
+    turn_cancel_end_pending: false,
+    on_turn_dispatch: None,
     inst: Some(inst),
     current_turn: None,
     seq: 0L,
@@ -305,6 +371,7 @@ pub fn RuntimeDriver::open_session(
     ("sessionId", proto::js(session_id)),
     ("cwd", proto::js(cwd)),
     ("model", proto::js(model)),
+    ("transport", proto::js(chosen_transport)),
   ]
   if resume_id.length() > 0 {
     fs.push(("resumeId", proto::js(resume_id)))
@@ -315,8 +382,12 @@ pub fn RuntimeDriver::open_session(
       None => ()
     }
   }
-  match s.control_op(proto::OP_RUNTIME_OPEN, fs, RUNTIME_OP_MS, s.env.stop) {
-    Ok(_) => Ok(s)
+  s.begin_turn_cancel(s.env.stop)
+  match s.control_op(proto::OP_RUNTIME_OPEN, fs, RUNTIME_OP_MS, s.turn_stop_tok(), s.turn_net_now()) {
+    Ok(_) => {
+      s.end_turn_cancel()
+      Ok(s)
+    }
     Err(e) => {
       s.release()
       Err(runtime_split_err(e))
@@ -336,10 +407,21 @@ fn RuntimeSession::fuel_for_raw(self : RuntimeSession, payload_len : Int) -> Int
   least(max_i64(self.fuel_budget(), payload_len.to_int64() * RUNTIME_FUEL_PER_BYTE), RUNTIME_HOST_FUEL_MOST)
 }
 
-fn RuntimeSession::has_cap(self : RuntimeSession, cap : String) -> Bool {
+pub fn RuntimeSession::has_cap(self : RuntimeSession, cap : String) -> Bool {
   match self.m.contributes.runtime {
     Some(rt) => rt.capabilities.contains(cap)
     None => false
+  }
+}
+
+pub fn RuntimeSession::clear_timers(self : RuntimeSession) -> Unit {
+  self.timers.clear()
+}
+
+fn RuntimeSession::framing(self : RuntimeSession) -> String {
+  match self.m.contributes.runtime {
+    Some(rt) => rt.framing
+    None => "ndjson"
   }
 }
 
@@ -422,9 +504,12 @@ pub fn RuntimeSession::is_closed(self : RuntimeSession) -> Bool {
   self.closed
 }
 
-/// Unconditionally drops timers, pending body slots, and releases Wasm linear memory.
+/// Unconditionally closes any active HTTP stream, detaches turn cancel wakes, drops timers and pending body slots,
+/// and releases Wasm linear memory.
 pub fn RuntimeSession::release(self : RuntimeSession) -> Unit {
   self.closed = true
+  self.close_active_stream()
+  self.end_turn_cancel_force()
   self.timers.clear()
   self.body_slots.clear()
   match self.inst {
@@ -437,365 +522,14 @@ pub fn RuntimeSession::release(self : RuntimeSession) -> Unit {
   }
 }
 
-fn RuntimeSession::call_export(
+pub fn RuntimeSession::turn_start(
   self : RuntimeSession,
-  name : String,
-  args : Array[Int64],
-  text : String,
-  deadline : Int64,
-  stop_tok : host_runtime::CancelToken,
-  budget : Int64,
-) -> Result[String, String] {
-  if host_runtime::cancelled(stop_tok) {
-    return Err("stopped: the station is stopping")
-  }
-  if self.now() >= deadline {
-    return Err("timeout: runtime op exceeded its deadline")
-  }
-  let inst = match self.inst {
-    Some(i) => i
-    None => return Err("closed: the runtime session is closed")
-  }
-  inst.set_fuel(budget)
-  let b = text.to_bytes()
-  let p = match inst.put_bytes(b) {
-    Ok(p) => p
-    Err(t) => {
-      let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Trapped(t.to_string()))
-      return Err("plugin_failed: " + t.to_string())
-    }
-  }
-  let all = args.copy()
-  all.push(p)
-  all.push(b.length().to_int64())
-  let r = match inst.call(name, all) {
-    Ok(r) => {
-      self.last_fuel_used = budget - inst.fuel_remaining()
-      r
-    }
-    Err(t) => {
-      self.last_fuel_used = budget - inst.fuel_remaining()
-      let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Trapped(t.to_string()))
-      if is_quarantined_here(self.tools.data, self.ws, self.id, self.sha) {
-        self.quarantined = true
-      }
-      return Err("plugin_failed: " + t.to_string())
-    }
-  }
-  if inst.memory_size() > self.m.limits.max_memory_pages * 65536L {
-    let why = "memory grew past the manifest's " + self.m.limits.max_memory_pages.to_string() + " pages"
-    let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Trapped(why))
-    if is_quarantined_here(self.tools.data, self.ws, self.id, self.sha) {
-      self.quarantined = true
-    }
-    return Err("plugin_failed: " + why)
-  }
-  if r.length() != 1 {
-    let why = name + " answered no value"
-    let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Trapped(why))
-    return Err("plugin_failed: " + why)
-  }
-  let at = (r[0] >> 32) & 0xFFFFFFFFL
-  let n = (r[0] & 0xFFFFFFFFL).to_int()
-  if n > proto::MAX_RESULT_BYTES {
-    let _ = inst.free_ptr(at)
-    return Err("result_too_large: the plugin answered more than the host takes")
-  }
-  let out = match inst.read_mem(at, n) {
-    Ok(o) => o
-    Err(e) => {
-      let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Trapped(e))
-      return Err("plugin_failed: " + e)
-    }
-  }
-  let _ = inst.free_ptr(at)
-  Ok(out.to_string())
-}
-
-fn RuntimeSession::drive_invoke_inner(
-  self : RuntimeSession,
-  op : Int,
-  raw_text : String,
-  budget_ms : Int64,
-  stop_tok : host_runtime::CancelToken,
-  fuel_budget : Int64,
+  turn_id : String,
+  input : String,
+  turn_stop~ : Option[host_runtime::CancelToken] = None,
+  abort_stop~ : Option[host_runtime::CancelToken] = None,
+  on_dispatch~ : Option[() -> Unit] = None,
 ) -> Result[proto::Json, String] {
-  if self.closed {
-    return Err("closed: the runtime session is closed")
-  }
-  if !self.quarantined && is_quarantined_here(self.tools.data, self.ws, self.id, self.sha) {
-    self.quarantined = true
-  }
-  if self.quarantined {
-    self.fail_and_release("quarantined", "the plugin is quarantined here")
-    return Err("quarantined: the plugin is quarantined here")
-  }
-  self.emits = 0
-  let deadline = self.now() + budget_ms
-  self.invoke_count = self.invoke_count + 1
-  let mut answer = match self.call_export("monoid_plugin_invoke", [op.to_int64()], raw_text, deadline, stop_tok, fuel_budget) {
-    Ok(a) => a
-    Err(e) => {
-      let (code, msg) = runtime_split_err(e)
-      if code == "result_too_large" {
-        self.emit_error(code, msg)
-      } else if code != "stopped" {
-        self.fail_and_release(code, msg)
-      }
-      return Err(e)
-    }
-  }
-  let steps_most = least(self.m.limits.max_async_steps, HOST_STEPS_MOST)
-  let mut steps = 0L
-  while true {
-    let single_or_batch = steps == 0L && (op == proto::OP_RUNTIME_CHUNK_RAW || op == proto::OP_RUNTIME_CHUNK_BATCH)
-    let parse_nodes = if single_or_batch {
-      RUNTIME_SINGLE_LINE_MAX_NODES
-    } else {
-      proto::JSON_MAX_NODES
-    }
-    let (effects, state) = match proto::parse_result_limited(answer, parse_nodes) {
-      Ok(proto::InvokeResult::Pending(es, st)) => (es, st)
-      Ok(proto::InvokeResult::Done(d)) => return Ok(d)
-      Ok(proto::InvokeResult::Err(code, msg)) => {
-        let safe_msg = proto::redact_secrets(self.given, msg)
-        self.emit_error(code, safe_msg)
-        return Err(code + ": " + safe_msg)
-      }
-      Err(e) => {
-        if single_or_batch && e.contains("more than " + RUNTIME_SINGLE_LINE_MAX_NODES.to_string() + " values") {
-          self.emit_error("result_too_complex", e)
-          return Err("result_too_complex: " + e)
-        }
-        self.fail_and_release("bad_result", e)
-        return Err("bad_result: " + e)
-      }
-    }
-    if state != "" && steps >= steps_most {
-      let why = "more than " + steps_most.to_string() + " continuations"
-      self.fail_and_release("max_async_steps", why)
-      return Err("max_async_steps: " + why)
-    }
-    let raw_results = self.perform_all(effects, deadline, stop_tok)
-    if state == "" {
-      let mut first_err : Option[String] = None
-      for r in raw_results {
-        match r {
-          proto::AsyncResult::Failed(_, code, msg) => {
-            if code != "stopped" && !self.closed {
-              self.emit_error(code, msg)
-            }
-            if first_err.is_none() {
-              first_err = Some(code + ": " + proto::redact_secrets(self.given, msg))
-            }
-          }
-          _ => ()
-        }
-      }
-      return match first_err {
-        Some(e) => Err(e)
-        None => Ok(proto::Json::Null)
-      }
-    }
-    let reply_results : Array[proto::AsyncResult] = []
-    for r in raw_results {
-      if proto::async_result_id(r) != 0L {
-        reply_results.push(r)
-      }
-    }
-    let (results, _) = proto::withhold_secret_echoes(self.given, reply_results)
-    steps = steps + 1L
-    let next = match proto::async_request_json(state, results, self.now()) {
-      proto::Json::Obj(fs) => {
-        fs.push(("config", proto::obj([])))
-        proto::Json::Obj(fs)
-      }
-      j => j
-    }
-    let next_text = proto::json_text(next)
-    if proto::json_echoes_secret(self.given, next) || proto::echoes_secret(self.given, next_text) {
-      let why = "a continuation carrying a secret was withheld"
-      self.fail_and_release("secret_echo_blocked", why)
-      return Err("secret_echo_blocked: " + why)
-    }
-    let fuel = max_i64(fuel_budget, self.fuel_for_raw(next_text.length()))
-    let resume_deadline = max_i64(deadline, self.now() + RUNTIME_RESUME_GRACE_MS)
-    answer = match self.call_export("monoid_plugin_invoke", [proto::OP_ASYNC_COMPLETE.to_int64()], next_text, resume_deadline, stop_tok, fuel) {
-      Ok(a) => a
-      Err(e) => {
-        let (code, msg) = runtime_split_err(e)
-        if code == "result_too_large" {
-          self.emit_error(code, msg)
-        } else if code != "stopped" {
-          self.fail_and_release(code, msg)
-        }
-        return Err(e)
-      }
-    }
-  }
-  Err("unreachable: loop exited")
-}
-
-fn RuntimeSession::drive_invoke(
-  self : RuntimeSession,
-  op : Int,
-  raw_text : String,
-  budget_ms : Int64,
-  stop_tok : host_runtime::CancelToken,
-  fuel_budget : Int64,
-) -> Result[proto::Json, String] {
-  let out = self.drive_invoke_inner(op, raw_text, budget_ms, stop_tok, fuel_budget)
-  self.body_slots.clear()
-  out
-}
-
-fn RuntimeSession::control_op(
-  self : RuntimeSession,
-  op : Int,
-  fields : Array[(String, proto::Json)],
-  budget_ms : Int64,
-  stop_tok : host_runtime::CancelToken,
-) -> Result[proto::Json, String] {
-  let all = fields.copy()
-  all.push(("nowMs", proto::ji(self.now())))
-  all.push(("config", proto::obj([])))
-  match proto::op_wire(op) {
-    Some(w) =>
-    if w.request.contains("hostApi") {
-      for f in handshake(self.m, op) {
-        all.push(f)
-      }
-    }
-    None => ()
-  }
-  let req = proto::Json::Obj(all)
-  let text = proto::json_text(req)
-  if proto::json_echoes_secret(self.given, req) || proto::echoes_secret(self.given, text) {
-    self.emit_error("secret_echo_blocked", "a request carrying a secret was withheld")
-    return Err("secret_echo_blocked: a request carrying a secret was withheld")
-  }
-  self.drive_invoke(op, text, budget_ms, stop_tok, self.fuel_for_raw(text.length()))
-}
-
-fn RuntimeSession::perform_all(
-  self : RuntimeSession,
-  effects : Array[proto::Effect],
-  deadline : Int64,
-  stop_tok : host_runtime::CancelToken,
-) -> Array[proto::AsyncResult] {
-  let results : Array[proto::AsyncResult] = []
-  let mut awaiting = 0L
-  for e in effects {
-    let id = proto::effect_id(e)
-    let over = if host_runtime::cancelled(stop_tok) { "stopped" } else if self.now() >= deadline { "timeout" } else { "" }
-    // An event takes no time: what the plugin has already said (its turn's end too) still goes out.
-    let r = if over != "" && !(e is proto::Effect::RuntimeEmit(_, _)) {
-      proto::AsyncResult::Failed(id, over, "the runtime call is over")
-    } else {
-      match proto::check_effect(self.m, proto::OpClass::Runtime, e) {
-        Err(pe) => proto::AsyncResult::Failed(id, pe.code, pe.message)
-        Ok(_) =>
-        if proto::effect_awaits(e) && {
-          awaiting = awaiting + 1L
-          awaiting > self.m.limits.max_concurrent_ops
-        } {
-          proto::AsyncResult::Failed(id, "concurrency", "too many operations in flight")
-        } else {
-          self.perform(e, deadline, stop_tok)
-        }
-      }
-    }
-    results.push(r)
-  }
-  results
-}
-
-fn RuntimeSession::perform(
-  self : RuntimeSession,
-  e : proto::Effect,
-  deadline : Int64,
-  stop_tok : host_runtime::CancelToken,
-) -> proto::AsyncResult {
-  let failed = fn(id : Int64, code : String, msg : String) { proto::AsyncResult::Failed(id, code, msg) }
-  let id_of = self.id
-  let secret = fn(key : String, host : String) { (self.env.secret)(id_of, key, host) }
-  match e {
-    proto::Effect::RuntimeIoWrite(id, data) =>
-    if self.closed {
-      failed(id, "closed", "the session is closed")
-    } else if data.contains(self.blob_prefix) {
-      failed(id, "unresolved_blob_placeholder", "runtime frame carried an unresolved blob placeholder")
-    } else if proto::echoes_secret(self.given, data) {
-      failed(id, "secret_echo_blocked", "runtime frame carried a secret and was withheld")
-    } else {
-      match (self.hooks.io_write)(data) {
-        Ok(_) => proto::AsyncResult::Ack(id)
-        Err(msg) => failed(id, "io_write_failed", msg)
-      }
-    }
-    proto::Effect::RuntimeEmit(id, ev) => {
-      let is_turn_ended = proto::jstr_or(ev, "type", "") == "turn.ended"
-      if self.closed {
-        failed(id, "closed", "the session is closed")
-      } else if self.emits >= RUNTIME_EMITS_PER_OP && !is_turn_ended {
-        failed(id, "rate_limited", "at most " + RUNTIME_EMITS_PER_OP.to_string() + " runtime events an op")
-      } else if proto::json_echoes_secret(self.given, ev) {
-        failed(id, "secret_echo_blocked", "runtime event carried a secret and was withheld")
-      } else {
-        let restored = match restore_event_blobs(ev, self.body_slots, self.blob_prefix, proto::MAX_RUNTIME_RESTORED_BYTES) {
-          Ok(r) => r
-          Err((code, msg)) => return failed(id, code, msg)
-        }
-        if proto::json_echoes_secret(self.given, restored) {
-          return failed(id, "secret_echo_blocked", "runtime event carried a secret and was withheld")
-        }
-        self.emits = self.emits + 1
-        if is_turn_ended {
-          let ev_tid = proto::jstr_or(restored, "turnId", "")
-          if ev_tid.length() > 0 && self.current_turn == Some(ev_tid) {
-            self.current_turn = None
-            if proto::jstr_or(restored, "stopReason", "") != "error" {
-              let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Answered(proto::InvokeResult::Done(proto::Json::Null)))
-            }
-          }
-        }
-        (self.hooks.emit)(restored)
-        proto::AsyncResult::Ack(id)
-      }
-    }
-    proto::Effect::HttpRequest(id, method, url, hs, body, secret_ref, enc) => {
-      if url.contains(self.blob_prefix) || body.contains(self.blob_prefix) {
-        return failed(id, "unresolved_blob_placeholder", "runtime http request carried an unresolved blob placeholder")
-      }
-      for h in hs {
-        if h.name.contains(self.blob_prefix) || h.value.contains(self.blob_prefix) {
-          return failed(id, "unresolved_blob_placeholder", "runtime http request carried an unresolved blob placeholder")
-        }
-      }
-      let seen : Array[String] = []
-      let res = match begin_fetch(self.m, method, url, hs, body, secret_ref, secret, self.env.net, seen, deadline, stop_tok, self.env.clock, body_encoding=enc) {
-        Ok(f) => f.finish()
-        Err(pe) => Err(pe)
-      }
-      self.remember_given(seen)
-      match res {
-        Ok((status, rh, rb)) => proto::AsyncResult::HttpResponse(id, status, rh, rb)
-        Err(pe) => failed(id, pe.code, pe.message)
-      }
-    }
-    proto::Effect::SetTimer(id, delay) =>
-    if self.timers.length() >= RUNTIME_TIMERS_MOST {
-      failed(id, "timer_limit", "a session keeps at most " + RUNTIME_TIMERS_MOST.to_string() + " timers")
-    } else {
-      self.seq = self.seq + 1L
-      self.timers.push(RuntimeTimer::{ id, due: self.now() + (if delay < MIN_TIMER_MS { MIN_TIMER_MS } else { delay }), seq: self.seq })
-      proto::AsyncResult::Ack(id)
-    }
-    _ => failed(proto::effect_id(e), "effect_forbidden", "not a runtime session's effect")
-  }
-}
-
-pub fn RuntimeSession::turn_start(self : RuntimeSession, turn_id : String, input : String) -> Result[proto::Json, String] {
   self.check_still_allowed()?
   if self.current_turn.is_some() {
     return Err("turn_busy: a turn is already active")
@@ -805,18 +539,32 @@ pub fn RuntimeSession::turn_start(self : RuntimeSession, turn_id : String, input
     self.emit_error("input_too_large", why)
     return Err("input_too_large: " + why)
   }
+  self.close_active_stream()
+  self.clear_timers()
+  self.stream_reopens = 0
+  match (turn_stop, abort_stop) {
+    (Some(tok), _) => self.begin_turn_cancel(tok, abort_stop=abort_stop)
+    (None, Some(a)) => self.begin_turn_cancel(a, abort_stop=Some(a))
+    (None, None) => ()
+  }
+  self.on_turn_dispatch = on_dispatch
   self.current_turn = Some(turn_id)
   let out = self.control_op(
     proto::OP_RUNTIME_TURN_START,
     [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id)), ("input", proto::js(input))],
     RUNTIME_OP_MS,
-    self.env.stop,
+    self.turn_stop_tok(),
+    self.turn_net_now(),
   )
+  self.on_turn_dispatch = None
   match out {
     Ok(_) => out
     Err(_) => {
       if self.current_turn == Some(turn_id) {
         self.current_turn = None
+      }
+      if self.active_stream.is_none() {
+        self.end_turn_cancel()
       }
       out
     }
@@ -837,12 +585,13 @@ pub fn RuntimeSession::steer(self : RuntimeSession, turn_id : String, input : St
     proto::OP_RUNTIME_STEER,
     [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id)), ("input", proto::js(input))],
     RUNTIME_OP_MS,
-    self.env.stop,
+    self.turn_stop_tok(),
+    self.turn_net_now(),
   )
 }
 
-/// Sends `OP_RUNTIME_CANCEL` using `hard_stop` (so graceful shutdown can still cancel) and keeps the session alive
-/// for trailing agent frames and subsequent turns.
+/// Sends `OP_RUNTIME_CANCEL` using `hard_stop` and `env.net` (so graceful shutdown and post-Stop cleanup can still
+/// reach the remote endpoint) and keeps the session alive for trailing frames and subsequent turns.
 pub fn RuntimeSession::cancel(self : RuntimeSession, turn_id : String, reason~ : String = "") -> Result[proto::Json, String] {
   if self.closed {
     return Ok(proto::Json::Null)
@@ -854,41 +603,56 @@ pub fn RuntimeSession::cancel(self : RuntimeSession, turn_id : String, reason~ :
   if reason.length() > 0 {
     fs.push(("reason", proto::js(reason)))
   }
-  self.control_op(proto::OP_RUNTIME_CANCEL, fs, STOP_BUDGET_MS, self.hard_stop)
+  self.control_op(proto::OP_RUNTIME_CANCEL, fs, STOP_BUDGET_MS, self.hard_stop, self.env.net)
 }
 
-pub fn RuntimeSession::compact(self : RuntimeSession, reason~ : String = "", turn_id~ : String = "") -> Result[proto::Json, String] {
+pub fn RuntimeSession::compact(
+  self : RuntimeSession,
+  reason~ : String = "",
+  turn_id~ : String = "",
+  turn_stop~ : Option[host_runtime::CancelToken] = None,
+  abort_stop~ : Option[host_runtime::CancelToken] = None,
+) -> Result[proto::Json, String] {
   self.check_still_allowed()?
   if !self.has_cap("compact") {
     return Err("unsupported_capability: runtime does not declare `compact`")
   }
-  if turn_id.length() > 0 {
-    if self.current_turn.is_some() {
-      return Err("turn_busy: a turn is already active")
-    }
-    self.current_turn = Some(turn_id)
+  if turn_id.length() == 0 {
+    return Err("bad_request: compact requires a non-empty turnId")
   }
-  let fs : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session_id))]
-  if turn_id.length() > 0 {
-    fs.push(("turnId", proto::js(turn_id)))
+  if self.current_turn.is_some() {
+    return Err("turn_busy: a turn is already active")
   }
+  self.close_active_stream()
+  self.clear_timers()
+  self.stream_reopens = 0
+  match (turn_stop, abort_stop) {
+    (Some(tok), _) => self.begin_turn_cancel(tok, abort_stop=abort_stop)
+    (None, Some(a)) => self.begin_turn_cancel(a, abort_stop=Some(a))
+    (None, None) => ()
+  }
+  self.current_turn = Some(turn_id)
+  let fs : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session_id)), ("turnId", proto::js(turn_id))]
   if reason.length() > 0 {
     fs.push(("reason", proto::js(reason)))
   }
-  let out = self.control_op(proto::OP_RUNTIME_COMPACT, fs, RUNTIME_OP_MS, self.env.stop)
+  let out = self.control_op(proto::OP_RUNTIME_COMPACT, fs, RUNTIME_OP_MS, self.turn_stop_tok(), self.turn_net_now())
   match out {
     Ok(_) => out
     Err(_) => {
-      if turn_id.length() > 0 && self.current_turn == Some(turn_id) {
+      if self.current_turn == Some(turn_id) {
         self.current_turn = None
+      }
+      if self.active_stream.is_none() {
+        self.end_turn_cancel()
       }
       out
     }
   }
 }
 
-/// Sends `OP_RUNTIME_CLOSE` using `hard_stop` if still open, clears trap streak on clean close, and unconditionally
-/// releases linear memory.
+/// Sends `OP_RUNTIME_CLOSE` using `hard_stop` and `env.net` if still open, clears trap streak on clean close, and
+/// unconditionally closes any active HTTP stream and releases linear memory.
 pub fn RuntimeSession::close(self : RuntimeSession, reason~ : String = "") -> Result[proto::Json, String] {
   if self.closed {
     return Ok(proto::Json::Null)
@@ -897,124 +661,12 @@ pub fn RuntimeSession::close(self : RuntimeSession, reason~ : String = "") -> Re
   if reason.length() > 0 {
     fs.push(("reason", proto::js(reason)))
   }
-  let out = self.control_op(proto::OP_RUNTIME_CLOSE, fs, STOP_BUDGET_MS, self.hard_stop)
+  let out = self.control_op(proto::OP_RUNTIME_CLOSE, fs, STOP_BUDGET_MS, self.hard_stop, self.env.net)
   if out is Ok(_) {
     let _ = self.tools.kept(self.ws, self.id, self.sha, Ran::Answered(proto::InvokeResult::Done(proto::Json::Null)))
   }
   self.release()
   out
-}
-
-fn RuntimeSession::flush_batch(self : RuntimeSession, batch : Array[String]) -> Result[Unit, String] {
-  if batch.length() == 0 {
-    return Ok(())
-  }
-  let (op, payload) = if batch.length() == 1 {
-    (proto::OP_RUNTIME_CHUNK_RAW, batch[0])
-  } else {
-    (proto::OP_RUNTIME_CHUNK_BATCH, batch.join("\n"))
-  }
-  batch.clear()
-  let _ = self.drive_invoke(op, payload, RUNTIME_OP_MS, self.env.stop, self.fuel_for_raw(payload.length()))?
-  Ok(())
-}
-
-fn RuntimeSession::feed_large_line(self : RuntimeSession, line : String) -> Result[Unit, String] {
-  let seq = [self.next_blob_seq]
-  let (compact, staged) = stage_large_json_strings(line, RUNTIME_SPLIT_THRESHOLD, self.blob_prefix, seq, RUNTIME_MAX_SLOTS)
-  self.next_blob_seq = seq[0]
-  if (if staged.length() > 0 { compact.length() } else { line.length() }) > RUNTIME_LINE_REST_MOST {
-    let why = "runtime line exceeds " + RUNTIME_LINE_REST_MOST.to_string() + " bytes beside its long strings"
-    self.emit_error("line_too_large", why)
-    return Err("line_too_large: " + why)
-  }
-  if staged.length() > 0 {
-    for tok in staged.keys() {
-      let body = staged.get(tok).unwrap_or("")
-      if proto::echoes_secret(self.given, body) {
-        self.emit_error("secret_echo_blocked", "runtime frame carried a secret and was dropped")
-        return Ok(())
-      }
-    }
-    if proto::echoes_secret(self.given, compact) {
-      self.emit_error("secret_echo_blocked", "runtime frame carried a secret and was dropped")
-      return Ok(())
-    }
-    for tok in staged.keys() {
-      self.body_slots.set(tok, staged.get(tok).unwrap_or(""))
-    }
-    let _ = self.drive_invoke(proto::OP_RUNTIME_CHUNK_RAW, compact, RUNTIME_OP_MS, self.env.stop, self.fuel_for_raw(compact.length()))?
-    return Ok(())
-  }
-  let _ = self.drive_invoke(proto::OP_RUNTIME_CHUNK_RAW, line, RUNTIME_OP_MS, self.env.stop, self.fuel_for_raw(line.length()))?
-  Ok(())
-}
-
-/// Feeds already-delimited NDJSON lines without wait timers:
-/// - lines > 4 MiB emit visible `error` and return `Err` without trapping
-/// - lines echoing a secret emit visible `error` and are dropped without closing the session
-/// - small lines are micro-batched up to 16 lines and 64 KiB
-/// - lines > 32 KiB have > 32 KiB JSON string values staged behind random placeholders over `OP_RUNTIME_CHUNK_RAW`.
-pub fn RuntimeSession::feed_lines(self : RuntimeSession, lines : Array[String]) -> Result[Unit, String] {
-  if self.closed {
-    return Err("closed: the runtime session is closed")
-  }
-  // One line refused is reported and passed over: later lines in the same read (including `turn.ended`) still run.
-  let errs : Array[String] = []
-  let batch : Array[String] = []
-  let mut batch_bytes = 0
-  for line in lines {
-    if self.closed {
-      break
-    }
-    if line.length() == 0 {
-      continue
-    }
-    if line.length() > MAX_RUNTIME_RAW_LINE_BYTES {
-      keep_err(errs, self.flush_batch(batch))
-      batch_bytes = 0
-      if !self.closed {
-        let why = "runtime line exceeds " + MAX_RUNTIME_RAW_LINE_BYTES.to_string() + " bytes"
-        self.emit_error("line_too_large", why)
-        errs.push("line_too_large: " + why)
-      }
-      continue
-    }
-    if proto::echoes_secret(self.given, line) {
-      keep_err(errs, self.flush_batch(batch))
-      batch_bytes = 0
-      if !self.closed {
-        self.emit_error("secret_echo_blocked", "runtime frame carried a secret and was dropped")
-      }
-      continue
-    }
-    if line.length() > RUNTIME_SPLIT_THRESHOLD {
-      keep_err(errs, self.flush_batch(batch))
-      batch_bytes = 0
-      if !self.closed {
-        keep_err(errs, self.feed_large_line(line))
-      }
-    } else {
-      let add_bytes = if batch.length() == 0 { line.length() } else { line.length() + 1 }
-      if batch.length() >= RUNTIME_BATCH_MAX_LINES || (batch.length() > 0 && batch_bytes + add_bytes > RUNTIME_BATCH_MAX_BYTES) {
-        keep_err(errs, self.flush_batch(batch))
-        batch_bytes = 0
-      }
-      batch_bytes = batch_bytes + (if batch.length() == 0 { line.length() } else { line.length() + 1 })
-      batch.push(line)
-    }
-  }
-  if !self.closed {
-    keep_err(errs, self.flush_batch(batch))
-  }
-  if errs.length() > 0 { Err(errs[0]) } else { Ok(()) }
-}
-
-fn keep_err(errs : Array[String], r : Result[Unit, String]) -> Unit {
-  match r {
-    Ok(_) => ()
-    Err(e) => errs.push(e)
-  }
 }
 
 pub fn RuntimeSession::next_due(self : RuntimeSession) -> Int64 {
@@ -1032,6 +684,7 @@ pub fn RuntimeSession::next_due(self : RuntimeSession) -> Int64 {
 
 pub fn RuntimeSession::fire_due(self : RuntimeSession) -> Result[Unit, String] {
   let set_before = self.seq
+  let mut first_err : Option[String] = None
   while !self.closed {
     let now = self.now()
     let mut best = -1
@@ -1051,7 +704,22 @@ pub fn RuntimeSession::fire_due(self : RuntimeSession) -> Result[Unit, String] {
         self.timers.push(x)
       }
     }
-    let _ = self.control_op(proto::OP_RUNTIME_TIMER, [("sessionId", proto::js(self.session_id)), ("timer", proto::ji(t.id))], RUNTIME_OP_MS, self.env.stop)?
+    match self.control_op(
+      proto::OP_RUNTIME_TIMER,
+      [("sessionId", proto::js(self.session_id)), ("timer", proto::ji(t.id))],
+      RUNTIME_OP_MS,
+      self.turn_stop_tok(),
+      self.turn_net_now(),
+    ) {
+      Ok(_) => ()
+      Err(e) =>
+      if first_err.is_none() {
+        first_err = Some(e)
+      }
+    }
   }
-  Ok(())
+  match first_err {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
 }

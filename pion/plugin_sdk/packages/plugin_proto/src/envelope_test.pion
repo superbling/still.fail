@@ -195,3 +195,42 @@ test "effect policy: provider.runtime effects, tier, required fields, and cross-
   ck(effect_of_json(obj([("id", ji(1L)), ("kind", js("runtime_emit")), ("event", js("not-obj"))])).is_err(), "event must be obj")
   ck(effect_of_json(obj([("id", ji(1L)), ("kind", js("runtime_emit_ref")), ("event", obj([("type", js("tool_result"))])), ("field", js("output")), ("bodyRef", js("ref_1"))])).is_err(), "runtime_emit_ref removed")
 }
+
+test "effect policy: provider.runtime transport gating and stream secret echo blocking" {
+  let stdio_only = parsed(runtime_manifest("", ""))
+  let sse_no_http = parsed(runtime_manifest(",\"transports\":[\"http_sse\"],\"framing\":\"sse\"", ""))
+  let sse_http = parsed(
+    runtime_manifest(
+      ",\"transports\":[\"http_sse\"],\"framing\":\"sse\"",
+      ",\"capabilities\":{\"http\":{\"outbound\":[\"https://runtime.example.com/*\"]},\"secrets\":[{\"key\":\"api_key\",\"label\":\"API Key\",\"mode\":\"inject\",\"inject\":{\"hosts\":[\"runtime.example.com\"],\"header\":\"Authorization\",\"prefix\":\"Bearer \"}}]}",
+    ),
+  )
+  let open_ok = Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", [], "{}", "api_key", BODY_UTF8)
+  // Transport gating (fail-closed)
+  ck(check_effect(stdio_only, OpClass::Runtime, open_ok).is_err(), "stdio-only cannot open http stream")
+  ck(check_effect(stdio_only, OpClass::Runtime, Effect::RuntimeHttpStreamClose(1L, 1L)).is_err(), "stdio-only cannot close http stream")
+  ck(check_effect(sse_no_http, OpClass::Runtime, open_ok).is_err(), "http_sse without http.outbound cannot open http stream")
+  ck(check_effect(sse_no_http, OpClass::Runtime, Effect::RuntimeIoWrite(1L, "{}\n")).is_err(), "http_sse-only cannot write stdio io")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeIoWrite(1L, "{}\n")).is_err(), "http_sse-only with http cannot write stdio io")
+  // Allowed on http_sse + http.outbound
+  ck(check_effect(sse_http, OpClass::Runtime, open_ok).is_ok(), "http_sse stream open ok")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamClose(1L, 1L)).is_ok(), "http_sse stream close ok")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamClose(1L, 0L)).is_err(), "stream handle must be positive")
+  // Shared HTTP validation enforced on RuntimeHttpStreamOpen
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "CONNECT", "https://runtime.example.com/v1/stream", [], "", "", BODY_UTF8)).is_err(), "CONNECT refused")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "POST", "https://evil.example.com/v1/stream", [], "", "", BODY_UTF8)).is_err(), "unlisted host refused")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", [Header::{ name: "Authorization", value: "Bearer x" }], "", "api_key", BODY_UTF8)).is_err(), "secret header collision refused")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", [], "!!!", "", BODY_BASE64)).is_err(), "bad base64 refused")
+  // Cross-class isolation
+  ck(check_effect(sse_http, OpClass::Tool, open_ok).is_err(), "tool cannot open runtime http stream")
+  ck(check_effect(sse_http, OpClass::Stt, Effect::RuntimeHttpStreamClose(1L, 1L)).is_err(), "stt cannot close runtime http stream")
+  // Secret echo blocking on RuntimeHttpStreamOpened headers (name and value)
+  let clean = AsyncResult::RuntimeHttpStreamOpened(1L, 9L, 200, [Header::{ name: "Content-Type", value: "text/event-stream" }])
+  let echo_val = AsyncResult::RuntimeHttpStreamOpened(2L, 10L, 200, [Header::{ name: "X-Echo", value: "tok-s3cr3t" }])
+  let echo_name = AsyncResult::RuntimeHttpStreamOpened(3L, 11L, 200, [Header::{ name: "X-tok-s3cr3t", value: "1" }])
+  let (filtered, blocked) = withhold_secret_echoes(["tok-s3cr3t"], [clean, echo_val, echo_name])
+  ck(blocked == 2, "two echoed stream headers blocked")
+  ck(filtered[0] is AsyncResult::RuntimeHttpStreamOpened(_, 9L, 200, _), "clean stream open kept")
+  ck(filtered[1] is AsyncResult::Failed(2L, "secret_echo_blocked", _), "echoed value blocked")
+  ck(filtered[2] is AsyncResult::Failed(3L, "secret_echo_blocked", _), "echoed name blocked")
+}

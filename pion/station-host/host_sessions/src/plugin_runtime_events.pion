@@ -36,6 +36,7 @@ struct PluginRuntimeState {
   mut active_turn_id : String
   mut turn_ended : Option[String]
   mut last_error : Option[(String, String)]
+  mut process_exit_error : Option[String]
   mut said_seq : Int
   mut open_text_id : String
   mut open_think_id : String
@@ -83,6 +84,7 @@ fn PluginRuntimeState::new(
     active_turn_id: "",
     turn_ended: None,
     last_error: None,
+    process_exit_error: None,
     said_seq: 0,
     open_text_id: "",
     open_think_id: "",
@@ -232,8 +234,14 @@ fn PluginRuntimeState::write_end(self : PluginRuntimeState, status : String, err
 }
 
 fn PluginRuntimeState::reset_turn_buffers(self : PluginRuntimeState) -> Unit {
+  // Keep synchronous events emitted during `open_session` (e.g. `session.ready`) until the session is ready;
+  // between completed turns, clear any stale buffered events.
+  if self.ready {
+    self.events_buf.clear()
+  }
   self.turn_ended = None
   self.last_error = None
+  self.process_exit_error = None
   self.open_text_id = ""
   self.open_think_id = ""
   self.phase = ""
@@ -255,7 +263,7 @@ fn PluginRuntimeState::open_transcript(self : PluginRuntimeState, input : Runner
     take_generic_transcript(self.kept, self.resumed_id, raw_sid)?
     self.generic_id = self.resumed_id
   } else {
-    if self.resumed_raw != "" {
+    if self.resumed_raw != "" || self.resumed_id != "" {
       self.resume_lost = true
     }
     let id = match locate::encode_acp_session_id(fresh_id(), self.profile_id, raw_sid) {
@@ -434,9 +442,18 @@ fn PluginRuntimeState::drain_events(
   if self.events_buf.length() == 0 { return Ok(()) }
   let batch = self.events_buf.copy()
   self.events_buf.clear()
-  for ev in batch {
+  for i in 0..<batch.length() {
+    let ev = batch[i]
+    if self.turn_ended.is_some() {
+      let typ = proto::jstr_or(ev, "type", "")
+      if typ == "error" || typ == "usage" {
+        // Preserve same-batch trailing error/usage instead of silently dropping them after turn.ended.
+        self.handle_event(ev, input, stall, now_ms, wall_ms)?
+      }
+      // Drop any other trailing events in the same batch after turn.ended so they cannot leak into the next turn.
+      continue
+    }
     self.handle_event(ev, input, stall, now_ms, wall_ms)?
-    if self.turn_ended.is_some() { break }
   }
   Ok(())
 }
