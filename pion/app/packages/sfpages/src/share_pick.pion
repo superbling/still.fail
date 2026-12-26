@@ -585,9 +585,11 @@ pub fn profiles_batch_why(row : ProfileRow) -> String {
 }
 
 ///|
-/// A batch of 分享 / 停止分享 waiting its turn: its calls, who is told as it ends, and whether its page is still there.
-/// Kept as plain data (never a closure that runs it), so what waits holds nothing that holds it back.
+/// A batch of 分享 / 停止分享 waiting its turn: the bar's key it was asked by, its calls, who is told as it ends, and
+/// whether its page is still there. Kept as plain data (never a closure that runs it), so what waits holds nothing that
+/// holds it back.
 pub struct ShareBatch {
+  by : BatchKey
   calls : Array[(String, String, codec::Json)]
   done : (Array[String]) -> Unit
   still_here : () -> Bool
@@ -597,22 +599,22 @@ pub struct ShareBatch {
 ///|
 /// A batch of 分享 / 停止分享 run: at once, nothing locked while it goes (each row's sharing shown as asked where the
 /// core shows it at once); one asked while another runs goes after it, in the order asked, so a core that writes as it
-/// is answered takes them in that order too. `sharing` says one runs, for its button's progress.
-fn share_batch_go(core : settings::Core, calls : Array[(String, String, codec::Json)], sharing : signals::Signal[Bool], waiting : Array[ShareBatch], done : (Array[String]) -> Unit, still_here : () -> Bool, watch? : ProfileWatch) -> Unit {
-  if signals::untracked(fn() { sharing.get() }) {
-    waiting.push(ShareBatch::{ calls, done, still_here, watch })
-  } else {
-    share_batch_run(core, ShareBatch::{ calls, done, still_here, watch }, sharing, waiting)
-  }
+/// is answered takes them in that order too. `batch` says one runs, for the progress of the key it was asked by (`by`).
+fn share_batch_go(core : settings::Core, batch : ProfilesBatch, by : BatchKey, calls : Array[(String, String, codec::Json)], done : (Array[String]) -> Unit, still_here : () -> Bool, watch? : ProfileWatch) -> Unit {
+  let asked = ShareBatch::{ by, calls, done, still_here, watch }
+  if signals::untracked(fn() { batch.sharing.get() }) { batch.share_waiting.push(asked) } else { share_batch_run(core, batch, asked) }
 }
 
 ///|
-fn share_batch_run(core : settings::Core, batch : ShareBatch, sharing : signals::Signal[Bool], waiting : Array[ShareBatch]) -> Unit {
-  let calls = batch.calls
-  let done = batch.done
-  let still_here = batch.still_here
-  sharing.set(true)
-  batch_each(core, calls, watch?=batch.watch, fn(failed) {
+fn share_batch_run(core : settings::Core, batch : ProfilesBatch, now : ShareBatch) -> Unit {
+  let calls = now.calls
+  let done = now.done
+  let still_here = now.still_here
+  let waiting = batch.share_waiting
+  // (whose key it is told as it begins: one asked while another ran, or in a dialog open since before it ended)
+  batch.by.set(now.by)
+  batch.sharing.set(true)
+  batch_each(core, calls, watch?=now.watch, fn(failed) {
     if signals::untracked(still_here) {
       batch_said(core, calls.length(), failed, sf::t("web-pages.profiles.batch.done", args=[("n", calls.length().to_string())]))
       done(collections::arr_map(failed, fn(f) { f.0 }))
@@ -628,9 +630,9 @@ fn share_batch_run(core : settings::Core, batch : ShareBatch, sharing : signals:
       for w in rest {
         waiting.push(w)
       }
-      share_batch_run(core, next, sharing, waiting)
+      share_batch_run(core, batch, next)
     } else {
-      sharing.set(false)
+      batch.sharing.set(false)
     }
   })
 }
@@ -659,8 +661,9 @@ fn batch_said(core : settings::Core, n : Int, failed : Array[(String, String)], 
 ///   until user explicitly chooses a policy).
 /// Where some of them have their own list and the batch's `edit` is given, 在现有基础上增减 too: the stations ticked
 /// added to or taken from each such list alone, through `edit`'s plan (pb_make_plan, pb_share_delta), never the list
-/// written whole. `skipped`: the accounts selected that cannot be shared, said in its description.
-pub fn pick_stations_many(core : settings::Core, rows : Array[ProfileRow], stations : Array[codec::Json], sharing : signals::Signal[Bool], waiting : Array[ShareBatch], done : (Array[String]) -> Unit, edit? : ProfileEdit, skipped? : Int, still_here? : () -> Bool, watch? : ProfileWatch, opens_adjusting? : Bool) -> Unit {
+/// written whole. What it asks runs in `batch`, as its 分享's. `skipped`: the accounts selected that cannot be shared,
+/// said in its description.
+pub fn pick_stations_many(core : settings::Core, rows : Array[ProfileRow], stations : Array[codec::Json], batch : ProfilesBatch, done : (Array[String]) -> Unit, edit? : ProfileEdit, skipped? : Int, still_here? : () -> Bool, watch? : ProfileWatch, opens_adjusting? : Bool) -> Unit {
   let skipped = match skipped { Some(x) => x, None => 0 }
   let opens_adjusting = match opens_adjusting { Some(x) => x, None => false }
   let still_here = match still_here { Some(x) => x, None => fn() { true } }
@@ -769,7 +772,7 @@ pub fn pick_stations_many(core : settings::Core, rows : Array[ProfileRow], stati
   if opens_adjusting && adjust is Some(_) {
     pick.mode.set(Adjust)
   }
-  let stop = fn() { stop_sharing_many(core, rows, sharing, waiting, done, still_here=still_here, watch?=watch) }
+  let stop = fn() { stop_sharing_many(core, rows, batch, .Share, done, still_here=still_here, watch?=watch) }
   open_dialog_nodes(title, description=description, steps=true, fn(v, shut) {
     // (a Claude subscription's risk its one note: whom it shares the description says)
     if claude {
@@ -809,7 +812,7 @@ pub fn pick_stations_many(core : settings::Core, rows : Array[ProfileRow], stati
       if stations.is_empty() || !signals::untracked(still_here) {
         return
       }
-      share_batch_go(core, share_many_calls(pick, rows), sharing, waiting, done, still_here, watch?=watch)
+      share_batch_go(core, batch, .Share, share_many_calls(pick, rows), done, still_here, watch?=watch)
     }, tone=.Primary, disabled=fn() {
       if pick.mode.get() == Adjust {
         match adjust_plan {
@@ -832,12 +835,12 @@ pub fn pick_stations_many_fixture(core : settings::Core, rows : Array[ProfileRow
   let batch = ProfilesBatch::new()
   let here : settings::Here = settings::Here::{ workspace: ws, name: "", sub: "", email: "", person: "", picture: "" }
   let edit = ProfileEdit::{ core, here, rows, current: fn(_) { Option::None }, stations: fn() { stations }, valid: fn() { true }, batch, done: fn(_) { () } }
-  pick_stations_many(core, rows, stations, batch.sharing, batch.share_waiting, fn(_) { () }, edit=edit, opens_adjusting=adjusting)
+  pick_stations_many(core, rows, stations, batch, fn(_) { () }, edit=edit, opens_adjusting=adjusting)
 }
 
 ///|
-/// Batch 停止分享 for `rows`: confirms once, then stops sharing each shared row.
-pub fn stop_sharing_many(core : settings::Core, rows : Array[ProfileRow], sharing : signals::Signal[Bool], waiting : Array[ShareBatch], done : (Array[String]) -> Unit, still_here? : () -> Bool, watch? : ProfileWatch) -> Unit {
+/// Batch 停止分享 for `rows`: confirms once, then stops sharing each shared row, in `batch` as its key `by` asked it.
+pub fn stop_sharing_many(core : settings::Core, rows : Array[ProfileRow], batch : ProfilesBatch, by : BatchKey, done : (Array[String]) -> Unit, still_here? : () -> Bool, watch? : ProfileWatch) -> Unit {
   let still_here = match still_here { Some(v) => v, None => fn() { true } }
 
   let shared = collections::arr_filter(rows, fn(r) { r.can_share && r.shared })
@@ -855,7 +858,7 @@ pub fn stop_sharing_many(core : settings::Core, rows : Array[ProfileRow], sharin
         settings::obj([("station", settings::str(r.station)), ("id", settings::str(r.id)), ("on", codec::Json::False)]),
       )
     })
-    share_batch_go(core, calls, sharing, waiting, done, still_here, watch?=watch)
+    share_batch_go(core, batch, by, calls, done, still_here, watch?=watch)
   }, danger=true, facts=[(sf::t("common.confirmFact.count"), shared.length().to_string())])
 }
 
