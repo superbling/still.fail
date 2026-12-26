@@ -431,13 +431,130 @@ test "share.status ProfileDoor.done priority agy check success is not overwritte
   let _ = door.done(w, db, owner, Checked(jobs3[0].ask, "a1", ok_chk, false, t3, "", fresh_quota), overview)
   ssrl_expect(door.tokens.borrowed.lent_gate.waiters.length() == 0, "borrower settled on priority T3 success")
   ssrl_expect(!door.tokens.borrowed.lent_gate.recheck_unanswered.contains("a1"), "stale T2 503 must not set recheck_unanswered")
+  let words = failover_words_for(None, dir)
   match ssr_take_answer(p1) {
     Some(Ok(ans)) => {
       let body = ans.json()
       ssrl_expect(prop(body, "quotaUnanswered") is Null, "priority T3 success must not be stamped quotaUnanswered=true")
       ssrl_expect(field(prop(body, "quota"), "state") == "ok", "borrower receives T3 fresh quota")
+      // Borrower-side persistence: fresh quota confirms ok without quotaUnanswered and persists checkedAt=4000100.
+      let b_db = sched_db()
+      let (b_door, _) = br_make_door(dir)
+      let _ = keep_check_and_quota_at(
+        b_db,
+        "b-a1",
+        Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(4000000L))])),
+        Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("windows", base_codec::json_arr([])), ("checkedAt", sql_db::int64_to_json(4000000L))])),
+        4000000L,
+      )
+      let (b_state, b_unans) = b_door.apply_borrowed_recheck_said(
+        b_db,
+        "b-a1",
+        false,
+        4000000L,
+        base_codec::json_stringify(body),
+        None,
+        None,
+        words,
+        4000200L,
+      )
+      ssrl_expect(b_state == "ok" && !b_unans && !b_door.tokens.borrowed.auth_revoked.contains("b-a1"), "borrower persists ok without quotaUnanswered on fresh quota")
+      let (stored_c, stored_q) = status_of(b_db, "b-a1")
+      ssrl_expect(match stored_c { Some(c) => field(c, "state") == "ok"; None => false }, "borrower persisted check=ok")
+      ssrl_expect(json_checked_at_ms(stored_q) == 4000100L, "borrower persisted T3 fresh quota checkedAt")
     }
     _ => panic("expected borrower answered on priority T3 success")
+  }
+
+  pool.held.store(0)
+  rl_rm_tree(dir)
+}
+
+test "share.status ProfileDoor.done manual agy check with empty quota_text lets queued recheck 503 preserve borrower ok" (w : World) {
+  station_sys::set_world(w)
+  let dir = rl_temp_dir("recheck-done-agy-empty-quota")
+  let (door, pool) = br_make_door(dir)
+  let db = sched_db()
+  let owner = wt_test_owner(dir)
+  let ps = pacing_profiles()
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr(ps))])
+  ssrl_expect(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config.json")
+  let overview = fn(_ : Option[host_mesh::Viewer]) -> OverviewBuild { panic("unexpected overview") }
+  let words = failover_words_for(None, dir)
+  let prior_at : Int64 = 4000000L
+  let _ = keep_check_and_quota_at(
+    db,
+    "a1",
+    Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+    Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("windows", base_codec::json_arr([])), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+    prior_at,
+  )
+
+  // Account a0 occupies the AGY pacing slot.
+  ssrl_expect(door.submit_check_any("a0", base_codec::json_stringify(ps[0]), false, "", ""), "a0 occupies AGY slot")
+  let jobs0 = ajq_drain_pool_jobs(pool)
+  pool.held.store(0)
+  ssrl_expect(jobs0.length() == 1, "expected active a0 check")
+  let t0_ticket = match jobs0[0].work {
+    CheckAny(_, _, _, ticket, _, _, _) => ticket
+    _ => panic("expected CheckAny for a0")
+  }
+
+  // Borrower recheck for a1 queues in lane.waiting; manual CheckAnyByPerson (recheck=false) queues in lane.urgent.
+  let p1 = host_mesh::PlaneInbox::new()
+  let _ = door.handle_host_status_ask(Some(w), db, "a1", true, "", host_mesh::PeerRequest::local("ws1", "st-b1", "{}", p1), prior_at + 10L, owner_opt=Some(owner))
+  let person_inbox = host_mesh::PlaneInbox::new()
+  let person_ask = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/a1/check", "{}", "", 902L, person_inbox)
+  let (t_man, _) = door.tokens.begin_check("a1")
+  ssrl_expect(door.submit(CheckAnyByPerson("a1", base_codec::json_stringify(ps[1]), false, t_man, "", "", false), Some(person_ask)), "queue urgent manual check for a1")
+
+  // a0 finishes -> release_agy dequeues urgent manual check for a1 first, leaving queued borrower recheck in lane.waiting.
+  let ok_a0 = "{\"state\":\"ok\",\"detail\":\"signed in\",\"checkedAt\":4000050}"
+  let _ = door.done(w, db, owner, Checked(jobs0[0].ask, "a0", ok_a0, false, t0_ticket, "", ""), overview)
+  let jobs_man = ajq_drain_pool_jobs(pool)
+  ssrl_expect(jobs_man.length() == 1, "urgent manual check dequeued first")
+  match jobs_man[0].work {
+    CheckAnyByPerson(_, _, _, ticket, _, _, _) => ssrl_expect(ticket == t_man, "dequeued job is manual check")
+    _ => panic("expected CheckAnyByPerson for manual check")
+  }
+
+  // Pool fills before manual check completes with empty quota_text == "" (normal manual AGY check).
+  pool.held.store(pool.most)
+  let ok_a1 = "{\"state\":\"ok\",\"detail\":\"signed in\",\"checkedAt\":4000100}"
+  let _ = door.done(w, db, owner, Checked(jobs_man[0].ask, "a1", ok_a1, false, t_man, "", ""), overview)
+  ssrl_expect(door.tokens.borrowed.lent_gate.waiters.length() == 0, "borrower settled when queued recheck hits 503")
+  match ssr_take_answer(p1) {
+    Some(Ok(ans)) => {
+      let body = ans.json()
+      ssrl_expect(prop(body, "quotaUnanswered") is Bool(true), "empty-quota manual check must preserve quotaUnanswered=true when queued recheck hits 503")
+      // Borrower-side persistence: fresh check timestamp + unchanged cached quota + quotaUnanswered=true preserves ok login.
+      let b_db = sched_db()
+      let (b_door, _) = br_make_door(dir)
+      let _ = keep_check_and_quota_at(
+        b_db,
+        "b-a1",
+        Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+        Some(base_codec::json_obj([("state", base_codec::json_str("ok")), ("windows", base_codec::json_arr([])), ("checkedAt", sql_db::int64_to_json(prior_at))])),
+        prior_at,
+      )
+      let (b_state, b_unans) = b_door.apply_borrowed_recheck_said(
+        b_db,
+        "b-a1",
+        false,
+        prior_at,
+        base_codec::json_stringify(body),
+        None,
+        None,
+        words,
+        4000200L,
+      )
+      ssrl_expect(b_state == "ok" && b_unans, "borrower preserves ok with quota_unanswered=true")
+      ssrl_expect(!b_door.tokens.borrowed.auth_revoked.contains("b-a1"), "borrower must not falsely revoke healthy login")
+      let (stored_c, stored_q) = status_of(b_db, "b-a1")
+      ssrl_expect(match stored_c { Some(c) => field(c, "state") == "ok"; None => false }, "borrower persisted check=ok in SQLite")
+      ssrl_expect(json_checked_at_ms(stored_q) == prior_at, "borrower preserved cached quota in SQLite")
+    }
+    _ => panic("expected borrower answered when queued recheck hits 503")
   }
 
   pool.held.store(0)
