@@ -682,7 +682,7 @@ fn ClientCore::call_push_register(self : ClientCore, id : Int64, params : base_c
     None => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
   self.push_address.revision += 1L
-  let revision = self.push_address.revision
+  let start_rev = self.push_address.revision
   let ok_reply = fn() -> Unit { self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None)) }
   let kept = base_codec::json_obj([("registration", params), ("with", base_codec::json_arr([])), ("lang", base_codec::json_null())])
   // (a letting go meanwhile, `push.unregister` or `notify.set` off, moves `push_gen`: what this giving says after it
@@ -690,10 +690,13 @@ fn ClientCore::call_push_register(self : ClientCore, id : Int64, params : base_c
   let gen = self.push_gen
   // (kept whatever the host says of it: `Effect.ignore`)
   (host.kept.set_k)(PUSH_KEY, base_codec::json_stringify(kept).to_bytes(), fn(_r : Result[Unit, String]) -> Unit {
-    if self.push_address.revision != revision {
+    if self.push_address.revision != start_rev {
       ok_reply()
       return
     }
+    // A refresh that started during the write may still have read the old address.
+    self.push_address.revision += 1L
+    let revision = self.push_address.revision
     self.push_registered_k(fn(r : Result[Unit, protocol::CoreError]) -> Unit {
       // (`#registered`: given, the push says a notice while no page is in view)
       match r {
@@ -982,6 +985,13 @@ struct PushGiving {
   k : (Result[Unit, protocol::CoreError]) -> Unit
 }
 
+fn PushGiving::answer(self : PushGiving) -> Unit {
+  match self.failed {
+    Some(e) => (self.k)(Err(e))
+    None => (self.k)(Ok(()))
+  }
+}
+
 /// One account given the registration, then the next; after the last what each took kept, whatever the host says of
 /// it, and the last refusal said.
 fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
@@ -990,7 +1000,7 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
     return
   }
   if self.push_address.revision != g.revision {
-    (g.k)(Ok(()))
+    g.answer()
     return
   }
   if g.at >= g.left.length() {
@@ -1001,10 +1011,7 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
       ("shows", g.shows),
     ])
     (g.host.kept.set_k)(PUSH_KEY, base_codec::json_stringify(kept).to_bytes(), fn(_r : Result[Unit, String]) -> Unit {
-      match g.failed {
-        Some(e) => (g.k)(Err(e))
-        None => (g.k)(Ok(()))
-      }
+      g.answer()
     })
     return
   }
@@ -1028,7 +1035,7 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
     match r {
       Ok(_) => {
         if self.push_address.revision != g.revision {
-          (g.k)(Ok(()))
+          g.answer()
           return
         }
         g.with.push(sub)
