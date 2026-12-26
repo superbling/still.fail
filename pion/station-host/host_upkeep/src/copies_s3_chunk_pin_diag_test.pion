@@ -1,6 +1,7 @@
 // Deterministic tests for Wave 9A:
 // 1. `S3Backup::sync` pins all transcript chunks (inline `transcript_files` and `transcript_manifest` expanded)
-//    before `live_sync` and guarantees unpin on normal completion, error, cancellation, `stepped`, and `refresh`.
+//    before `live_sync`, keeps the pin across `stepped` yields, and guarantees unpin on normal completion, error,
+//    cancellation, and `refresh`.
 // 2. Full queue (capacity 1) + cancel `stop` before `pin` reply returns immediately (not 30s), preserves `unpin` in
 //    `pending_unpins`, and delivers it in FIFO order once the consumer drains the queue.
 // 3. `Missing local transcript chunk` emits exact non-PII branch diagnostics (`source_none`, `reload_none`,
@@ -415,7 +416,7 @@ test "Missing local transcript chunk emits non-PII branch diagnostics, stepped/r
   }
   debug_assert(saw_size, "expected size_mismatch diag log")
 
-  // (d) stepped log emitted on first yield with a real transcript chunk; pin released on yield and raw target.id omitted.
+  // (d) stepped log emitted on first yield with a real transcript chunk; pin retained across yield, released on completion.
   logs.clear()
   let b2 = rig.write_batch(3L, 3L, "diag-b2", 128)
   let state_s = s3_keeping_new(s3.retry_gate, "w1", target, "id-w9a-step", clock_now_ms(w), clock_monotonic_us() / 1000L)
@@ -439,6 +440,10 @@ test "Missing local transcript chunk emits non-PII branch diagnostics, stepped/r
     w9a_spawn_pin_mock(s, exp_s, src_good, Map::new(), ev_s, act_s)
     s3.sync(Some(w), rig.root, exp_s, host_runtime::CancelToken::new(), h_s1, target, state_s, slot, 0.0, UploadPace::new(), stamp=stamp, send=Some(send_yield), on_yield=fn() { yielded_s = true }, step_ms=0L, step_staged=16777216L, on_log=Some(fn(l) { logs.push(l) }))
     w9a_barrier(exp_s)
+    debug_assert(ev_s.with_lock(fn(e) { e.length() == 1 && e[0] == "pin:1" }), "stepped path retains pin without unpin")
+    debug_assert(act_s.with_lock(fn(m) { m.length() == 1 }), "pin remains active across stepped yield")
+    s3.sync(Some(w), rig.root, exp_s, host_runtime::CancelToken::new(), h_s2, target, state_s, slot, 0.0, UploadPace::new(), stamp=stamp, send=Some(raw_send), step_ms=0L, step_staged=16777216L, on_log=Some(fn(l) { logs.push(l) }))
+    w9a_barrier(exp_s)
     exp_s.close()
   })
   let mut saw_stepped = false
@@ -447,7 +452,7 @@ test "Missing local transcript chunk emits non-PII branch diagnostics, stepped/r
     if l.contains("copies: S3 target=" + target_tag + " stepped yields=1 elapsed_ms=") { saw_stepped = true }
   }
   debug_assert(saw_stepped, "expected stepped log on first yield (yielded=" + yielded_s.to_string() + " puts=" + log_puts.to_string() + " step_yields=" + state_s.step_yields.to_string() + " reason=" + state_s.reason + " done=" + state_s.done + " logs=" + logs.length().to_string() + ")")
-  debug_assert(ev_s.with_lock(fn(e) { e.length() == 2 && e[0] == "pin:1" && e[1] == "unpin:true" }), "stepped path released pin")
-  debug_assert(act_s.with_lock(fn(m) { m.length() == 0 }), "no leaked pin after stepped yield")
+  debug_assert(ev_s.with_lock(fn(e) { e.length() == 3 && e[0] == "pin:1" && e[1] == "pin:1" && e[2] == "unpin:true" }), "stepped pin reused then released on completion")
+  debug_assert(act_s.with_lock(fn(m) { m.length() == 0 }), "no leaked pin after completion following stepped yield")
   rig.close()
 }

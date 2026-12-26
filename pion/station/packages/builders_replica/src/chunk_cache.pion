@@ -473,6 +473,7 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
   let real_data = self.files.real(self.data_dir)
   let tried : Map[String, Bool] = Map::new()
   let dead : Map[String, Bool] = Map::new()
+  let stale_paths : Map[String, Bool] = Map::new()
   let mut best_reason = "origin_missing"
   let mut best_ext = "none"
   let note_miss = fn(reason : String, path : String) -> Unit {
@@ -504,6 +505,9 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
       }
       Ok((0, reason)) => {
         dead.set(key, true)
+        if is_stale_source_reason(reason) {
+          stale_paths.set(path, true)
+        }
         note_miss(reason, path)
         Ok(0)
       }
@@ -567,6 +571,15 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
     }
   }
   if !capped {
+    if stale_paths.length() > 0 {
+      match self.chunk_source_stale(h, stale_paths) {
+        Ok(_) => ()
+        Err(e) => {
+          self.record_sources_miss(h, "db_err", best_ext)
+          return Err(e)
+        }
+      }
+    }
     self.record_sources_miss(h, best_reason, best_ext)
     return Ok(false)
   }
@@ -593,6 +606,15 @@ fn Exporter::chunk_remade(self : Exporter, h : String, keep : Array[String]) -> 
     Err(e) => {
       self.record_sources_miss(h, "db_err", "none")
       return Err(e)
+    }
+  }
+  if stale_paths.length() > 0 {
+    match self.chunk_source_stale(h, stale_paths) {
+      Ok(_) => ()
+      Err(e) => {
+        self.record_sources_miss(h, "db_err", best_ext)
+        return Err(e)
+      }
     }
   }
   self.record_sources_miss(h, best_reason, best_ext)
@@ -674,6 +696,9 @@ fn Exporter::chunk_from(self : Exporter, h : String, path : String, offset : Int
 
 /// Checks `path` is a regular file (no link) under `real_data`, returning its byte size or a non-PII reason code.
 fn Exporter::plain_file_in_data_size(self : Exporter, path : String, real_data : Option[String]) -> Result[Int64, String] {
+  if self.lstat_faulted(path) {
+    return Err("read_err")
+  }
   let size = match self.files.lstat_result(path) {
     Ok(Some((kind, sz, _, _))) => {
       if kind != "file" {
@@ -766,6 +791,107 @@ fn Exporter::chunk_drifted(self : Exporter, h : String, plain_hash : String, raw
       Ok(true)
     }
     Ok((false, _, _)) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+fn is_stale_source_reason(reason : String) -> Bool {
+  reason == "hash_changed" || reason == "size_changed" || reason == "origin_missing"
+}
+
+/// Marks current `transcript_files` rows whose `path` is in `stale_paths` and still names `h` dirty after all origins
+/// failed, decoupling invalidation from diagnostic `best_reason` ranking. Also dirties the paired main database row
+/// when a dirty `path` ends with `"-wal"` and the paired `"-wal"` row when a dirty `path` is a SQLite database
+/// (`.db`, `.sqlite`, `.sqlite3`), since checkpoint write-back and WAL reuse may keep sizes and mtimes unchanged.
+/// Pre-checks read-only first so already-repacked chunks or non-stale rows take zero write lock, keeps
+/// `transcript_chunks` untouched for intermediate heads and shared chunks until whole GC, and clears `sealed_tr_runs`
+/// and `meta['full_transcripts_at']` in the same transaction.
+fn Exporter::chunk_source_stale(self : Exporter, h : String, stale_paths : Map[String, Bool]) -> Result[Bool, String] {
+  if stale_paths.length() == 0 {
+    return Ok(false)
+  }
+  let mut has_candidate = false
+  match self.state.each_row(
+    "SELECT path, chunks_json FROM transcript_files WHERE instr(chunks_json, ?) > 0",
+    [base_codec::json_str(h)],
+    fn(c : sql_db::RowCursor) -> Unit {
+      if !has_candidate && stale_paths.contains(c.str(0)) && chunks_of_json(c.str(1)).contains(h) {
+        has_candidate = true
+      }
+    },
+  ) {
+    Ok(()) => ()
+    Err(e) => return Err(e.message)
+  }
+  if !has_candidate {
+    return Ok(false)
+  }
+  let dirtied = self.state.tx_err(
+    fn(st : sql_db::Db) -> Result[Bool, String] {
+      let naming : Array[(String, String)] = []
+      let seen : Map[String, Bool] = Map::new()
+      let add_target = fn(ws : String, path : String) -> Unit {
+        let key = ws + "\n" + path
+        if !seen.contains(key) {
+          seen.set(key, true)
+          naming.push((ws, path))
+        }
+      }
+      match st.each_row(
+        "SELECT ws, path, chunks_json FROM transcript_files WHERE instr(chunks_json, ?) > 0",
+        [base_codec::json_str(h)],
+        fn(c : sql_db::RowCursor) -> Unit {
+          let ws = c.str(0)
+          let path = c.str(1)
+          if stale_paths.contains(path) && chunks_of_json(c.str(2)).contains(h) {
+            add_target(ws, path)
+            if path.length() > 4 && path.ends_with("-wal") {
+              add_target(ws, path.slice(0, path.length() - 4))
+            } else if path.ends_with(".db") || path.ends_with(".sqlite") || path.ends_with(".sqlite3") {
+              add_target(ws, path + "-wal")
+            }
+          }
+        },
+      ) {
+        Ok(()) => ()
+        Err(e) => return Err(e.message)
+      }
+      if naming.length() == 0 {
+        return Ok(false)
+      }
+      for i in 0..<naming.length() {
+        match st.run(
+          "UPDATE transcript_files SET mtime = CASE WHEN mtime = -1 THEN -2 ELSE -1 END WHERE ws = ? AND path = ?",
+          [base_codec::json_str(naming[i].0), base_codec::json_str(naming[i].1)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      match st.exec("DELETE FROM sealed_tr_runs;") {
+        Ok(()) => ()
+        Err(e) => return Err(e.message)
+      }
+      match st.run("DELETE FROM meta WHERE k = 'full_transcripts_at'", []) {
+        Ok(_) => Ok(true)
+        Err(e) => Err(e.message)
+      }
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  )
+  match dirtied {
+    Ok(true) => {
+      self.sweep_ws_cache = None
+      self.tr_sessions_resume = None
+      self.sealed_tr_runs = Map::new()
+      self.sealed_tr_loaded = false
+      if self.in_transcript_sweep() {
+        self.transcript_resweep = true
+      }
+      self.transcripts_pending = true
+      Ok(true)
+    }
+    Ok(false) => Ok(false)
     Err(e) => Err(e)
   }
 }

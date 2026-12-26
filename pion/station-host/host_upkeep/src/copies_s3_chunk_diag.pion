@@ -93,11 +93,12 @@ fn s3_collect_pin_hashes(
   head : station_replica::Head,
   target : station_replica::NormalizedS3Target,
   stop : host_runtime::CancelToken,
-) -> Array[String] {
-  if !target.include_transcripts { return [] }
+) -> Result[Array[String], String] {
+  if !target.include_transcripts { return Ok([]) }
   match own_transcripts(real, head, stopped=fn() { host_runtime::cancelled(stop) }) {
-    Ok(Some(tf)) => tf.keys()
-    _ => []
+    Ok(Some(tf)) => Ok(tf.keys())
+    Ok(None) => Ok([])
+    Err(e) => Err(e)
   }
 }
 
@@ -111,12 +112,21 @@ fn s3_try_send_unpin(exports : host_runtime::BoundedChan[ExportAsk], pin_scope :
   exports.try_send(move msg)
 }
 
+fn s3_pin_scope_of(ticket : S3PinTicket) -> String {
+  match ticket {
+    S3PinTicket::NotSent => ""
+    S3PinTicket::Pinned(s) => s
+    S3PinTicket::InFlight(s) => s
+  }
+}
+
 /// Flushes deferred `unpinChunks` scopes (plus optional `extra`) without blocking, keeping FIFO order on a full queue.
 fn s3_flush_pending_unpins(
   exports : host_runtime::BoundedChan[ExportAsk],
   closed : AtomicInt,
   pending_unpins : Mutex[Array[String]],
   extra : String = "",
+  allow_closed : Bool = false,
 ) -> Unit {
   let snap = pending_unpins.with_lock(fn(q) {
     let out = q.to_imm()
@@ -126,7 +136,17 @@ fn s3_flush_pending_unpins(
   let todo : Array[String] = []
   for s in snap { todo.push(s) }
   if extra != "" { todo.push(extra) }
-  if todo.length() == 0 || closed.load() != 0 { return }
+  if todo.length() == 0 { return }
+  if closed.load() != 0 && !allow_closed {
+    pending_unpins.with_lock(fn(q) {
+      let merged : Array[String] = []
+      for s in todo { merged.push(s) }
+      for s in q { merged.push(s) }
+      q.clear()
+      for s in merged { q.push(s) }
+    })
+    return
+  }
   let keep : Array[String] = []
   let mut blocked = false
   for s in todo {
@@ -154,14 +174,27 @@ fn s3_pin_head_chunks(
   pending_unpins : Mutex[Array[String]],
   head : station_replica::Head,
   target : station_replica::NormalizedS3Target,
+  prior_ticket : S3PinTicket = S3PinTicket::NotSent,
 ) -> S3PinTicket {
   // Drain deferred unpins ahead of any new pin to preserve FIFO ordering.
   s3_flush_pending_unpins(exports, closed, pending_unpins)
-  if host_runtime::cancelled(stop) || closed.load() != 0 { return S3PinTicket::NotSent }
-  let hashes = s3_collect_pin_hashes(real, head, target, stop)
-  if hashes.length() == 0 { return S3PinTicket::NotSent }
-  let seq = S3_PIN_SCOPE_SEQ.fetch_add(1) + 1
-  let pin_scope = "s3-" + seq.to_string()
+  if host_runtime::cancelled(stop) || closed.load() != 0 { return prior_ticket }
+  let hashes = match s3_collect_pin_hashes(real, head, target, stop) {
+    Ok(hs) => hs
+    Err(_) => return prior_ticket
+  }
+  if host_runtime::cancelled(stop) || closed.load() != 0 { return prior_ticket }
+  if hashes.length() == 0 {
+    s3_unpin_head_chunks(exports, closed, pending_unpins, prior_ticket)
+    return S3PinTicket::NotSent
+  }
+  let prior_scope = s3_pin_scope_of(prior_ticket)
+  let pin_scope = if prior_scope != "" {
+    prior_scope
+  } else {
+    let seq = S3_PIN_SCOPE_SEQ.fetch_add(1) + 1
+    "s3-" + seq.to_string()
+  }
   let arr : Array[base_codec::Json] = []
   for h in hashes { arr.push(base_codec::json_str(h)) }
   let ask = base_codec::json_obj([
@@ -169,11 +202,11 @@ fn s3_pin_head_chunks(
     ("scope", base_codec::json_str(pin_scope)),
     ("hashes", base_codec::json_arr(arr)),
   ])
-  if host_runtime::cancelled(stop) || closed.load() != 0 { return S3PinTicket::NotSent }
+  if host_runtime::cancelled(stop) || closed.load() != 0 { return prior_ticket }
   let reply : Channel[Result[String, String]] = Channel::new(1)
   let msg = ExportAsk::{ line: base_codec::json_stringify(ask), reply: reply }
   if !exports.try_send(move msg) {
-    return S3PinTicket::NotSent
+    return prior_ticket
   }
   // Once enqueued, wait checking both `stop` and `closed` so cancel returns immediately with `InFlight`.
   let deadline = clock_monotonic_us() + S3_PIN_ASK_TIMEOUT_US
@@ -183,9 +216,9 @@ fn s3_pin_head_chunks(
     let wait_ms = if left_ms < S3_PIN_WAIT_SLICE_MS { left_ms } else { S3_PIN_WAIT_SLICE_MS }
     match reply.recv_timeout(wait_ms) {
       Ok(Some(Ok(_))) => return S3PinTicket::Pinned(pin_scope)
-      Ok(Some(Err(e))) if e.contains("no such ask") => return S3PinTicket::NotSent
+      Ok(Some(Err(e))) if e.contains("no such ask") => return prior_ticket
       Ok(Some(Err(_))) => return S3PinTicket::InFlight(pin_scope)
-      Ok(None) => return S3PinTicket::NotSent
+      Ok(None) => return prior_ticket
       Err(_) => ()
     }
   }
@@ -200,8 +233,65 @@ fn s3_unpin_head_chunks(
 ) -> Unit {
   match ticket {
     S3PinTicket::NotSent => s3_flush_pending_unpins(exports, closed, pending_unpins)
-    S3PinTicket::Pinned(s) => s3_flush_pending_unpins(exports, closed, pending_unpins, extra=s)
-    S3PinTicket::InFlight(s) => s3_flush_pending_unpins(exports, closed, pending_unpins, extra=s)
+    S3PinTicket::Pinned(s) => s3_flush_pending_unpins(exports, closed, pending_unpins, extra=s, allow_closed=true)
+    S3PinTicket::InFlight(s) => s3_flush_pending_unpins(exports, closed, pending_unpins, extra=s, allow_closed=true)
+  }
+}
+
+fn s3_release_state_pin(
+  exports : host_runtime::BoundedChan[ExportAsk],
+  closed : AtomicInt,
+  pending_unpins : Mutex[Array[String]],
+  state : S3Keeping,
+) -> Unit {
+  let ticket = state.pin_ticket
+  state.pin_ticket = S3PinTicket::NotSent
+  match ticket {
+    S3PinTicket::NotSent => ()
+    _ => s3_unpin_head_chunks(exports, closed, pending_unpins, ticket)
+  }
+}
+
+fn s3_release_slot_pin(
+  targets : Map[String, S3Keeping],
+  slot : String,
+  exports : host_runtime::BoundedChan[ExportAsk],
+  closed : AtomicInt,
+  pending_unpins : Mutex[Array[String]],
+) -> Unit {
+  match targets.get(slot) {
+    Some(state) => s3_release_state_pin(exports, closed, pending_unpins, state)
+    None => ()
+  }
+}
+
+fn s3_release_all_pins(
+  targets : Map[String, S3Keeping],
+  exports : host_runtime::BoundedChan[ExportAsk],
+  closed : AtomicInt,
+  pending_unpins : Mutex[Array[String]],
+) -> Unit {
+  for slot in targets.keys() {
+    s3_release_slot_pin(targets, slot, exports, closed, pending_unpins)
+  }
+  s3_flush_pending_unpins(exports, closed, pending_unpins, allow_closed=true)
+}
+
+fn s3_settle_sync_pin(
+  exports : host_runtime::BoundedChan[ExportAsk],
+  closed : AtomicInt,
+  pending_unpins : Mutex[Array[String]],
+  state : S3Keeping,
+  kept_step_pin : Bool,
+  result : Result[Int, S3Failure],
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  let is_stepped = match result {
+    Err(e) => e.reason == "stepped"
+    Ok(_) => false
+  }
+  if !kept_step_pin || !is_stepped || host_runtime::cancelled(stop) || closed.load() != 0 {
+    s3_release_state_pin(exports, closed, pending_unpins, state)
   }
 }
 
@@ -268,14 +358,26 @@ fn s3_run_live_sync_pinned(
   verified_packs : Option[LiveVerifiedPacks],
   now_mono_ms : () -> Int64,
   log_err : (String) -> Unit,
+  prior_ticket : S3PinTicket = S3PinTicket::NotSent,
+  keep_ticket : (S3PinTicket) -> Unit = fn(_) {},
 ) -> Result[Int, S3Failure] {
-  let ticket = s3_pin_head_chunks(real, exports, closed, level.stop, pending_unpins, head, level.client.target)
+  let ticket = s3_pin_head_chunks(real, exports, closed, level.stop, pending_unpins, head, level.client.target, prior_ticket=prior_ticket)
+  // Cold close sets `closed = 1` before the final publish while `stop` remains uncancelled; only `stop` aborts here.
   let r = if host_runtime::cancelled(level.stop) {
     Err(s3_failed(S3_STOPPED))
   } else {
     live_sync(w, real, level, head, stamp, exports, published, refresh, prior, remember, store, retained_logs=retained_logs, has_newer_head=has_newer_head, step_ms=step_ms, step_staged=step_staged, verified_packs=verified_packs, now_mono_ms=now_mono_ms, log_err=Some(log_err))
   }
-  s3_unpin_head_chunks(exports, closed, pending_unpins, ticket)
+  let keep = match r {
+    Err(e) => e.reason == "stepped" && !host_runtime::cancelled(level.stop) && closed.load() == 0
+    Ok(_) => false
+  }
+  if keep {
+    keep_ticket(ticket)
+  } else {
+    s3_unpin_head_chunks(exports, closed, pending_unpins, ticket)
+    keep_ticket(S3PinTicket::NotSent)
+  }
   r
 }
 
