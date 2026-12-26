@@ -663,48 +663,83 @@ test "live_publish contended Phase 2 skips bulk S3 LIST/HEAD under lock and retr
   brd_rm_rf(rig.root)
 }
 
-test "wave7b: LiveView::publish writes head/<gen> via put_control with 0 pace sleeps" (w : World) {
+test "wave7b: steady-state live_publish and fallback LiveView::publish write head/<gen> via put_control with 0 pace sleeps" (w : World) {
   station_sys::set_world(w)
   let rig = LpuRig::new("w7b-head-ctrl")
   let base_send = rig.bucket.send(rig.target.bucket)
   let target = rig.target
-  let taken_locked : Array[Int] = []
-  let sleeps_locked : Array[Double] = []
-  let floor_pace = station_replica::S3Pace::{
-    take_wait: fn(n : Int, _c : Double, _at : Double, _r : Array[station_replica::RttSample]) -> Double {
-      if catalog_write_locks_held() > 0 { taken_locked.push(n) }
-      5000.0
-    },
-    rate: fn() -> Double { 1000000.0 },
-    now_ms: fn() -> Double { 0.0 },
-    rtts: fn() -> Array[station_replica::RttSample] { [] },
-    sleep: fn(ms : Double) -> Bool {
-      if catalog_write_locks_held() > 0 { sleeps_locked.push(ms) }
-      true
-    },
+  let key = live_ok(ca_key_bytes(target))
+  let seed_level = lpu_level(target, base_send)
+  let seed_head = lps_head(1L, rig.parts("w7b-seed-", 1), Map::new())
+  debug_assert(live_ok(lpu_publish(seed_level, rig, seed_head)) == 0, "seed publish succeeds")
+
+  // 1) Steady-state live_publish: head PUT runs outside lock via put_control with 0 sleeps; 0 locked head/C1 PUTs.
+  let taken_unlocked : Array[Int] = []
+  let sleeps_all : Array[Double] = []
+  let floor_pace = fn(taken : Array[Int], sleeps : Array[Double]) -> station_replica::S3Pace {
+    station_replica::S3Pace::{
+      take_wait: fn(n : Int, _c : Double, _at : Double, _r : Array[station_replica::RttSample]) -> Double {
+        taken.push(n)
+        5000.0
+      },
+      rate: fn() -> Double { 1000000.0 },
+      now_ms: fn() -> Double { 0.0 },
+      rtts: fn() -> Array[station_replica::RttSample] { [] },
+      sleep: fn(ms : Double) -> Bool {
+        sleeps.push(ms)
+        true
+      },
+    }
   }
-  let head_puts = AtomicInt::new(0)
+  let head_puts_unlocked = AtomicInt::new(0)
+  let head_puts_locked = AtomicInt::new(0)
+  let idx_puts_locked = AtomicInt::new(0)
   let tracked_send = fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
     let named = ca_unquote(url)
     if method == "PUT" && named.contains("/objects/head/") {
-      let _ = head_puts.fetch_add(1)
-      debug_assert(catalog_write_locks_held() > 0, "head PUT runs under live_publish_commit lock")
+      if catalog_write_locks_held() > 0 { let _ = head_puts_locked.fetch_add(1) }
+      else { let _ = head_puts_unlocked.fetch_add(1) }
+    }
+    if method == "PUT" && w8b_is_idx_enc(named) && catalog_write_locks_held() > 0 {
+      let _ = idx_puts_locked.fetch_add(1)
     }
     base_send(method, url, headers, body)
   }
-  let client = station_replica::S3Client::new(target, fn() { 1700000000000L }, tracked_send, pace=Some(floor_pace))
-  let key = live_ok(ca_key_bytes(target))
+  let client = station_replica::S3Client::new(target, fn() { 1700000000000L }, tracked_send, pace=Some(floor_pace(taken_unlocked, sleeps_all)))
   let level = S3Level::{
     client: client, key: key,
     base: station_replica::s3_known_base(target.prefix, key, "w1", ORIGIN),
     stop: host_runtime::CancelToken::new(), sink: None,
   }
-  let head = lps_head(2L, rig.parts("w7b-big-", 1), Map::new())
+  let head = lps_head(2L, seed_head.files, Map::new())
   debug_assert(live_ok(lpu_publish(level, rig, head)) == 0, "live_publish succeeds")
-  debug_assert(head_puts.load() == 1, "expected 1 head PUT, got " + head_puts.load().to_string())
-  debug_assert(taken_locked.length() > 0, "head PUT must be accounted via pace.take_wait under lock, got " + taken_locked.length().to_string())
-  debug_assert(sleeps_locked.length() == 0, "head PUT must use put_control with 0 sleeps under lock, got " + sleeps_locked.length().to_string())
+  debug_assert(head_puts_unlocked.load() == 1, "expected 1 unlocked head PUT, got " + head_puts_unlocked.load().to_string())
+  debug_assert(head_puts_locked.load() == 0, "expected 0 locked head PUTs, got " + head_puts_locked.load().to_string())
+  debug_assert(idx_puts_locked.load() == 0, "expected 0 locked C1/P1 PUTs, got " + idx_puts_locked.load().to_string())
+  debug_assert(taken_unlocked.length() > 0, "head PUT must be accounted via pace.take_wait")
+  debug_assert(sleeps_all.length() == 0, "head/C1 PUTs must use put_control with 0 sleeps, got " + sleeps_all.length().to_string())
   debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
   lpu_verify_all(client, head)
+
+  // 2) Fallback direct LiveView::publish (no prewritten_head): head PUT still uses put_control with 0 sleeps under lock.
+  let fb_taken : Array[Int] = []
+  let fb_sleeps : Array[Double] = []
+  let fb_head_puts = AtomicInt::new(0)
+  let fb_client = station_replica::S3Client::new(target, fn() { 1700000000001L }, fn(method, url, headers, body) {
+    if method == "PUT" && ca_unquote(url).contains("/objects/head/") {
+      let _ = fb_head_puts.fetch_add(1)
+    }
+    base_send(method, url, headers, body)
+  }, pace=Some(floor_pace(fb_taken, fb_sleeps)))
+  let fb_cat = lpu_open(fb_client)
+  let fb_view = live_ok(LiveView::new(fb_client, "w1", ORIGIN, fb_cat))
+  let fb_heads = live_ok(fb_view.all_heads())
+  let fb_head = lps_head(3L, Map::new(), Map::new())
+  live_ok(fb_view.publish(fb_heads, fb_head, Map::new(), false, logs=fb_heads[GEN].logs))
+  debug_assert(fb_head_puts.load() == 1, "fallback LiveView::publish writes 1 head PUT, got " + fb_head_puts.load().to_string())
+  debug_assert(fb_taken.length() > 0, "fallback head PUT accounted via pace.take_wait")
+  debug_assert(fb_sleeps.length() == 0, "fallback head PUT uses put_control with 0 sleeps, got " + fb_sleeps.length().to_string())
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  lpu_verify_all(fb_client, fb_head)
   brd_rm_rf(rig.root)
 }

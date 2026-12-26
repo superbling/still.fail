@@ -194,10 +194,14 @@ fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[s
           if ready.length()==0 { return Err(failed.get(first.id).unwrap_or(catalog_bad)) }
           let t_mark0 = clock_monotonic_us() / 1000L
           let swept = catalog_sweep_seq(t,first.ws,origin) != sweep_seq0
-          let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, cat.client.catalog_time(), swept=swept)
+          let pw_now = cat.client.catalog_time()
+          let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, pw_now, swept=swept)
+          let valid_pw_root = catalog_filter_prewritten_root(cat, warm.prewritten_root, pw_now, swept=swept)
+          let now_override = if valid_pw_root.is_some() && warm.warmup_at >= 0L { Some(warm.warmup_at) } else { None }
           cat.unpublished = Some([])
           let res = self.mark_archives(db,cat,ready,texts=texts,defer_shared=defer_shared,cached_heads=warm.cached_heads,
-            prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) },defer_delete=true,mark_stats=Some(del_mark_stats))
+            prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) },defer_delete=true,mark_stats=Some(del_mark_stats),
+            prewritten_root=valid_pw_root,now_override=now_override)
           if res.is_err() {
             if cat.unpublished.is_none() {
               commit_uncertain = true
@@ -401,8 +405,10 @@ fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force :
               cmp_compact_ms = clock_monotonic_us() / 1000L - t_cmp0
               cmp_res?
               if cat.changed() {
-                let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, cat.client.catalog_time(), swept=swept)
-                cat.commit([],now,prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) },defer_delete=true)?
+                let pw_now = cat.client.catalog_time()
+                let valid_pw = catalog_filter_prewritten(cat, warm.prewritten, pw_now, swept=swept)
+                let valid_pw_root = catalog_filter_prewritten_root(cat, warm.prewritten_root, pw_now, swept=swept)
+                cat.commit([],now,prewritten=Some(valid_pw),on_adopt_prewritten=fn(p) { adopted_uploads.push(p) },defer_delete=true,prewritten_root=valid_pw_root)?
               } else if let Some(st) = cat.state {
                 let unconf = catalog_unconfirmed_previous(cat.client.target, cat.ws, cat.origin, st.pin.hash, cat.previous)
                 if unconf.length() > 0 { cat.arm_deferred_delete(st, unconf, cat.base_pending_work()) }
@@ -512,7 +518,9 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
   prewritten : Option[Map[String, PrewrittenLeaf]] = None,
   on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {},
   defer_delete : Bool = false,
-  mark_stats : Option[ArchiveMarkStats] = None) -> Result[Unit,String] {
+  mark_stats : Option[ArchiveMarkStats] = None,
+  prewritten_root : Option[PrewrittenRoot] = None,
+  now_override : Option[Int64] = None) -> Result[Unit,String] {
   let t = cat.client.target
   let roots = match sweep_at {
     Some(at) => cat.sweep(at,cached_heads=cached_heads,prelisted=prelisted)?
@@ -549,7 +557,8 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
   let by_id : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
   let legacy : Map[String,Bool] = Map::new()
   let changed : Array[(station_replica::CloudManifest,String,station_store::CloudReceipt)] = []
-  let mut at = (self.cfg.now)()
+  let now_cur = (self.cfg.now)()
+  let mut at = match now_override { Some(v) if v >= 0L && v <= now_cur => v; _ => now_cur }
   for job in items {
     if job.created_at<at { at=job.created_at }
     if job.session_key!="" {
@@ -722,5 +731,5 @@ fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalo
       self.during("publish",step)?
       self.during("receipts",receipted)
     })
-  },prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete)
+  },prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete,prewritten_root=prewritten_root)
 }

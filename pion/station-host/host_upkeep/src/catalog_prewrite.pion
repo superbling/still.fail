@@ -17,6 +17,14 @@ struct PrewrittenLeaf {
   uploaded_at_ms : Int64
 }
 
+struct PrewrittenRoot {
+  base_root_id : Option[String]
+  rows_sha256 : String
+  root_id : String
+  path : String
+  uploaded_at_ms : Int64
+}
+
 fn catalog_prewrite_prefix_shadowed(cat : Catalog, prefix : String) -> Bool {
   if prefix == "" { return cat.pages.length() > 0 }
   if cat.pages.length() == 0 || cat.pages.contains("") || cat.page_parents.contains(prefix) { return true }
@@ -476,6 +484,118 @@ fn catalog_filter_prewritten(
     if !blocked { valid.set(p, pw) }
   }
   valid
+}
+
+/// Encodes, seals, and uploads the `C1` root page outside the write lock using prewritten leaf
+/// child mappings, returning a `PrewrittenRoot` for `Catalog::commit` to verify and adopt.
+fn Catalog::prewrite_root(
+  self : Catalog,
+  leaves : Map[String, PrewrittenLeaf],
+  track_path : (String) -> Unit,
+  stop : () -> Bool,
+  stopped_err : String = "Archive cancelled",
+  before_put : () -> Unit = fn() {},
+  on_abort : () -> Unit = fn() {},
+) -> Result[Option[PrewrittenRoot], String] {
+  if !(self.root_dirty || self.dirty.length() > 0 || self.retired.length() > 0) {
+    return Ok(None)
+  }
+  let sim_pages = catalog_copy_row_map(self.pages)
+  let sim_retired = self.retired.copy()
+  for p in self.dirty.keys() {
+    match sim_pages.get(p) {
+      Some(id) => {
+        sim_retired.set(self.path(id), true)
+        let _ = sim_pages.remove(p)
+      }
+      None => ()
+    }
+    match self.loaded.get(p) {
+      Some(m) if m.length() == 0 => ()
+      Some(_) => match leaves.get(p) {
+        Some(pw) if pw.children.length() > 0 => {
+          for child in pw.children { sim_pages.set(child.0, child.1) }
+        }
+        _ => return Ok(None)
+      }
+      None => return Ok(None)
+    }
+  }
+  let base_root_id = match self.state { Some(s) => s.root; None => None }
+  match base_root_id { Some(id) => sim_retired.set(self.path(id), true); None => () }
+  let rows : Map[String, String] = Map::new()
+  for k in sim_pages.keys() { rows.set(k, sim_pages.get(k).unwrap_or("")) }
+  for k in self.root_rows.keys() { rows.set(k, self.root_rows.get(k).unwrap_or("")) }
+  for k in sim_retired.keys() { rows.set("-" + k, "") }
+  let rows_sha256 = catalog_rows_digest(rows)
+  before_put()
+  if stop() { return Err(stopped_err) }
+  let wire = catalog_pack_page(catalog_encode("C1", rows))?
+  let body = station_replica::sfb1_seal(self.key, self.ctx("catalog/C1"), wire, ca_nonce()?)?
+  let root_id = crypto::sha256_hex(body)
+  let path = self.path(root_id)
+  let uploaded_at_ms = self.client.catalog_time()
+  // Track before PUT so a lost response still gets cleaned up if unadopted.
+  track_path(path)
+  let put_res = fn() -> Result[Unit, String] {
+    let w = catalog_s3((self.sink.put_control)(path, body))?
+    if !proof_valid(w) { return Err(catalog_bad) }
+    Ok(())
+  }()
+  match put_res {
+    Ok(()) => Ok(Some(PrewrittenRoot::{
+      base_root_id: base_root_id,
+      rows_sha256: rows_sha256,
+      root_id: root_id,
+      path: path,
+      uploaded_at_ms: uploaded_at_ms,
+    }))
+    Err(e) if stop() || e == stopped_err || e == s3_error_text(station_replica::S3ErrorKind::Cancelled) => Err(e)
+    Err(_) => {
+      on_abort()
+      Ok(None)
+    }
+  }
+}
+
+/// Fail-closed validation before passing an unlocked prewritten `C1` root to `Catalog::commit`.
+fn catalog_filter_prewritten_root(
+  cat : Catalog,
+  prewritten_root : Option[PrewrittenRoot],
+  now_ms : Int64,
+  swept : Bool = false,
+) -> Option[PrewrittenRoot] {
+  if swept { return None }
+  match prewritten_root {
+    Some(pw) => {
+      if now_ms < pw.uploaded_at_ms || now_ms - pw.uploaded_at_ms >= LIVE_SWEEP_VERIFY_MS {
+        return None
+      }
+      if cat.previous.contains(pw.path) { return None }
+      Some(pw)
+    }
+    None => None
+  }
+}
+
+/// Adopts a prewritten `C1` root only when base root, path safety, and full rows digest match.
+fn catalog_adopt_prewritten_root(
+  cat : Catalog,
+  base_root_id : Option[String],
+  rows : Map[String, String],
+  prewritten_root : Option[PrewrittenRoot],
+  on_adopt_prewritten : (String) -> Unit,
+) -> Option[String] {
+  match prewritten_root {
+    Some(pw) if pw.base_root_id == base_root_id &&
+    !cat.previous.contains(pw.path) &&
+    !cat.retired.contains(pw.path) &&
+    pw.rows_sha256 == catalog_rows_digest(rows) => {
+      on_adopt_prewritten(pw.path)
+      Some(pw.root_id)
+    }
+    _ => None
+  }
 }
 
 fn catalog_broker_delete_ok(keys : Array[String], res : station_replica::S3DeleteResult) -> Result[Unit, String] {

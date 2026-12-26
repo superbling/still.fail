@@ -40,14 +40,18 @@ fn LiveView::publish(self : LiveView, heads : Map[String,LiveHead], head : stati
   archive_releases : Option[ArchiveReleaseCheck] = None,
   prewritten : Option[Map[String, PrewrittenLeaf]] = None,
   on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {},
-  defer_delete : Bool = false) -> Result[Unit,String] {
+  defer_delete : Bool = false, prewritten_head : Option[PrewrittenHead] = None,
+  prewritten_root : Option[PrewrittenRoot] = None, commit_now : Int64 = -1L) -> Result[Unit,String] {
   let cat = self.cat
   let before = self.refs(heads)
   let prior_objects = live_head_objects(heads)?
-  let key = cat.allocate("head")
-  if prior_objects.contains(key) { return Err("Duplicate S3 copy head") }
   let gen = head.gen
   let bytes = live_head_bytes(cat,head,meta,logs)?
+  let (key, adopted_head) = match live_adopt_prewritten_head(cat, prior_objects, gen, bytes, prewritten_head) {
+    Some(k) => { cat.allocated.set(k, true); (k, true) }
+    None => (cat.allocate("head"), false)
+  }
+  if prior_objects.contains(key) { return Err("Duplicate S3 copy head") }
   let kept : Map[String,LiveHead] = Map::new()
   for g in heads.keys() {
     if !live_replaces(g,gen,retire) { kept.set(g,heads[g]) }
@@ -58,7 +62,7 @@ fn LiveView::publish(self : LiveView, heads : Map[String,LiveHead], head : stati
   let kept_objects = live_head_objects(kept)?
   for path in cat.previous { if prior_objects.contains(path) || kept_objects.contains(path) { return Err(catalog_bad) } }
   for path in cat.retired.keys() { if kept_objects.contains(path) { return Err(catalog_bad) } }
-  self.put(key,"head/"+gen,bytes,tagged=true,control=true)?
+  if adopted_head { on_adopt_prewritten(key) } else { self.put(key,"head/"+gen,bytes,tagged=true,control=true)? }
   if cat.entries("h:")?.length() == 0 {
     let hint = self.base+"origin.enc"
     let ctx = station_replica::Sfb1Context::{ws:self.ws,origin:self.tag,logical_path:"origin"}
@@ -110,8 +114,8 @@ fn LiveView::publish(self : LiveView, heads : Map[String,LiveHead], head : stati
     cat.set("f:"+hash,Some("1"))?
   }
   s3_step("commit",fn() {
-    cat.commit([],publish=settled,archive_releases=archive_releases,
-      prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete)
+    cat.commit([],now=commit_now,publish=settled,archive_releases=archive_releases,
+      prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete,prewritten_root=prewritten_root)
   })?
   heads.clear()
   for g in kept.keys() { heads.set(g,kept[g]) }

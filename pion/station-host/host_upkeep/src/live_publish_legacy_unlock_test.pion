@@ -25,6 +25,7 @@ struct LegacyHookCounts {
   mut unlocked_verify_ops : Int
   mut log_puts : Int
   mut head_puts : Int
+  mut locked_head_puts : Int
 }
 
 fn LegacyHookCounts::new() -> LegacyHookCounts {
@@ -38,6 +39,7 @@ fn LegacyHookCounts::new() -> LegacyHookCounts {
     unlocked_verify_ops: 0,
     log_puts: 0,
     head_puts: 0,
+    locked_head_puts: 0,
   }
 }
 
@@ -65,7 +67,10 @@ fn llu_record(
   let is_verify_cas = method == "HEAD" && clean.contains("/objects/cas/") && headers.contains("if-match")
   let is_verify_bundle = method == "GET" && clean.contains("/objects/bundle/") && headers.contains("if-match")
   if method == "PUT" && clean.contains("/objects/log/") { counts.log_puts += 1 }
-  if method == "PUT" && clean.contains("/objects/head/") { counts.head_puts += 1 }
+  if method == "PUT" && clean.contains("/objects/head/") {
+    counts.head_puts += 1
+    if locked { counts.locked_head_puts += 1 }
+  }
   if is_verify_cas || is_verify_bundle {
     if locked { counts.locked_verify_ops += 1 } else { counts.unlocked_verify_ops += 1 }
   }
@@ -348,7 +353,10 @@ test "legacy-unlock: concurrent conflicting c:/b:s:/p: change forces Retry(true)
       Err(e) => debug_assert(e == catalog_bad, mode + ": expected catalog_bad, got " + e)
       Ok(_) => panic(mode + ": published over tampered/unproven reused object")
     }
-    debug_assert(counts.head_puts == 0, mode + ": must not publish head")
+    debug_assert(counts.locked_head_puts == 0, mode + ": must not write head under lock")
+    for k in rig.bucket.objects.keys() {
+      if k.contains("/objects/head/") { debug_assert(k == rig.old.key, mode + ": unadopted prewritten head leaked: " + k) }
+    }
     debug_assert(counts.locked_verify_ops == 0, mode + ": 0 locked verify ops")
     debug_assert(rig.bucket.objects.get(rig.old.key) == Some(old_head_bytes), mode + ": v1 head preserved")
     debug_assert(rig.bucket.objects.get(rig.file_key) == Some(old_file_bytes), mode + ": v1 file preserved")
@@ -404,7 +412,10 @@ test "legacy-unlock: concurrent c:<stored> race during recovery forces Retry(tru
   debug_assert(open_calls >= 3, "Phase 2 must retry via adopted_new guard, got open_calls=" + open_calls.to_string())
   let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
   debug_assert(res == Err(catalog_bad), "next pass must fail closed on tampered P_B, got " + res_str)
-  debug_assert(counts.head_puts == 0, "must not publish head")
+  debug_assert(counts.locked_head_puts == 0, "must not write head under lock")
+  for k in rig.bucket.objects.keys() {
+    if k.contains("/objects/head/") { debug_assert(k == rig.old.key, "unadopted prewritten head leaked: " + k) }
+  }
   debug_assert(counts.locked_verify_ops == 0, "0 locked verify ops")
   debug_assert(rig.bucket.objects.get(rig.old.key) == Some(old_head_bytes), "v1 head preserved")
   debug_assert(rig.bucket.objects.get(rig.file_key) == Some(old_file_bytes), "v1 file preserved")
@@ -479,12 +490,17 @@ fn llu_check_compressible_done(
   counts : LegacyHookCounts,
   open_calls : Int,
   expected_opens : Int,
+  expected_head_puts : Int = 1,
 ) -> Unit {
   debug_assert(open_calls == expected_opens, label + ": expected open_calls=" + expected_opens.to_string() + ", got " + open_calls.to_string())
-  debug_assert(counts.head_puts == 1, label + ": expected 1 head PUT, got " + counts.head_puts.to_string())
+  debug_assert(counts.head_puts == expected_head_puts, label + ": expected " + expected_head_puts.to_string() + " head PUT, got " + counts.head_puts.to_string())
+  debug_assert(counts.locked_head_puts == 0, label + ": 0 locked head PUTs, got " + counts.locked_head_puts.to_string())
   debug_assert(counts.locked_verify_ops == 0, label + ": 0 locked verify ops")
   debug_assert(!rig.bucket.objects.contains(rig.old.key) && !rig.bucket.objects.contains(rig.file_key) && !rig.bucket.objects.contains(comp_file_key), label + ": v1 retired")
   let (view, h) = rig.restore(next.gen)
+  for k in rig.bucket.objects.keys() {
+    if k.contains("/objects/head/") { debug_assert(k == h.key, label + ": unadopted prewritten head leaked: " + k) }
+  }
   debug_assert(!h.legacy && h.head.to == next.to && h.head.batches == next.batches, label + ": head appended")
   debug_assert(h.head.files.get(comp_hash) == Some(comp_payload.length().to_int64()), label + ": comp file listed")
   debug_assert(live_ok(view.read(h, "", comp_hash)) == Some(comp_payload), label + ": comp attachment restores")
@@ -561,7 +577,7 @@ test "legacy-unlock: concurrent archive c:<stored> write for compressible CAS at
   debug_assert(raced, "concurrent archive c:<stored> injected after Phase 1B PUT")
   let res_str = match res { Ok(n) => "Ok(" + n.to_string() + ")"; Err(e) => "Err(" + e + ")" }
   debug_assert(res == Ok(0), "must converge after retry, got " + res_str)
-  llu_check_compressible_done("archive-race", rig, next, comp_hash, comp_payload, comp_file_key, counts, open_calls, 3)
+  llu_check_compressible_done("archive-race", rig, next, comp_hash, comp_payload, comp_file_key, counts, open_calls, 3, expected_head_puts=2)
   brd_rm_rf(rig.root)
 }
 
