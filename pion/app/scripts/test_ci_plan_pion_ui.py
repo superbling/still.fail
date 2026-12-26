@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import functools
 import io
 import json
@@ -3703,8 +3704,11 @@ class MainPushTest(unittest.TestCase):
         jobs = {40: _history_jobs(), 50: skipped}
         # PRs share the run numbers. No extra listing or jobs request per group.
         other = self.base(a["head_sha"], id=45, run_number=45)
+        # (within the soft window of run 40's save, so no skip owes main's caches a refresh)
+        for r in (a, b):
+            r["updated_at"] = "2027-01-15T07:55:00Z"
         runs = [a, dict(other, event="pull_request"), b]
-        got, logs = self.run_main(runs, jobs)
+        got, logs = self.run_main(runs, jobs, now_epoch=1800000000.0)
         self.assertEqual(got, {"fullstack"}, logs)
         self.assertEqual(self.gets, ["listing", 50, 40])
         for group in ("ui_suites",):
@@ -3714,11 +3718,11 @@ class MainPushTest(unittest.TestCase):
         chain_jobs = dict(jobs)
         for step_idx in range(1, 17):
             rid = 50 + step_idx
-            r = self.base(self.git("rev-parse", "HEAD"), id=rid, run_number=rid)
+            r = self.base(self.git("rev-parse", "HEAD"), id=rid, run_number=rid, updated_at="2027-01-15T07:55:00Z")
             chain_runs.insert(0, r)
             chain_jobs[rid] = skipped
             self.commit(f"docs/d{step_idx}")
-            got, logs = self.run_main(chain_runs, chain_jobs)
+            got, logs = self.run_main(chain_runs, chain_jobs, now_epoch=1800000000.0)
             if step_idx <= 15:
                 # Total skipped runs in front of run 40: 1 (run 50) + step_idx <= 16 -> reused!
                 self.assertEqual(got, set(), (step_idx, logs))
@@ -4027,13 +4031,14 @@ class MainPushTest(unittest.TestCase):
         mg_head = self.base(mg_head_sha, id=82, run_number=82, event="merge_group", head_branch="gh-readonly-queue/main/pr-2")
         all_skipped = _history_jobs(*ALL_KEYS)
         runs = [
-            self.base(b_sha, id=50, run_number=50),
-            self.base(self.shas[1], id=40, run_number=40),
+            self.base(b_sha, id=50, run_number=50, updated_at="2027-01-15T07:55:00Z"),
+            self.base(self.shas[1], id=40, run_number=40, updated_at="2027-01-15T07:50:00Z"),
         ]
 
         # 1. HEAD walks past B (base_sha) to C1's green MG 81 and skips all groups.
         got, logs = self.run_main(
             runs,
+            now_epoch=1800000000.0,
             jobs={50: all_skipped, 40: _history_jobs(), 81: _history_jobs(), 82: all_skipped},
             mg_runs=[mg_head, mg_c1],
             mg_trees={mg_c1_sha: c1_tree, mg_head_sha: head_tree},
@@ -4048,6 +4053,7 @@ class MainPushTest(unittest.TestCase):
                 j["conclusion"] = "failure"
         got, logs = self.run_main(
             runs,
+            now_epoch=1800000000.0,
             jobs={50: all_skipped, 40: _history_jobs(), 81: _history_jobs(), 82: mg_head_failed},
             mg_runs=[mg_head, mg_c1],
             mg_trees={mg_c1_sha: c1_tree, mg_head_sha: head_tree},
@@ -4059,6 +4065,7 @@ class MainPushTest(unittest.TestCase):
         head2_tree = self.git("rev-parse", f"{head2_sha}^{{tree}}")
         got, logs = self.run_main(
             runs,
+            now_epoch=1800000000.0,
             jobs={50: all_skipped, 40: _history_jobs(), 81: _history_jobs(), 82: all_skipped},
             mg_runs=[mg_head, mg_c1],
             mg_trees={mg_c1_sha: c1_tree, mg_head_sha: head2_tree},
@@ -4553,6 +4560,131 @@ class MainPushTest(unittest.TestCase):
             "soft main cache drift after 'pion/client-core/packages/sync/src/baz.pion' throttled",
             "\n".join(logs),
         )
+
+    def soft_timeline(self, steps, whole_queue=False):
+        """Plan each `(minute, path)` push from what the planner itself did for the ones before it: a run passes the
+        groups it was planned and skips the rest. Each push has a merge_group run of its tree that passed what the
+        path plans, or everything with `whole_queue` (then no history is read for tests, only for caches). Returns per push the groups planned, the logs and the main runs whose jobs were read."""
+        runs, jobs, mg_runs, mg_trees, out = [], {}, [], {}, []
+        start = 1800000000.0
+
+        def ts(minute):
+            return datetime.fromtimestamp(start + minute * 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for n, step in enumerate(steps):
+            minute, path, *opts = step
+            sha = self.commit(path)
+            rid, mg_id, mg_sha = 10 + n, 200 + n, f"{n + 1:040x}"
+            planned = set(ALL_KEYS) if whole_queue else self.planned(path)
+            mg = self.base(mg_sha, id=mg_id, run_number=mg_id, event="merge_group",
+                           head_branch=f"gh-readonly-queue/main/pr-{n}")
+            mg_runs.insert(0, mg)
+            mg_trees[mg_sha] = self.git("rev-parse", "HEAD^{tree}")
+            jobs[mg_id] = _history_jobs(*(set(ALL_KEYS) - planned))
+            if n == 0:
+                got, logs = set(ALL_KEYS), []
+                self.gets = []
+            else:
+                got, logs = self.run_main(runs, jobs=jobs, mg_runs=mg_runs, mg_trees=mg_trees,
+                                          now_epoch=start + minute * 60)
+            out.append((got, "\n".join(logs), [g for g in self.gets if isinstance(g, int) and g < 100]))
+            rows = _history_jobs(*(set(ALL_KEYS) - got))
+            run = self.base(sha, id=rid, run_number=rid, created_at=ts(minute), updated_at=ts(minute + 1))
+            if "unclean" in opts:
+                rows.append({"name": "pion-ui-gate", "status": "completed", "conclusion": "failure", "run_attempt": 1})
+                run["conclusion"] = "failure"
+            runs.insert(0, run)
+            jobs[rid] = rows
+        return out
+
+    def test_soft_refresh_put_off_is_made_up_by_a_later_unrelated_push(self) -> None:
+        core = "pion/client-core/packages/sync/src/owed.pion"
+        soft = LINUX_CAS_GROUPS | CORE_CAS_GROUPS
+        for name, steps, due in (
+            ("one push later", [(0, "docs/a"), (23, core), (35, "docs/b"), (45, "docs/c")], 2),
+            ("several pushes later", [(0, "docs/a"), (10, core), (18, "docs/b"), (26, "docs/c"), (40, "docs/d"),
+                                      (45, "docs/e")], 4),
+            ("behind an unrelated failure", [(0, "docs/a"), (10, core), (18, "docs/b"), (26, "docs/c", "unclean"),
+                                             (40, "docs/d"), (45, "docs/e")], 4),
+        ):
+            for whole in (False, True):
+                with self.subTest(name, whole_queue=whole):
+                    out = self.soft_timeline(steps, whole)
+                    for n, (got, logs, _) in enumerate(out[1:], 1):
+                        # (a failed baseline proves no test passed: rules_sched, which no soft input seeds, runs too)
+                        self.assertEqual(got & soft, soft if n == due else set(), (n, logs))
+                    self.assertIn(f"client_core_test: run (refresh main cache after {core!r} changed", out[due][1])
+                    if whole:
+                        # From the baseline back to the push that changed it, each once. The writer itself is not asked.
+                        self.assertEqual(out[due][2], [10 + n for n in range(due - 1, 0, -1)], out[due][1])
+
+    def test_soft_refresh_owed_builds_only_the_core(self) -> None:
+        # (its tests passed in the queue at the push that changed it: main saves the cache, and tests nothing again)
+        core = "pion/client-core/packages/sync/src/owed.pion"
+        self.soft_timeline([(0, "docs/a"), (23, core), (35, "docs/b")])
+        self.assertEqual(self.queue_sha, self.git("rev-parse", "HEAD~1"))
+
+    def test_soft_refresh_owed_by_one_group_leaves_the_others(self) -> None:
+        # Only fullstack reads the station's packages. Its owed refresh runs neither the UI nor the core.
+        station = "pion/station/packages/sessions_actors/src/owed.pion"
+        out = self.soft_timeline([(0, "docs/a"), (23, station), (35, "docs/b"), (40, "docs/c")])
+        self.assertEqual([got for got, _, _ in out[1:]], [set(), {"fullstack"}, set()], out)
+
+    def test_clean_skips_read_no_history(self) -> None:
+        # However long the chain, a push owing nothing reads its baseline alone: at a quick pace, after a refresh past
+        # the lookback, and after days without a push.
+        for steps in (
+            [(3 * n, f"docs/quick-{n}") for n in range(22)],
+            [(0, "docs/a"), (31, "pion/client-core/packages/sync/src/saved.pion"),
+             *((62 + 10 * n, f"docs/slow-{n}") for n in range(20))],
+            [(0, "docs/a"), (10, "docs/b"), (4000, "docs/c"), (4010, "docs/d")],
+        ):
+            out = self.soft_timeline(steps, whole_queue=True)
+            for n, (got, logs, read) in enumerate(out[2:], 2):
+                self.assertEqual(got, set(), (n, logs))
+                self.assertEqual(read, [10 + n - 1], (n, logs))
+
+    def test_soft_refresh_made_up_is_not_repeated(self) -> None:
+        # While the change is recent, pushes read back to the run that saved it. Once the baseline began a window
+        # after the run before the change ended, the baseline alone shows it saved.
+        core = "pion/client-core/packages/sync/src/saved.pion"
+        out = self.soft_timeline([(0, "docs/a"), (20, "docs/b"), (25, core), (32, "docs/c"), (35, "docs/d"),
+                                  (40, "docs/e"), (52, "docs/f"), (60, "docs/g")], whole_queue=True)
+        self.assertEqual([n for n, (got, _, _) in enumerate(out) if got], [0, 3], out)
+        self.assertEqual([read for _, _, read in out[4:]], [[13], [14, 13], [15, 14, 13], [16]], out)
+
+    def test_soft_refresh_owed_fails_open(self) -> None:
+        import ci_plan_pion_ui as m
+        core = "pion/client-core/packages/sync/src/owed.pion"
+        writer = self.base(self.git("rev-parse", "HEAD"), id=48, run_number=48, updated_at="2027-01-15T07:45:00Z")
+        between = self.base(self.commit(core), id=49, run_number=49, updated_at="2027-01-15T07:50:00Z")
+        base = self.base(self.commit("docs/base"), created_at="2027-01-15T07:54:00Z", updated_at="2027-01-15T07:55:00Z")
+        self.commit("docs/head")
+        skip = _history_jobs(*ALL_KEYS)
+        soft = LINUX_CAS_GROUPS | CORE_CAS_GROUPS
+        ran = _history_jobs()
+        mg = self.base("a" * 40, id=90, event="merge_group")
+        trees = {mg["head_sha"]: self.git("rev-parse", "HEAD^{tree}")}
+        for name, runs, jobs, expected in (
+            ("throttled", [base, between, writer], {49: skip, 48: ran}, set()),
+            ("the writer's jobs unreadable", [base, between, writer], {49: skip, 48: TimeoutError("slow")}, soft),
+            ("no writer listed", [base, between], {49: skip}, set()),
+            ("the change's run failed its own jobs", [base, dict(between, conclusion="failure"), writer],
+             {49: [dict(j, conclusion="failure") for j in ran], 48: ran}, set()),
+            ("no times said", [{k: v for k, v in r.items() if k not in ("created_at", "updated_at")}
+                               for r in (base, between, writer)], {49: skip, 48: ran}, soft),
+        ):
+            got, logs = self.run_main(runs, jobs={50: skip, 90: ran, **jobs}, mg_runs=[mg], mg_trees=trees,
+                                      now_epoch=1800000000.0)
+            self.assertEqual(got, expected, (name, logs))
+        # Exactly the window apart, the baseline's own plan would have refreshed. A second less, it may not have.
+        edge = dict(writer, head_sha=writer["head_sha"])
+        cache = {edge["head_sha"]: [core]}
+        for ended, owed in (("2027-01-15T07:24:00Z", False), ("2027-01-15T07:24:01Z", True)):
+            args = ("client_core_test", base, [dict(edge, updated_at=ended)], cache)
+            self.assertIs(m._skip_may_owe_soft_refresh(*args, float("inf")), owed)
+        self.assertIs(m._skip_may_owe_soft_refresh(*args, float("-inf")), True)
+        self.assertIs(m._skip_may_owe_soft_refresh("host_win", *args[1:], float("inf")), False)
 
     def test_soft_cache_warm_lookback_past_five_skips(self) -> None:
         import ci_plan_pion_ui as m
