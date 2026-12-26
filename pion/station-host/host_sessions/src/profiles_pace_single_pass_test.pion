@@ -339,7 +339,7 @@ test "pace single pass: a write tells the quarters it names only where it is the
     match (if c.1 { db.run_usage_cache_range(c.0, [], 9000L, 9000L) } else { db.run_usage_monotonic_at(c.0, [], 9000L) }) { Ok(_) => (); Err(e) => panic(e.message) }
     ppcc_must(sql_db::usage_range_touched(g, sql_db::USAGE_RANGE_VALUES, lowest, 0L), "every quarter: " + c.0)
   }
-  // (in a transaction committed: what it named; rolled back: every quarter)
+  // (in a transaction committed: what it named; rolled back: barrier released, no invalidation, row unchanged)
   let g1 = sql_db::usage_range_gen()
   match db.tx_err(fn(t : sql_db::Db) -> Result[Unit, String] {
     match t.run_usage_monotonic_at("UPDATE usage SET gen_ms = 7 WHERE id = ?1", [base_codec::json_str("u1")], 77L) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
@@ -350,9 +350,16 @@ test "pace single pass: a write tells the quarters it names only where it is the
   ppcc_must(!sql_db::usage_range_committing() && sql_db::usage_range_touched(g1, sql_db::USAGE_RANGE_VALUES, 77L, 77L) && !sql_db::usage_range_touched(g1, all, lowest, 76L), "committed: what it named")
   let g2 = sql_db::usage_range_gen()
   let failed = db.tx_err(fn(t : sql_db::Db) -> Result[Unit, String] {
-    let _ = t.run_usage_monotonic_at("UPDATE usage SET gen_ms = 9 WHERE id = ?1", [base_codec::json_str("u1")], 77L)
-    Err("no")
+    match t.run_usage_monotonic_at("UPDATE usage SET gen_ms = 9 WHERE id = ?1", [base_codec::json_str("u1")], 77L) {
+      Ok(1) => Err("no")
+      Ok(n) => panic("expected 1 updated row, got " + n.to_string())
+      Err(e) => panic("unexpected update error: " + e.message)
+    }
   }, fn(e : sql_db::SqlError) -> String { e.message })
-  ppcc_must(failed.is_err() && !sql_db::usage_range_committing() && sql_db::usage_range_touched(g2, sql_db::USAGE_RANGE_CACHE, lowest, 0L), "rolled back: every quarter")
+  ppcc_must(failed.is_err() && !sql_db::usage_range_committing() && sql_db::usage_range_gen() == g2 && !sql_db::usage_range_touched(g2, all, lowest, highest), "rolled back: barrier released, no invalidation")
+  match db.first("SELECT gen_ms FROM usage WHERE id = 'u1'", []) {
+    Ok(Some(r)) => ppcc_must(sql_db::stringify_json(sql_db::row_val(r, "gen_ms")) == "7", "rolled back: gen_ms unchanged")
+    _ => panic("missing usage row u1")
+  }
   db.close()
 }

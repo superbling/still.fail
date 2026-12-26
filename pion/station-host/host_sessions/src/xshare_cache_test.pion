@@ -461,18 +461,40 @@ test "xshare cache: sql_db Db::exec multi-statement BEGIN..COMMIT holds and rele
   xsc_must(db.exec("BEGIN; INSERT INTO chat_shares (session, shared, write, by, at) VALUES ('s2', '[]', 0, 'lin@example.com', 2); COMMIT; BEGIN").is_ok(), "batch commit+trailing begin")
   xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() == g1 + 2, "trailing begin still double-bumped and released barrier")
   xsc_must(db.exec("ROLLBACK").is_ok(), "rollback trailing begin")
-  xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() > g1 + 2, "rollback published pending chat_shares write")
+  xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() == g1 + 2, "rollback of empty begin leaves chat_shares gen unchanged")
+  match db.all("SELECT session FROM chat_shares ORDER BY session", []) {
+    Ok(rs) => xsc_must(rs.length() == 2 && sql_db::stringify_json(sql_db::row_val(rs[0], "session")) == "\"s1\"" && sql_db::stringify_json(sql_db::row_val(rs[1], "session")) == "\"s2\"", "chat_shares kept committed s1,s2")
+    _ => panic("missing chat_shares rows")
+  }
+  // Pure rollback inside BEGIN must leave gen unchanged and drop uncommitted row.
+  let g_rb = sql_db::chat_shares_write_gen()
+  xsc_must(db.exec("BEGIN").is_ok(), "open tx for pure rollback")
+  xsc_must(db.run("INSERT INTO chat_shares (session, shared, write, by, at) VALUES ('s_rb', '[]', 0, 'lin@example.com', 9)", []).is_ok(), "insert uncommitted")
+  xsc_must(db.exec("ROLLBACK").is_ok(), "pure rollback")
+  xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() == g_rb, "pure rollback leaves gen unchanged")
+  match db.first("SELECT COUNT(*) AS c FROM chat_shares WHERE session = 's_rb'", []) {
+    Ok(Some(r)) => xsc_must(sql_db::stringify_json(sql_db::row_val(r, "c")) == "0", "uncommitted s_rb absent")
+    _ => panic("missing s_rb count")
+  }
   // was_auto = false multi-statement batches crossing COMMIT/BEGIN must also double-bump and release before trailing ROLLBACK.
   xsc_must(db.exec("BEGIN").is_ok(), "open tx for delete batch")
   let g2 = sql_db::chat_shares_write_gen()
   xsc_must(db.exec("DELETE FROM chat_shares; COMMIT; BEGIN").is_ok(), "delete+commit+begin batch")
   xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() == g2 + 2, "delete+commit+begin double-bumped and released barrier")
   xsc_must(db.exec("ROLLBACK").is_ok(), "rollback delete batch")
+  match db.first("SELECT COUNT(*) AS c FROM chat_shares", []) {
+    Ok(Some(r)) => xsc_must(sql_db::stringify_json(sql_db::row_val(r, "c")) == "0", "committed delete persisted past trailing rollback")
+    _ => panic("missing count after delete batch")
+  }
   xsc_must(db.exec("BEGIN").is_ok(), "open empty tx for commit+delete batch")
   let g3 = sql_db::chat_shares_write_gen()
-  xsc_must(db.exec("COMMIT; DELETE FROM chat_shares; BEGIN").is_ok(), "commit+delete+begin batch")
-  xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() == g3 + 2, "commit+delete+begin double-bumped and released barrier")
-  xsc_must(db.exec("ROLLBACK").is_ok(), "rollback commit+delete batch")
+  xsc_must(db.exec("COMMIT; INSERT INTO chat_shares (session, shared, write, by, at) VALUES ('s3', '[]', 0, 'lin@example.com', 3); BEGIN").is_ok(), "commit+insert+begin batch")
+  xsc_must(!sql_db::chat_shares_committing() && sql_db::chat_shares_write_gen() == g3 + 2, "commit+insert+begin double-bumped and released barrier")
+  xsc_must(db.exec("ROLLBACK").is_ok(), "rollback commit+insert batch")
+  match db.first("SELECT session FROM chat_shares", []) {
+    Ok(Some(r)) => xsc_must(sql_db::stringify_json(sql_db::row_val(r, "session")) == "\"s3\"", "committed s3 persisted past trailing rollback")
+    _ => panic("missing s3 after commit+insert batch")
+  }
   db.close()
   rihc_rm(dir)
 }

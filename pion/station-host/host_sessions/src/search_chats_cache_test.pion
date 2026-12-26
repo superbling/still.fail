@@ -295,7 +295,7 @@ test "search_chats_cache: UPDATE threads project and home trigger immediate safe
     debug_assert(sql_db::thread_project_touched_since(start) == Some((start, [])), "uncommitted ID hidden")
     Err(sql_db::SqlError::{ code: 1, message: "roll back" })
   })
-  debug_assert(rolled.is_err() && !sql_db::thread_project_committing() && sql_db::thread_project_touched_since(start).is_none(), "rollback invalidates")
+  debug_assert(rolled.is_err() && !sql_db::thread_project_committing() && sql_db::thread_project_touched_since(start) == Some((start, [])), "rollback leaves project cursor unchanged")
   let _ = scc_oracle_check(db, args, SCC_NOW, "after rollback")
   let seq = match db.thread_project_cache_gens() { Some((_, ring)) => ring; None => panic("after rollback cursor") }
   let rows = db.all_projects_live_threads("UPDATE threads SET project='classified' WHERE id=102 RETURNING id", [])
@@ -542,11 +542,14 @@ test "outflow touches: all_outflow_sessions reports the written keys or discards
     ot_check(sql_db::outflow_chats_touched_since(start).is_none(), "invalid key " + key)
   }
   let start = generation().1
+  let mut ret_rows = 0
   let rolled = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    let _ = t.all_outflow_sessions("UPDATE turns SET need='rollback' WHERE id='c' RETURNING session_key", [])?
+    let rows = t.all_outflow_sessions("UPDATE turns SET need='rollback' WHERE id='c' RETURNING session_key", [])?
+    ret_rows = rows.length()
     Err(sql_db::sql_error(1, "abort"))
   })
-  ot_check(rolled.is_err() && sql_db::outflow_chats_touched_since(start).is_none(), "rollback")
+  let rolled_abort = match rolled { Err(e) => e.message == "abort"; Ok(_) => false }
+  ot_check(ret_rows == 1 && rolled_abort && sql_db::outflow_chats_touched_since(start) == Some((start, [], [])) && generation().1 == start && match db.first("SELECT need FROM turns WHERE id='c'", []) { Ok(Some(r)) => sql_db::stringify_json(sql_db::row_val(r, "need")) != "\"rollback\""; _ => false }, "rollback leaves outflow cursor and row unchanged")
   db.close()
   lw_rm(dir)
 }
@@ -1773,8 +1776,8 @@ test "read_cache_telemetry: pure delta calculation omits zero groups and clamps 
     outflow_diag: readops_usage::OutflowThreadsCacheDiag::{
       ext_invalidations: 3, inflight_bypass: 5, token_upgrades: 2,
     },
-    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 0, unscoped: 0, cap: 0, evict: 0 },
-    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 0, untracked: 0, failed: 0, cap: 0, mismatch: 0 },
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 0, unscoped: 0, cap: 0, evict: 0, shared_create: 0, shared_exec: 0, shared_stmt: 0, shared_other: 0 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 0, untracked: 0, failed: 0, cap: 0, mismatch: 0, mismatch_token: 0, mismatch_check: 0, mismatch_wave: 0, mismatch_trunc: 0, mismatch_verify: 0 },
   }
   ot_check(read_cache_telemetry_fields_between(base, base).length() == 0, "equal snapshot emits nothing")
   let search_only = ReadCacheSnapshot::{
@@ -1805,8 +1808,8 @@ test "read_cache_telemetry: pure delta calculation omits zero groups and clamps 
   ot_check(read_cache_telemetry_fields_between(base, backward).length() == 0, "backward snapshot clamps to 0 and omits")
   let diag_only = ReadCacheSnapshot::{
     ..base,
-    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 2, unscoped: 1, cap: 3, evict: 4 },
-    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 1, untracked: 2, failed: 3, cap: 4, mismatch: 5 },
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 2, unscoped: 1, cap: 3, evict: 4, shared_create: 0, shared_exec: 0, shared_stmt: 0, shared_other: 0 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 1, untracked: 2, failed: 3, cap: 4, mismatch: 5, mismatch_token: 0, mismatch_check: 0, mismatch_wave: 0, mismatch_trunc: 0, mismatch_verify: 0 },
   }
   let d_fields = read_cache_telemetry_fields_between(base, diag_only)
   ot_check(d_fields.length() == 2 && d_fields[0].0 == "outflowAll" && d_fields[1].0 == "extGen", "outflowAll and extGen present")

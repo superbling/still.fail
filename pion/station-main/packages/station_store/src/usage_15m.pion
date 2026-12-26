@@ -473,7 +473,9 @@ pub fn reconcile_home_workspace(
     }
   }
   db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
-    let _ = t.exec(STATION_HOME_WS_DDL)?
+    if !t.has_schema("table", "station_home_ws")? {
+      let _ = t.exec(STATION_HOME_WS_DDL)?
+    }
     match t.first("SELECT home, last_move FROM station_home_ws WHERE id = 1", [])? {
       None => {
         let mut changed = false
@@ -522,6 +524,13 @@ pub fn reconcile_home_workspace(
   })
 }
 
+fn all_schemas_present(flags : Array[Bool]) -> Bool {
+  for ok in flags {
+    if !ok { return false }
+  }
+  true
+}
+
 /// Lazily installs `turn_sync_seq` (if missing) and advances historical `turns` backfill by at most
 /// `batch_size` rows in a single short write transaction. Returns `Ok(true)` once `complete = 1`.
 pub fn step_turn_sync_seq_backfill(
@@ -529,16 +538,49 @@ pub fn step_turn_sync_seq_backfill(
   batch_size : Int = 1000,
 ) -> Result[Bool, sql_db::SqlError] {
   let cap = if batch_size < 1 { 1 } else { batch_size }
+  let fast_ready = db.read_snapshot_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[Bool, sql_db::SqlError] {
+      let has_all = all_schemas_present(db.has_schemas(schema_objects_to_array(TURN_SYNC_SEQ_SCHEMA_OBJECTS))?)
+      if !has_all {
+        return Ok(false)
+      }
+      match db.first("SELECT complete FROM turn_sync_seq_meta WHERE id = 1", [])? {
+        Some(r) => Ok(json_i64(sql_db::row_val(r, "complete")).unwrap_or(0L) != 0L)
+        None => Ok(false)
+      }
+    },
+  )
+  match fast_ready {
+    Ok(true) => return Ok(true)
+    _ => ()
+  }
   db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
-    let _ = t.exec(TURN_SYNC_SEQ_DDL)?
+    let flags = t.has_schemas(schema_objects_to_array(TURN_SYNC_SEQ_SCHEMA_OBJECTS))?
+    let has_all = all_schemas_present(flags)
+    let table_missing = flags.length() == 0 || !flags[0]
+    if table_missing && flags.length() >= 2 && flags[1] {
+      let _ = t.run("DELETE FROM turn_sync_seq_meta WHERE id = 1", [])?
+    }
+    if !has_all {
+      let _ = t.exec(TURN_SYNC_SEQ_DDL)?
+    }
     let row = match t.first("SELECT complete, last_rowid, end_rowid FROM turn_sync_seq_meta WHERE id = 1", [])? {
       Some(r) => r
-      None => return Ok(false)
+      None => {
+        if has_all {
+          let _ = t.exec(TURN_SYNC_SEQ_DDL)?
+        }
+        match t.first("SELECT complete, last_rowid, end_rowid FROM turn_sync_seq_meta WHERE id = 1", [])? {
+          Some(r) => r
+          None => return Ok(false)
+        }
+      }
     }
     let complete = json_i64(sql_db::row_val(row, "complete")).unwrap_or(0L)
-    if complete != 0L { return Ok(true) }
     let last_rowid = json_i64(sql_db::row_val(row, "last_rowid")).unwrap_or(0L)
     let end_rowid = json_i64(sql_db::row_val(row, "end_rowid")).unwrap_or(0L)
+    if complete != 0L { return Ok(true) }
     let bounds = match t.first(
       "SELECT COALESCE(MAX(rowid), 0) AS hi, COUNT(*) AS cnt FROM (SELECT rowid FROM turns WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid ASC LIMIT ?3)",
       [sql_db::int64_to_json(last_rowid), sql_db::int64_to_json(end_rowid), sql_db::int64_to_json(cap.to_int64())],

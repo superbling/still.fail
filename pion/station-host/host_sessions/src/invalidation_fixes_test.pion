@@ -1,0 +1,447 @@
+// Deterministic real-SQLite tests for rollback invalidation handling, idempotent WAL pragmas,
+// guarded steady-state DDL paths, thread-scoped delivery/read writes, cursor-only outflow progress,
+// and read-cache telemetry sub-bucket emission.
+import "base_codec"
+import "builders_index"
+import "readops_chats"
+import "readops_usage"
+import "sql_db"
+import "sqlite_ffi"
+import "station_store"
+import "station_sys"
+
+fn inv_check(ok : Bool, msg : String) -> Unit {
+  if !ok { panic("invalidation-fixes: " + msg) }
+}
+
+fn inv_must(r : Result[Unit, sql_db::SqlError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-fixes: " + what + ": " + e.message)
+  }
+}
+
+fn inv_run_ok(r : Result[Int, sql_db::SqlError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-fixes: " + what + ": " + e.message)
+  }
+}
+
+fn inv_ext_exec(path : String, sql : String) -> Unit {
+  let ext = match sqlite_ffi::Db::open(path, sqlite_ffi::OPEN_READWRITE, busy_timeout_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("invalidation-fixes: open ext: " + e.message)
+  }
+  match ext.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-fixes: ext exec: " + e.message)
+  }
+  let _ = ext.close()
+}
+
+fn inv_wal_store(dir : String) -> sql_db::Db {
+  let db = occ_store(dir)
+  inv_must(db.set_journal_wal(), "wal")
+  db
+}
+
+test "invalidation-fixes: tx rollback, auto-rollback, and savepoint rollback emit zero shared/untracked storms" (w : World) {
+  station_sys::set_world(w)
+  let dir = oga_dir("inv-rb")
+  let db = inv_wal_store(dir)
+  inv_must(db.exec("CREATE TABLE rb_items(id INTEGER PRIMARY KEY, v TEXT NOT NULL)"), "rb_items")
+  let tok = match db.external_write_token() { Some(t) => t; None => panic("expected ext token") }
+
+  // Full tx rollback with both DML and DDL discards pending shared writes and keeps ext token.
+  let o0 = sql_db::outflow_all_counts()
+  let e0 = sql_db::ext_gen_bump_counts()
+  let g0 = sql_db::outflow_chats_write_gen()
+  let res : Result[Unit, sql_db::SqlError] = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(3, 9, 'message', '3.9', 'person', 'p', 'rolled', 900)", [])?
+    t.exec("CREATE TABLE rb_ghost(x INTEGER)")?
+    Err(sql_db::sql_error(1, "abort"))
+  })
+  inv_check(res.is_err(), "tx aborted")
+  let o1 = sql_db::outflow_all_counts()
+  let e1 = sql_db::ext_gen_bump_counts()
+  inv_check(o1.shared == o0.shared, "tx rollback must not bump outflowAll.shared")
+  inv_check(e1.untracked == e0.untracked, "tx rollback must not bump extGen.untracked")
+  inv_check(sql_db::outflow_chats_write_gen() == g0, "tx rollback must not bump outflow_chats_write_gen")
+  inv_check(db.external_unchanged(tok.0, tok.1), "tx rollback preserves ext token")
+  inv_check(db.has_schema("table", "rb_ghost") is Ok(false), "rb_ghost rolled back")
+
+  // SQLite ON CONFLICT ROLLBACK auto-rollback: follow-up ROLLBACK in tx_err must not mark untracked/shared.
+  inv_run_ok(db.run("INSERT INTO rb_items(id, v) VALUES(1, 'init')", []), "seed rb_items")
+  let tok2 = match db.external_write_token() { Some(t) => t; None => panic("expected ext token 2") }
+  let o2 = sql_db::outflow_all_counts()
+  let e2 = sql_db::ext_gen_bump_counts()
+  let auto_res : Result[Unit, sql_db::SqlError] = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT OR ROLLBACK INTO rb_items(id, v) VALUES(1, 'dup')", [])?
+    Ok(())
+  })
+  inv_check(auto_res.is_err(), "auto-rollback constraint error returned")
+  inv_check(db.autocommit(), "autocommit restored after auto-rollback")
+  let o3 = sql_db::outflow_all_counts()
+  let e3 = sql_db::ext_gen_bump_counts()
+  inv_check(o3.shared == o2.shared, "auto-rollback must not bump outflowAll.shared")
+  inv_check(e3.untracked == e2.untracked, "auto-rollback must not bump extGen.untracked")
+  inv_check(db.external_unchanged(tok2.0, tok2.1), "auto-rollback preserves ext token")
+
+  // Savepoint rollback inside outer tx emits zero shared/untracked, and outer commit still invalidates outer write.
+  let o4 = sql_db::outflow_all_counts()
+  let e4 = sql_db::ext_gen_bump_counts()
+  let g4 = sql_db::outflow_chats_write_gen()
+  inv_must(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run_thread_entry("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(3, 10, 'message', '3.10', 'person', 'p', 'outer', 901)", [], 3L)?
+    let sp : Result[Unit, sql_db::SqlError] = t.savepoint_err(
+      "sp_abort",
+      fn(s : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = s.run("INSERT INTO rb_items(id, v) VALUES(2, 'inner')", [])?
+        Err(sql_db::sql_error(1, "sp abort"))
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    inv_check(sp.is_err(), "savepoint aborted")
+    Ok(())
+  }), "outer tx commit")
+  let o5 = sql_db::outflow_all_counts()
+  let e5 = sql_db::ext_gen_bump_counts()
+  inv_check(o5.shared == o4.shared, "savepoint rollback must not bump outflowAll.shared")
+  inv_check(e5.untracked == e4.untracked, "savepoint rollback must not bump extGen.untracked")
+  inv_check(sql_db::outflow_chats_write_gen() > g4, "outer commit still moves outflow_chats_write_gen")
+  match db.first("SELECT COUNT(*) AS c FROM rb_items WHERE id = 2", []) {
+    Ok(Some(r)) => inv_check(sql_db::stringify_json(sql_db::row_val(r, "c")) == "0", "inner savepoint row rolled back")
+    _ => panic("missing count")
+  }
+
+  // Failing ROLLBACK TO outside any transaction (autocommit=true) emits zero shared/untracked.
+  let o6 = sql_db::outflow_all_counts()
+  let e6 = sql_db::ext_gen_bump_counts()
+  let missing_sp = db.exec("ROLLBACK TO sp_does_not_exist")
+  inv_check(missing_sp.is_err(), "missing savepoint fails")
+  let o7 = sql_db::outflow_all_counts()
+  let e7 = sql_db::ext_gen_bump_counts()
+  inv_check(o7.shared == o6.shared && e7.untracked == e6.untracked, "autocommit ROLLBACK TO emits no storm")
+
+  // Disguised multi-statement rollback fails closed and still triggers shared invalidation.
+  let o8 = sql_db::outflow_all_counts()
+  let disguised_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec("ROLLBACK; INSERT INTO rb_items(id, v) VALUES(9, 'smuggled')")
+  })
+  // Inner ROLLBACK ends the transaction so COMMIT fails, and the smuggled write still invalidates.
+  inv_check(disguised_res.is_err(), "outer COMMIT fails after smuggled ROLLBACK")
+  let o9 = sql_db::outflow_all_counts()
+  inv_check(o9.shared > o8.shared && o9.shared_exec > o8.shared_exec, "disguised multi-statement rollback still invalidates")
+
+  db.close()
+  occ_rm(dir)
+}
+
+test "invalidation-fixes: WAL pragmas preserve stamp when already WAL and forget on DELETE->WAL switch" (w : World) {
+  station_sys::set_world(w)
+  let dir = oga_dir("inv-wal")
+  let path = dir + "/wal.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  inv_must(db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"), "table")
+  // Starts in DELETE mode -> switch to WAL must forget stamp.
+  let _ = match db.external_write_token() { Some(t) => t; None => panic("delete token") }
+  let f0 = sql_db::ext_gen_bump_counts().forget
+  inv_must(db.set_journal_wal(), "switch delete->wal")
+  let f1 = sql_db::ext_gen_bump_counts().forget
+  inv_check(f1 > f0, "DELETE->WAL switch must bump extGen.forget")
+
+  // Write one row in WAL mode so SQLite creates `-shm` and `file_stamp` returns a WAL stamp.
+  inv_run_ok(db.run("INSERT INTO t(id, v) VALUES(1, 'init')", []), "wal shm init")
+  // Already in WAL mode -> set_journal_wal and set_store_open_pragmas must preserve stamp (0 forget).
+  let tok = match db.external_write_token() { Some(t) => t; None => panic("wal token") }
+  let f2 = sql_db::ext_gen_bump_counts().forget
+  inv_must(db.set_journal_wal(), "idempotent set_journal_wal")
+  inv_must(db.set_store_open_pragmas(250, 2048, 1000, 67108864), "idempotent set_store_open_pragmas")
+  let f3 = sql_db::ext_gen_bump_counts().forget
+  inv_check(f3 == f2, "idempotent WAL pragmas must not bump extGen.forget")
+  inv_check(db.external_unchanged(tok.0, tok.1), "idempotent WAL pragmas preserve ext token")
+
+  db.close()
+  occ_rm(dir)
+}
+
+test "invalidation-fixes: outflowAll shared and extGen mismatch sub-buckets trigger on real SQLite paths" (w : World) {
+  station_sys::set_world(w)
+  let dir = oga_dir("inv-sub")
+  let path = dir + "/sub.db"
+  let o0 = sql_db::outflow_all_counts()
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let o1 = sql_db::outflow_all_counts()
+  inv_check(o1.shared_create == o0.shared_create + 1 && o1.shared == o0.shared + 1, "Db::create -> shared_create")
+
+  inv_must(db.exec("CREATE TABLE sub_t(id INTEGER PRIMARY KEY, v TEXT)"), "exec ddl")
+  let o2 = sql_db::outflow_all_counts()
+  inv_check(o2.shared_exec == o1.shared_exec + 1 && o2.shared == o1.shared + 1, "exec DDL -> shared_exec")
+
+  inv_run_ok(db.run("CREATE TABLE sub_stmt(id INTEGER PRIMARY KEY)", []), "stmt ddl")
+  let o3 = sql_db::outflow_all_counts()
+  inv_check(o3.shared_stmt == o2.shared_stmt + 1 && o3.shared == o2.shared + 1, "prepared DDL -> shared_stmt")
+  inv_check(
+    (o3.shared - o0.shared) ==
+    (o3.shared_create - o0.shared_create) + (o3.shared_exec - o0.shared_exec) + (o3.shared_stmt - o0.shared_stmt) + (o3.shared_other - o0.shared_other),
+    "real SQLite shared sub-buckets conserve total",
+  )
+
+  inv_must(db.set_journal_wal(), "wal")
+  inv_run_ok(db.run("INSERT INTO sub_t(id, v) VALUES(0, 'init')", []), "wal shm init")
+  let _ = match db.external_write_token() { Some(t) => t; None => panic("tok") }
+
+  // External write -> mismatch_token on external_write_token.
+  inv_ext_exec(path, "INSERT INTO sub_t(id, v) VALUES(1, 'a')")
+  let m0 = sql_db::ext_gen_bump_counts()
+  let tok2 = match db.external_write_token() { Some(t) => t; None => panic("tok2") }
+  let m1 = sql_db::ext_gen_bump_counts()
+  inv_check(m1.mismatch_token == m0.mismatch_token + 1 && m1.mismatch == m0.mismatch + 1, "token mismatch")
+
+  // External write -> mismatch_check on external_unchanged.
+  inv_ext_exec(path, "INSERT INTO sub_t(id, v) VALUES(2, 'b')")
+  inv_check(!db.external_unchanged(tok2.0, tok2.1), "check sees external change")
+  let m2 = sql_db::ext_gen_bump_counts()
+  inv_check(m2.mismatch_check == m1.mismatch_check + 1 && m2.mismatch == m1.mismatch + 1, "check mismatch")
+
+  // External write -> mismatch_verify on verify_tracked_write_base.
+  let _ = match db.external_write_token() { Some(t) => t; None => panic("tok3") }
+  inv_ext_exec(path, "INSERT INTO sub_t(id, v) VALUES(3, 'c')")
+  inv_must(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.verify_tracked_write_base()
+    Ok(())
+  }), "verify tx")
+  let m3 = sql_db::ext_gen_bump_counts()
+  inv_check(m3.mismatch_verify == m2.mismatch_verify + 1 && m3.mismatch == m2.mismatch + 1, "verify mismatch")
+
+  // External write inside with_tracked_wal_truncate -> mismatch_trunc.
+  let _ = match db.external_write_token() { Some(t) => t; None => panic("tok4") }
+  sql_db::with_tracked_wal_truncate(path, fn() -> Unit {
+    inv_ext_exec(path, "INSERT INTO sub_t(id, v) VALUES(4, 'd')")
+  })
+  let m4 = sql_db::ext_gen_bump_counts()
+  inv_check(m4.mismatch_trunc == m3.mismatch_trunc + 1 && m4.mismatch == m3.mismatch + 1, "trunc mismatch")
+  inv_check(
+    (m4.mismatch - m0.mismatch) ==
+    (m4.mismatch_token - m0.mismatch_token) + (m4.mismatch_check - m0.mismatch_check) + (m4.mismatch_wave - m0.mismatch_wave) + (m4.mismatch_trunc - m0.mismatch_trunc) + (m4.mismatch_verify - m0.mismatch_verify),
+    "real SQLite mismatch sub-buckets conserve total",
+  )
+
+  db.close()
+  occ_rm(dir)
+}
+
+test "invalidation-fixes: steady-state DDL guards, isolated memory template, scoped delivery/read writes, and cursor-only progress" (w : World) {
+  station_sys::set_world(w)
+  let dir = oga_dir("inv-guards")
+  let db = inv_wal_store(dir)
+  inv_must(station_store::ensure_turn_seq_columns(db), "turn seq cols")
+  inv_must(db.exec(station_store::PROFILE_SPENT_DDL), "profile_spent")
+  inv_must(db.exec(CRASH_WAITS_DDL), "crash_waits")
+  inv_must(db.exec(WRITTEN_IDS_DDL), "written_ids")
+  inv_must(db.exec("CREATE TABLE IF NOT EXISTS written_steers (session TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY (session, thread, n, kind)) WITHOUT ROWID"), "written_steers")
+  inv_must(db.exec("CREATE TABLE IF NOT EXISTS card_choices (session TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, told_at INTEGER, PRIMARY KEY (session, thread, n))"), "card_choices")
+  inv_must(db.exec("CREATE TABLE IF NOT EXISTS widget_states (session TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, told_at INTEGER, PRIMARY KEY (session, thread, n))"), "widget_states")
+  inv_must(db.exec("CREATE TABLE IF NOT EXISTS moved_notes (session TEXT NOT NULL, thread INTEGER NOT NULL, told_at INTEGER)"), "moved_notes")
+  inv_must(db.exec("CREATE TABLE IF NOT EXISTS left_files (session TEXT NOT NULL, thread INTEGER NOT NULL, told_at INTEGER)"), "left_files")
+  inv_must(db.exec("CREATE TABLE IF NOT EXISTS letter_deliveries (thread INTEGER NOT NULL, n INTEGER NOT NULL, session TEXT NOT NULL, delivered_at INTEGER, PRIMARY KEY (thread, n, session))"), "letter_deliveries")
+
+  // Prime turn_sync_seq backfill (complete=1), station_home_ws, profile_spent, and crash_waits.
+  inv_check(station_store::step_turn_sync_seq_backfill(db, batch_size=10) is Ok(true), "turn_sync_seq prime")
+  match station_store::reconcile_home_workspace(db, "w1", "", "") {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-fixes: home ws prime: " + e.message)
+  }
+  let fs = FailoverState::new()
+  fs.persist_spent_row("acc-1", 100L, 9999999999999L, 1, 0L, db_opt=Some(db))
+  inv_must(crash_wait_kept(db, "s1", "t1", false), "crash_wait prime")
+  match builders_index::outflow_install(db) {
+    Ok(_) => ()
+    Err(_) => panic("invalidation-fixes: outflow install")
+  }
+  // Activate FILE_STAMPS so every guard check proves zero untracked stamp loss as well as zero shared storms.
+  let guard_tok = match db.external_write_token() { Some(t) => t; None => panic("expected guard ext token") }
+
+  let o0 = sql_db::outflow_all_counts()
+  let e0 = sql_db::ext_gen_bump_counts()
+  for _ in 0..<2 {
+    inv_check(station_store::step_turn_sync_seq_backfill(db, batch_size=10) is Ok(true), "turn_sync_seq repeat")
+    inv_check(station_store::reconcile_home_workspace(db, "w1", "", "") is Ok(false), "home ws repeat")
+    let fs_reload = FailoverState::new()
+    fs_reload.load_spent(db, 1000L)
+    inv_check(fs_reload.spent_table_ready && fs_reload.spent_until.contains("acc-1"), "load_spent guarded without DDL")
+    inv_must(crash_wait_kept(db, "s1", "t1", true), "crash_wait repeat")
+  }
+  let o1 = sql_db::outflow_all_counts()
+  let e1 = sql_db::ext_gen_bump_counts()
+  inv_check(o1.shared == o0.shared, "guarded steady-state DDL must not bump outflowAll.shared")
+  inv_check(e1.untracked == e0.untracked, "guarded steady-state DDL must not bump extGen.untracked")
+  inv_check(db.external_unchanged(guard_tok.0, guard_tok.1), "guarded steady-state DDL preserves ext token")
+
+  // Real home workspace change must still apply cleanly without firing DDL invalidation.
+  let o_hm0 = sql_db::outflow_all_counts()
+  let e_hm0 = sql_db::ext_gen_bump_counts()
+  inv_check(station_store::reconcile_home_workspace(db, "w2", "promote", "w1") is Ok(true), "home ws change applied")
+  inv_check(sql_db::outflow_all_counts().shared == o_hm0.shared, "home ws change emits zero outflowAll.shared")
+  inv_check(sql_db::ext_gen_bump_counts().untracked == e_hm0.untracked, "home ws change emits zero extGen.untracked")
+  match db.first("SELECT home FROM station_home_ws WHERE id = 1", []) {
+    Ok(Some(r)) => inv_check(sql_db::stringify_json(sql_db::row_val(r, "home")) == "\"w2\"", "home ws persisted w2")
+    _ => panic("missing station_home_ws row")
+  }
+
+  // Private `:memory:` template uses isolated shared writes (zero outflowAll.shared), using an unused
+  // `now_ms` so `fresh_schema.pion`'s cache-miss template creation path actually executes.
+  let kept0 = station_store::fresh_schema_kept_count()
+  let tpl = match sql_db::Db::create_isolated(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  inv_run_ok(station_store::init_schema(tpl, 1, now_ms=9991234567890L), "isolated init_schema miss")
+  tpl.close()
+  inv_check(station_store::fresh_schema_kept_count() > kept0 || kept0 >= 16, "fresh template created on unique now_ms")
+  inv_check(sql_db::outflow_all_counts().shared == o1.shared, "isolated :memory: init_schema emits zero outflowAll.shared")
+
+  // Scoped deliveries writes (`commit_pending_input`, `written_ids_settle` both branches, `requeue_committed_batches`).
+  inv_run_ok(db.run("INSERT INTO deliveries(thread, n, session, delivered_at) VALUES(3, 41, 's3', NULL)", []), "seed delivery 41")
+  let u0 = sql_db::outflow_all_counts().unscoped
+  let g_del0 = sql_db::outflow_chats_write_gen()
+  let notices = InboxNotices::new()
+  let pending = PendingInput::{
+    deliveries: [InputMark::{ letter: false, thread: base_codec::json_int(3), n: base_codec::json_int(41) }],
+    notices_upto: 0L,
+    choices: [],
+    widgets: [],
+    moved: false,
+    newest: "",
+  }
+  match commit_pending_input(db, notices, "s3", pending, 1000L) {
+    Ok(_) => ()
+    Err(e) => panic("commit_pending_input: " + e.message)
+  }
+  inv_check(sql_db::outflow_chats_write_gen() > g_del0, "delivery commit still bumps outflow gen")
+  inv_check(sql_db::outflow_all_counts().unscoped == u0, "commit_pending_input delivery is scoped")
+
+  let rq_owner = wt_test_owner(dir)
+  let rq_batch = CommittedInputBatch::{
+    pending,
+    at: 1000L,
+    notices: [],
+    bound_runs: [],
+    cmft_frames: [],
+    had_read_back: false,
+    initial: true,
+  }
+  let u_rq0 = sql_db::outflow_all_counts().unscoped
+  match requeue_committed_batches(db, rq_owner, "s3", "t-fail", [rq_batch]) {
+    Ok((d_cnt, _, _, _)) => inv_check(d_cnt == 1, "requeued 1 delivery")
+    Err(e) => panic("requeue_committed_batches: " + e)
+  }
+  inv_check(sql_db::outflow_all_counts().unscoped == u_rq0, "requeue_committed_batches delivery is scoped")
+
+  inv_run_ok(db.run("INSERT INTO written_ids(session, turn, uuid, sid, at, kind, thread, n) VALUES('s3', 't-old', 'u1', 'sid1', 1000, 0, 3, 41)", []), "seed wid 1")
+  let u_wid1 = sql_db::outflow_all_counts().unscoped
+  let (_, seq_wid1) = match db.outflow_chats_cache_gen() { Some(g) => g; None => panic("expected outflow gen wid1") }
+  let found_yes : Map[String, Bool] = Map::new()
+  found_yes.set("u1", true)
+  inv_must(written_ids_settle(db, "s3", "t-new", "t-old", found_yes, 2000L), "written_ids_settle had")
+  inv_check(sql_db::outflow_all_counts().unscoped == u_wid1, "written_ids_settle had branch is scoped")
+  match sql_db::outflow_threads_touched_since(seq_wid1) {
+    Some((_, ids)) => inv_check(ids.length() == 1 && ids[0] == 3L, "written_ids_settle had touched only thread 3")
+    None => panic("expected scoped touch on written_ids_settle had")
+  }
+  match db.first("SELECT delivered_at FROM deliveries WHERE session='s3' AND thread=3 AND n=41", []) {
+    Ok(Some(r)) => inv_check(sql_db::stringify_json(sql_db::row_val(r, "delivered_at")) == "2000", "written_ids_settle had set delivered_at=2000")
+    _ => panic("missing delivery row after written_ids_settle had")
+  }
+
+  inv_run_ok(db.run("INSERT INTO written_ids(session, turn, uuid, sid, at, kind, thread, n) VALUES('s3', 't-old2', 'u2', 'sid1', 2000, 0, 3, 41)", []), "seed wid 2")
+  let u_wid2 = sql_db::outflow_all_counts().unscoped
+  let (_, seq_wid2) = match db.outflow_chats_cache_gen() { Some(g) => g; None => panic("expected outflow gen wid2") }
+  let found_no : Map[String, Bool] = Map::new()
+  found_no.set("u2", false)
+  inv_must(written_ids_settle(db, "s3", "t-new2", "t-old2", found_no, 3000L), "written_ids_settle reset")
+  inv_check(sql_db::outflow_all_counts().unscoped == u_wid2, "written_ids_settle reset branch is scoped")
+  match sql_db::outflow_threads_touched_since(seq_wid2) {
+    Some((_, ids)) => inv_check(ids.length() == 1 && ids[0] == 3L, "written_ids_settle reset touched only thread 3")
+    None => panic("expected scoped touch on written_ids_settle reset")
+  }
+  match db.first("SELECT delivered_at FROM deliveries WHERE session='s3' AND thread=3 AND n=41", []) {
+    Ok(Some(r)) => inv_check(sql_db::stringify_json(sql_db::row_val(r, "delivered_at")) == "null", "written_ids_settle reset cleared delivered_at")
+    _ => panic("missing delivery row after written_ids_settle reset")
+  }
+
+  // Scoped `reads` update (matching `handover.pion` import_other_row).
+  inv_run_ok(db.run("INSERT OR REPLACE INTO reads(viewer, thread, n, at) VALUES('v1', 3, 1, 100)", []), "seed reads")
+  let u_reads0 = sql_db::outflow_all_counts().unscoped
+  inv_run_ok(db.run_outflow_thread_json("UPDATE reads SET n = ?1 WHERE viewer = ?2 AND thread = ?3", [base_codec::json_int(2), base_codec::json_str("v1"), base_codec::json_int(3)], base_codec::json_int(3)), "scoped reads update")
+  inv_check(sql_db::outflow_all_counts().unscoped == u_reads0, "scoped reads update emits zero unscoped")
+
+  // `outflow_step` cursor-only update (`rows.length() >= limit`) keeps `done=0` and emits zero unscoped;
+  // direct cursor-only update leaves `outflow_chats_write_gen` unchanged; final batch sets `done=1` and moves gen.
+  let u_prog0 = sql_db::outflow_all_counts().unscoped
+  match builders_index::outflow_step(db, "w1", limit=2) {
+    Ok(_) => ()
+    Err(_) => panic("outflow_step batch 1 failed")
+  }
+  match db.first("SELECT done, cursor FROM outflow_chat_progress WHERE id = 1", []) {
+    Ok(Some(r)) => {
+      inv_check(sql_db::stringify_json(sql_db::row_val(r, "done")) == "0", "batch 1 keeps done=0")
+      inv_check(sql_db::stringify_json(sql_db::row_val(r, "cursor")) != "null", "batch 1 persisted cursor")
+    }
+    _ => panic("missing progress row")
+  }
+  inv_check(sql_db::outflow_all_counts().unscoped == u_prog0, "cursor-only outflow_step emits zero unscoped")
+  let g_cursor0 = sql_db::outflow_chats_write_gen()
+  inv_run_ok(db.run("UPDATE outflow_chat_progress SET cursor = cursor + 0 WHERE id = 1", []), "direct cursor update")
+  inv_check(sql_db::outflow_chats_write_gen() == g_cursor0, "cursor-only outflow_chat_progress update does not bump outflow_chats_write_gen")
+
+  let g_prog1 = sql_db::outflow_chats_write_gen()
+  match builders_index::outflow_step(db, "w1", limit=2) {
+    Ok(_) => ()
+    Err(_) => panic("outflow_step batch 2 failed")
+  }
+  match db.first("SELECT done FROM outflow_chat_progress WHERE id = 1", []) {
+    Ok(Some(r)) => inv_check(sql_db::stringify_json(sql_db::row_val(r, "done")) == "1", "batch 2 sets done=1")
+    _ => panic("missing progress row 2")
+  }
+  inv_check(sql_db::outflow_chats_write_gen() > g_prog1, "done=1 outflow_step moves outflow_chats_write_gen")
+
+  db.close()
+  occ_rm(dir)
+}
+
+test "invalidation-fixes: read_cache_telemetry emits sub-bucket keys strictly when delta > 0" {
+  let base = empty_read_cache_snapshot()
+  let zero_sub = ReadCacheSnapshot::{
+    ..base,
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 4, unscoped: 1, cap: 0, evict: 0, shared_create: 0, shared_exec: 0, shared_stmt: 0, shared_other: 0 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 2, untracked: 1, failed: 0, cap: 0, mismatch: 3, mismatch_token: 0, mismatch_check: 0, mismatch_wave: 0, mismatch_trunc: 0, mismatch_verify: 0 },
+  }
+  let f0 = read_cache_telemetry_fields_between(base, zero_sub)
+  inv_check(f0.length() == 2, "two groups")
+  inv_check(sql_db::stringify_json(f0[0].1) == "{\"shared\":4,\"unscoped\":1,\"cap\":0,\"evict\":0}", "zero sub-buckets omitted for outflowAll")
+  inv_check(sql_db::stringify_json(f0[1].1) == "{\"forget\":2,\"untracked\":1,\"failed\":0,\"cap\":0,\"mismatch\":3}", "zero sub-buckets omitted for extGen")
+
+  let with_sub = ReadCacheSnapshot::{
+    ..base,
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 10, unscoped: 2, cap: 0, evict: 0, shared_create: 1, shared_exec: 2, shared_stmt: 3, shared_other: 4 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 0, untracked: 0, failed: 0, cap: 0, mismatch: 15, mismatch_token: 1, mismatch_check: 2, mismatch_wave: 3, mismatch_trunc: 4, mismatch_verify: 5 },
+  }
+  let f1 = read_cache_telemetry_fields_between(base, with_sub)
+  inv_check(f1.length() == 2, "two groups with sub-buckets")
+  inv_check(
+    sql_db::stringify_json(f1[0].1) == "{\"shared\":10,\"unscoped\":2,\"cap\":0,\"evict\":0,\"sCreate\":1,\"sExec\":2,\"sStmt\":3,\"sOther\":4}",
+    "outflowAll sub-buckets: " + sql_db::stringify_json(f1[0].1),
+  )
+  inv_check(
+    sql_db::stringify_json(f1[1].1) == "{\"forget\":0,\"untracked\":0,\"failed\":0,\"cap\":0,\"mismatch\":15,\"mToken\":1,\"mCheck\":2,\"mWave\":3,\"mTrunc\":4,\"mVerify\":5}",
+    "extGen sub-buckets: " + sql_db::stringify_json(f1[1].1),
+  )
+
+  let partial = ReadCacheSnapshot::{
+    ..base,
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 2, unscoped: 0, cap: 0, evict: 0, shared_create: 0, shared_exec: 2, shared_stmt: 0, shared_other: 0 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 0, untracked: 0, failed: 0, cap: 0, mismatch: 1, mismatch_token: 0, mismatch_check: 0, mismatch_wave: 0, mismatch_trunc: 0, mismatch_verify: 1 },
+  }
+  let f2 = read_cache_telemetry_fields_between(base, partial)
+  inv_check(sql_db::stringify_json(f2[0].1) == "{\"shared\":2,\"unscoped\":0,\"cap\":0,\"evict\":0,\"sExec\":2}", "partial outflowAll sub-bucket")
+  inv_check(sql_db::stringify_json(f2[1].1) == "{\"forget\":0,\"untracked\":0,\"failed\":0,\"cap\":0,\"mismatch\":1,\"mVerify\":1}", "partial extGen sub-bucket")
+}

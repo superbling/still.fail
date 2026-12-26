@@ -373,10 +373,55 @@ fn shared_schema_forget_path(path : String) -> Unit {
 
 /// After `exec` ran `sql`, the connection in a transaction before it or not (`was_auto`): a transaction begun or ended
 /// starts over; anything but beginning or ending one is taken as a write (a `PRAGMA`, `ROLLBACK TO` too).
-fn Db::schema_after_exec(self : Db, sql : String, was_auto : Bool, succeeded : Bool, err_code~ : Int = 0) -> Unit {
+fn Db::schema_after_exec(
+  self : Db,
+  sql : String,
+  was_auto : Bool,
+  succeeded : Bool,
+  err_code~ : Int = 0,
+  is_rb~ : Bool = false,
+  is_rb_to~ : Bool = false,
+  multi~ : Bool = false,
+) -> Unit {
   if self.skipped_readonly_temp_probe { self.flush_shared_writes_with(succeeded, err_code=err_code); return }
   let auto = self.raw.autocommit()
-  if auto || !is_tx_control_sql(sql) {
+  if is_rb || is_rb_to {
+    if was_auto && !succeeded {
+      // Rejected autocommit rollback changed nothing and opened no barriers or file commit;
+      // leave any enclosing streaming write (`each_row ... RETURNING ...`) untouched.
+      return
+    }
+    self.in_read_snapshot = false
+    self.read_snap_ext_token = None
+    self.read_snap_opened_gen = None
+    self.read_snap_answers_gen = None
+    self.read_snap_identities_gen = None
+    self.read_snap_account_emails_gen = None
+    self.read_snap_chat_shares_gen = None
+    self.read_snap_thread_project_gen = None
+    self.read_snap_outflow_gen = None
+    self.read_snap_usage_gen = None
+    self.schema.checked = false
+    if is_rb {
+      if auto {
+        self.schema.dirty = false
+      }
+    } else if !auto {
+      self.schema.dirty = true
+    }
+    self.any_table_gen = self.any_table_gen + 1L
+    if is_rb && succeeded && !was_auto && auto && self.iter_depth == 0 {
+      self.clear_pending_shared_writes()
+      self.tx_untracked_write = false
+      self.tx_had_write = false
+      self.tx_before_tc = -1L
+      self.tx_before_cw = -1L
+    }
+    self.flush_shared_writes_with(succeeded, err_code=err_code)
+    return
+  }
+  let single_tx_ctrl = !multi && is_tx_control_sql(sql)
+  if auto || !single_tx_ctrl {
     self.in_read_snapshot = false
     self.read_snap_ext_token = None
     self.read_snap_opened_gen = None
@@ -392,12 +437,26 @@ fn Db::schema_after_exec(self : Db, sql : String, was_auto : Bool, succeeded : B
     self.schema.checked = false
     self.schema.dirty = false
   }
-  if !is_tx_control_sql(sql) {
-    self.note_table_write(sql, false)
+  if !single_tx_ctrl {
+    self.note_table_write(sql, false, shared_src=OUTFLOW_SHARED_EXEC)
     self.schema.checked = false
     if !auto {
       self.schema.dirty = true
     }
+  }
+  if multi && !auto {
+    if self.iter_depth == 0 {
+      self.publish_shared_writes()
+    } else {
+      self.iter_publish_on_exit = true
+    }
+    self.flush_shared_writes_with(succeeded, err_code=err_code)
+    if !self.isolated_shared_writes {
+      self.note_all_shared_writes(src=OUTFLOW_SHARED_EXEC)
+    }
+    self.tx_had_write = true
+    self.tx_untracked_write = true
+    return
   }
   self.flush_shared_writes_with(succeeded, err_code=err_code)
 }
@@ -430,7 +489,7 @@ fn Db::schema_note(self : Db, sql : String, sqlite_readonly : Bool) -> Unit {
   let reads_only = sqlite_readonly && !sql_starts(sql, "attach")
   if !reads_only || (self.query_only && sql_starts(sql, "pragma")) { let _ = self.before_pragma(sql) }
   if !reads_only && self.readonly_temp_probe(sql) { self.skipped_readonly_temp_probe = true; return }
-  self.note_table_write(sql, reads_only)
+  self.note_table_write(sql, reads_only, shared_src=OUTFLOW_SHARED_STMT)
   if !reads_only || is_tx_word(sql) {
     self.in_read_snapshot = false
     self.read_snap_ext_token = None

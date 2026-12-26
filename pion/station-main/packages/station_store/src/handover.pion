@@ -571,6 +571,7 @@ pub fn insert_row_tolerant(
   table : String,
   row : Map[String, base_codec::Json],
   or_ignore : Bool = false,
+  outflow_thread~ : Option[base_codec::Json] = None,
 ) -> Result[Int, sql_db::SqlError] {
   let have = table_columns(db, table)?
   let cols : Array[String] = []
@@ -599,7 +600,11 @@ pub fn insert_row_tolerant(
     q_sb.write_string("?")
   }
   let verb = if or_ignore { "INSERT OR IGNORE INTO " } else { "INSERT INTO " }
-  db.run(verb + table + " (" + col_sb.to_string() + ") VALUES (" + q_sb.to_string() + ")", args)
+  let sql = verb + table + " (" + col_sb.to_string() + ") VALUES (" + q_sb.to_string() + ")"
+  match outflow_thread {
+    Some(t) => db.run_outflow_thread_json(sql, args, t)
+    None => db.run(sql, args)
+  }
 }
 
 fn update_row_tolerant(
@@ -1813,7 +1818,8 @@ fn import_other_row(
     if table == "reads" {
       match row_i64_opt(r, "n") { Some(rn) => copy.set("n", sql_db::int64_to_json(map_entry_n(tm, rn))), None => () }
     }
-    let chg = match insert_row_tolerant(db, table, copy, or_ignore=true) { Ok(c) => c, Err(e) => return Err(e) }
+    let ot = if table == "reads" { Some(tid_j) } else { None }
+    let chg = match insert_row_tolerant(db, table, copy, or_ignore=true, outflow_thread=ot) { Ok(c) => c, Err(e) => return Err(e) }
     if chg > 0 {
       next.added_rows.push((table, [("viewer", sql_db::row_val(copy, "viewer")), ("thread", tid_j)]))
       return Ok(1)
@@ -1824,7 +1830,7 @@ fn import_other_row(
           match db.first("SELECT * FROM reads WHERE viewer = ?1 AND thread = ?2", [vj, tid_j])? {
             Some(was) if row_i64(was, "n", 0.to_int64()) < mapped_n => {
               record_before_row_keys(next, "reads", ["viewer", "thread"], was)
-              let _ = db.run("UPDATE reads SET n = ?1 WHERE viewer = ?2 AND thread = ?3", [sql_db::int64_to_json(mapped_n), vj, tid_j])?
+              let _ = db.run_outflow_thread_json("UPDATE reads SET n = ?1 WHERE viewer = ?2 AND thread = ?3", [sql_db::int64_to_json(mapped_n), vj, tid_j], tid_j)?
             }
             _ => ()
           }

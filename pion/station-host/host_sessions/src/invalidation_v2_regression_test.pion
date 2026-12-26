@@ -1,0 +1,617 @@
+// Regression tests for WAL rebuild salt/mxFrame continuity, multi-statement committed prefixes
+// followed by rollback, streaming RETURNING callbacks running failing rollback, schema-object
+// drift recovery, IS DISTINCT FROM fail-closed parsing, and handover reads scoping.
+import "base_codec"
+import "builders_index"
+import "readops_usage"
+import "sql_db"
+import "sqlite_ffi"
+import "station_store"
+import "station_sys"
+
+fn inv2_check(ok : Bool, msg : String) -> Unit {
+  if !ok { panic("invalidation-v2: " + msg) }
+}
+
+fn inv2_must(r : Result[Unit, sql_db::SqlError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-v2: " + what + ": " + e.message)
+  }
+}
+
+fn inv2_seed_wal_rebuild(name : String) -> (String, String, Int64, (String, Int)) {
+  sql_db::clear_file_stamp_cache()
+  let (seed, path) = pspc_store(name, 2)
+  patch_seed(seed)
+  inv2_must(seed.exec("PRAGMA user_version = " + station_store::SCHEMA_VERSION.to_string()), "set user_version")
+  let _ = match station_store::init_schema(seed) {
+    Ok(n) => n
+    Err(e) => panic("invalidation-v2: init_schema: " + e.message)
+  }
+  inv2_must(seed.exec(station_store::PROFILE_SPENT_DDL), "profile_spent")
+  inv2_check(station_store::step_turn_sync_seq_backfill(seed, batch_size=10) is Ok(true), "turn_sync_seq prime")
+  match station_store::reconcile_home_workspace(seed, "w1", "", "") {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-v2: home ws prime: " + e.message)
+  }
+  seed.close()
+
+  let db1 = pspc_attach(path)
+  fst_ok(db1.run(PATCH_WRITE, []), "A1 commit")
+  let ichg_a1 = stamp_ichg_of(path)
+  let _ = pspc_rows(db1)
+  let tok = fst_token(db1, "A1 token")
+  db1.close()
+  (path, "ext-" + name, ichg_a1, tok)
+}
+
+test "invalidation-v2 P0: WAL rebuild caught across pragmas, guarded DDL, and savepoint rollback" (w : World) {
+  station_sys::set_world(w)
+
+  // Path 1: idempotent set_journal_wal + set_store_open_pragmas + PATCH_WRITE.
+  let (p1, v1, a1, tok1) = inv2_seed_wal_rebuild("v2-p0-pragmas")
+  let ext1 = patch_raw(p1)
+  inv2_check(raw_exec_ok(ext1, "UPDATE profile_status SET check_json='" + v1 + "' WHERE profile='p0'"), "B1 ext 1")
+  let db1 = pspc_attach(p1)
+  inv2_must(db1.set_journal_wal(), "wal noop 1")
+  inv2_must(db1.set_store_open_pragmas(250, 2048, 1000, 67108864), "store open pragmas 1")
+  fst_ok(db1.run(PATCH_WRITE, []), "B2 write 1")
+  inv2_check(stamp_ichg_of(p1) == a1 + 1L, "path 1 collision exercised: B2 i_change == A1 + 1")
+  inv2_check(!db1.external_unchanged(tok1.0, tok1.1), "path 1 invalidates old token")
+  inv2_check(pspc_rows(db1).contains(v1), "path 1 reads fresh external profile_status")
+  db1.close()
+  let _ = ext1.close()
+
+  // Path 2: guarded steady-state DDL calls + real DML.
+  let (p2, v2, a2, tok2) = inv2_seed_wal_rebuild("v2-p0-ddl")
+  let ext2 = patch_raw(p2)
+  inv2_check(raw_exec_ok(ext2, "UPDATE profile_status SET check_json='" + v2 + "' WHERE profile='p0'"), "B1 ext 2")
+  let db2 = pspc_attach(p2)
+  inv2_check(station_store::step_turn_sync_seq_backfill(db2, batch_size=10) is Ok(true), "turn_sync_seq noop 2")
+  inv2_check(station_store::reconcile_home_workspace(db2, "w1", "", "") is Ok(false), "home ws noop 2")
+  let fs2 = FailoverState::new()
+  fs2.persist_spent_row("p0-acct", 100L, 9999999999999L, 1, 0L, db_opt=Some(db2))
+  inv2_check(stamp_ichg_of(p2) == a2 + 1L, "path 2 collision exercised: B2 i_change == A1 + 1")
+  inv2_check(!db2.external_unchanged(tok2.0, tok2.1), "path 2 invalidates old token")
+  inv2_check(pspc_rows(db2).contains(v2), "path 2 reads fresh external profile_status")
+  db2.close()
+  let _ = ext2.close()
+
+  // Path 3: tx with savepoint_err returning business error followed by unrelated write and commit.
+  let (p3, v3, a3, tok3) = inv2_seed_wal_rebuild("v2-p0-sp")
+  let ext3 = patch_raw(p3)
+  inv2_check(raw_exec_ok(ext3, "UPDATE profile_status SET check_json='" + v3 + "' WHERE profile='p0'"), "B1 ext 3")
+  let db3 = pspc_attach(p3)
+  inv2_must(db3.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let sp : Result[Unit, sql_db::SqlError] = t.savepoint_err(
+      "sp_biz",
+      fn(s : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = s.run("UPDATE unrelated SET v = 99 WHERE i = 1", [])?
+        Err(sql_db::sql_error(1, "business abort"))
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    inv2_check(sp.is_err(), "savepoint returned business error")
+    let _ = t.run(PATCH_WRITE, [])?
+    Ok(())
+  }), "outer commit 3")
+  inv2_check(stamp_ichg_of(p3) == a3 + 1L, "path 3 collision exercised: B2 i_change == A1 + 1")
+  inv2_check(!db3.external_unchanged(tok3.0, tok3.1), "path 3 invalidates old token")
+  inv2_check(pspc_rows(db3).contains(v3), "path 3 reads fresh external profile_status")
+  db3.close()
+  let _ = ext3.close()
+}
+
+test "invalidation-v2 P1: multi-statement committed prefix and streaming RETURNING survive failing rollback" (w : World) {
+  station_sys::set_world(w)
+  let dir = ot_dir("v2-p1")
+  let db = ot_store(dir)
+  inv2_must(db.set_journal_wal(), "wal")
+  let ask = ot_whole()
+  let warm = ot_cached(db, dir, ask, "aux", OT_NOW)
+  inv2_check(!warm.contains("new-ok") && !warm.contains("new-err") && !warm.contains("new-ret"), "cache warmed with old model")
+
+  let reader = pspc_attach(dir + "/stillfail.db")
+  // Variant A: multi-statement committed prefix + trailing open BEGIN, followed by ROLLBACK.
+  inv2_must(db.exec("BEGIN; UPDATE sessions SET model='new-ok' WHERE key='s2'; COMMIT; BEGIN"), "batch ok+begin")
+  inv2_check(!db.autocommit(), "trailing BEGIN left tx open")
+  let mid_ok = ot_cached(reader, dir, ask, "aux", OT_NOW + 1000L)
+  inv2_check(mid_ok.contains("new-ok"), "committed prefix visible immediately after batch exec")
+  inv2_must(db.exec("ROLLBACK"), "rollback trailing begin")
+  inv2_check(db.autocommit(), "autocommit restored after ROLLBACK")
+  let post_ok = ot_cached(db, dir, ask, "aux", OT_NOW + 2000L)
+  inv2_check(post_ok.contains("new-ok"), "committed prefix still visible after ROLLBACK")
+
+  // Variant B: multi-statement committed prefix + trailing open BEGIN + failing statement, followed by ROLLBACK.
+  let batch_err = db.exec("BEGIN; UPDATE sessions SET model='new-err' WHERE key='s2'; COMMIT; BEGIN; SELECT no_such_col FROM sessions")
+  inv2_check(batch_err.is_err(), "trailing invalid SQL failed")
+  inv2_check(!db.autocommit(), "trailing BEGIN still open after error")
+  let mid_err = ot_cached(reader, dir, ask, "aux", OT_NOW + 3000L)
+  inv2_check(mid_err.contains("new-err"), "committed prefix visible immediately after failing batch exec")
+  inv2_must(db.exec("ROLLBACK"), "rollback trailing begin after error")
+  inv2_check(db.autocommit(), "autocommit restored after error ROLLBACK")
+  let post_err = ot_cached(db, dir, ask, "aux", OT_NOW + 4000L)
+  inv2_check(post_err.contains("new-err"), "committed prefix still visible after ROLLBACK following error")
+  reader.close()
+
+  // P1 #2: streaming RETURNING callback calling failing ROLLBACK must not clear pending writes or steal barriers.
+  let g_ret0 = sql_db::outflow_chats_write_gen()
+  let mut saw_row = false
+  let mut rb_err = false
+  inv2_must(
+    db.each_row(
+      "UPDATE sessions SET model='new-ret' WHERE key='s2' RETURNING key",
+      [],
+      fn(_cur : sql_db::RowCursor) -> Unit {
+        saw_row = true
+        rb_err = db.exec("ROLLBACK").is_err()
+      },
+    ),
+    "each_row RETURNING",
+  )
+  inv2_check(saw_row && rb_err, "RETURNING callback ran failing autocommit ROLLBACK")
+  inv2_check(!sql_db::outflow_chats_committing(), "outflow barrier released")
+  inv2_check(sql_db::outflow_chats_write_gen() > g_ret0, "outflow_chats_write_gen advanced after callback rollback")
+  let post_ret = ot_cached(db, dir, ask, "aux", OT_NOW + 5000L)
+  inv2_check(post_ret.contains("new-ret"), "cache reflects committed RETURNING update")
+
+  db.close()
+  ot_rm(dir)
+}
+
+test "invalidation-v2 P2: profile_spent_until rebuild, IS DISTINCT FROM, and handover reads scoping" (w : World) {
+  station_sys::set_world(w)
+  let dir = oga_dir("v2-p2")
+  let db = occ_store(dir)
+  inv2_must(db.set_journal_wal(), "wal")
+  inv2_must(db.exec(station_store::PROFILE_SPENT_DDL), "profile_spent")
+  match builders_index::outflow_install(db) {
+    Ok(_) => ()
+    Err(_) => panic("invalidation-v2: outflow_install")
+  }
+
+  // P2 #1: dropping only profile_spent_until index is detected and rebuilt by FailoverState::load_spent.
+  inv2_must(db.exec("DROP INDEX profile_spent_until"), "drop index only")
+  inv2_check(db.has_schema("index", "profile_spent_until") is Ok(false), "index absent")
+  let fs = FailoverState::new()
+  fs.load_spent(db, 1000L)
+  inv2_check(db.has_schema("index", "profile_spent_until") is Ok(true), "profile_spent_until rebuilt")
+
+  // P2 #3: real SQLite UPDATE using IS DISTINCT FROM advances outflow_chats_write_gen.
+  inv2_must(db.exec("INSERT OR REPLACE INTO outflow_chat_progress(id, cursor, last, done) VALUES(1, 0, 0, 0)"), "seed progress")
+  let g_p0 = sql_db::outflow_chats_write_gen()
+  match db.run("UPDATE outflow_chat_progress SET cursor = cursor IS DISTINCT FROM 0, done = 0 WHERE id = 1", []) {
+    Ok(1) => ()
+    _ => panic("invalidation-v2: expected progress update")
+  }
+  inv2_check(sql_db::outflow_chats_write_gen() > g_p0, "IS DISTINCT FROM updates outflow_chats_write_gen")
+
+  // P2 #4: real handover::import_rows_tx for reads (both INSERT and conflict UPDATE) stays thread-scoped.
+  let state0 = station_store::HandoverImportState::new("st-from", "/old", "/new", "w1")
+  let state = station_store::HandoverImportState::{
+    ..state0,
+    threads: [
+      station_store::HandoverThreadMap::{
+        remote_id: 99L,
+        local_id: 3L,
+        fresh: false,
+        linear: true,
+        letters_linear: true,
+        ns: [],
+        ls: [],
+      },
+    ],
+  }
+  let row_ins : Map[String, base_codec::Json] = Map::new()
+  row_ins.set("viewer", base_codec::json_str("h@example.com"))
+  row_ins.set("thread", base_codec::json_int(99))
+  row_ins.set("n", base_codec::json_int(1))
+  row_ins.set("at", base_codec::json_int(100))
+
+  let u0 = sql_db::outflow_all_counts().unscoped
+  let (_, seq0) = match db.outflow_chats_cache_gen() { Some(g) => g; None => panic("expected outflow gen") }
+  let state1 = match station_store::import_rows_tx(db, state, "reads", [row_ins]) {
+    Ok((n, st)) => { inv2_check(n == 1, "inserted 1 reads row"); st }
+    Err(e) => panic("invalidation-v2: import_rows_tx insert: " + e.message)
+  }
+  inv2_check(sql_db::outflow_all_counts().unscoped == u0, "handover reads insert emits zero unscoped")
+  match sql_db::outflow_threads_touched_since(seq0) {
+    Some((_, ids)) => inv2_check(ids.length() == 1 && ids[0] == 3L, "handover reads insert touched only thread 3")
+    None => panic("invalidation-v2: expected scoped outflow touch on insert")
+  }
+
+  let row_upd : Map[String, base_codec::Json] = Map::new()
+  row_upd.set("viewer", base_codec::json_str("h@example.com"))
+  row_upd.set("thread", base_codec::json_int(99))
+  row_upd.set("n", base_codec::json_int(5))
+  row_upd.set("at", base_codec::json_int(200))
+  let u1 = sql_db::outflow_all_counts().unscoped
+  let (_, seq1) = match db.outflow_chats_cache_gen() { Some(g) => g; None => panic("expected outflow gen 2") }
+  match station_store::import_rows_tx(db, state1, "reads", [row_upd]) {
+    Ok((_, _)) => ()
+    Err(e) => panic("invalidation-v2: import_rows_tx update: " + e.message)
+  }
+  inv2_check(sql_db::outflow_all_counts().unscoped == u1, "handover reads conflict update emits zero unscoped")
+  match sql_db::outflow_threads_touched_since(seq1) {
+    Some((_, ids)) => inv2_check(ids.length() == 1 && ids[0] == 3L, "handover reads update touched only thread 3")
+    None => panic("invalidation-v2: expected scoped outflow touch on update")
+  }
+  match db.first("SELECT n FROM reads WHERE viewer = 'h@example.com' AND thread = 3", []) {
+    Ok(Some(r)) => inv2_check(sql_db::stringify_json(sql_db::row_val(r, "n")) == "5", "reads n updated to 5")
+    _ => panic("missing reads row")
+  }
+
+  db.close()
+  occ_rm(dir)
+}
+
+test "invalidation-v3 P0: post_truncate_salt_fresh cleared on close and pre-checked before write" (w : World) {
+  station_sys::set_world(w)
+
+  // Negative: 2 writes (iChange >= 2) -> solo pure truncate -> close last connection ->
+  // external raw rebuilds WAL with 2 writes (B1 updates profile_status, B2 updates unrelated,
+  // leaving iChange == pre_chg) -> attach and run PATCH_WRITE (iChange == pre_chg + 1).
+  let (p1, _, _, _) = inv2_seed_wal_rebuild("v3-post-trunc-neg")
+  let db1 = pspc_attach(p1)
+  fst_ok(db1.run(PATCH_WRITE, []), "seed write 1")
+  fst_ok(db1.run(PATCH_WRITE, []), "seed write 2")
+  let _ = pspc_rows(db1)
+  let tok1 = fst_token(db1, "pre-trunc token")
+  let ck1 = patch_raw(p1)
+  let res1 = sql_db::with_tracked_wal_truncate(p1, fn() -> sqlite_ffi::CheckpointResult {
+    let _ = ck1.exec("PRAGMA schema_version;")
+    ck1.wal_checkpoint_hard(sqlite_ffi::CKPT_TRUNCATE, 250)
+  })
+  let _ = ck1.close()
+  inv2_check(res1.rc == sqlite_ffi::SQLITE_OK && res1.log_frames == 0, "solo pure truncate 1 ok")
+  let pre_chg1 = stamp_ichg_of(p1)
+  inv2_check(pre_chg1 >= 2L, "pre_chg >= 2 before close: " + pre_chg1.to_string())
+  inv2_check(db1.external_unchanged(tok1.0, tok1.1), "pure truncate keeps token before close")
+  db1.close()
+
+  let ext1 = patch_raw(p1)
+  let ext_val = "ext-post-trunc"
+  inv2_check(raw_exec_ok(ext1, "UPDATE profile_status SET check_json='" + ext_val + "' WHERE profile='p0'"), "B1 ext profile_status")
+  for i in 1..<pre_chg1.to_int() {
+    inv2_check(raw_exec_ok(ext1, "UPDATE unrelated SET v = " + (100 + i).to_string() + " WHERE i = 1"), "B2 ext align ichg " + i.to_string())
+  }
+  inv2_check(stamp_ichg_of(p1) == pre_chg1, "external writes aligned iChange == pre_chg")
+  let db1b = pspc_attach(p1)
+  fst_ok(db1b.run(PATCH_WRITE, []), "B3 our write after rebuild")
+  inv2_check(stamp_ichg_of(p1) == pre_chg1 + 1L, "collision exercised: B3 iChange == pre_chg + 1")
+  inv2_check(!db1b.external_unchanged(tok1.0, tok1.1), "old token invalidated after close + rebuild")
+  inv2_check(pspc_rows(db1b).contains(ext_val), "fresh external profile_status visible")
+  db1b.close()
+  let _ = ext1.close()
+
+  // Positive: same open connection after solo pure truncate keeps token on its first write.
+  let (p2, _, _, _) = inv2_seed_wal_rebuild("v3-post-trunc-pos")
+  let db2 = pspc_attach(p2)
+  fst_ok(db2.run(PATCH_WRITE, []), "pos write 1")
+  fst_ok(db2.run(PATCH_WRITE, []), "pos write 2")
+  let _ = pspc_rows(db2)
+  let tok2 = fst_token(db2, "pos pre-trunc token")
+  let ck2 = patch_raw(p2)
+  let res2 = sql_db::with_tracked_wal_truncate(p2, fn() -> sqlite_ffi::CheckpointResult {
+    let _ = ck2.exec("PRAGMA schema_version;")
+    ck2.wal_checkpoint_hard(sqlite_ffi::CKPT_TRUNCATE, 250)
+  })
+  let _ = ck2.close()
+  inv2_check(res2.rc == sqlite_ffi::SQLITE_OK && res2.log_frames == 0, "solo pure truncate 2 ok")
+  inv2_check(stamp_ichg_of(p2) >= 2L, "pos pre_chg >= 2")
+  inv2_check(db2.external_unchanged(tok2.0, tok2.1), "pos pure truncate keeps token")
+  fst_ok(db2.run(PATCH_WRITE, []), "pos first write after truncate")
+  inv2_check(db2.external_unchanged(tok2.0, tok2.1), "pos first write after truncate preserves token")
+  db2.close()
+
+  // Negative 2 (connection stays open): external raw writes before our first write after truncate
+  // must be caught by begin_file_commit's live_pre check and must not consume fresh-salt permission.
+  let (p3, _, _, _) = inv2_seed_wal_rebuild("v3-post-trunc-open-ext")
+  let db3 = pspc_attach(p3)
+  fst_ok(db3.run(PATCH_WRITE, []), "open write 1")
+  fst_ok(db3.run(PATCH_WRITE, []), "open write 2")
+  let _ = pspc_rows(db3)
+  let tok3 = fst_token(db3, "open pre-trunc token")
+  let ck3 = patch_raw(p3)
+  let res3 = sql_db::with_tracked_wal_truncate(p3, fn() -> sqlite_ffi::CheckpointResult {
+    let _ = ck3.exec("PRAGMA schema_version;")
+    ck3.wal_checkpoint_hard(sqlite_ffi::CKPT_TRUNCATE, 250)
+  })
+  let _ = ck3.close()
+  inv2_check(res3.rc == sqlite_ffi::SQLITE_OK && res3.log_frames == 0, "solo pure truncate 3 ok")
+  inv2_check(db3.external_unchanged(tok3.0, tok3.1), "open pure truncate keeps token")
+  let ext3 = patch_raw(p3)
+  let ext_val3 = "ext-open-post-trunc"
+  let mw3 = sql_db::ext_gen_bump_counts().mismatch_wave
+  inv2_check(raw_exec_ok(ext3, "UPDATE profile_status SET check_json='" + ext_val3 + "' WHERE profile='p0'"), "open ext profile_status")
+  fst_ok(db3.run(PATCH_WRITE, []), "open write after external change")
+  inv2_check(sql_db::ext_gen_bump_counts().mismatch_wave == mw3 + 1, "open pre-check bumped mismatch_wave")
+  inv2_check(!db3.external_unchanged(tok3.0, tok3.1), "open pre-check invalidates token after external write")
+  inv2_check(pspc_rows(db3).contains(ext_val3), "open pre-check exposes fresh external profile_status")
+  db3.close()
+  let _ = ext3.close()
+}
+
+fn inv4_seed_wal_nockpt(name : String) -> (String, String, Int64, Int64, (String, Int), sql_db::Db) {
+  let (path, ext_val, _, _) = inv2_seed_wal_rebuild(name)
+  let db = pspc_attach(path)
+  inv2_check(db.set_no_ckpt_on_close(true), "enable no_ckpt_on_close " + name)
+  fst_ok(db.run(PATCH_WRITE, []), "A1 nockpt " + name)
+  let (ichg_a1, salt_a1) = match sqlite_ffi::file_stamp(path) {
+    Some(t) => (t.0 & ((1L << 32L) - 1L), t.3)
+    None => panic("invalidation-v2: expected stamp after A1 nockpt")
+  }
+  inv2_check(ichg_a1 == 1L && salt_a1 != 0L, "A1 nockpt produced WAL stamp: " + ichg_a1.to_string())
+  let _ = pspc_rows(db)
+  let tok = fst_token(db, "A1 nockpt token " + name)
+  // Consume verify_pre_on_next_wave via a 0-row tracked write so the close regression relies solely on wal_dms_lost.
+  fst_ok(db.run("UPDATE unrelated SET v = v + 1 WHERE i = -1", []), "consume verify_pre_on_next_wave " + name)
+  inv2_check(db.external_unchanged(tok.0, tok.1), "0-row write keeps A1 nockpt token " + name)
+  (path, ext_val, ichg_a1, salt_a1, tok, db)
+}
+
+test "invalidation-v4 P0: no_ckpt_on_close WAL retained across shm rebuild" (w : World) {
+  station_sys::set_world(w)
+
+  // Path 2: db1 writes A1 with no_ckpt_on_close(true), closes keeping -wal, -shm removed so
+  // external raw open runs walIndexRecover (iChange=0, same salt & mxFrame), writes B1, then db2
+  // attaches, runs guarded DDL (no-ops) + persist_spent_row (1 write, B2 iChange == A1 + 1).
+  let (p1, v1, a1, s1, tok1, db1a) = inv4_seed_wal_nockpt("v4-nockpt-p2")
+  db1a.close()
+  let ext1 = patch_raw(p1)
+  inv2_check(raw_exec_ok(ext1, "UPDATE profile_status SET check_json='" + v1 + "' WHERE profile='p0'"), "B1 ext nockpt p2")
+  let db1b = pspc_attach(p1)
+  inv2_check(station_store::step_turn_sync_seq_backfill(db1b, batch_size=10) is Ok(true), "turn_sync_seq noop nockpt")
+  inv2_check(station_store::reconcile_home_workspace(db1b, "w1", "", "") is Ok(false), "home ws noop nockpt")
+  let fs1 = FailoverState::new()
+  fs1.persist_spent_row("p0-acct", 100L, 9999999999999L, 1, 0L, db_opt=Some(db1b))
+  let (b2_ichg1, b2_salt1) = match sqlite_ffi::file_stamp(p1) {
+    Some(t) => (t.0 & ((1L << 32L) - 1L), t.3)
+    None => panic("invalidation-v2: expected stamp after B2 p2")
+  }
+  inv2_check(b2_salt1 == s1 && b2_ichg1 == a1 + 1L, "nockpt path 2 collision exercised: salt preserved and iChange=" + b2_ichg1.to_string() + " want " + (a1 + 1L).to_string())
+  inv2_check(!db1b.external_unchanged(tok1.0, tok1.1), "nockpt path 2 invalidates old token")
+  inv2_check(pspc_rows(db1b).contains(v1), "nockpt path 2 exposes fresh external profile_status")
+  db1b.close()
+  let _ = ext1.close()
+
+  // Path 3: same no_ckpt_on_close + shm rebuild followed by savepoint_err business abort + PATCH_WRITE.
+  let (p2, v2, a2, s2, tok2, db2a) = inv4_seed_wal_nockpt("v4-nockpt-p3")
+  db2a.close()
+  let ext2 = patch_raw(p2)
+  inv2_check(raw_exec_ok(ext2, "UPDATE profile_status SET check_json='" + v2 + "' WHERE profile='p0'"), "B1 ext nockpt p3")
+  let db2b = pspc_attach(p2)
+  inv2_must(db2b.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let sp : Result[Unit, sql_db::SqlError] = t.savepoint_err(
+      "sp_biz",
+      fn(s : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        let _ = s.run("UPDATE unrelated SET v = 77 WHERE i = 1", [])?
+        Err(sql_db::sql_error(1, "business abort"))
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    inv2_check(sp.is_err(), "nockpt savepoint returned business error")
+    let _ = t.run(PATCH_WRITE, [])?
+    Ok(())
+  }), "nockpt outer commit p3")
+  let (b2_ichg2, b2_salt2) = match sqlite_ffi::file_stamp(p2) {
+    Some(t) => (t.0 & ((1L << 32L) - 1L), t.3)
+    None => panic("invalidation-v2: expected stamp after B2 p3")
+  }
+  inv2_check(b2_salt2 == s2 && b2_ichg2 == a2 + 1L, "nockpt path 3 collision exercised: salt preserved and iChange=" + b2_ichg2.to_string() + " want " + (a2 + 1L).to_string())
+  inv2_check(!db2b.external_unchanged(tok2.0, tok2.1), "nockpt path 3 invalidates old token")
+  inv2_check(pspc_rows(db2b).contains(v2), "nockpt path 3 exposes fresh external profile_status")
+  db2b.close()
+  let _ = ext2.close()
+
+  // Variant C: db2 attaches BEFORE db1 closes with no_ckpt_on_close(true). Closing db1 must still
+  // set wal_dms_lost so db2's next write fails closed via mismatch_wave even with remaining > 0.
+  let (p3, v3, _, _, tok3, db3a) = inv4_seed_wal_nockpt("v4-nockpt-overlap")
+  let db3b = pspc_attach(p3)
+  db3a.close()
+  let ext3 = patch_raw(p3)
+  inv2_check(raw_exec_ok(ext3, "UPDATE profile_status SET check_json='" + v3 + "' WHERE profile='p0'"), "B1 ext overlap")
+  let mw0 = sql_db::ext_gen_bump_counts().mismatch_wave
+  fst_ok(db3b.run(PATCH_WRITE, []), "B2 write overlap")
+  inv2_check(sql_db::ext_gen_bump_counts().mismatch_wave == mw0 + 1, "overlap close bumped mismatch_wave via wal_dms_lost")
+  inv2_check(!db3b.external_unchanged(tok3.0, tok3.1), "overlap close invalidates old token")
+  inv2_check(pspc_rows(db3b).contains(v3), "overlap close exposes fresh external profile_status")
+  db3b.close()
+  let _ = ext3.close()
+}
+
+test "invalidation-v4 P1/P2: occ_answer lexical-free batches, iter_depth barriers, non-ASCII params, and same FailoverState rebuild" (w : World) {
+  station_sys::set_world(w)
+  let dir = occ_dir("v4-p1-p2")
+  let writer = occ_store(dir)
+  inv2_must(writer.set_journal_wal(), "wal")
+  inv2_must(writer.exec(station_store::PROFILE_SPENT_DDL), "profile_spent")
+  match builders_index::outflow_install(writer) {
+    Ok(_) => ()
+    Err(_) => panic("invalidation-v4: outflow_install")
+  }
+  let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let cache = Mutex::new(ChatsCache::new())
+  let fills = OccFills::{ n: 0 }
+  let en = occ_words(station_ops::Lang::En)
+  let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW)
+  let warm = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW)
+  inv2_check(!warm.contains("v4-dash") && !warm.contains("v4-quote") && !warm.contains("v4-ret-"), "warm cache lacks new models")
+
+  // P1 #1: comment-like and quote-like `$v(...)` parameter prefixes must not disguise `; COMMIT; BEGIN`.
+  let batches : Array[(String, String, Int64)] = [
+    ("v4-dash", "SELECT $v(--); COMMIT; BEGIN", 1L),
+    ("v4-quote", "SELECT $v('); COMMIT; BEGIN", 2L),
+  ]
+  for item in batches {
+    let (model, batch_sql, dt) = item
+    inv2_must(writer.exec("BEGIN IMMEDIATE"), "begin " + model)
+    match writer.run("UPDATE sessions SET model = ?1 WHERE key = 's2'", [base_codec::json_str(model)]) {
+      Ok(_) => ()
+      Err(e) => panic("invalidation-v2: update " + model + ": " + e.message)
+    }
+    inv2_must(writer.exec(batch_sql), "batch " + model)
+    inv2_check(!writer.autocommit(), "trailing BEGIN open for " + model)
+    inv2_must(writer.exec("ROLLBACK"), "rollback " + model)
+    let got = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + dt)
+    inv2_check(got.contains(model), "occ_answer refreshed to " + model + " after batch + ROLLBACK")
+  }
+
+  // P1 #2: streaming RETURNING callback running arbitrary inner SQL keeps outflow barrier held until outer finishes.
+  let cb_cases : Array[(String, String, Int64)] = [
+    ("v4-ret-rb-batch", "ROLLBACK; SELECT 1", 10L),
+    ("v4-ret-rb-cmt", "ROLLBACK /*x*/", 11L),
+    ("v4-ret-selects", "SELECT 1; SELECT 2", 12L),
+  ]
+  for item in cb_cases {
+    let (model, cb_sql, dt) = item
+    let mut saw_row = false
+    let mut held_in_cb = false
+    let mut mid_clean = false
+    inv2_must(
+      writer.each_row(
+        "UPDATE sessions SET model='" + model + "' WHERE key='s2' RETURNING key",
+        [],
+        fn(_cur : sql_db::RowCursor) -> Unit {
+          saw_row = true
+          let _ = writer.exec(cb_sql)
+          held_in_cb = sql_db::outflow_chats_committing()
+          let mid = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + dt)
+          mid_clean = !mid.contains(model)
+        },
+      ),
+      "each_row RETURNING " + model,
+    )
+    inv2_check(saw_row, "saw RETURNING row for " + model)
+    inv2_check(held_in_cb, "outflow barrier stayed held inside callback for " + cb_sql)
+    inv2_check(mid_clean, "second reader did not observe uncommitted " + model)
+    inv2_check(!sql_db::outflow_chats_committing(), "outflow barrier released after outer finish for " + model)
+    let after = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + dt + 1L)
+    inv2_check(after.contains(model), "occ_answer hit " + model + " at T+1ms")
+  }
+
+  // P1 #3: nested multi-statement `COMMIT; BEGIN` inside `each_row` publishes committed prefix on exit.
+  let gen_before_iter_batch = sql_db::outflow_chats_write_gen()
+  let mut iter_batch_held = false
+  let mut iter_batch_gen_held = false
+  inv2_must(writer.exec("BEGIN IMMEDIATE"), "begin v4-iter-batch")
+  match writer.run("UPDATE sessions SET model = 'v4-iter-batch' WHERE key = 's2'", []) {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-v4: update v4-iter-batch: " + e.message)
+  }
+  inv2_must(
+    writer.each_row(
+      "SELECT 1",
+      [],
+      fn(_cur : sql_db::RowCursor) -> Unit {
+        let _ = writer.exec("COMMIT; BEGIN")
+        iter_batch_held = sql_db::outflow_chats_committing()
+        iter_batch_gen_held = sql_db::outflow_chats_write_gen() == gen_before_iter_batch
+        let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + 15L)
+      },
+    ),
+    "each_row nested COMMIT; BEGIN",
+  )
+  inv2_check(iter_batch_held, "outflow barrier stayed held inside each_row for nested COMMIT; BEGIN")
+  inv2_check(iter_batch_gen_held, "outflow_chats_write_gen stayed held until outer each_row exit")
+  inv2_check(sql_db::outflow_chats_write_gen() > gen_before_iter_batch, "outflow_chats_write_gen published on outer each_row exit")
+  inv2_check(!sql_db::outflow_chats_committing(), "outflow barrier released after outer each_row exit")
+  inv2_check(!writer.autocommit(), "trailing BEGIN remains open after outer each_row exit")
+  inv2_must(writer.exec("ROLLBACK"), "rollback trailing BEGIN v4-iter-batch")
+  let after_iter_batch = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + 16L)
+  inv2_check(after_iter_batch.contains("v4-iter-batch"), "occ_answer refreshed to v4-iter-batch after nested COMMIT; BEGIN + ROLLBACK")
+
+  // P1 #4: split `COMMIT` then `BEGIN` inside `each_row` also publishes committed prefix on exit.
+  let gen_before_iter_split = sql_db::outflow_chats_write_gen()
+  let mut iter_split_held = false
+  let mut iter_split_gen_held = false
+  inv2_must(writer.exec("BEGIN IMMEDIATE"), "begin v5-iter-split")
+  match writer.run("UPDATE sessions SET model = 'v5-iter-split' WHERE key = 's2'", []) {
+    Ok(_) => ()
+    Err(e) => panic("invalidation-v5: update v5-iter-split: " + e.message)
+  }
+  inv2_must(
+    writer.each_row(
+      "SELECT 1",
+      [],
+      fn(_cur : sql_db::RowCursor) -> Unit {
+        let _ = writer.exec("COMMIT")
+        let _ = writer.exec("BEGIN")
+        iter_split_held = sql_db::outflow_chats_committing()
+        iter_split_gen_held = sql_db::outflow_chats_write_gen() == gen_before_iter_split
+        let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + 17L)
+      },
+    ),
+    "each_row split COMMIT + BEGIN",
+  )
+  inv2_check(iter_split_held, "outflow barrier stayed held inside each_row for split COMMIT + BEGIN")
+  inv2_check(iter_split_gen_held, "outflow_chats_write_gen stayed held until outer each_row exit for split")
+  inv2_check(sql_db::outflow_chats_write_gen() > gen_before_iter_split, "outflow_chats_write_gen published on outer each_row exit for split")
+  inv2_check(!sql_db::outflow_chats_committing(), "outflow barrier released after outer each_row exit for split")
+  inv2_check(!writer.autocommit(), "trailing BEGIN remains open after outer each_row exit for split")
+  inv2_must(writer.exec("ROLLBACK"), "rollback trailing BEGIN v5-iter-split")
+  let after_iter_split = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + 18L)
+  inv2_check(after_iter_split.contains("v5-iter-split"), "occ_answer refreshed to v5-iter-split after split COMMIT + BEGIN + ROLLBACK")
+
+  // P2 #1: non-ASCII named param `:éwhere` fails closed, moves outflow_chats_write_gen, and refreshes occ_answer.
+  inv2_must(writer.exec("INSERT OR REPLACE INTO outflow_chat_progress(id, cursor, last, done) VALUES(1, 0, 0, 0)"), "seed prog v4")
+  let g_ew0 = sql_db::outflow_chats_write_gen()
+  let f_ew0 = fills.n
+  match writer.run("UPDATE outflow_chat_progress SET cursor = COALESCE(:éwhere, 0), done = 0 WHERE id = 1", [base_codec::json_int(0)]) {
+    Ok(1) => ()
+    Ok(n) => panic("invalidation-v4: expected 1 row updated for :éwhere, got " + n.to_string())
+    Err(e) => panic("invalidation-v4: :éwhere update failed: " + e.message)
+  }
+  inv2_check(sql_db::outflow_chats_write_gen() > g_ew0, ":éwhere moves outflow_chats_write_gen")
+  let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + 20L)
+  inv2_check(fills.n > f_ew0, ":éwhere refreshes occ_answer")
+
+  // P2 #2: same FailoverState instance detects dropped profile_spent_until index and rebuilds it.
+  let fs = FailoverState::new()
+  fs.load_spent(writer, 1000L)
+  inv2_check(writer.has_schema("index", "profile_spent_until") is Ok(true), "index present initially")
+  inv2_must(writer.exec("DROP INDEX profile_spent_until"), "drop index for same instance")
+  inv2_check(writer.has_schema("index", "profile_spent_until") is Ok(false), "index dropped")
+  fs.load_spent(writer, 2000L)
+  inv2_check(writer.has_schema("index", "profile_spent_until") is Ok(true), "same FailoverState rebuilt profile_spent_until")
+
+  reads.close()
+  writer.close()
+  occ_rm(dir)
+}
+
+test "invalidation-v6: dropping turn_sync_seq with stale meta reserves sqlite_sequence before backfill" (w : World) {
+  station_sys::set_world(w)
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  inv2_must(db.exec(station_store::core_schema_ddl()), "core schema")
+  inv2_check(db.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, declared) VALUES('t1', 's1', 'msg', 1, 2, 'done')", []) is Ok(1), "seed t1")
+  inv2_check(db.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, declared) VALUES('t2', 's1', 'msg', 3, 4, 'done')", []) is Ok(1), "seed t2")
+  inv2_check(station_store::step_turn_sync_seq_backfill(db, batch_size=10) is Ok(true), "initial backfill complete")
+  inv2_must(db.exec("DROP TABLE turn_sync_seq"), "drop turn_sync_seq keeping stale meta(complete=1)")
+  let stale_complete = match db.first("SELECT complete FROM turn_sync_seq_meta WHERE id = 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int(); _ => -1 }
+    _ => -1
+  }
+  inv2_check(stale_complete == 1, "stale meta complete=1 retained before rebuild")
+  inv2_check(station_store::step_turn_sync_seq_backfill(db, batch_size=1) is Ok(false), "first rebuild batch advances 1 row")
+  inv2_check(db.run("INSERT INTO turns(id, session_key, kind, started_at, ended_at, declared) VALUES('t3', 's1', 'msg', 5, 6, 'done')", []) is Ok(1), "live insert t3 mid-backfill")
+  let r2 = station_store::step_turn_sync_seq_backfill(db, batch_size=1)
+  inv2_check(r2 is Ok(true), "second rebuild batch completes without seq collision")
+  let final_complete = match db.first("SELECT complete FROM turn_sync_seq_meta WHERE id = 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "complete") { Num(n, _) => n.to_int(); _ => -1 }
+    _ => -1
+  }
+  inv2_check(final_complete == 1, "rebuilt meta complete=1")
+  let t3_seq = match db.first("SELECT seq FROM turn_sync_seq WHERE turn_id = 't3'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "seq") { Num(n, _) => n.to_int(); _ => -1 }
+    _ => -1
+  }
+  inv2_check(t3_seq > 2, "live insert reserved seq > end_rowid=2: " + t3_seq.to_string())
+  let cnt = match db.first("SELECT COUNT(*) AS n FROM turn_sync_seq WHERE turn_id IN ('t1', 't2', 't3')", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => -1 }
+    _ => -1
+  }
+  inv2_check(cnt == 3, "all 3 turns present in rebuilt turn_sync_seq: " + cnt.to_string())
+  db.close()
+}

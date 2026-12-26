@@ -1,0 +1,47 @@
+// Verifies `note_request_email` skips repeated DDL once `vault_request_emails` exists.
+import "sql_db"
+import "station_sys"
+
+test "note_request_email repeats with zero outflowAll shared and zero extGen untracked" (w : World) {
+  station_sys::set_world(w)
+  let p = pa_world()
+  let db = p.db
+  match db.set_journal_wal() {
+    Ok(_) => ()
+    Err(e) => panic("wal: " + e.message)
+  }
+  match db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    note_request_email(tx, "w1", "sub-1", "lin@example.com")
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("first note_request_email: " + e.message)
+  }
+  pa_must(db.has_schema("table", "vault_request_emails") is Ok(true), "vault_request_emails created")
+  let tok = match db.external_write_token() {
+    Some(t) => t
+    None => panic("expected active file stamp token")
+  }
+  let o0 = sql_db::outflow_all_counts()
+  let e0 = sql_db::ext_gen_bump_counts()
+  for i in 0..<3 {
+    let sub = "sub-" + (i + 2).to_string()
+    let mail = "user" + (i + 2).to_string() + "@example.com"
+    match db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      note_request_email(tx, "w1", sub, mail)
+    }) {
+      Ok(_) => ()
+      Err(e) => panic("repeat note_request_email: " + e.message)
+    }
+  }
+  let o1 = sql_db::outflow_all_counts()
+  let e1 = sql_db::ext_gen_bump_counts()
+  pa_must(o1.shared == o0.shared, "no outflowAll.shared on repeat note_request_email")
+  pa_must(e1.untracked == e0.untracked, "no extGen.untracked on repeat note_request_email")
+  pa_must(db.external_unchanged(tok.0, tok.1), "repeat note_request_email preserves ext token")
+  match db.first("SELECT COUNT(*) AS c FROM vault_request_emails", []) {
+    Ok(Some(r)) => pa_must(sql_db::stringify_json(sql_db::row_val(r, "c")) == "4", "all 4 rows written")
+    Ok(None) => panic("missing count row")
+    Err(e) => panic("count failed: " + e.message)
+  }
+  p.done()
+}
