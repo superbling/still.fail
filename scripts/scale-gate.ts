@@ -27,7 +27,7 @@ export const SLACK = 0.1;
 /// Steps a statement may take more whatever it took (a branch of a few rows more).
 export const STEP_FREE = 64;
 
-export type Kind = "calls" | "steps" | "stepsMax" | "new" | "perOutCalls" | "perOutSteps" | "perOutFullscan" | "fullscan" | "autoindex" | "stepsPerG" | "pages";
+export type Kind = "calls" | "steps" | "stepsMax" | "totalSteps" | "new" | "perOutCalls" | "perOutSteps" | "perOutFullscan" | "fullscan" | "autoindex" | "stepsPerG" | "pages";
 /// `journeySteps`: every step the journey took at the larger size; `share`: what of them its statement took (none for the
 /// whole journey's). Said beside a failure so that three times two thousand steps reads apart from three times two
 /// million; held to nothing.
@@ -48,6 +48,9 @@ export function judge(journey: string, knob: string, small: Run, big: Run): Viol
     if (s[4] > 0) v(fp, "autoindex", small.sql[fp]?.[4] ?? 0, s[4], 0);
   }
   if (g <= G_EDGE) {
+    const smallTotal = total(small, 1);
+    const totalMost = most(smallTotal);
+    if (journeySteps > totalMost) v(null, "totalSteps", smallTotal, journeySteps, totalMost);
     for (const [fp, b] of Object.entries(big.sql)) {
       const a = small.sql[fp];
       if (a === undefined) {
@@ -102,6 +105,8 @@ export function likely(v: Violation): string {
     case "stepsMax":
     case "stepsPerG":
       return "the range read grows with the data (a count or group over every row, a filter applied before LIMIT, a window over all)";
+    case "totalSteps":
+      return "the journey's total steps grow while its output stays constant (more statements or steps across the whole run)";
     case "new":
       return "a statement run only at the larger size: a branch the data takes, or a page more read";
     case "fullscan":

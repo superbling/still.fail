@@ -445,6 +445,28 @@ test("a shared or mixed group is refused before any send, the next group still c
   }
 });
 
+test("group cleanup verifies each member and never signals a group number", () => {
+  const sent: [number, string][] = [];
+  const row = { pid: 4323, ppid: 1, pgid: 4321, start: "123" };
+  let live = true;
+  const get = () => ({
+    self: 30, parent: 29, owns: () => true, list: () => live ? [row] : [],
+    read: () => live ? row : undefined,
+    kill: (pid: number, signal: NodeJS.Signals) => { sent.push([pid, signal]); live = false; },
+  });
+  const fail = (e: unknown) => assert.fail(String(e));
+  finishGroups([null, undefined, 0, 1, -1, -4321, 1.5, Number.NaN, 2 ** 31, "4321" as never], 5000,
+    () => assert.fail("invalid group"), fail);
+  assert.deepEqual(sent, []);
+  finishGroups([4321, 4321], 5000, (id) => { assert.equal(id, 4321); return get(); }, fail);
+  assert.deepEqual(sent, [[4323, "SIGKILL"]]);
+  live = true;
+  finishGroups([4321], 5000, () => ({ ...get(), kill() {
+    live = false;
+    throw Object.assign(new Error("gone"), { code: "ESRCH" });
+  } }), fail);
+});
+
 test("cleanup rechecks start, group and mark immediately before sending", () => {
   for (const changed of [{ start: "9" }, { pgid: 99 }, {}]) {
     const { io, sent, errors, clean } = table(member(42));

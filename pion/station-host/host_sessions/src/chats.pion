@@ -286,7 +286,45 @@ fn create_chat_in_db(
           }
         }
       } else {
-        let rt = explicit_rt.unwrap_or(caller_runtime)
+        let rt = match explicit_rt {
+          Some(r) => r
+          None => {
+            let mut inferred = caller_runtime
+            let want_speed = field(args,"speed").trim()
+            if selected != "" {
+              match config_profile_named(cfg, selected) {
+                Ok(pid) => {
+                  let disabled = string_items(prop(cfg,"disabledRuntimes"))
+                  for raw_p in values(prop(cfg, "profiles")) {
+                    if field(raw_p, "id") != pid { continue }
+                    let prof_rts : Array[String] = []
+                    for r in effective_profile_runtimes(raw_p) {
+                      if !disabled.contains(r) && runtime_fits_speed(r, want_speed) && !prof_rts.contains(r) { prof_rts.push(r) }
+                    }
+                    let has_order = string_items(prop(raw_p,"runtimeOrder")).length() > 0
+                    if prof_rts.length() > 0 && (has_order || !prof_rts.contains(caller_runtime)) {
+                      inferred = prof_rts[0]
+                    }
+                    break
+                  }
+                }
+                Err(_) => ()
+              }
+            } else {
+              match optional(field(args, "model")) {
+                Some(mod_name) => {
+                  let ws_str = optional(text_column(src,"ws")).unwrap_or(field(cloud,"workspace"))
+                  match preferred_model_runtime_at(None, t, data, ws_str, field(cloud,"workspace"), mod_name, speed=want_speed, fallback_rt=caller_runtime) {
+                    Some(pref) => inferred = pref
+                    None => ()
+                  }
+                }
+                None => ()
+              }
+            }
+            inferred
+          }
+        }
         if rt != caller_runtime {
           use_model = base_codec::json_null()
         }
@@ -464,7 +502,12 @@ fn chat_list_in_tx(db : sql_db::Db, caller : base_codec::Json, args : base_codec
 
 fn chat_query(db : sql_db::Db, session : String, tool : String, args : base_codec::Json, caller_ws : String = "", home_ws : String = "", own_station : String = "", now : Int64 = 0L, data : String = "", people : Option[host_connects::PeopleNames] = None, cloud : Option[base_codec::Json] = None) -> Result[String,sql_db::SqlError] {
   let caller = base_codec::json_str(session)
-  let limit = match prop(args,"limit") { Null => 30; Num(n,_) if n >= 1.0 && n <= 200.0 && sql_db::double_is_i64_integer(n) => n.to_int(); _ => return Err(reject("limit must be between 1 and 200")) }
+  let limit = match prop(args,"limit") {
+    Null => 30
+    Num(n,_) if tool != "chat_list" && n == 0.0 => 30
+    Num(n,_) if n >= 1.0 && n <= 200.0 && sql_db::double_is_i64_integer(n) => n.to_int()
+    _ => return Err(reject("limit must be between 1 and 200"))
+  }
   let count = base_codec::json_int(limit)
   let lines = StringBuilder()
   if tool == "chat_list" {
@@ -754,6 +797,8 @@ fn archive_chat_at(db : sql_db::Db, jobs : station_jobs::JobManager, owner : Tur
     end_left_of(owner,archived)
     background_forgotten(owner,archived)
     abandon_session_retries(owner,archived)
+    let _ = stop_put_off_resume(owner, archived)
+    crash_wait_over(db, archived)?
     stop_archived_session_jobs(db, jobs, archived, now)?
   }
   Ok("Archived "+key)

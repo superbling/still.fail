@@ -1,21 +1,25 @@
 // Port of `station/src/ops/previous.ts`' judgment of the process a run/ file names (`<run>/hub.json`, the launcher's
 // `station.json`): which process wrote it, not only its pid (FB-139). After a restart of the machine the pid may be
 // another program's (a root tailscaled thread had the old station's 1069; this user's systemd, dbus or ssh-agent may as
-// well), and another user's process (signal 0: EPERM) is never this data directory's station. hub.json says which
-// process wrote it (`own_hub_mark`, Node's `ownMark` bytes): Linux's boot and its start in clock ticks (exact, no clock
-// read) and when it started everywhere (`startedAt`). One from before (`{"pid":N}`) is judged by when it was written: a
-// process that started after that is not the one that wrote it. host_main lifecycle.pion `owner` asks it.
+// well). Windows gives a pid out again at once: a killed station's went to a process of the agent it left, which the next
+// station waited for, and that one alone would have ended. Another user's process (signal 0: EPERM) is never this data
+// directory's station. hub.json says which process wrote it (`own_hub_mark`): its start as the system recorded it (exact:
+// `recorded_start`) and by the clock (`startedAt`). A mark without the first (Node's but on Linux, the launcher's) is
+// judged by the second, and one from before (`{"pid":N}`) by when it was written: a process that started after that is
+// not the one that wrote it. host_main lifecycle.pion `owner` asks it.
 
 import "base_codec"
 import "station_sys"
 
-/// How far a process's start as the system tells it may be past when the mark says it started (or was written).
+/// How far a process's start as the system tells it may be past when the mark says it started (or was written), where it
+/// is judged by that time alone.
 pub let STARTED_SLACK_MS : Int64 = 10000L
 
 /// What a run/ file says of the process holding the data directory, and when it was written.
 pub struct PreviousIdentity {
   pub pid : Int
   pub start_time_ms : Option[Int64]
+  /// `recorded_start`'s, with `boot_id`.
   pub start_ticks : Option[Int64]
   pub boot_id : Option[String]
   pub file_mtime_ms : Option[Int64]
@@ -28,8 +32,8 @@ pub enum PidSignal {
   Foreign
 }
 
-/// What the system says of the process at a pid now, as far as it says it: Linux's boot, the process's start in clock
-/// ticks, its thread group and whether it is a zombie (`/proc`), its start on the machine's clock (every system).
+/// What the system says of the process at a pid now, as far as it says it: the start it recorded (`recorded_start`),
+/// Linux's thread group and whether it is a zombie (`/proc`), its start on the machine's clock (every system).
 pub struct ProcessSeen {
   pub signal : PidSignal
   pub boot_id : Option[String]
@@ -46,10 +50,6 @@ pub enum PreviousVerdict {
   Other
 }
 
-fn opt_i64_ne(a : Option[Int64], b : Option[Int64]) -> Bool {
-  match (a, b) { (Some(x), Some(y)) => x != y; _ => false }
-}
-
 /// Whether the process a mark names is there (previous.ts `judge`). Nothing unknown is taken for `Other`.
 pub fn judge_previous(mark : PreviousIdentity, seen : ProcessSeen) -> PreviousVerdict {
   match seen.signal {
@@ -59,15 +59,12 @@ pub fn judge_previous(mark : PreviousIdentity, seen : ProcessSeen) -> PreviousVe
   }
   match seen.tgid { Some(t) if t != mark.pid => return PreviousVerdict::Other; _ => () }
   if seen.tgid is Some(_) && seen.zombie { return PreviousVerdict::Gone }
-  match (mark.boot_id, seen.boot_id) {
-    (Some(m), Some(s)) => {
-      if m != s { return PreviousVerdict::Other }
-      match (mark.start_ticks, seen.start_ticks) {
-        (Some(_), Some(_)) => return if opt_i64_ne(mark.start_ticks, seen.start_ticks) { PreviousVerdict::Other } else { PreviousVerdict::There }
-        _ => ()
-      }
+  match (mark.boot_id, seen.boot_id) { (Some(m), Some(s)) if m != s => return PreviousVerdict::Other; _ => () }
+  if mark.boot_id == seen.boot_id {
+    match (mark.start_ticks, seen.start_ticks) {
+      (Some(then), Some(now)) => return if then == now { PreviousVerdict::There } else { PreviousVerdict::Other }
+      _ => ()
     }
-    _ => ()
   }
   let by = match mark.start_time_ms { Some(t) => Some(t); None => mark.file_mtime_ms }
   match (by, seen.start_time_ms) {
@@ -94,24 +91,33 @@ pub fn previous_identity_of(text : String, mtime_ms : Option[Int64]) -> Option[P
   Some(PreviousIdentity::{ pid: pid, start_time_ms: json_i64(j, "startedAt"), start_ticks: json_i64(j, "procStartTicks"), boot_id: boot_id, file_mtime_ms: mtime_ms })
 }
 
-/// A process's mark for run/hub.json, byte for byte Node's `ownMark`: `{"pid","startedAt","bootId","procStartTicks"}`,
-/// the last two only where the system says them.
+/// A process's mark for run/hub.json: `{"pid","startedAt","bootId","procStartTicks"}`, the last two as `recorded_start`
+/// gives them. On Linux byte for byte Node's `ownMark`; elsewhere that one says neither.
 pub fn hub_mark_json(pid : Int, start_time_ms : Option[Int64], boot_id : Option[String], start_ticks : Option[Int64]) -> String {
   let fields : Array[(String, base_codec::Json)] = [("pid", base_codec::json_int64(pid.to_int64()))]
   match start_time_ms { Some(t) => fields.push(("startedAt", base_codec::json_int64(t))); None => () }
-  match (boot_id, start_ticks) {
-    (Some(b), Some(t)) => {
-      fields.push(("bootId", base_codec::json_str(b)))
+  match start_ticks {
+    Some(t) => {
+      match boot_id { Some(b) => fields.push(("bootId", base_codec::json_str(b))); None => () }
       fields.push(("procStartTicks", base_codec::json_int64(t)))
     }
-    _ => ()
+    None => ()
   }
   base_codec::json_stringify(base_codec::json_obj(fields)) + "\n"
 }
 
+/// When a process began as the system recorded it, the same however the clock is set since: on Linux the boot and the
+/// clock ticks from it (which say nothing without it), elsewhere the time in ms, and no boot.
+fn recorded_start(pid : Int) -> (Option[String], Option[Int64]) {
+  if station_sys::os_name() != "linux" { return (None, station_sys::proc_start_time_ms(pid)) }
+  let boot = station_sys::boot_id()
+  (boot, if boot is Some(_) { station_sys::proc_start_ticks(pid) } else { None })
+}
+
 /// This process's mark for run/hub.json.
 pub fn own_hub_mark(pid : Int) -> String {
-  hub_mark_json(pid, station_sys::proc_start_time_ms(pid), station_sys::boot_id(), station_sys::proc_start_ticks(pid))
+  let (boot_id, start_ticks) = recorded_start(pid)
+  hub_mark_json(pid, station_sys::proc_start_time_ms(pid), boot_id, start_ticks)
 }
 
 /// Signal 0's answer (`station_sys::proc_kill`): POSIX 0, `-ESRCH` or `-EPERM`; Windows 0 (alive, or one this user may
@@ -146,10 +152,11 @@ pub fn process_seen(pid : Int) -> ProcessSeen {
     _ => (None, false)
   }
   let ours = signal is Ours
+  let (boot_id, start_ticks) = if ours { recorded_start(pid) } else { (None, None) }
   ProcessSeen::{
     signal: signal,
-    boot_id: if ours { station_sys::boot_id() } else { None },
-    start_ticks: if ours { station_sys::proc_start_ticks(pid) } else { None },
+    boot_id: boot_id,
+    start_ticks: start_ticks,
     tgid: tgid,
     zombie: zombie,
     start_time_ms: if ours { station_sys::proc_start_time_ms(pid) } else { None },

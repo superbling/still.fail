@@ -907,7 +907,25 @@ printf 200
       assert.equal(done.status === 0, ok, `${name}: ${done.out}`);
       assert.equal(done.said.match(/^curl /gm)?.length, tries, `${name}: ${done.said}`);
       assert.equal(done.out.match(/下载中断，0 秒后重试/g)?.length ?? 0, agains, `${name}: ${done.out}`);
+      // (what to do, said last: after curl's own words)
+      const told = /没能从 https:\/\/app\.still\.fail 下载 still\.fail station。检查网络后，重新运行安装命令\s*$/;
+      assert.equal(told.test(done.out), !ok, `${name}: ${done.out}`);
       assert.equal(existsSync(join(m.home, ".stillfail", "app", "VERSION")), ok, name);
+    } finally {
+      m.done();
+    }
+  }
+});
+
+test("an install that cannot download says from where and what to do, by the name of its cloud's product", () => {
+  for (const [origin, name] of [["https://app.still.fail", "still.fail"], ["https://app.monoid.build", "monoid"]] as const) {
+    const m = machine();
+    try {
+      writeFileSync(join(m.root, "stub", "curl"), "#!/bin/sh\necho 'curl: (6) Could not resolve host' >&2\nexit 6\n", { mode: 0o755 });
+      const done = m.run(["tok"], { STILLFAIL_DOWNLOAD_PAUSES: "0" }, installScript(origin, "stable", "en"));
+      assert.equal(done.status, 1, done.out);
+      assert.ok(done.out.endsWith(`Couldn't download the ${name} station from ${origin}. Check the network, then run the install command again\n`), done.out);
+      if (name !== "still.fail") assert.doesNotMatch(done.out, /still\.fail/);
     } finally {
       m.done();
     }

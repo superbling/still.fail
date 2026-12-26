@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { FakeSlack, bot } from "../../../../station/test/slack-fake.ts";
-import { Station, Twins, alive, mcp, script, settled, until, type Engine, type Made } from "./cross-engine-harness.ts";
+import { Station, Twins, alive, mcp, oldRelease, script, settled, until, type Engine, type Made } from "./cross-engine-harness.ts";
 import { Ids, Namer, asJudgeTold, checkDerived, checkKept, compare, compareCalls, comparePrompts, compareReads, counted, dump, normalize, laterNotes, promptsIn, tableOf, withoutLaterNotes, type Derived, type Diff, type Kept, type Run } from "./rows-parity-compare.ts";
 
 const KEPT = new URL("./rows-parity-baseline.json", import.meta.url);
@@ -172,12 +172,14 @@ export function cardOf(s: Station, made: Made): number {
   }
 }
 
-/// The tables code of either station makes (a `CREATE TABLE` of each in their sources), read once.
+/// The tables code of either station makes (a `CREATE TABLE` of each: the judge's in its release, this host's in its
+/// sources), read once.
 let tables: Set<string> | undefined;
-const made = (name: string): boolean => (tables ??= new Set(execFileSync("git",
-  ["grep", "-hoE", 'CREATE TABLE (IF NOT EXISTS )?"?[A-Za-z0-9_]+', "--", "station/src", "station/test/support/store", "pion/station", "pion/station-main", "pion/station-host"],
-  { cwd: fileURLToPath(new URL("../../../../", import.meta.url)), encoding: "utf8", maxBuffer: 1 << 26 },
-).split("\n").map((line) => /[A-Za-z0-9_]*$/.exec(line)![0]))).has(name);
+const made = (name: string): boolean => (tables ??= new Set([
+  readFileSync(join(oldRelease, "station", "main.js"), "utf8"),
+  execFileSync("git", ["grep", "-hE", "CREATE TABLE", "--", "pion/station", "pion/station-main", "pion/station-host"],
+    { cwd: fileURLToPath(new URL("../../../../", import.meta.url)), encoding: "utf8", maxBuffer: 1 << 26 }),
+].flatMap((code) => [...code.matchAll(/CREATE TABLE (?:IF NOT EXISTS )?"?([A-Za-z0-9_]+)/g)].map((m) => m[1]!)))).has(name);
 
 /// The last note on how agents work the release on Node (0.1.17960) has, and those this host has since.
 const NOTES = laterNotes(readFileSync(new URL("../../../station-main/packages/station_drivers/src/migrations.pion", import.meta.url), "utf8"), 226);

@@ -14,18 +14,19 @@ struct LinuxMicFeed {
 }
 
 struct LinuxMicFlow {
-  available : Bool
-  epoch : Int64
-  shared : Bool
-  changed : Bool
-  error : String
+  mut available : Bool
+  mut epoch : Int64
+  mut shared : Bool
+  mut changed : Bool
+  mut error : String
   events : Array[String]
-  pcm : String
-  feed : Option[LinuxMicFeed]
+  mut pcm : String
+  mut feed : Option[LinuxMicFeed]
 }
 
 struct LinuxMicPort {
-  watch : (Bool) -> Unit
+  // (the scope a microphone's thread starts in, and whether the view drives)
+  watch : (Option[Scope], Bool) -> Unit
   packet : (Int,String) -> Unit
   take : () -> String
 }
@@ -42,21 +43,25 @@ fn pulse_mic_state_packet(available : Bool, active : Bool, epoch : Int64, error 
 }
 
 fn pulse_mic_tell(state : Mutex[LinuxMicFlow], available : Bool, epoch : Int64, feed : Option[LinuxMicFeed], error : String = "") -> Unit {
-  state.update(fn(old) {
-    let events = old.events
-    events.push(pulse_mic_state_packet(available, feed.is_some(), epoch, error))
-    LinuxMicFlow::{..old,available,epoch,feed,error,events,changed:true,pcm:""}
+  state.with_lock(fn(flow) {
+    flow.events.push(pulse_mic_state_packet(available, feed.is_some(), epoch, error))
+    flow.available = available
+    flow.epoch = epoch
+    flow.feed = feed
+    flow.error = error
+    flow.changed = true
+    flow.pcm = ""
   })
 }
 
 fn pulse_take_pcm(state : Mutex[LinuxMicFlow], epoch : Int64) -> String {
-  let mut pcm = ""
-  state.update(fn(flow) {
+  state.with_lock(fn(flow) {
+    if flow.epoch != epoch || !flow.shared { return "" }
     let count = if flow.pcm.length() > 3840 { 3840 } else { flow.pcm.length() }
-    pcm = if flow.epoch == epoch && flow.shared { flow.pcm.slice(0,count) } else { "" }
-    if pcm != "" { LinuxMicFlow::{..flow,pcm:flow.pcm.slice(count,flow.pcm.length())} } else { flow }
+    let pcm = flow.pcm.slice(0,count)
+    if pcm != "" { flow.pcm = flow.pcm.slice(count,flow.pcm.length()) }
+    pcm
   })
-  pcm
 }
 
 fn pulse_mic_writer(w : World, feed : LinuxMicFeed, state : Mutex[LinuxMicFlow], epoch : Int64, child : proc::Child) -> Result[Unit,String] {
@@ -93,13 +98,12 @@ fn pulse_mic_writer(w : World, feed : LinuxMicFeed, state : Mutex[LinuxMicFlow],
 }
 
 fn pulse_clear_dead_feed(state : Mutex[LinuxMicFlow], epoch : Int64) -> Unit {
-  state.update(fn(old) {
-    if old.epoch == epoch && old.feed.is_some() {
-      let events = old.events
-      events.push(pulse_mic_state_packet(old.available, false, epoch, old.error))
-      LinuxMicFlow::{..old,feed:None,pcm:"",events,changed:true}
-    } else {
-      old
+  state.with_lock(fn(flow) {
+    if flow.epoch == epoch && flow.feed.is_some() {
+      flow.events.push(pulse_mic_state_packet(flow.available, false, epoch, flow.error))
+      flow.feed = None
+      flow.pcm = ""
+      flow.changed = true
     }
   })
 }
@@ -212,29 +216,32 @@ fn pulse_serve_mic(w : World, stop : host_runtime::CancelToken, state : Mutex[Li
   })
 }
 
-fn pulse_mic_apply_packet(state : LinuxMicFlow, kind : Int, payload : String) -> (LinuxMicFlow, Bool) {
+// A view's packet taken into `state` (its lock held): whether the feed has more to play.
+fn pulse_mic_apply_packet(state : LinuxMicFlow, kind : Int, payload : String) -> Bool {
   if kind == 22 && payload.length() == 1 {
-    let shared = payload == "\x01"
-    return (LinuxMicFlow::{..state,shared,pcm:if shared { state.pcm } else { "" }}, false)
+    state.shared = payload == "\x01"
+    if !state.shared { state.pcm = "" }
+    return false
   }
   if kind == 23 && state.shared && state.feed.is_some() {
     let pcm = screen_mic_pcm(payload,state.epoch)
     if pcm != "" {
       let data = state.pcm+pcm
       let most = 9600
-      let samples = if data.length() > most { data.slice(data.length()-most,data.length()) } else { data }
-      return (LinuxMicFlow::{..state,pcm:samples}, true)
+      state.pcm = if data.length() > most { data.slice(data.length()-most,data.length()) } else { data }
+      return true
     }
   }
-  (state, false)
+  false
 }
 
-fn linux_mic_port(w : World, children : Scope, seat : Mutex[Option[LinuxMicLease]]) -> LinuxMicPort {
+fn linux_mic_port(w : World, seat : Mutex[Option[LinuxMicLease]]) -> LinuxMicPort {
   let flow = Mutex::new(empty_linux_mic())
   let mut lease : Option[LinuxMicLease] = None
-  let watch = fn(driving : Bool) -> Unit {
+  let watch = fn(within : Option[Scope], driving : Bool) -> Unit {
     if driving == lease.is_some() { return }
     if driving {
+      let children = match within { Some(s) => s; None => return }
       let next = LinuxMicLease::{stop:host_runtime::CancelToken::new(),finished:Channel::new(1)}
       let previous = seat.lock()
       seat.set(Some(next))
@@ -255,12 +262,10 @@ fn linux_mic_port(w : World, children : Scope, seat : Mutex[Option[LinuxMicLease
   }
   let packet = fn(kind : Int, payload : String) -> Unit {
     if !(lease is Some(current) && !host_runtime::cancelled(current.stop)) { return }
-    flow.update(fn(state) {
-      let (next, wake) = pulse_mic_apply_packet(state, kind, payload)
-      if wake {
-        if let Some(feed) = next.feed { let _ = feed.wake.try_send(true) }
+    flow.with_lock(fn(state) {
+      if pulse_mic_apply_packet(state, kind, payload) {
+        if let Some(feed) = state.feed { let _ = feed.wake.try_send(true) }
       }
-      next
     })
   }
   let take = fn() -> String {
@@ -271,14 +276,15 @@ fn linux_mic_port(w : World, children : Scope, seat : Mutex[Option[LinuxMicLease
     let mut has_feed = false
     let mut epoch = 0L
     let mut error = ""
-    flow.update(fn(state) {
+    flow.with_lock(fn(state) {
       for x in state.events { queued.push(x) }
       change = state.changed || queued.length() > 0
       available = state.available
       has_feed = state.feed.is_some()
       epoch = state.epoch
       error = state.error
-      if change { LinuxMicFlow::{..state,changed:false,events:[]} } else { state }
+      state.changed = false
+      state.events.clear()
     })
     if !change || !(lease is Some(current) && !host_runtime::cancelled(current.stop)) { return "" }
     if queued.length() > 0 { return queued.join("") }

@@ -20,13 +20,15 @@ import "view"
 /// A round button in `parent` (`side`, 40 by default, its icon 20 in the ink: @sf.tool_round_node's), its name `label` read out and its tip;
 /// the ink at 10% under it while `lit` (the keyboard up, 控制, 全屏), the hover's under the hand; pressed, `press`. The
 /// node (what a panel it opens stands beside). In a pane's own bar (ScreenPage's `tab_pads`, 远程's), a bar's key: 32,
-/// its icon 16, its corner the window's where it stands there (sf's bar_keys_link), as a page's bar's keys.
-fn screen_round_node(parent : view::View, pg : ScreenPage, icon : () -> String, label : () -> String, press : (view::View) -> Unit, lit? : () -> Bool, side? : Double, in_bar? : Bool) -> view::View {
+/// its icon 16, its corner the window's where it stands there (sf's bar_keys_link), as a page's bar's keys. `busy` (one
+/// that does a thing, no toggle): what it does is under way, a spinner in its icon's place, pressed by nothing.
+/// `disabled`: held, in its place, quiet and pressed by nothing (what it would do waits for what turns elsewhere).
+fn screen_round_node(parent : view::View, pg : ScreenPage, icon : () -> String, label : () -> String, press : (view::View) -> Unit, lit? : () -> Bool, side? : Double, in_bar? : Bool, busy? : () -> Bool, disabled? : () -> Bool) -> view::View {
   let lit = match lit { Some(x) => x, None => fn() { false } }
   let side = match side { Some(x) => x, None => round_side }
   let in_bar = match in_bar { Some(x) => x, None => false }
 
-  sf::action_box_node(parent, label, on=lit, press, fn(v) {
+  sf::action_box_node(parent, label, on?=if busy is Some(_) { Option::None } else { Some(lit) }, busy?=busy, disabled?=disabled, press, fn(v) {
     let pane = in_bar && pg.tab_pads is Some(_) && side == round_side
     let side = if pane { round_bar_side } else { side }
     v
@@ -46,11 +48,20 @@ fn screen_round_node(parent : view::View, pg : ScreenPage, icon : () -> String, 
     .lies_along(.Is(.Middle), loc="src/sfpages/screen_bars_node.pion@stillfail")
     .ground(.By(fn() { if lit() { sf::alpha(ui::tree_theme().color(.Fg), 0.1) } else { 0L } }), loc="src/sfpages/screen_bars_node.pion@stillfail")
     |> ignore
-    sf::hover_ground_node(v, lit=Some(fn() { v.pointed() || v.press_shown() || v.focus_shown() }))
-    sf::icon_node(v, "", if pane { round_bar_icon } else { round_icon }, .By(fn() { ui::tree_theme().color(.Fg) }), name_now=icon, loc="src/sfpages/screen_bars_node.pion@stillfail")
-    |> ignore
+    key_held_node(v, disabled)
+    sf::hover_ground_node(v, on=sf::at_rest(busy), lit=Some(fn() { v.pointed() || v.press_shown() || v.focus_shown() }))
+    let across = if pane { round_bar_icon } else { round_icon }
+    let ink = fn() { ui::tree_theme().color(.Fg) }
+    let mark = sf::icon_node(v, "", across, .By(ink), name_now=icon, loc="src/sfpages/screen_bars_node.pion@stillfail")
+    if busy is Some(b) { sf::icon_at_work_node(v, mark, across, ink, b, loc="src/sfpages/screen_bars_node.pion@stillfail") }
     sf::tip_node(pg.tips, v, label) |> ignore
   }, loc="src/sfpages/screen_bars_node.pion@stillfail")
+}
+
+///|
+/// Key `v` of the page's, held while `disabled`: as quiet as the library's icon keys are then.
+fn key_held_node(v : view::View, disabled : Option[() -> Bool]) -> Unit {
+  if disabled is Some(held) { v.alpha(.By(fn() { if held() { sf::control_off_alpha } else { 1.0 } }), loc="src/sfpages/screen_bars_node.pion@stillfail") |> ignore }
 }
 
 ///|
@@ -1651,24 +1662,49 @@ fn take_over_capsule_node(at : view::View, pg : ScreenPage, in_bar : Bool, place
 ///|
 /// The station's other screens, its browser and its terminals in a menu beside `from` (the viewer's bar's, whole window
 /// or a window of its own), each shown in this one's place as chosen; asks the station's `terminals` and `screens` only
-/// as it is pressed, the menu opened once both are answered.
+/// as it is pressed. The menu opens whole once both are answered; where one of them already has somewhere else to go, by
+/// what the station said in this run or last, it waits for the other no longer than any menu does, and what is not told
+/// by then is left out this once, but 新建终端, which stands in its place, quiet until the station lets it. What is chosen
+/// opens as it is listed, a new terminal too, the core asking the station before it shows any of it; a new tab of its
+/// browser waits for its answer, which is said. With nowhere else to go yet, it waits 5 s at most for somewhere; with
+/// none by then, no menu opens and why is said: what is shown now, alone, is nothing to choose.
 fn station_sessions_open(pg : ScreenPage, from : view::View) -> Unit {
   let s = pg.s
   let label = sf::t("web-pages.remote.switchSession")
   let scope_ = "screen-sw/" + s.station
   let sub_t = sfbase::hold(s.src, scope_, "terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", settings::str(s.station))]; collections::ordered_map_from_array(pairs) }))
   let sub_s = sfbase::hold(s.src, scope_, "screens", ({ let pairs : Array[(String, codec::Json)] = [("station", settings::str(s.station))]; collections::ordered_map_from_array(pairs) }))
-  sfbase::press_wait(fn() {
+  let in_browser = fn() { s.screen.starts_with("browser:") || settings::text(s.state, "kind") == "browser" }
+  let displays = fn(said : Option[codec::Json]) { collections::arr_filter(settings::items(said, "screens"), fn(sc) { settings::text(Some(sc), "kind") != "browser" }) }
+  let running = fn(said : Option[codec::Json]) { collections::arr_filter(settings::items(said, "terminals"), fn(t) { !settings::flag(Some(t), "ended") }) }
+  let whole = fn() {
     let ts = sub_t.get()
     let ss = sub_s.get()
     sfbase::cap_settled(ts) && sfbase::cap_settled(ss)
-  }, fn() {
-    let ts = signals::untracked(fn() { sub_t.get() })
-    let ss = signals::untracked(fn() { sub_s.get() })
-    let tval = ts.value
-    let sval = ss.value
-    let t_confirmed = ts.is_confirmed_known()
-    let s_confirmed = ss.is_confirmed_known()
+  }
+  // (somewhere to go other than what is shown)
+  let elsewhere = fn() {
+    let tval = sfbase::cap_said(sub_t.get())
+    let sval = sfbase::cap_said(sub_s.get())
+    settings::flag(tval, "open") || !running(tval).is_empty() || sfbase::new_tab_offered(sub_s.get()) ||
+    (!in_browser() && !settings::user_browser_ids(sval).is_empty()) ||
+    collections::arr_any(displays(sval), fn(sc) { settings::text(Some(sc), "id") != s.screen })
+  }
+  let let_go = fn() { sfbase::let_go(s.src, scope_) }
+  let show = fn() {
+    guard signals::untracked(elsewhere) else {
+      // (by the answer that has not come, else by what its screens' says)
+      let now = if sfbase::cap_settled(sub_t.untracked()) { sub_s.untracked() } else { sub_t.untracked() }
+      let_go()
+      if now.is_confirmed_known() {
+        sfbase::toast_later(sf::t("web-pages.remote.switchNone"))
+      } else {
+        sfbase::station_wait_said(s.src, s.station, now)
+      }
+      return
+    }
+    let tval = sfbase::cap_said(sub_t.untracked())
+    let sval = sfbase::cap_said(sub_s.untracked())
     let stop_watch : signals::Ref[Option[() -> Unit]] = signals::ref_new(Option::None)
     let released = signals::ref_new(false)
     let release_once = fn() {
@@ -1681,7 +1717,7 @@ fn station_sessions_open(pg : ScreenPage, from : view::View) -> Unit {
           }
           Option::None => ()
         }
-        sfbase::let_go(s.src, scope_)
+        let_go()
       }
     }
     let go_page = fn(next : sfbase::Page) {
@@ -1691,12 +1727,10 @@ fn station_sessions_open(pg : ScreenPage, from : view::View) -> Unit {
         sfbase::app.nav.replace(next)
       }
     }
-    let scs = settings::items(sval, "screens")
-    let others = collections::arr_filter(scs, fn(sc) { settings::text(Some(sc), "kind") != "browser" })
-    let user_ids = collections::arr_map(collections::arr_filter(scs, fn(sc) { !settings::flag(Some(sc), "opening") && (settings::flag(Some(sc), "userTab") || settings::text(Some(sc), "id").starts_with("browser:u_")) }), fn(sc) { settings::text(Some(sc), "id") })
-
-    let can_term = t_confirmed && settings::flag(tval, "open")
-    let can_browse = s_confirmed && settings::flag(sval, "browser") && settings::flag(sval, "control")
+    let others = displays(sval)
+    let user_ids = settings::user_browser_ids(sval)
+    let can_term = settings::flag(tval, "open")
+    let can_browse = sfbase::new_tab_offered(sub_s.untracked())
     let menu_items : Array[Option[sf::MenuItem]] = []
     for sc in others {
       let sid = settings::text(Some(sc), "id")
@@ -1704,41 +1738,24 @@ fn station_sessions_open(pg : ScreenPage, from : view::View) -> Unit {
       let here = sid == s.screen
       let icon = if here { "check" } else if settings::text(Some(sc), "kind") == "simulator" { "phone" } else { "monitor" }
       menu_items.push(Some(sf::menu_item_of(title, icon=icon, fn() {
-        let cur_s = sub_s.untracked()
         release_once()
-        if here || !cur_s.is_confirmed_known() || !collections::arr_iter(settings::items(cur_s.value, "screens")).any(fn(x) { settings::text(Some(x), "id") == sid && !settings::flag(Some(x), "opening") }) {
-          return
-        }
-        go_page(.Screen(sfbase::ScreenAt::{ station: s.station, screen: sid, title: title, until_gone: false }))
+        if !here { go_page(.Screen(sfbase::ScreenAt::{ station: s.station, screen: sid, title: title, until_gone: false })) }
       })))
     }
     if !user_ids.is_empty() || can_browse {
-      let in_browser = s.screen.starts_with("browser:") || settings::text(s.state, "kind") == "browser"
-      menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.remote.openBrowser"), icon=if in_browser { "check" } else { "web" }, fn() {
+      let here = in_browser()
+      menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.remote.openBrowser"), icon=if here { "check" } else { "web" }, fn() {
         let cur_s = sub_s.untracked()
         release_once()
-        if !s.is_active_principal() || in_browser || !cur_s.is_confirmed_known() {
+        if !s.is_active_principal() || here {
           return
         }
-
-        let cur_user_ids = collections::arr_map(collections::arr_filter(settings::items(cur_s.value, "screens"), fn(sc) {
-          let sv = Some(sc)
-          !settings::flag(sv, "opening") && (settings::flag(sv, "userTab") || settings::text(sv, "id").starts_with("browser:u_"))
-        }), fn(sc) { settings::text(Some(sc), "id") })
-
-        let target = match settings::browser_tab_to_open(s.station, cur_user_ids) {
-          Some(tid) => tid
-          Option::None => {
-            if !(settings::flag(cur_s.value, "browser") && settings::flag(cur_s.value, "control")) {
-              return
-            }
-            settings::new_browser_tab(s.src.call, s.station, cur_user_ids, failed_said(sf::t("web-pages.screen.openBrowserWhat")))
-          }
+        if sfbase::station_browser_screen(s.src, s.station, cur_s) is Some(screen) {
+          go_page(.Screen(sfbase::ScreenAt::{ station: s.station, screen, title: "", until_gone: false }))
         }
-        go_page(.Screen(sfbase::ScreenAt::{ station: s.station, screen: target, title: "", until_gone: false }))
       })))
     }
-    let open_terms = collections::arr_filter(settings::items(tval, "terminals"), fn(t) { !settings::flag(Some(t), "ended") })
+    let open_terms = running(tval)
     if !open_terms.is_empty() {
       if !menu_items.is_empty() {
         menu_items.push(Option::None)
@@ -1750,67 +1767,56 @@ fn station_sessions_open(pg : ScreenPage, from : view::View) -> Unit {
         menu_items.push(Some(sf::menu_item_of(terminal_title(tv), icon="terminal", fn() {
           let cur_t = sub_t.untracked()
           release_once()
-          if !cur_t.is_confirmed_known() || !collections::arr_iter(settings::items(cur_t.value, "terminals")).any(fn(x) { settings::text(Some(x), "id") == tid && !settings::flag(Some(x), "ended") }) {
-            return
-          }
           go_page(.Terminal(sfbase::TerminalAt::{ station: s.station, terminal: tid, watch: !settings::flag(cur_t.value, "open"), cwd: cwd }))
         })))
       }
     }
-    if can_term || can_browse {
+    let term_row = can_term || sfbase::new_terminal_waits(sub_t.untracked())
+    let no_term = fn() { !settings::flag(sfbase::cap_said(sub_t.get()), "open") }
+    if term_row || can_browse {
       if !menu_items.is_empty() {
         menu_items.push(Option::None)
       }
       let open_new_terminal = fn() {
-        let cur_t = sub_t.untracked()
         release_once()
-        if !cur_t.is_confirmed_known() || !settings::flag(cur_t.value, "open") {
-          return
-        }
         go_page(.Terminal(sfbase::TerminalAt::{ station: s.station, terminal: "new", watch: false, cwd: "" }))
       }
       let open_new_browser = fn() {
         let cur_s = sub_s.untracked()
         release_once()
-        if !s.is_active_principal() || !cur_s.is_confirmed_known() || !(settings::flag(cur_s.value, "browser") && settings::flag(cur_s.value, "control")) {
+        if !s.is_active_principal() {
           return
         }
-
-        let cur_user_ids = collections::arr_map(collections::arr_filter(settings::items(cur_s.value, "screens"), fn(sc) {
-          let sv = Some(sc)
-          !settings::flag(sv, "opening") && (settings::flag(sv, "userTab") || settings::text(sv, "id").starts_with("browser:u_"))
-        }), fn(sc) { settings::text(Some(sc), "id") })
-
-        let target = settings::new_browser_tab(s.src.call, s.station, cur_user_ids, failed_said(sf::t("web-pages.screen.openBrowserWhat")))
-        let nu = screen_ui(screen_key(s.station, target))
+        guard sfbase::station_new_tab(s.src, s.station, cur_s) is Some(screen) else { return }
+        let nu = screen_ui(screen_key(s.station, screen))
         nu.address_asked.set(nu.address_asked.untracked() + 1)
-        go_page(.Screen(sfbase::ScreenAt::{ station: s.station, screen: target, title: "", until_gone: false }))
+        go_page(.Screen(sfbase::ScreenAt::{ station: s.station, screen, title: "", until_gone: false }))
       }
-      if can_term && can_browse {
+      if term_row && can_browse {
         menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.remote.newSession"), icon="plus", further=true, fn() {
           // Submenu omits `gone=release_once`: popping back to the parent keeps `scope` alive,
           // while closing the entire menu stack calls the parent's `gone=release_once` (`gone_all`).
-          sf::menu([Some(sf::menu_item_of(sf::t("web-pages.terminal.new"), icon="terminal", open_new_terminal)), Some(sf::menu_item_of(sf::t("web-pages.remote.newBrowser"), icon="web", open_new_browser))], from=sf::Beside::Node(from), title=sf::t("web-pages.remote.newSession"), along=.End)
+          sf::menu([Some(sf::menu_item_of(sf::t("web-pages.terminal.new"), icon="terminal", open_new_terminal, disabled_by=no_term)), Some(sf::menu_item_of(sf::t("web-pages.remote.newBrowser"), icon="web", open_new_browser))], from=sf::Beside::Node(from), title=sf::t("web-pages.remote.newSession"), along=.End)
         })))
-      } else if can_term {
-        menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.terminal.new"), icon="plus", open_new_terminal)))
+      } else if term_row {
+        menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.terminal.new"), icon="plus", open_new_terminal, disabled_by=no_term)))
       } else if can_browse {
         menu_items.push(Some(sf::menu_item_of(sf::t("web-pages.remote.newBrowser"), icon="plus", open_new_browser)))
       }
     }
-    if !menu_items.is_empty() {
-      let has_screen_items = !others.is_empty() || !user_ids.is_empty() || can_browse
-      let has_term_items = !open_terms.is_empty() || can_term
-      sf::menu(menu_items, from=sf::Beside::Node(from), title=label, along=.End, gone=release_once)
-      let menu_serial = sf::last_presented()
-      stop_watch.v = Some(sfbase::watch_while_open(fn() {
-        (has_screen_items && settings::flag(sub_s.get().value, "denied")) ||
-        (has_term_items && settings::flag(sub_t.get().value, "denied"))
-      }, fn() { sf::close_presented_of(menu_serial) }),)
-    } else {
-      release_once()
-    }
-  }, let_go=fn() { sfbase::let_go(s.src, scope_) }, most=5000.0)
+    let has_screen_items = !others.is_empty() || !user_ids.is_empty() || can_browse
+    let has_term_items = !open_terms.is_empty() || can_term
+    sf::menu(menu_items, from=sf::Beside::Node(from), title=label, along=.End, gone=release_once)
+    let menu_serial = sf::last_presented()
+    stop_watch.v = Some(sfbase::watch_while_open(fn() {
+      (has_screen_items && settings::flag(sub_s.get().value, "denied")) ||
+      (has_term_items && settings::flag(sub_t.get().value, "denied"))
+    }, fn() { sf::close_presented_of(menu_serial) }),)
+  }
+  sfbase::press_wait(fn() { whole() || elsewhere() }, fn() {
+    // (somewhere to go: the other list waited for a moment, the two told together both in it; nowhere: said at once)
+    if signals::untracked(elsewhere) { sfbase::press_wait(whole, show, let_go=let_go, most=sf::open_hold_ms) |> ignore } else { show() }
+  }, let_go=let_go, most=5000.0)
   |> ignore
 }
 

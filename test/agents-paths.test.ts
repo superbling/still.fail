@@ -2,7 +2,8 @@
 // every CLAUDE.md an AGENTS.md beside it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AGENTS_MOST, claudeIssues, sizeIssue } from "../scripts/agents-paths.ts";
+import { AGENTS_MOST, claudeIssues, pathIssues, sizeIssue, WITH_THEIR_PART } from "../scripts/agents-paths.ts";
+import { GONE } from "../scripts/station-support-apart.ts";
 
 const of = (files: Record<string, string>) => claudeIssues(Object.keys(files), (f) => files[f]!);
 
@@ -41,4 +42,16 @@ test("OVER files may shrink freely without failing CI, while exceeding the ceili
   assert.match(sizeIssue("legacy/AGENTS.md", 20_001, over) ?? "", /over its 20000/);
   assert.equal(sizeIssue("normal/AGENTS.md", AGENTS_MOST, over), null);
   assert.match(sizeIssue("normal/AGENTS.md", AGENTS_MOST + 1, over) ?? "", /over its 16384/);
+});
+
+test("a path that is not there is refused, but the Node station's where a native part is made of its rules", () => {
+  const there = new Set(["scripts", "scripts/a.ts", "station", "station/native", "station/native/x.rs"]);
+  const gone = `${GONE}/main.ts`;
+  const text = `Run \`scripts/a.ts\`.\nThe \`origin/main\` of \`x.rs\`, \`scripts/b.ts\` and \`${gone}\`.\n`;
+  assert.deepEqual(pathIssues("station/native/AGENTS.md", text, there),
+    ["station/native/AGENTS.md:2: `scripts/b.ts` is not in the repository", `station/native/AGENTS.md:2: \`${gone}\` is not in the repository`]);
+  for (const file of WITH_THEIR_PART) {
+    assert.deepEqual(pathIssues(file, text, there), [`${file}:2: \`scripts/b.ts\` is not in the repository`]);
+    assert.deepEqual(pathIssues(file, "Run `scripts/a.ts`.\n", there), [`${file}: names nothing of the Node station any more: take it out of WITH_THEIR_PART in scripts/agents-paths.ts`]);
+  }
 });

@@ -14,6 +14,7 @@ import "station_common"
 
 pub let LOGIN_TIMEOUT_MS : Int64 = 900000.to_int64() // 15 * 60_000
 pub let LOGIN_SAID_KEPT : Int = 32000
+pub let LOGIN_KEPT_MOST : Int = 20
 pub let LOGIN_HISTORY_MOST : Int = 50
 
 pub enum LoginState {
@@ -749,11 +750,29 @@ pub fn LoginsManager::get(self : LoginsManager, id : String) -> Option[LoginView
 
 pub fn LoginsManager::list(self : LoginsManager) -> Array[LoginView] {
   let out : Array[LoginView] = []
+  let seen : Map[String, Bool] = Map::new()
   for i in 0..<self.entries.length() {
-    out.push(self.shown_entry(self.entries[i]))
+    if self.entries[i].run.active() {
+      let v = self.shown_entry(self.entries[i])
+      seen.set(v.id, true)
+      out.push(v)
+    }
+  }
+  let mut i = self.entries.length()
+  while i > 0 {
+    i = i - 1
+    if !self.entries[i].run.active() {
+      let v = self.shown_entry(self.entries[i])
+      seen.set(v.id, true)
+      out.push(v)
+    }
   }
   for j in 0..<self.history.length() {
-    out.push(self.history[j])
+    let h = self.history[j]
+    if seen.get(h.id).is_none() {
+      seen.set(h.id, true)
+      out.push(h)
+    }
   }
   out
 }
@@ -996,9 +1015,10 @@ pub fn LoginsManager::finish_exit(
 ) -> Option[LoginView] {
   for i in 0..<self.entries.length() {
     if self.entries[i].run.id == id {
-      self.entries[i].run.on_exit(code, signal, now_ms, exited)
-      self.record_ended(self.entries[i])
-      return Some(self.shown_entry(self.entries[i]))
+      let e = self.entries[i]
+      e.run.on_exit(code, signal, now_ms, exited)
+      self.record_ended(e)
+      return Some(self.shown_entry(e))
     }
   }
   None
@@ -1007,25 +1027,144 @@ pub fn LoginsManager::finish_exit(
 pub fn LoginsManager::finish_timeout(self : LoginsManager, id : String, message : String, now_ms : Int64) -> Option[LoginView] {
   for i in 0..<self.entries.length() {
     if self.entries[i].run.id == id {
-      self.entries[i].run.on_timeout(message, now_ms)
-      self.record_ended(self.entries[i])
-      return Some(self.shown_entry(self.entries[i]))
+      let e = self.entries[i]
+      e.run.on_timeout(message, now_ms)
+      self.record_ended(e)
+      return Some(self.shown_entry(e))
     }
   }
   None
 }
 
-fn LoginsManager::record_ended(self : LoginsManager, e : LoginEntry) -> Unit {
-  let view = self.shown_entry(e)
-  let next_hist : Array[LoginView] = [view]
-  let mut i = 0
-  while i < self.history.length() && next_hist.length() < LOGIN_HISTORY_MOST {
-    if self.history[i].id != view.id {
-      next_hist.push(self.history[i])
+fn kept_history_view(v : LoginView) -> LoginView {
+  LoginView::{
+    ..v,
+    step: None,
+    url: None,
+    domain: None,
+    callback: None,
+    code: None,
+    code_url: None,
+    waiting: false,
+    paste: false,
+    error: None,
+    browser: false,
+    screen: None,
+    by_code: false,
+  }
+}
+
+/// Ended login IDs whose `again` chain leads to any currently active login in `self.entries`.
+/// `extra_edges` supplies additional `(id, again_id)` pairs from persisted `history.json` rows.
+pub fn LoginsManager::active_again_ancestors(
+  self : LoginsManager,
+  extra_edges : Array[(String, String)],
+) -> Map[String, Bool] {
+  let queue : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<self.entries.length() {
+    let e = self.entries[i]
+    if e.run.active() && seen.get(e.run.id).is_none() {
+      seen.set(e.run.id, true)
+      queue.push(e.run.id)
     }
-    i = i + 1
+  }
+  let keep : Map[String, Bool] = Map::new()
+  if queue.length() == 0 {
+    return keep
+  }
+  let parents : Map[String, Array[String]] = Map::new()
+  let add_edge = fn(from_id : String, next_id : String) -> Unit {
+    if from_id != "" && next_id != "" {
+      match parents.get(next_id) {
+        Some(xs) => if !xs.contains(from_id) { xs.push(from_id) }
+        None => parents.set(next_id, [from_id])
+      }
+    }
+  }
+  for i in 0..<self.entries.length() {
+    match self.entries[i].again {
+      Some(next_id) => add_edge(self.entries[i].run.id, next_id)
+      None => ()
+    }
+  }
+  for i in 0..<self.history.length() {
+    match self.history[i].again {
+      Some(next_id) => add_edge(self.history[i].id, next_id)
+      None => ()
+    }
+  }
+  for i in 0..<extra_edges.length() {
+    let (from_id, next_id) = extra_edges[i]
+    add_edge(from_id, next_id)
+  }
+  let mut qi = 0
+  while qi < queue.length() {
+    let cur = queue[qi]
+    qi = qi + 1
+    match parents.get(cur) {
+      Some(ps) => {
+        for j in 0..<ps.length() {
+          let pid = ps[j]
+          if seen.get(pid).is_none() {
+            seen.set(pid, true)
+            keep.set(pid, true)
+            queue.push(pid)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  keep
+}
+
+fn LoginsManager::record_ended(self : LoginsManager, e : LoginEntry) -> Unit {
+  let view = kept_history_view(self.shown_entry(e))
+  let keep_again = self.active_again_ancestors([])
+  let next_hist : Array[LoginView] = [view]
+  let mut kept_regular = 1
+  for i in 0..<self.history.length() {
+    let h = self.history[i]
+    if h.id == view.id {
+      continue
+    }
+    if kept_regular < LOGIN_HISTORY_MOST {
+      next_hist.push(h)
+      kept_regular = kept_regular + 1
+    } else if keep_again.get(h.id).is_some() {
+      next_hist.push(h)
+    }
   }
   self.history = next_hist
+  let mut ended = 0
+  let reordered : Array[LoginEntry] = []
+  for j in 0..<self.entries.length() {
+    let cur = self.entries[j]
+    if cur.run.id != e.run.id {
+      if !cur.run.active() {
+        ended = ended + 1
+      }
+      reordered.push(cur)
+    }
+  }
+  reordered.push(e)
+  ended = ended + 1
+  let mut drop = if ended > LOGIN_KEPT_MOST { ended - LOGIN_KEPT_MOST } else { 0 }
+  if drop > 0 {
+    let kept : Array[LoginEntry] = []
+    for j in 0..<reordered.length() {
+      let cur = reordered[j]
+      if drop > 0 && !cur.run.active() {
+        drop = drop - 1
+      } else {
+        kept.push(cur)
+      }
+    }
+    self.entries = kept
+  } else {
+    self.entries = reordered
+  }
 }
 
 fn LoginsManager::shown_entry(self : LoginsManager, e : LoginEntry) -> LoginView {

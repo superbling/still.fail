@@ -1,0 +1,122 @@
+import "base_codec"
+import "sql"
+import "sqlite_ffi"
+
+fn stt_str(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => panic("sql_turn_top: missing string " + k + " in " + base_codec::json_stringify(j))
+  }
+}
+
+fn stt_i64(j : base_codec::Json, k : String) -> Int64 {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => panic("sql_turn_top: missing int " + k + " in " + base_codec::json_stringify(j))
+  }
+}
+
+fn stt_note(c : Conn, query : String, steps : Int64, us : Int64, ended : Int64) -> String {
+  let p = c.print_of(query)
+  let entry = c.db.meter_entry(p.print)
+  let noted = c.db.meter_note_exec(entry, steps, us, ended, false)
+  must(noted != sqlite_ffi::METER_STALE, "meter_note_exec stale for " + query)
+  p.print.fp
+}
+
+test "sql::turn_top ranks low-step slow statements above high-step fast statements and merges connections by duration" {
+  let r = rig()
+  let db1 = ok(sql::Sql::open(r.sh, "acct1"))
+  let db2 = ok(sql::Sql::open(r.sh, "acct2"))
+  let c1 = match conn_of(db1.id) { Ok(c) => c; Err(_) => panic("sql_turn_top: conn1") }
+  let c2 = match conn_of(db2.id) { Ok(c) => c; Err(_) => panic("sql_turn_top: conn2") }
+  let now = clock_monotonic_us()
+  let _ = ok(sql::meter(r.sh, take=true))
+
+  let fp_slow = stt_note(c1, "PRAGMA wal_checkpoint(TRUNCATE)", 0L, 500_000L, now)
+  let fp_tie_hi = stt_note(c1, "SELECT 1 AS tie_hi", 5_000L, 100_000L, now)
+  let fp_tie_lo = stt_note(c1, "SELECT 1 AS tie_lo", 50L, 100_000L, now)
+  let fp_fast_many = stt_note(c1, "SELECT 1 AS fast_many", 50_000L, 1_000L, now)
+
+  let res1 = ok(sql::turn_top(r.sh, 60_000L))
+  match base_codec::json_get(res1, "top") {
+    Some(base_codec::Json::Arr(top)) => {
+      must(top.length() == 3, "expected 3 entries, got " + base_codec::json_stringify(res1))
+      must(stt_str(top[0], "fp") == fp_slow && stt_i64(top[0], "steps") == 0L && stt_i64(top[0], "us") == 500_000L, "rank 0: " + base_codec::json_stringify(top[0]))
+      must(stt_str(top[1], "fp") == fp_tie_hi && stt_i64(top[1], "steps") == 5_000L && stt_i64(top[1], "us") == 100_000L, "rank 1: " + base_codec::json_stringify(top[1]))
+      must(stt_str(top[2], "fp") == fp_tie_lo && stt_i64(top[2], "steps") == 50L && stt_i64(top[2], "us") == 100_000L, "rank 2: " + base_codec::json_stringify(top[2]))
+    }
+    _ => panic("sql_turn_top: missing top in " + base_codec::json_stringify(res1))
+  }
+
+  // Another connection pushes `fast_many` over `fp_slow` once summed across connections.
+  let _ = stt_note(c2, "SELECT 1 AS fast_many", 1L, 600_000L, now)
+  let res2 = ok(sql::turn_top(r.sh, 60_000L))
+  match base_codec::json_get(res2, "top") {
+    Some(base_codec::Json::Arr(top)) => {
+      must(top.length() == 3, "expected 3 entries after merge, got " + base_codec::json_stringify(res2))
+      must(stt_str(top[0], "fp") == fp_fast_many && stt_i64(top[0], "calls") == 2L && stt_i64(top[0], "us") == 601_000L, "merged rank 0: " + base_codec::json_stringify(top[0]))
+      must(stt_str(top[1], "fp") == fp_slow && stt_i64(top[1], "us") == 500_000L, "merged rank 1: " + base_codec::json_stringify(top[1]))
+      must(stt_str(top[2], "fp") == fp_tie_hi && stt_i64(top[2], "us") == 100_000L, "merged rank 2: " + base_codec::json_stringify(top[2]))
+    }
+    _ => panic("sql_turn_top: missing merged top in " + base_codec::json_stringify(res2))
+  }
+
+  db1.close()
+  db2.close()
+  let _ = ok(sql::delete_db(r.sh, "acct1"))
+  let _ = ok(sql::delete_db(r.sh, "acct2"))
+  r.done()
+}
+
+test "sql::turn_top keeps zero-step slow statement at rank 0 across 1024 distinct fingerprints on one connection" {
+  let r = rig()
+  let db = ok(sql::Sql::open(r.sh, "acct_many"))
+  let c = match conn_of(db.id) { Ok(c) => c; Err(_) => panic("sql_turn_top: conn_many") }
+  let now = clock_monotonic_us()
+  let _ = ok(sql::meter(r.sh, take=true))
+
+  let fp_slow = stt_note(c, "PRAGMA wal_checkpoint(TRUNCATE)", 0L, 500_000L, now)
+  for i in 0..<1023 {
+    let _ = stt_note(c, "SELECT 1 AS fast_q_" + i.to_string(), 10_000L, 1_000L, now)
+  }
+
+  let res = ok(sql::turn_top(r.sh, 60_000L))
+  // `station_sqlite.c` reports `lost=true` conservatively once all STQ_RECENT (1024) slots are filled in-window.
+  must(base_codec::json_get(res, "lost") is Some(base_codec::Json::Bool(true)), "expected lost=true when all 1024 ring slots are filled: " + base_codec::json_stringify(res))
+  match base_codec::json_get(res, "top") {
+    Some(base_codec::Json::Arr(top)) => {
+      must(top.length() == 3, "expected 3 entries, got " + base_codec::json_stringify(res))
+      must(
+        stt_str(top[0], "fp") == fp_slow && stt_i64(top[0], "steps") == 0L && stt_i64(top[0], "us") == 500_000L,
+        "zero-step slow query must rank 0 across 1024 fingerprints: " + base_codec::json_stringify(top[0]),
+      )
+    }
+    _ => panic("sql_turn_top: missing top in " + base_codec::json_stringify(res))
+  }
+
+  db.close()
+  let _ = ok(sql::delete_db(r.sh, "acct_many"))
+  r.done()
+}
+
+test "pick_turn_top3 handles 0..4 items and breaks equal duration and steps ties by fingerprint ascending" {
+  let empty : Array[(String, String, Int64, Int64, Int64)] = []
+  must(pick_turn_top3(empty).length() == 0, "empty input")
+  let one = [("only", "SELECT 1", 1L, 10L, 100L)]
+  must(pick_turn_top3(one).length() == 1 && pick_turn_top3(one)[0].0 == "only", "single item")
+  let two = [("b", "SELECT 2", 1L, 10L, 100L), ("a", "SELECT 1", 1L, 10L, 100L)]
+  let r2 = pick_turn_top3(two)
+  must(r2.length() == 2 && r2[0].0 == "a" && r2[1].0 == "b", "two items tie-break")
+  let list : Array[(String, String, Int64, Int64, Int64)] = [
+    ("bbbb", "SELECT 2", 1L, 100L, 50_000L),
+    ("aaaa", "SELECT 1", 1L, 100L, 50_000L),
+    ("cccc", "SELECT 3", 1L, 200L, 50_000L),
+    ("dddd", "SELECT 4", 1L, 1L, 60_000L),
+  ]
+  let top = pick_turn_top3(list)
+  must(top.length() == 3, "top 3 length")
+  must(top[0].0 == "dddd", "highest us first")
+  must(top[1].0 == "cccc", "higher steps breaks us tie")
+  must(top[2].0 == "aaaa", "smaller fp breaks us+steps tie")
+}

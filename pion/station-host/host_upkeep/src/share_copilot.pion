@@ -98,7 +98,7 @@ fn CopilotExchanger::start(w : World, s : Scope, data : String, inbox : Channel[
   let stopping = host_runtime::CancelToken::new()
   // Pool of 4 workers so one slow 15s exchange never stalls other Copilot logins.
   for _ in 0..<4 {
-    spawn(s, fn() -> Unit { host_mesh::owner_thread("share_copilot_exchange", fn() -> Unit {
+    spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "share_copilot_exchange", fn(s : Scope) -> Unit {
       while true {
         match jobs.recv() {
           Some((identity, login, pid)) => {
@@ -261,18 +261,18 @@ fn exchange_copilot_token(w : World, stop : host_runtime::CancelToken, data : St
   let raw_headers = "authorization: Bearer " + login + "\naccept: application/json\nuser-agent: still.fail\n"
   let wake = host_runtime::subscribe(stop)
   if wake < 0 { return Err("cannot watch Copilot token exchange") }
-  let out = ptr_alloc(8L)
+  let out = unsafe { ptr_alloc(8L) }
   let empty = Bytes::new(0)
-  let raw = hn_http_bytes_via("GET".as_cstr(), url.as_cstr(), raw_headers.as_cstr(), bytes_data_ptr(empty), 0, wake, 15000, 1048576, mode, proxy.as_cstr(), out, ptr_offset(out, 4L))
+  let raw = unsafe { hn_http_bytes_via("GET".as_cstr(), url.as_cstr(), raw_headers.as_cstr(), bytes_data_ptr(empty), 0, wake, 15000, 1048576, mode, proxy.as_cstr(), out, ptr_offset(out, 4L)) }
   host_runtime::unsubscribe(w, stop, wake)
   if ptr_is_null(raw) {
-    ptr_free(out)
+    unsafe { ptr_free(out) }
     return Err("GitHub Copilot credential exchange failed")
   }
-  let status = ptr_read_i32(out, 0L)
-  let body = bytes_from_ptr(raw, ptr_read_i32(out, 4L)).to_string()
-  ptr_free(out)
-  ptr_free(raw)
+  let status = unsafe { ptr_read_i32(out, 0L) }
+  let body = unsafe { bytes_from_ptr(raw, ptr_read_i32(out, 4L)) }.to_string()
+  unsafe { ptr_free(out) }
+  unsafe { ptr_free(raw) }
   if status < 200 || status >= 300 {
     return Err("GitHub refused the Copilot credential exchange (HTTP " + status.to_string() + ")")
   }
@@ -381,7 +381,7 @@ fn Sharing::copilot_exchanged(self : Sharing, w : Option[World], identity : Stri
   }
 }
 
-fn Sharing::borrow_copilot_lease(self : Sharing, w : Option[World], profile_id : String, rejected : String, reply : Channel[Result[CopilotLease, String]]) -> Unit {
+fn Sharing::borrow_copilot_lease(self : Sharing, w : Option[World], profile_id : String, rejected : String, reply : host_runtime::WaitChan[Result[CopilotLease, String]]) -> Unit {
   let (p, host, share_id) = match borrowed_of(w, self.data, profile_id) {
     Some(b) if jstr(b.0, "runtime") == "copilot" => b
     _ => { let _ = reply.send(Err("No borrowed Copilot subscription")); self.wake_sessions(); return }
@@ -436,7 +436,7 @@ fn Sharing::borrow_copilot_lease(self : Sharing, w : Option[World], profile_id :
   self.ask(host, ws, req, CopilotLeaseAsked(share_id, host, pgen, lease_gen, reply))
 }
 
-fn Sharing::copilot_lease_answered(self : Sharing, w : Option[World], share_id : String, pgen : Int, lease_gen : Int64, result : Result[host_mesh::PeerAnswer, String], unreached : Bool, reply : Channel[Result[CopilotLease, String]]) -> Unit {
+fn Sharing::copilot_lease_answered(self : Sharing, w : Option[World], share_id : String, pgen : Int, lease_gen : Int64, result : Result[host_mesh::PeerAnswer, String], unreached : Bool, reply : host_runtime::WaitChan[Result[CopilotLease, String]]) -> Unit {
   if self.pool_c.pool_gen.get(share_id).unwrap_or(0) != pgen || self.borrowed_copilot.gen_of(share_id) != lease_gen {
     let _ = reply.send(Err("The shared Copilot subscription is no longer available"))
     self.wake_sessions()

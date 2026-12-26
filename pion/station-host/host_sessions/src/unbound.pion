@@ -23,9 +23,11 @@ fn out_of_workspace(w : World, data : String, ws : Option[String]) -> Bool {
   disk_json(w, data + "/mesh/cloud.json") is Ok(cloud) && !full_member(cloud, ws)
 }
 
-// `launch_auto_resume_turn`'s turn kept until the station is in its workspace: true where it is not now.
+// `launch_auto_resume_turn`'s turn kept until the station is in its workspace: true where it is not now. One of a chat
+// it may not go on in here (`resumable_session`) waits for none.
 fn resume_waits_for_workspace(w : World, db : sql_db::Db, owner : TurnOwner, key : String, turn : String, tid : Int64) -> Bool {
   if session_in_a_workspace(w, db, owner.data, key) { return false }
+  if resumable_session(db, key) is Ok(None) { return false }
   owner.failover.unbound_resumes.set(key, (turn, tid))
   true
 }
@@ -78,15 +80,21 @@ fn handle_workspace_binding(w : World, s : Scope, engine : SessionEngine, db : s
   }
 }
 
-fn handle_in_workspace_again(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db, jobs : station_jobs::JobManager, schedule : JobSchedule, owner : TurnOwner) -> Unit {
-  written_held_back(owner, fn(key : String) -> Bool { session_in_a_workspace(w, db, owner.data, key) })
-  // (a turn kept as the station began, first: it goes on as itself, not as one cut off again)
+// The resumes kept until the station was in their workspace gone on with (`go`), and whose they were. One of a crash
+// waits for its turn among them again (crash_resumes.pion): all at once is what those wait for each other for.
+fn unbound_resumes_again(s : Scope, owner : TurnOwner, go : (Scope, String, String, Int64) -> Unit) -> Array[String] {
   let kept = owner.failover.unbound_resumes.keys()
   for key in kept {
     let (turn, tid) = match owner.failover.unbound_resumes.get(key) { Some(t) => t; None => continue }
-    let _ = owner.failover.unbound_resumes.remove(key)
-    launch_auto_resume_turn(w, s, engine, db, owner, key, turn, tid)
+    put_off_resume_begun(s, owner, key, turn, tid, go)
   }
+  kept
+}
+
+fn handle_in_workspace_again(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db, jobs : station_jobs::JobManager, schedule : JobSchedule, owner : TurnOwner) -> Unit {
+  written_held_back(owner, fn(key : String) -> Bool { session_in_a_workspace(w, db, owner.data, key) })
+  // (a turn kept as the station began, first: it goes on as itself, not as one cut off again)
+  let kept = unbound_resumes_again(s, owner, fn(s : Scope, key : String, turn : String, tid : Int64) -> Unit { launch_auto_resume_turn(w, s, engine, db, owner, key, turn, tid) })
   let rows = match db.all("SELECT key FROM sessions INDEXED BY sessions_running WHERE running=1 AND archived_at IS NULL", []) {
     Ok(rs) => rs
     Err(e) => { io_eprintln(w, "in a workspace again: " + e.message); [] }

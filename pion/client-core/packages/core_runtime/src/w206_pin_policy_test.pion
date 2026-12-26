@@ -1,0 +1,389 @@
+// Align `chat.pin` foreground deferral policy with `chat.archive`:
+// clean `chat.pin` emits `chats` immediately and defers secondary refreshes
+// (`workspaceMarks`, `chat`, `chatRow`, `chatWatch`, `chatSearch`) to the next wake;
+// rejected, offline/no-event, multi-event/prior-queued, and dirty-page calls do not wrongly defer.
+
+import "base_codec"
+import "protocol"
+import "sql"
+import "sync"
+
+fn w206pin_must(ok : Bool, msg : String) -> Unit {
+  if !ok { panic("w206 pin policy: " + msg) }
+}
+
+fn w206pin_seed_scene(live_sync : Bool, install_counter : Bool, classified : Bool = true) -> (RuntimeSession, String, Map[Int64, Int]) {
+  let (sess, _ran) = refresh_scene_with_ran(true)
+  sess.live_sync_enabled = live_sync
+  let st = IT_WS1 + "/" + IT_ST1
+  let ev = match sess.core.station_events(st) { Some(e) => e; None => panic("station") }
+  let rows : Array[base_codec::Json] = []
+  for i in 1..<81 {
+    if i == 42 { continue }
+    let n = i.to_string()
+    let proj = if classified { ",\"project\":\"alpha\"" } else { "" }
+    rows.push(rh_json("{\"id\":\"c-" + n + "\",\"session\":\"chat:c-" + n + "\",\"thread\":" + n + ",\"title\":\"Chat " + n + "\",\"mine\":" + (i % 3 == 0).to_string() + proj + ",\"lastActiveAt\":" + (1700000000000L - i.to_int64()).to_string() + "}"))
+  }
+  w206pin_must(ev.apply_snapshot(base_codec::json_arr(rows)) is sql::SqlResult::Ok(_), "seed 79 chats")
+  let _ = sess.sh.rt.run_ready()
+  let _ = drain_and_emit(sess)
+  let counts : Map[Int64, Int] = Map::new()
+  if install_counter {
+    frd_install_counter(sess, counts, [])
+  }
+  pf_send("{\"id\":30,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + IT_WS1 + "\",\"mine\":false}}")
+  pf_send("{\"id\":31,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + IT_WS1 + "\",\"mine\":true}}")
+  pf_send("{\"id\":32,\"subscribe\":{\"topic\":\"workspaceMarks\"}}")
+  pf_send("{\"id\":33,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + st + "\",\"thread\":12}}")
+  pf_send("{\"id\":34,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st + "\",\"session\":\"chat:c-12\"}}")
+  pf_send("{\"id\":35,\"subscribe\":{\"topic\":\"chatWatch\",\"station\":\"" + st + "\",\"session\":\"chat:c-12\"}}")
+  pf_send("{\"id\":36,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + IT_WS1 + "\",\"query\":\"\",\"limit\":8}}")
+  pf_send("{\"id\":39,\"subscribe\":{\"topic\":\"search\",\"scope\":\"" + IT_WS1 + "\",\"query\":\"\",\"limit\":8}}")
+  fsl_wakes(sess)
+  (sess, st, counts)
+}
+
+fn w206pin_run_case(
+  pinned_val : Bool,
+  live_sync : Bool,
+  install_counter : Bool,
+  classified : Bool = true,
+) -> (String, String, String, String, String, String) {
+  let (sess, st, counts) = w206pin_seed_scene(live_sync, install_counter, classified=classified)
+  if !pinned_val {
+    pf_send("{\"id\":95,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"pinned\":true}}")
+    fsl_wakes(sess)
+  }
+  counts.clear()
+  unsafe { pion_rt_test_emitted_clear() }
+  unsafe { pion_rt_test_set_queued(1L, 0L) }
+  pf_send("{\"id\":96,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"pinned\":" + pinned_val.to_string() + "}}")
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  w206pin_must(w206p_count_sub_events(30L) >= 1, "chats sub 30 updated immediately")
+  w206pin_must(w206p_count_sub_events(31L) >= 1, "chats sub 31 updated immediately")
+  if live_sync && classified {
+    if install_counter {
+      w206pin_must(frd_count(counts, 32L) == 0, "workspaceMarks deferred (got " + frd_count(counts, 32L).to_string() + ")")
+      w206pin_must(frd_count(counts, 34L) == 0, "chatRow eval deferred (got " + frd_count(counts, 34L).to_string() + ")")
+      w206pin_must(frd_count(counts, 35L) == 0, "chatWatch eval deferred (got " + frd_count(counts, 35L).to_string() + ")")
+      w206pin_must(frd_count(counts, 36L) == 0, "chatSearch eval deferred (got " + frd_count(counts, 36L).to_string() + ")")
+      w206pin_must(frd_count(counts, 39L) == 0, "search eval deferred (got " + frd_count(counts, 39L).to_string() + ")")
+    }
+    w206pin_must(w206p_count_sub_events(33L) == 0, "chat sub 33 deferred on foreground turn")
+    w206pin_must(w206p_count_sub_events(34L) == 0, "chatRow sub 34 deferred on foreground turn")
+    w206pin_must(w206p_count_sub_events(35L) == 0, "chatWatch sub 35 deferred on foreground turn")
+    w206pin_must(w206p_count_sub_events(36L) == 0, "chatSearch sub 36 deferred on foreground turn")
+    w206pin_must(w206p_count_sub_events(39L) == 0, "search sub 39 deferred on foreground turn")
+    w206pin_must(sess.refreshes.left() > 0, "secondary refreshes queued for wake")
+  } else if !live_sync && install_counter {
+    w206pin_must(frd_count(counts, 32L) >= 1, "fallback evaluates workspaceMarks synchronously")
+  }
+  fsl_wakes(sess)
+  if live_sync && classified {
+    if install_counter {
+      w206pin_must(frd_count(counts, 32L) == 1, "workspaceMarks evaluated once after wake, got " + frd_count(counts, 32L).to_string())
+      w206pin_must(frd_count(counts, 34L) == 1, "chatRow evaluated once after wake, got " + frd_count(counts, 34L).to_string())
+      w206pin_must(frd_count(counts, 35L) == 1, "chatWatch evaluated once after wake, got " + frd_count(counts, 35L).to_string())
+      w206pin_must(frd_count(counts, 36L) == 1, "chatSearch evaluated once after wake, got " + frd_count(counts, 36L).to_string())
+      w206pin_must(frd_count(counts, 39L) == 1, "search evaluated once after wake, got " + frd_count(counts, 39L).to_string())
+    }
+    w206pin_must(w206p_count_sub_events(33L) >= 1, "chat sub 33 emitted after wake, got " + w206p_count_sub_events(33L).to_string())
+    w206pin_must(sess.refreshes.left() == 0, "all deferred refreshes drained")
+  } else if live_sync {
+    w206pin_must(sess.refreshes.left() == 0, "unclassified pin refreshes drained")
+  }
+  let res = (
+    w196_chat_val_str(sess, 30L),
+    w196_chat_val_str(sess, 31L),
+    w196_chat_val_str(sess, 32L),
+    w196_chat_val_str(sess, 33L),
+    w196_chat_val_str(sess, 34L),
+    w196_chat_val_str(sess, 35L),
+  )
+  set_current_session(None)
+  sess.core.stop()
+  res
+}
+
+test "w206 call_policy configures chat.pin identically to chat.archive" {
+  let p = call_policy("chat.pin")
+  let a = call_policy("chat.archive")
+  w206pin_must(p.affected_topic == a.affected_topic && p.affected_topic == Some("chats"), "affected_topic chats")
+  w206pin_must(p.defer_marks_push == a.defer_marks_push && p.defer_marks_push, "defer_marks_push")
+  w206pin_must(p.defer_secondary_refreshes == a.defer_secondary_refreshes && p.defer_secondary_refreshes, "defer_secondary_refreshes")
+  w206pin_must(p.drain_mode is CallDrainMode::FrameAlone, "FrameAlone")
+}
+
+test "w206 foreground chat.pin emits chats immediately and defers secondary refreshes to wake" {
+  for pinned_val in [true, false] {
+    let base_cnt = w206pin_run_case(pinned_val, false, true)
+    let cur_cnt = w206pin_run_case(pinned_val, true, true)
+    w206pin_must(cur_cnt.0 == base_cnt.0, "post-wake sub 30 parity")
+    w206pin_must(cur_cnt.1 == base_cnt.1, "post-wake sub 31 parity")
+    let base_real = w206pin_run_case(pinned_val, false, false)
+    let cur_real = w206pin_run_case(pinned_val, true, false)
+    w206pin_must(cur_real.0 == base_real.0, "real sub 30 parity")
+    w206pin_must(cur_real.1 == base_real.1, "real sub 31 parity")
+    w206pin_must(cur_real.2 == base_real.2, "real workspaceMarks sub 32 parity")
+    if pinned_val {
+      w206pin_must(cur_real.3.contains("\"pinned\":true"), "real chat sub 33 pinned=true: " + cur_real.3)
+    } else {
+      w206pin_must(!cur_real.3.contains("\"pinned\":true"), "real chat sub 33 unpinned: " + cur_real.3)
+    }
+    w206pin_must(cur_real.4 == base_real.4, "real chatRow sub 34 parity")
+    w206pin_must(cur_real.5 == base_real.5, "real chatWatch sub 35 parity")
+  }
+  // Unclassified pin touches grouped chats: still converges cleanly after wake.
+  let base_unc = w206pin_run_case(true, false, false, classified=false)
+  let cur_unc = w206pin_run_case(true, true, false, classified=false)
+  w206pin_must(cur_unc.0 == base_unc.0 && cur_unc.3.contains("\"pinned\":true"), "unclassified pin parity")
+}
+
+test "w206 chat.pin rejected, offline, multi-event, and dirty-page calls do not wrongly defer" {
+  // 1) Rejected chat.pin (Err reply) never defers.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, true)
+    counts.clear()
+    unsafe { pion_rt_test_emitted_clear() }
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":98,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(emitted_text().contains("\"error\""), "rejected chat.pin emitted error")
+    w206pin_must(sess.refreshes.left() == 0, "rejected chat.pin did not defer")
+    set_current_session(None)
+    sess.core.stop()
+  }
+
+  // 2) Offline chat.pin rolls back synchronously (events >= 2) and never triggers clean deferral.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, true)
+    sess.core.local_outbox.set_online(false)
+    counts.clear()
+    unsafe { pion_rt_test_emitted_clear() }
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":99,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(frd_count(counts, 32L) >= 1, "offline rollback ran workspaceMarks synchronously (m=" + frd_count(counts, 32L).to_string() + ",left=" + sess.refreshes.left().to_string() + ")")
+    fsl_wakes(sess)
+    set_current_session(None)
+    sess.core.stop()
+  }
+
+  // 3) Multi-event / pre-existing queued refresh is not swallowed.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, true)
+    pf_send("{\"id\":44,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st + "\",\"session\":\"chat:c-15\"}}")
+    fsl_wakes(sess)
+    counts.clear()
+    unsafe { pion_rt_test_emitted_clear() }
+    refresh_later(sess, "chatRow", only=Some(fn(topic : protocol::Topic) -> Bool { sess.core.row_may_read_thread(topic, st, 15) }))
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":96,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(frd_count(counts, 32L) == 1, "prior queued work prevented clean deferral and ran workspaceMarks synchronously, got " + frd_count(counts, 32L).to_string())
+    w206pin_must(sess.refreshes.left() >= 1, "app_waits kept remaining queued work for wake, got " + sess.refreshes.left().to_string())
+    fsl_wakes(sess)
+    w206pin_must(sess.refreshes.left() == 0, "all refreshes drained after wake")
+    w206pin_must(frd_count(counts, 44L) >= 1 && frd_count(counts, 34L) >= 1, "both c-15 and c-12 chatRow evaluated")
+    set_current_session(None)
+    sess.core.stop()
+  }
+
+  // 4) Dirty page prevents clean deferral.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, true)
+    counts.clear()
+    unsafe { pion_rt_test_emitted_clear() }
+    let ev = match sess.core.station_events(st) { Some(e) => e; None => panic("station") }
+    let row = rh_json("{\"id\":\"c-12\",\"session\":\"chat:c-12\",\"thread\":12,\"title\":\"Chat 12 updated\",\"mine\":true,\"project\":\"alpha\",\"lastActiveAt\":1700000000100}")
+    w206pin_must(ev.apply_snapshot(base_codec::json_arr([row])) is sql::SqlResult::Ok(_), "dirty page event")
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":97,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(frd_count(counts, 32L) >= 1, "dirty page ran workspaceMarks synchronously")
+    fsl_wakes(sess)
+    set_current_session(None)
+    sess.core.stop()
+  }
+}
+
+fn w206pin_has_queued_paging(sess : RuntimeSession) -> Bool {
+  let q = sess.refreshes
+  for i in q.head..<q.waiting.length() {
+    if q.waiting[i].name == "chats" && q.waiting[i].why == Some("paging") {
+      return true
+    }
+  }
+  false
+}
+
+fn w206pin_has_queued_chats(sess : RuntimeSession) -> Bool {
+  let q = sess.refreshes
+  for i in q.head..<q.waiting.length() {
+    if q.waiting[i].name == "chats" {
+      return true
+    }
+  }
+  false
+}
+
+test "w206 take_grouped_chats_except clears pending and filters only covered workspace" {
+  let (sess, _st, _counts) = w206pin_seed_scene(true, false, classified=false)
+  let t_ws1 = tr_topic("chats", [("scope", base_codec::json_str(IT_WS1)), ("groupBy", base_codec::json_str("arc"))])
+  let t_ws2 = tr_topic("chats", [("scope", base_codec::json_str(IT_WS2)), ("groupBy", base_codec::json_str("arc"))])
+  let t_all = tr_topic("chats", [("scope", base_codec::json_str("")), ("groupBy", base_codec::json_str("arc"))])
+
+  // Exact workspace covered -> None, cleared.
+  sess.core.touch_grouped_chats(IT_WS1)
+  w206pin_must(sess.core.take_grouped_chats_except(Some(IT_WS1)).is_none(), "exact ws covered returns None")
+  w206pin_must(sess.core.take_grouped_chats().is_none(), "exact ws covered cleared pending")
+
+  // all_covered -> None, cleared even when multiple workspaces pending.
+  sess.core.touch_grouped_chats(IT_WS1)
+  sess.core.touch_grouped_chats(IT_WS2)
+  w206pin_must(sess.core.take_grouped_chats_except(None, all_covered=true).is_none(), "all_covered returns None")
+  w206pin_must(sess.core.take_grouped_chats().is_none(), "all_covered cleared pending")
+
+  // Mixed workspaces -> drops covered ws, keeps remaining ws and scope="".
+  sess.core.touch_grouped_chats(IT_WS1)
+  sess.core.touch_grouped_chats(IT_WS2)
+  match sess.core.take_grouped_chats_except(Some(IT_WS1)) {
+    Some(pick) => {
+      w206pin_must(!pick(t_ws1), "covered ws1 excluded")
+      w206pin_must(pick(t_ws2), "uncovered ws2 kept")
+      w206pin_must(pick(t_all), "unscoped grouped topic kept for ws2")
+    }
+    None => panic("expected remaining ws2 predicate")
+  }
+  w206pin_must(sess.core.take_grouped_chats().is_none(), "mixed case cleared pending")
+
+  // "" (all workspaces) is not dropped by Some(ws1).
+  sess.core.touch_grouped_chats("")
+  match sess.core.take_grouped_chats_except(Some(IT_WS1)) {
+    Some(pick) => {
+      w206pin_must(pick(t_ws1) && pick(t_ws2) && pick(t_all), "empty-ws touch covers all")
+    }
+    None => panic("empty-ws touch must not be dropped by single ws")
+  }
+  set_current_session(None)
+  sess.core.stop()
+}
+
+test "w206 unclassified arc and folder chat.pin deduplicate grouped chats refresh and defer secondary refreshes" {
+  // 1) Unclassified Arc chat.pin with groupBy="arc" subscribed.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, true, classified=false)
+    pf_send("{\"id\":37,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + IT_WS1 + "\",\"groupBy\":\"arc\",\"keyed\":true}}")
+    fsl_wakes(sess)
+    counts.clear()
+    unsafe { pion_rt_test_emitted_clear() }
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":101,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(w206p_count_sub_events(30L) >= 1, "arc: chats sub 30 updated immediately")
+    w206pin_must(w206p_count_sub_events(31L) >= 1, "arc: chats sub 31 updated immediately")
+    w206pin_must(w206p_count_sub_events(37L) == 1, "arc: grouped chats sub 37 emitted exactly once, got " + w206p_count_sub_events(37L).to_string())
+    w206pin_must(!w206pin_has_queued_paging(sess), "arc: no paging chats refresh left queued")
+    w206pin_must(!w206pin_has_queued_chats(sess), "arc: no extra chats refresh left queued")
+    w206pin_must(sess.core.take_grouped_chats().is_none(), "arc: grouped_workspaces cleared")
+    w206pin_must(frd_count(counts, 32L) == 0, "arc: workspaceMarks deferred")
+    w206pin_must(frd_count(counts, 34L) == 0, "arc: chatRow deferred")
+    w206pin_must(frd_count(counts, 35L) == 0, "arc: chatWatch deferred")
+    w206pin_must(frd_count(counts, 36L) == 0, "arc: chatSearch deferred")
+    w206pin_must(frd_count(counts, 39L) == 0, "arc: search deferred")
+    w206pin_must(w206p_count_sub_events(33L) == 0, "arc: chat sub 33 deferred")
+    w206pin_must(sess.refreshes.left() > 0, "arc: secondary refreshes queued for wake")
+    fsl_wakes(sess)
+    w206pin_must(frd_count(counts, 32L) == 1, "arc: workspaceMarks drained once")
+    w206pin_must(frd_count(counts, 34L) == 1, "arc: chatRow drained once")
+    w206pin_must(frd_count(counts, 35L) == 1, "arc: chatWatch drained once")
+    w206pin_must(frd_count(counts, 36L) == 1, "arc: chatSearch drained once")
+    w206pin_must(frd_count(counts, 39L) == 1, "arc: search drained once")
+    w206pin_must(w206p_count_sub_events(33L) >= 1, "arc: chat sub 33 emitted after wake")
+    w206pin_must(sess.refreshes.left() == 0, "arc: all deferred refreshes drained")
+    set_current_session(None)
+    sess.core.stop()
+  }
+
+  // 2) Folder-mode chat.pin WITHOUT folders subscription: deduplicates grouped chats AND defers secondary refreshes.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, true, classified=false)
+    let _ = sess.db.run(sync::sql_station_overview_upsert(), params=[base_codec::json_str(st), base_codec::json_str("{\"features\":[\"folders\"]}")])
+    pf_send("{\"id\":102,\"call\":\"folder.create\",\"params\":{\"scope\":\"" + IT_WS1 + "\",\"id\":\"alpha\",\"name\":\"Alpha\"}}")
+    fsl_wakes(sess)
+    pf_send("{\"id\":37,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + IT_WS1 + "\",\"groupBy\":\"arc\",\"keyed\":true}}")
+    fsl_wakes(sess)
+    counts.clear()
+    unsafe { pion_rt_test_emitted_clear() }
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":103,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(w206p_count_sub_events(30L) >= 1, "folder(no-sub): chats sub 30 updated immediately")
+    w206pin_must(w206p_count_sub_events(37L) == 1, "folder(no-sub): grouped chats sub 37 emitted exactly once, got " + w206p_count_sub_events(37L).to_string())
+    w206pin_must(!w206pin_has_queued_paging(sess), "folder(no-sub): no paging chats refresh left queued")
+    w206pin_must(!w206pin_has_queued_chats(sess), "folder(no-sub): no extra chats refresh left queued")
+    w206pin_must(sess.core.take_grouped_chats().is_none(), "folder(no-sub): grouped_workspaces cleared")
+    w206pin_must(frd_count(counts, 32L) == 0, "folder(no-sub): workspaceMarks deferred")
+    w206pin_must(frd_count(counts, 34L) == 0, "folder(no-sub): chatRow deferred")
+    w206pin_must(frd_count(counts, 35L) == 0, "folder(no-sub): chatWatch deferred")
+    w206pin_must(frd_count(counts, 36L) == 0, "folder(no-sub): chatSearch deferred")
+    w206pin_must(frd_count(counts, 39L) == 0, "folder(no-sub): search deferred")
+    w206pin_must(w206p_count_sub_events(33L) == 0, "folder(no-sub): chat sub 33 deferred")
+    w206pin_must(sess.refreshes.left() > 0, "folder(no-sub): secondary refreshes queued for wake")
+    fsl_wakes(sess)
+    w206pin_must(frd_count(counts, 32L) == 1, "folder(no-sub): workspaceMarks drained once")
+    w206pin_must(frd_count(counts, 34L) == 1, "folder(no-sub): chatRow drained once")
+    w206pin_must(frd_count(counts, 35L) == 1, "folder(no-sub): chatWatch drained once")
+    w206pin_must(frd_count(counts, 36L) == 1, "folder(no-sub): chatSearch drained once")
+    w206pin_must(frd_count(counts, 39L) == 1, "folder(no-sub): search drained once")
+    w206pin_must(sess.refreshes.left() == 0, "folder(no-sub): all deferred refreshes drained")
+    set_current_session(None)
+    sess.core.stop()
+  }
+
+  // 3) Folder-mode chat.pin WITH folders subscription: still notifies folders AND does not duplicate grouped chats.
+  {
+    let (sess, st, counts) = w206pin_seed_scene(true, false, classified=false)
+    let _ = sess.db.run(sync::sql_station_overview_upsert(), params=[base_codec::json_str(st), base_codec::json_str("{\"features\":[\"folders\"]}")])
+    pf_send("{\"id\":104,\"call\":\"folder.create\",\"params\":{\"scope\":\"" + IT_WS1 + "\",\"id\":\"alpha\",\"name\":\"Alpha\"}}")
+    fsl_wakes(sess)
+    pf_send("{\"id\":37,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + IT_WS1 + "\",\"groupBy\":\"arc\",\"keyed\":true}}")
+    pf_send("{\"id\":38,\"subscribe\":{\"topic\":\"folders\",\"scope\":\"" + IT_WS1 + "\"}}")
+    fsl_wakes(sess)
+    let _ = counts
+    unsafe { pion_rt_test_emitted_clear() }
+    unsafe { pion_rt_test_set_queued(1L, 0L) }
+    pf_send("{\"id\":105,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+    unsafe { pion_rt_test_set_queued(0L, 0L) }
+    w206pin_must(w206p_count_sub_events(37L) == 1, "folder(sub): grouped chats sub 37 emitted exactly once, got " + w206p_count_sub_events(37L).to_string())
+    w206pin_must(!w206pin_has_queued_paging(sess), "folder(sub): no paging chats refresh left queued")
+    w206pin_must(!w206pin_has_queued_chats(sess), "folder(sub): no extra chats refresh left queued")
+    w206pin_must(sess.core.take_grouped_chats().is_none(), "folder(sub): grouped_workspaces cleared")
+    let folders_now = w206p_count_sub_events(38L)
+    fsl_wakes(sess)
+    w206pin_must(folders_now >= 1 || w206p_count_sub_events(38L) >= 1, "folder(sub): folders sub 38 notified")
+    w206pin_must(sess.refreshes.left() == 0, "folder(sub): all refreshes drained")
+    set_current_session(None)
+    sess.core.stop()
+  }
+}
+
+test "w206 foreground chat.archive defers search and chatSearch to wake" {
+  let (sess, st, counts) = w206pin_seed_scene(true, true)
+  counts.clear()
+  unsafe { pion_rt_test_emitted_clear() }
+  unsafe { pion_rt_test_set_queued(1L, 0L) }
+  pf_send("{\"id\":106,\"call\":\"chat.archive\",\"params\":{\"station\":\"" + st + "\",\"thread\":12,\"session\":\"chat:c-12\",\"archived\":true}}")
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  w206pin_must(w206p_count_sub_events(30L) >= 1, "archive: chats sub 30 updated immediately")
+  w206pin_must(frd_count(counts, 36L) == 0, "archive: chatSearch deferred (got " + frd_count(counts, 36L).to_string() + ")")
+  w206pin_must(frd_count(counts, 39L) == 0, "archive: search deferred (got " + frd_count(counts, 39L).to_string() + ")")
+  w206pin_must(w206p_count_sub_events(36L) == 0, "archive: chatSearch sub 36 deferred")
+  w206pin_must(w206p_count_sub_events(39L) == 0, "archive: search sub 39 deferred")
+  fsl_wakes(sess)
+  w206pin_must(frd_count(counts, 36L) == 1, "archive: chatSearch evaluated once after wake, got " + frd_count(counts, 36L).to_string())
+  w206pin_must(frd_count(counts, 39L) == 1, "archive: search evaluated once after wake, got " + frd_count(counts, 39L).to_string())
+  w206pin_must(sess.refreshes.left() == 0, "archive: all deferred refreshes drained")
+  set_current_session(None)
+  sess.core.stop()
+}

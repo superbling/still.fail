@@ -221,3 +221,68 @@ test "replica exporter shutdown accepts a late reap only after a shutdown timeou
   debug_assert(reconcile_exporter_shutdown(timeout, Some(killed), true, warn) == Ok(()), "late forced exit")
   debug_assert(warnings.length() == 2 && warnings[1] == "replica exporter killed and reaped late during shutdown: replica exporter exited with an error", "forced exit warning")
 }
+
+test "W9A: exporter actor keeps child alive during Trim while pin_scopes active and replays pins on respawn" {
+  let mut closes = 0
+  let pid_of = fn(p : Int) -> Int { p }
+  let is_alive = fn(_p : Int) -> Bool { true }
+  let spawn_fn = fn() -> Result[Int, String] { Ok(200) }
+  let close_fn = fn(_p : Int) -> Result[Unit, String] {
+    closes = closes + 1
+    Ok(())
+  }
+  let pin_scopes : Map[String, json::JsonValue] = Map::new()
+  let pin_a = obj([
+    json::field("type", json::JsonValue::JStr("pinChunks")),
+    json::field("scope", json::JsonValue::JStr("s3-1")),
+    json::field("hashes", json::JsonValue::JArr([json::JsonValue::JStr("aaaa")])),
+  ])
+  let pin_b = obj([
+    json::field("type", json::JsonValue::JStr("pinChunks")),
+    json::field("scope", json::JsonValue::JStr("s3-2")),
+    json::field("hashes", json::JsonValue::JArr([json::JsonValue::JStr("bbbb"), json::JsonValue::JStr("cccc")])),
+  ])
+  let unpin_a = obj([
+    json::field("type", json::JsonValue::JStr("unpinChunks")),
+    json::field("scope", json::JsonValue::JStr("s3-1")),
+  ])
+  handle_exporter_pin_state(pin_scopes, "pinChunks", pin_a)
+  handle_exporter_pin_state(pin_scopes, "pinChunks", pin_b)
+  debug_assert(pin_scopes.length() == 2, "two active pin scopes recorded")
+
+  // Active pin_scopes refuses idle Trim (returns 0, keeps child alive).
+  let r_trim_pinned : Channel[Int] = Channel::new(1)
+  let (a_pinned, k_pinned) = step_exporter_cmd(ExporterCmd::Trim(r_trim_pinned), Some(200), pid_of, is_alive, spawn_fn, close_fn, has_pins=pin_scopes.length() > 0)
+  debug_assert(k_pinned && a_pinned == Some(200) && r_trim_pinned.recv() == Some(0) && closes == 0, "Trim refused while pins active")
+
+  // Unpin removes scope; replay after respawn sends only still-active scopes.
+  handle_exporter_pin_state(pin_scopes, "unpinChunks", unpin_a)
+  let replayed : Array[String] = []
+  let rep_ok = replay_exporter_pins(pin_scopes, fn(msg : json::JsonValue) -> Result[String, String] {
+    let sc = string_field(msg, "scope")
+    let hs = rows(msg, "hashes")
+    replayed.push(sc + ":" + hs.length().to_string())
+    Ok("{}")
+  })
+  debug_assert(rep_ok == Ok(()) && replayed.length() == 1 && replayed[0] == "s3-2:2", "only active scope replayed")
+
+  // Unsupported pinChunks ("no such ask") drops the scope without failing respawn.
+  let rep_unsup = replay_exporter_pins(pin_scopes, fn(_msg : json::JsonValue) -> Result[String, String] {
+    Err("replica exporter refused pinChunks: no such ask: pinChunks")
+  })
+  debug_assert(rep_unsup == Ok(()) && pin_scopes.length() == 0, "unsupported pin scope dropped cleanly")
+
+  // Empty hashes unpins the scope.
+  handle_exporter_pin_state(pin_scopes, "pinChunks", pin_a)
+  handle_exporter_pin_state(pin_scopes, "pinChunks", obj([
+    json::field("type", json::JsonValue::JStr("pinChunks")),
+    json::field("scope", json::JsonValue::JStr("s3-1")),
+    json::field("hashes", json::JsonValue::JArr([])),
+  ]))
+  debug_assert(pin_scopes.length() == 0, "empty hashes clears scope")
+
+  // With zero active pin_scopes, Trim closes the child normally.
+  let r_trim_free : Channel[Int] = Channel::new(1)
+  let (a_free, k_free) = step_exporter_cmd(ExporterCmd::Trim(r_trim_free), Some(200), pid_of, is_alive, spawn_fn, close_fn, has_pins=pin_scopes.length() > 0)
+  debug_assert(k_free && a_free.is_none() && r_trim_free.recv() == Some(1) && closes == 1, "Trim closes child when no pins remain")
+}

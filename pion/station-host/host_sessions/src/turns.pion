@@ -1,12 +1,16 @@
 import "host_runtime"
 import "host_http"
 import "host_connects"
+import "host_mesh"
+import "host_plugins"
 import "host_shim"
+import "host_vault"
 import "base_codec"
 import "sql_db"
 import "station_drivers"
 import "station_sessions"
 import "station_store"
+import "station_sys"
 import "station_tools"
 
 let DIRECT_ACK_WRITTEN : Int = 1
@@ -49,6 +53,11 @@ fn Running::direct_in_flight(self : Running) -> Bool {
   (self.direct_ack & DIRECT_ACK_BOTH) != 0
 }
 
+// Whether the station's own reminder keeps a message waiting: where it cannot be told which of the two was read.
+fn Running::reminder_hides(self : Running) -> Bool {
+  !self.queue.apart && self.direct_in_flight()
+}
+
 fn Running::clear_direct_written(self : Running) -> Unit {
   self.direct_ack = self.direct_ack & (DIRECT_ACK_READ | STEER_ACK_WRITTEN)
 }
@@ -70,11 +79,11 @@ fn Running::clear_steer_written(self : Running) -> Unit {
 }
 
 fn Running::can_steer_now(self : Running) -> Bool {
-  !self.unread && self.can_send_batch()
+  !self.unread && self.can_send_batch() && !self.direct_in_flight()
 }
 
 fn Running::can_send_batch(self : Running) -> Bool {
-  self.steerable && !self.opening && !self.queue.asking && self.pending.is_none() && (!self.unread || (self.queue.enabled && self.queue.written.length() > 0)) && !self.direct_in_flight()
+  self.steerable && !self.opening && !self.queue.asking && self.pending.is_none() && (!self.unread || (self.queue.enabled && self.queue.written.length() > 0)) && !self.reminder_hides()
 }
 
 fn Running::steer_direct(self : Running, line : String, now_ms : Int64, try_only~ : Bool = false) -> Bool {
@@ -118,9 +127,10 @@ fn Running::has_unread_in(self : Running, thread_id : Int64) -> Bool {
   self.unread && thread_id > 0L && self.unread_threads.contains(thread_id)
 }
 
+// Its callbacks are given the actor's own scope as they run, None once the actor stops.
 struct TarInflight {
-  mut reply : Option[(Result[String, String]) -> Unit]
-  on_shell_done : (host_shim::ShellDone, Option[(Result[String, String]) -> Unit]) -> Unit
+  mut reply : Option[(Option[Scope], Result[String, String]) -> Unit]
+  on_shell_done : (Option[Scope], host_shim::ShellDone, Option[(Option[Scope], Result[String, String]) -> Unit]) -> Unit
 }
 
 // A runner left running: when it is ended unless its session goes on first, its session ("" where not known) and what
@@ -133,6 +143,7 @@ struct LeftRunner {
 }
 
 struct TurnOwner {
+  vault : Option[host_vault::VaultDoor]
   signin_values : Map[String,SigninHeld]
   // The station's managed MCP servers, when it keeps any.
   mcp : Option[McpServers]
@@ -141,6 +152,9 @@ struct TurnOwner {
   // The station's mover handle (used by confirmed `station_move all: true` cards to start a real whole-station move).
   moves : Option[MoveHandle]
   rooms : RoomUses
+  // The cascade deletes under way, by op. The actor alone starts, steps, commits and drains one, so they are no part of
+  // `rooms`, which pool jobs hold.
+  cascades : Map[Int64,CascadeDeleteState]
   mut inbox_changed : Bool
   assets : String
   site_instructions : String
@@ -212,7 +226,7 @@ struct TurnOwner {
   group_bridge : host_connects::GroupBridge
   owner_active : OwnerActivity
   tar_waiters : Map[Int64, TarInflight]
-  tar_lock_waiters : Map[Int64, (Result[station_sys::FlockHandle, String]) -> Unit]
+  tar_lock_waiters : Map[Int64, (Option[Scope], Result[station_sys::FlockHandle, String]) -> Unit]
   mut next_tar_id : Int64
   stop : host_runtime::CancelToken
   // Where a chat changed in place is told, for this station's copies (copies_told.pion).
@@ -280,11 +294,12 @@ fn SessionEngine::start_turn_for(self : SessionEngine, now_ms : Int64, id : Stri
   let args = [base_codec::json_str(id), key, base_codec::json_str(kind), by]
   let owed = match key { Str(k) => self.owed.by.get(k); _ => None }
   if quiet || owed.is_some() { args.push(base_codec::json_bool(quiet)) }
-  match owed { Some(o) => args.push(o.to_json()); None => () }
+  match owed { Some(o) => args.push(self.owed.said(o)); None => () }
   self.store("startTurnFor", args, written=fn() -> Unit {
     match owed {
       Some(o) => {
         let _ = self.owed.by.remove(o.key)
+        let _ = self.owed.telling.remove(o.turn)
         self.owed.landed.push(o)
         self.hooks.stored("endTurn", o.args(), o.at)
       }
@@ -299,12 +314,15 @@ fn SessionEngine::end_turn(
   stop_key~ : Option[String] = None, quiet~ : Bool = false,
 ) -> Result[Unit,String] {
   let args = [base_codec::json_str(id), base_codec::json_str(status), detail, declared, wait_seconds]
-  if stop_key.is_some() || quiet {
+  let telling = self.owed.telling.get(id)
+  if stop_key.is_some() || quiet || telling.is_some() {
     args.push(base_codec::json_null())
     args.push(match stop_key { Some(key) => base_codec::json_str(key); None => base_codec::json_null() })
     args.push(base_codec::json_bool(quiet))
   }
+  match telling { Some(owed) => args.push(owed); None => () }
   self.store("endTurn", args)?
+  let _ = self.owed.telling.remove(id)
   match self.hooks.spans { Some(spans) => spans.turn_ended(id, status, detail); None => () }
   Ok(())
 }
@@ -440,7 +458,7 @@ fn finish_runner_launch(w : World, s : Scope, owner : TurnOwner, dl : DeferredRu
   owner.borrow.sync_local_active(owner)
   match spec.runtime {
     Dsh | Cursor | Copilot | Pi => {
-      spawn(s,fn() -> Unit { host_upkeep::sessions_thread("turn_bridge", fn() -> Unit {
+      spawn(s,fn() -> Unit { host_upkeep::sessions_thread(s, "turn_bridge", fn(s : Scope) -> Unit {
         match run_bridge_runtime(w,move spec,prompt,stop,input) {
           Ok(_) => { steer.stop(); let _ = tell_in_order(box, key, turn, Request::Ended(key,turn,None,TurnFailKind::Other)) }
           Err((kind,err)) => { steer.stop(); let _ = tell_in_order(box, key, turn, Request::Ended(key,turn,Some(err),kind)) }
@@ -450,7 +468,7 @@ fn finish_runner_launch(w : World, s : Scope, owner : TurnOwner, dl : DeferredRu
     }
     _ => ()
   }
-  spawn(s,fn() -> Unit { host_upkeep::sessions_thread("turn_child", fn() -> Unit {
+  spawn(s,fn() -> Unit { host_upkeep::sessions_thread(s, "turn_child", fn(s : Scope) -> Unit {
     match run_child_typed(w,move spec,prompt,stop,input,profile_id~) {
       Ok(_) => { steer.stop(); let _ = tell_in_order(box, key, turn, Request::Ended(key,turn,None,TurnFailKind::Other)) }
       Err((kind,err)) => { steer.stop(); let _ = tell_in_order(box, key, turn, Request::Ended(key,turn,Some(err),kind)) }
@@ -543,7 +561,11 @@ fn start_runner(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner 
   let pending_long = !compact && afresh_note.is_none() && owner.long_chat_pending.contains(key)
   owner.borrow.take_slot(key,profile_id)?
   if !compact { note_overage_credits(Some(w), db, owner, key, profile_id, owner.wall_ms(w)) }
-  let started = start_runner_from_login(w, s, e, db, owner, LoginStart::{ row, key, turn, given, compact, prior, cmft_prepared, afresh_note, resume_id, plan_row, prompt, pending_long, mark: written_mark(turn, begins, first=true) }, preplanned, None, login=login, failure~)
+  // (kept where the store refuses: only the last turn's are judged)
+  let _ = written_ids_begin(db, key, turn)
+  // (a terminal is typed its prompt: it has no name there)
+  let uuid = match begins { Some(p) if text_column(row, "runtime") == "claude" && !claude_tui_row(row) => written_id_for(db, key, turn, p, owner.wall_ms(w)); _ => "" }
+  let started = start_runner_from_login(w, s, e, db, owner, LoginStart::{ row, key, turn, given, compact, prior, cmft_prepared, afresh_note, resume_id, plan_row, prompt, pending_long, mark: written_mark(turn, begins, first=true, uuid~) }, preplanned, None, login=login, failure~)
   if started.is_err() { owner.release_slot(key) }
   started
 }
@@ -615,7 +637,25 @@ fn start_runner_from_login(w : World, s : Scope, e : SessionEngine, db : sql_db:
   team_try_begun(Some(w),db,owner,key,profile_id,text_column(row,"runtime"),text_column(row,"model"),owner.wall_ms(w))
   prior.push(profile_id)
   // (a terminal ends on a message given while it works: kept for the next turn)
-  let steerable = is_steerable_runtime(spec.runtime, text_column(row,"runtime"), compact) && !claude_tui_row(row) && (!(spec.runtime is Vibe) || has_in_proc || spec.bridge_script.is_some())
+  let base_steerable = is_steerable_runtime(spec.runtime, text_column(row,"runtime"), compact) && !claude_tui_row(row) && (!(spec.runtime is Vibe) || has_in_proc || spec.bridge_script.is_some())
+  let plugin_steerable = if spec.runtime is Acp && !compact {
+    match generic_runtime_plugin(spec) {
+      Some(pid) => match owner.failover.handoff_plugins {
+        Some(pt) => {
+          let eff_ws = plugin_runtime_workspace(Some(w), owner.data, text_column(row, "ws"))
+          match pt.policy(w, eff_ws) {
+            Some(pol) => host_plugins::RuntimeDriver::new(pt).has_capability(eff_ws, pid, "steer", policy=Some(pol))
+            None => false
+          }
+        }
+        None => false
+      }
+      None => false
+    }
+  } else {
+    false
+  }
+  let steerable = base_steerable || plugin_steerable
   let _ = owner.failover.turn_ends.changed_runs.remove(key)
   let made = Running::{queue: steer_queue(text_column(row, "runtime")),progress_post:false, progress_seq: 0L,pending:None,tried:prior,profile:profile_id,prompt:given,steerable:steerable,stop:stop,turn:turn,input:steer,unread:false,unread_threads:Map::new(),held:Map::new(),next_held:0,thread_id:0L,trigger_ts:"",opening:true,direct_ack:0,compact:compact}
   let run = match kept { Some(k) => { k.input.release(w); Running::{..made,pending:k.pending,thread_id:k.thread_id,trigger_ts:k.trigger_ts} }; None => made }
@@ -686,7 +726,7 @@ fn start_runner_from_login(w : World, s : Scope, e : SessionEngine, db : sql_db:
         let assets = owner.assets
         let wait_key = key
         let wait_turn = turn
-        spawn(s, fn() -> Unit { host_upkeep::sessions_thread("runner_binary", fn() -> Unit {
+        spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "runner_binary", fn(s : Scope) -> Unit {
           let bin = match wait_runner_binary_state(w, assets) {
             RunnerSourceState::RunnerFound(b) if b != "" => Some(b)
             _ => None
@@ -738,7 +778,7 @@ fn CompactRefusal::notice(self : CompactRefusal) -> Option[(String, Array[(Strin
   }
 }
 
-fn compact_chat_preflight(db : sql_db::Db, owner : TurnOwner, key : String) -> Result[(Map[String,base_codec::Json], Option[CmftPrepared]),CompactRefusal] {
+fn compact_chat_preflight(db : sql_db::Db, owner : TurnOwner, key : String, w_opt~ : Option[World] = None) -> Result[(Map[String,base_codec::Json], Option[CmftPrepared]),CompactRefusal] {
   if owner.rooms.held(key) { return Err(Held) }
   if owner.active.get(key).is_some() || has_suspended_turn(owner, key) || owner.cmft.has_settling(key) || owner.afresh_pending.contains(key) || owner.failover.held_runners.contains(key) { return Err(Busy) }
   let target = base_codec::json_str(key)
@@ -747,14 +787,38 @@ fn compact_chat_preflight(db : sql_db::Db, owner : TurnOwner, key : String) -> R
     _ => return Err(NoConversation)
   }
   let rt = text_column(row,"runtime")
-  if rt != "claude" && rt != "codex" && rt != "mar" && rt != "copilot" { return Err(CannotCompact(runtime_title_of(rt))) }
+  let can_compact_acp = if rt == "acp" {
+    let pid_cfg = text_column(row, "profile")
+    match profile_from_config(w_opt, owner.data, pid_cfg) {
+      Some(prof) => match field(prop(prof, "acp"), "plugin") {
+        "" => false
+        plugin_id => match owner.failover.handoff_plugins {
+          Some(pt) => {
+            let eff_ws = plugin_runtime_workspace(w_opt, owner.data, text_column(row, "ws"))
+            match w_opt {
+              Some(ww) => match pt.policy(ww, eff_ws) {
+                Some(pol) => host_plugins::RuntimeDriver::new(pt).has_capability(eff_ws, plugin_id, "compact", policy=Some(pol))
+                None => false
+              }
+              None => host_plugins::RuntimeDriver::new(pt).has_capability(eff_ws, plugin_id, "compact")
+            }
+          }
+          None => false
+        }
+      }
+      None => false
+    }
+  } else {
+    false
+  }
+  if rt != "claude" && rt != "codex" && rt != "mar" && rt != "copilot" && !can_compact_acp { return Err(CannotCompact(runtime_title_of(rt))) }
   let cmft_prep = match cmft_prepare_turn(db, owner.cmft, key) { Ok(p) => p; Err(e) => return Err(Other(e)) }
   Ok((row, cmft_prep))
 }
 
 fn compact_chat(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, key : String, auto~ : Bool = false) -> Result[Unit,CompactRefusal] {
   if owner.leaving() { return Err(Other(STATION_STOPPING)) }
-  let (row, cmft_prep) = compact_chat_preflight(db, owner, key)?
+  let (row, cmft_prep) = compact_chat_preflight(db, owner, key, w_opt=Some(w))?
   let rsid = text_column(row,"runtime_session_id")
   if rsid == "" { return Err(Empty(host_upkeep::config_lang(w,owner.data).tr("station.context.empty",[]))) }
   let rt = text_column(row,"runtime")

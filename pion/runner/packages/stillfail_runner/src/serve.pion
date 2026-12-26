@@ -1,6 +1,6 @@
 extern "C" fn rr_signaled() -> Int = "rr_signaled"
 extern "C" fn ptr_add(p : Ptr, n : Int64) -> Ptr = "rr_offset"
-fn send(s : String) -> Int { rr_send(s.as_cstr(), s.length()) }
+fn send(s : String) -> Int { unsafe { rr_send(s.as_cstr(), s.length()) } }
 
 fn error(s : String) -> Int { send("{\"error\":" + quote(s) + ",\"op\":\"error\"}\n") }
 
@@ -14,7 +14,7 @@ fn act(st : State, op : String, m : Message) -> String {
       for i in 0..<2 {
         let s = st.streams[i]
         let top = s.bound(st.keep)
-        if top > s.punched && rr_punch(i, s.punched, top - s.punched) == 0 { s.punched = top }
+        if top > s.punched && (unsafe { rr_punch(i, s.punched, top - s.punched) }) == 0 { s.punched = top }
       }
     }
     "write" => {
@@ -22,12 +22,12 @@ fn act(st : State, op : String, m : Message) -> String {
       match decode(data) {
         None => return "write: data is not base64: " + decode_error(data)
         Some(b) => {
-          if rr_feed(bytes_data_ptr(b), b.length()) != 0 { return "write: input queue full" }
+          if (unsafe { rr_feed(bytes_data_ptr(b), b.length()) }) != 0 { return "write: input queue full" }
           match m.str("mark") { Some(mark) => st.mark(mark); None => () }
         }
       }
     }
-    "close_stdin" => { let _ = rr_feed(ptr_null(), -1) }
+    "close_stdin" => { let _ = unsafe { rr_feed(ptr_null(), -1) } }
     "resize" => {
       let c = m.num("cols").unwrap_or(0UL)
       let r = m.num("rows").unwrap_or(0UL)
@@ -36,7 +36,7 @@ fn act(st : State, op : String, m : Message) -> String {
       if st.cols == 0 { return "resize: not a terminal" }
       st.cols = c.to_int()
       st.rows = r.to_int()
-      if rr_resize(st.cols, st.rows) != 0 { return "resize: failed" }
+      if (unsafe { rr_resize(st.cols, st.rows) }) != 0 { return "resize: failed" }
     }
     "signal" => {
       let which = match m.str("signal") {
@@ -48,7 +48,7 @@ fn act(st : State, op : String, m : Message) -> String {
       }
       let group = match m.field("group") { Some(JBool(true)) => 1; _ => 0 }
       if group == 0 && st.exiting { return "signal: the agent has exited" }
-      if rr_signal(which, group) != 0 { return "signal: failed" }
+      if (unsafe { rr_signal(which, group) }) != 0 { return "signal: failed" }
     }
     _ => return "unknown op " + quote(op)
   }
@@ -72,13 +72,15 @@ fn handle(st : State, m : Message) -> Int {
       let k = match st.keep { Some(v) => v.to_string(); None => "null" }
       return send("{\"err\":" + st.streams[1].at.to_string() +
         ",\"keep\":" + k + st.marked() +
-        ",\"op\":\"attached\",\"out\":" + st.streams[0].at.to_string() + "}\n")
+        ",\"op\":\"attached\",\"out\":" + st.streams[0].at.to_string() +
+        // (a station tells by it a runner that left no mark because none ended it from one from before, which leaves none)
+        (if st.run == "" { "" } else { ",\"run\":" + quote(st.run) }) + "}\n")
     }
     "screen" => {
       if st.cols == 0 { return error("screen: not a terminal") }
-      let n = vt_capture()
+      let n = unsafe { vt_capture() }
       if n < 0 || n > 1500000000 { return error("libghostty-vt: format failed") }
-      let b = bytes_from_ptr(vt_data(), n)
+      let b = unsafe { bytes_from_ptr(vt_data(), n) }
       let d = Bytes::new((n + 2) / 3 * 4)
       let _ = encode_into(b, n, d, 0)
       return send("{\"op\":\"screen\",\"at\":" + st.streams[0].len.to_string() +
@@ -114,13 +116,15 @@ fn frame(s : Stream, b : Bytes, n : Int, d : Bytes, i : Int) -> Int {
   let end = encode_into(b, n, d, 26 + middle.length())
   let suffix = if i == 0 { suffix_out } else { suffix_err }
   suffix.blit_to(d, 0, end, suffix.length())
-  rr_send(ptr_add(bytes_data_ptr(d), j.to_int64()), end + suffix.length() - j)
+  unsafe { rr_send(ptr_add(bytes_data_ptr(d), j.to_int64()), end + suffix.length() - j) }
 }
 
 extern "C" fn rr_leave() -> Unit = "rr_leave"
 
-fn serve(a : Args) -> Unit {
+// `run`: what it leaves as the system ends it (`rr_mark_stop`), "" where it leaves nothing.
+fn serve(a : Args, run : String) -> Unit {
   let st = state(a.cols, a.rows)
+  st.run = run
   let b = Bytes::new(65536)
   let d = Bytes::new(98304)
   let mut busy = false
@@ -133,16 +137,16 @@ fn serve(a : Args) -> Unit {
   let mut reported = false
   let mut full = false
   // (Windows alone: elsewhere a runner waits for the next station however long that takes)
-  let windows = rr_win() != 0
-  if windows { st.left = rr_now(2) }
+  let windows = (unsafe { rr_win() }) != 0
+  if windows { st.left = unsafe { rr_now(2) } }
   while true {
-    let now = rr_now(0)
+    let now = unsafe { rr_now(0) }
     if st.advance(now, a.linger) { return }
     let mut ms = if !st.exiting { -1 } else if st.deadline - now > 2147483647UL { 2147483647 } else { (st.deadline - now).to_int() }
     if windows {
-      match st.forsaken(rr_now(2), a.linger) {
+      match st.forsaken(unsafe { rr_now(2) }, a.linger) {
         // (done too: there is nobody to tell of its exit)
-        Some(0UL) => { let _ = rr_signal(2, 1); st.done = true; st.left = rr_now(2) }
+        Some(0UL) => { let _ = unsafe { rr_signal(2, 1) }; st.done = true; st.left = unsafe { rr_now(2) } }
         Some(left) => if ms < 0 { ms = if left > 2147483647UL { 2147483647 } else { left.to_int() } }
         None => ()
       }
@@ -169,7 +173,7 @@ fn serve(a : Args) -> Unit {
         let s = st.streams[i]
         let left = s.len - s.at
         let n = if left > 65536UL { 65536 } else { left.to_int() }
-        if live != i && !s.read(b, n) && rr_read(i, s.at, bytes_data_ptr(b), n) != 0 {
+        if live != i && !s.read(b, n) && (unsafe { rr_read(i, s.at, bytes_data_ptr(b), n) }) != 0 {
           busy = error("cannot replay output") == 1
           st.attached = false
         } else {
@@ -191,30 +195,30 @@ fn serve(a : Args) -> Unit {
     live = -1
     // runner.h events are serialized. A pending short write owns its copy
     // until FLUSH or replacement. Only the matching attach can advance.
-    let ev = rr_poll(bytes_data_ptr(b), st.streams[0].len, st.streams[1].len, ms)
+    let ev = unsafe { rr_poll(bytes_data_ptr(b), st.streams[0].len, st.streams[1].len, ms) }
     match ev {
-      1 | 9 => { st.station = ev == 1; if windows { st.left = rr_now(2) }; st.replace(); reported = false; busy = false; pending = 0UL }
+      1 | 9 => { st.station = ev == 1; if windows { st.left = unsafe { rr_now(2) } }; st.replace(); reported = false; busy = false; pending = 0UL }
       2 => {
-        let line = bytes_from_ptr(rr_data(), rr_len()).to_string()
+        let line = unsafe { bytes_from_ptr(rr_data(), rr_len()) }.to_string()
         if line.trim() != "" {
           let mut m_done = false
           let rc = match parse(line) { Ok(m) => { m_done = m.str("op") == Some("done"); handle(st, m) }; Err(e) => error("bad message: " + e) }
-          if rc == -2 { rr_leave(); st.attached = false; st.station = false; if windows { st.left = rr_now(2) } }
+          if rc == -2 { unsafe { rr_leave() }; st.attached = false; st.station = false; if windows { st.left = unsafe { rr_now(2) } } }
           busy = rc == 1
           if m_done && st.exiting { return }
         }
       }
-      13 => match parse(bytes_from_ptr(rr_data(), rr_len()).to_string()) { Ok(m) => late(st, m); Err(_) => () }
+      13 => match parse(unsafe { bytes_from_ptr(rr_data(), rr_len()) }.to_string()) { Ok(m) => late(st, m); Err(_) => () }
       3 | 4 => {
         let s = st.streams[ev - 3]
         if s.at == s.len && !busy { live = ev - 3 }
-        s.append(b, rr_len())
+        s.append(b, unsafe { rr_len() })
       }
       5 => {
         st.exiting = true
-        st.deadline = after(rr_now(0), a.settle)
-        let code = rr_code()
-        let sig = if rr_signaled() != 0 { let p = rr_sig(); quote(bytes_from_ptr(p, strlen(p).to_int()).to_string()) } else { "null" }
+        st.deadline = after(unsafe { rr_now(0) }, a.settle)
+        let code = unsafe { rr_code() }
+        let sig = if (unsafe { rr_signaled() }) != 0 { let p = unsafe { rr_sig() }; quote(unsafe { bytes_from_ptr(p, strlen(p).to_int()) }.to_string()) } else { "null" }
         st.exit = "{\"code\":" + (if sig == "null" { code.to_string() } else { "null" }) + ",\"op\":\"exit\",\"signal\":" + sig + "}\n"
       }
       6 | 7 => st.streams[ev - 6].eof = true

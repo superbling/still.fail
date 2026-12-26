@@ -82,6 +82,12 @@ fn ends(pid: i64) {
     }
 }
 
+/// An answer to an attach without which run of the runner gave it, which is another each time.
+fn place(mut attached: Value) -> Value {
+    assert!(attached.as_object_mut().unwrap().remove("run").is_some(), "{attached}");
+    attached
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
 }
@@ -408,7 +414,7 @@ fn what_the_station_keeps_is_not_given_back() {
     let after = fs::metadata(&out).unwrap();
     assert_eq!(after.len(), before.len());
     assert!(after.blocks() * 512 < before.blocks() * 512 / 2, "given back once no longer kept: {} then {}", before.blocks(), after.blocks());
-    assert_eq!(client.said, Some(json!({"op": "attached", "out": 0, "err": 0, "keep": null})), "where it began, said first");
+    assert_eq!(client.said.clone().map(place), Some(json!({"op": "attached", "out": 0, "err": 0, "keep": null})), "where it began, said first");
     // The next station, after a crash: told what was acknowledged and kept, both from the same ack.
     client.send(json!({"op": "ack", "out": 41943040, "err": 0, "keep": 1000}));
     client.leave();
@@ -417,7 +423,7 @@ fn what_the_station_keeps_is_not_given_back() {
     // The first it sends on an attach.
     let mut line = String::new();
     client.reader.read_line(&mut line).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"op": "attached", "out": 41943040, "err": 0, "keep": 1000}));
+    assert_eq!(place(serde_json::from_str(&line).unwrap()), json!({"op": "attached", "out": 41943040, "err": 0, "keep": 1000}));
     client.write(b"go\n");
     let ([more, _], exit) = client.until_exit([41943040, 0]);
     assert_eq!(more, b"after\n");
@@ -450,7 +456,7 @@ fn an_ack_on_a_connection_replaced_moves_nothing() {
     next.send(json!({"op": "attach"}));
     let mut line = String::new();
     next.reader.read_line(&mut line).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"op": "attached", "out": 4, "err": 0, "keep": 0}), "where the current one stood: the old one's late ack taken from nobody");
+    assert_eq!(place(serde_json::from_str(&line).unwrap()), json!({"op": "attached", "out": 4, "err": 0, "keep": 0}), "where the current one stood: the old one's late ack taken from nobody");
 }
 
 /// The first line a connection is sent as it attaches.
@@ -481,7 +487,7 @@ fn what_a_connection_had_sent_is_done_before_the_next_one_is_heard() {
             old.writer.write_all(format!("{}", json!({"op": "write", "data": B64.encode("half\n")})).as_bytes()).unwrap();
             (runner.connect(), (!closed).then_some(old))
         });
-        assert_eq!(attached(&mut new), json!({"op": "attached", "out": 8, "err": 0, "keep": 4}), "closed: {closed}");
+        assert_eq!(place(attached(&mut new)), json!({"op": "attached", "out": 8, "err": 0, "keep": 4}), "closed: {closed}");
         new.write(b"more\n");
         new.send(json!({"op": "close_stdin"}));
         // Each input once and in order, the half one never.
@@ -496,7 +502,7 @@ fn what_a_connection_had_sent_is_done_before_the_next_one_is_heard() {
 fn a_write_taken_is_named_to_the_next_station() {
     let runner = Runner::start("marks", "while read x; do echo \"got $x\"; done");
     let mut old = runner.connect();
-    assert_eq!(attached(&mut old), json!({"op": "attached", "out": 0, "err": 0, "keep": null}), "none taken: said as before");
+    assert_eq!(place(attached(&mut old)), json!({"op": "attached", "out": 0, "err": 0, "keep": null}), "none taken: said as before");
     old.send(json!({"op": "write", "data": B64.encode("one\n"), "mark": "first \"中\""}));
     old.write(b"no mark\n");
     // Refused: the agent never has it.
@@ -547,7 +553,7 @@ fn a_connection_that_keeps_writing_does_not_hold_up_the_next_one() {
     });
     writes.recv().unwrap();
     let mut new = runner.connect();
-    assert_eq!(attached(&mut new), json!({"op": "attached", "out": 0, "err": 0, "keep": null}));
+    assert_eq!(place(attached(&mut new)), json!({"op": "attached", "out": 0, "err": 0, "keep": null}));
     new.write(b"hi\n");
     let ([out, _], exit) = new.until_exit([0, 0]);
     assert_eq!(out, b"hi\n");
@@ -928,4 +934,69 @@ fn draining_client_acks_does_not_deadlock_while_stdout_tx_is_backpressured() {
         }
     }
     assert_eq!(resumed, 1_048_576);
+}
+
+/// What a runner ended by the system leaves of it: which run of it that was.
+fn told(runner: &Runner) -> Option<String> {
+    fs::read_to_string(runner.dir.join("a.told")).ok()
+}
+
+fn run_of(runner: &Runner) -> String {
+    format!("{} {}", runner.pid("runner"), runner.info["startedAt"].as_u64().unwrap())
+}
+
+fn signal(pid: i64, sig: i32) {
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
+}
+
+/// How the runner ended: the signal that ended it.
+fn ended_by(runner: &mut Runner) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    runner.child.as_mut().unwrap().wait().unwrap().signal()
+}
+
+#[test]
+fn a_runner_the_system_ends_says_which_run_it_was_and_ends_as_before() {
+    let mut runner = Runner::start("told", "exec cat");
+    let mut client = runner.connect();
+    client.send(json!({"op": "attach"}));
+    client.write(b"x\n");
+    assert_eq!(client.recv().unwrap()["op"], "out");
+    assert_eq!(client.said.as_ref().unwrap()["run"], json!(run_of(&runner)));
+    assert_eq!(told(&runner), None);
+    signal(runner.pid("runner"), libc::SIGTERM);
+    // The mark is there by the time the station sees the line drop.
+    assert!(client.recv().is_none());
+    assert_eq!(told(&runner), Some(run_of(&runner)));
+    assert_eq!(ended_by(&mut runner), Some(libc::SIGTERM));
+}
+
+#[test]
+fn a_runner_killed_outright_leaves_no_mark() {
+    let mut runner = Runner::start("untold", "exec cat");
+    signal(runner.pid("runner"), libc::SIGKILL);
+    assert_eq!(ended_by(&mut runner), Some(libc::SIGKILL));
+    assert_eq!(told(&runner), None);
+}
+
+#[test]
+fn a_mark_an_earlier_run_left_is_gone_as_the_next_begins() {
+    let dir = tmpdir("told-old");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("a.told"), "4242 1").unwrap();
+    let mut runner = Runner::start_in(dir, &[], "exec cat");
+    assert_eq!(told(&runner), None);
+    signal(runner.pid("runner"), libc::SIGKILL);
+    ended_by(&mut runner);
+    assert_eq!(told(&runner), None);
+}
+
+#[test]
+fn a_mark_that_cannot_be_written_keeps_no_runner_from_ending() {
+    let mut runner = Runner::start("told-full", "exec cat");
+    fs::create_dir(runner.dir.join("a.told")).unwrap();
+    signal(runner.pid("runner"), libc::SIGTERM);
+    assert_eq!(ended_by(&mut runner), Some(libc::SIGTERM));
 }

@@ -1,17 +1,37 @@
-/// `sql_chat_manual_row`'s row of chat `station`/`id` in folder `project`, where the list's filters keep it.
-pub fn query_chat_manual_row(db : sql::Sql, q : ChatWindowQuery, f : ChatListFilter, station : String, id : String, project : String) -> sql::SqlResult[Option[ChatWindowRow]] {
-  let params = [
-    sql::SqlParam::Text(station),
-    sql::SqlParam::Text(id),
-    b01(q.mine),
-    sql::SqlParam::Int(q.hidden),
-    b01(q.watching),
-    b01(f.unread),
+/// Parameters 3 through 9 of a point lookup use the same list membership test (manual_filters).
+fn manual_params(q : ChatWindowQuery, f : ChatListFilter, first : sql::SqlParam, second : sql::SqlParam) -> Array[sql::SqlParam] {
+  [
+    first, second, b01(q.mine), sql::SqlParam::Int(q.hidden), b01(q.watching), b01(f.unread),
     sql::SqlParam::Text(f.tag.unwrap_or("")),
     sql::SqlParam::Text(keyed_apart(q.apart_threads)),
     sql::SqlParam::Text(keyed_apart(q.apart_sessions)),
-    sql::SqlParam::Text(project),
   ]
+}
+
+/// Only alerts counted by the group sums. Drive the primary key probes from the dismissed chat ids,
+/// including all stations in one statement. Rows read apart have their own projected marks.
+/// Use the slim record where available. The chat still supplies membership and current unread.
+pub fn sql_chat_group_alerts(db : sql::Sql) -> String {
+  let kept = db.verified_tables.contains(CHAT_MARKS_ROW)
+  let record = if kept { "coalesce(m.json, c.json)" } else { "c.json" }
+  "SELECT c.station, c.archived, c.id, " + record + ", c.unread, coalesce(c.project, '')" +
+  " FROM json_each(?1) AS s CROSS JOIN json_each(s.value) AS k CROSS JOIN chat AS c" +
+  (if kept { " LEFT JOIN chat_marks_row AS m ON m.station = c.station AND m.id = c.id" } else { "" }) +
+  " WHERE c.station = s.key AND c.archived = 0 AND c.id = k.value AND c.tone IS 'alert'" +
+  " AND (?2 = 0 OR (?2 = 1 AND coalesce(c.project, '') = '') OR (?2 = 2 AND c.project = ?10))" + manual_filters()
+}
+
+pub fn query_chat_group_alerts(db : sql::Sql, q : ChatWindowQuery, f : ChatListFilter, keys : Array[(String, String)]) -> sql::SqlResult[Array[(ChatRecord, String)]] {
+  if keys.length() == 0 { return sql::SqlResult::Ok([]) }
+  let params = manual_params(q, f, sql::SqlParam::Text(grouped_station_keys_json(keys)), sql::SqlParam::Int(f.project_mode))
+  params.push(sql::SqlParam::Text(f.project))
+  rows_typed(db, sql_chat_group_alerts(db), params, fn(r : sql::SqlRow) { (chat_record_of(r), r.col_text(5)) })
+}
+
+/// `sql_chat_manual_row`'s row of chat `station`/`id` in folder `project`, where the list's filters keep it.
+pub fn query_chat_manual_row(db : sql::Sql, q : ChatWindowQuery, f : ChatListFilter, station : String, id : String, project : String) -> sql::SqlResult[Option[ChatWindowRow]] {
+  let params = manual_params(q, f, sql::SqlParam::Text(station), sql::SqlParam::Text(id))
+  params.push(sql::SqlParam::Text(project))
   let out : Array[ChatWindowRow] = []
   match read_window(db, sql_chat_manual_row(), params, out) {
     sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
@@ -40,14 +60,7 @@ pub fn query_chat_manual_rows(db : sql::Sql, q : ChatWindowQuery, f : ChatListFi
       batch.push(base_codec::json_arr([base_codec::json_int(start), base_codec::json_str(station), base_codec::json_str(id), base_codec::json_str(project)]))
       start += 1
     }
-    let params = [
-      sql::SqlParam::Text(base_codec::json_stringify(base_codec::json_arr(batch))),
-      sql::SqlParam::Int(MANUAL_BATCH),
-      b01(q.mine), sql::SqlParam::Int(q.hidden), b01(q.watching), b01(f.unread),
-      sql::SqlParam::Text(f.tag.unwrap_or("")),
-      sql::SqlParam::Text(keyed_apart(q.apart_threads)),
-      sql::SqlParam::Text(keyed_apart(q.apart_sessions)),
-    ]
+    let params = manual_params(q, f, sql::SqlParam::Text(base_codec::json_stringify(base_codec::json_arr(batch))), sql::SqlParam::Int(MANUAL_BATCH))
     let from = out.length()
     match read_window_grouped(db, sql_chat_manual_rows(), params, out) {
       sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)

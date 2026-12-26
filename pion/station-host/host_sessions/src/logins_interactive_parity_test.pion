@@ -8,6 +8,7 @@
 // - Cross-station peer login `act`, `login_prompt_notice`, `login_ended_notice`, and `slack_page`.
 
 import "base_codec"
+import "host_runtime"
 import "host_shim"
 import "station_devices"
 import "station_jobs"
@@ -454,7 +455,7 @@ test "parity(logins): cross-station peer login notices, slack_page matrix, and l
   // Real production `strip_login_card_page` + `is_local_login_card` + `slack_login_card_display` -> `slack_question_blocks`:
   // (a) caller-supplied `page` is stripped before DB persistence (`entries.card` never stores `page`);
   // (b) display copy has `page` + device code for both omitted and explicit local `station: here_id`;
-  // (c) `shown=false` hides the open button; (d) remote-station card and cross-workspace card return None.
+  // (c) `shown=false` hides the open button; (d) a card of a station that said no page and a cross-workspace card return None.
   let spoofed_card = base_codec::json_obj([
     ("type", base_codec::json_str("login")),
     ("login", base_codec::json_str(id)),
@@ -526,6 +527,155 @@ test "parity(logins): cross-station peer login notices, slack_page matrix, and l
   lip_assert(no_br.contains("Its page is the command's own on willow") && no_br.contains("no browser on willow"), "no-browser loopback guidance: " + no_br)
   let with_br = station_devices::login_told(station_devices::LoginView::{ ..local_v, browser: true }, None, None)
   lip_assert(with_br.contains("The person's browser step is ready") && !with_br.contains("paste: true"), "with station browser: ready without paste")
+
+  lg.stop()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "Logins::on_sys cleans up evicted ended login proc without delay busy-spin" (w : World) {
+  station_sys::set_world(w)
+  let dir = station_sys::tmpdir() + "/sf-lip-evict-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  lip_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir tmp")
+  let script_path = dir + "/hold.sh"
+  lip_assert(station_sys::write_file_mode(script_path, "#!/bin/sh\necho ready\nread hold\n".to_bytes(), 448, false), "write hold.sh")
+
+  let clock = lip_clock()
+  let holds_before = host_runtime::update_holds_count()
+  let lg = open_logins(dir, now_fn=fn() -> Int64 { clock[0] })
+  let starter = station_devices::LoginStarter::{
+    by: station_devices::LoginPerson::{ email: "lin@example.com", name: "Lin" },
+    workspace: Some("ws1"),
+    chat: Some("chat:c-evict"),
+    chat_title: Some("Evict"),
+  }
+  let first = match lg.start(["sh", script_path], None, starter, None) {
+    Ok(v) => v
+    Err(e) => panic("start failed: " + e)
+  }
+  lip_assert(host_runtime::update_holds_count() == holds_before + 1, "active login holds update")
+  lip_assert(lip_pump_until(lg, first.id, fn() -> Bool { lip_screen_text(lg, first.id).contains("ready") }), "child printed ready")
+  let (proc_event, opened_path) = match lg.procs.get(first.id) {
+    Some(p) => (p.event, p.opened)
+    None => panic("missing LoginProc for started login")
+  }
+  lip_assert(station_sys::write_file_mode(opened_path, "https://auth.example.com/opened\n".to_bytes(), 420, false), "write opened marker")
+
+  // Time out the login without pumping EOF/exit yet, then end > LOGIN_KEPT_MOST logins so `first`
+  // is evicted from `lg.manager.entries` while its `LoginProc` is still waiting on OS EOF/exit.
+  lg.tick(lip_at(clock, first.expires_at + 10L))
+  lip_assert(host_runtime::update_holds_count() == holds_before, "timeout releases UpdateHold")
+  let exited = fn(code : String) -> String { "exited " + code }
+  for i in 0..<(station_devices::LOGIN_KEPT_MOST + 2) {
+    let t0 = lip_at(clock, clock[0] + 100L)
+    let u = match lg.manager.start_words(["other-" + i.to_string(), "login"], starter, None, false, t0) {
+      Ok(v) => v
+      Err(e) => panic(e.message)
+    }
+    let _ = lg.manager.finish_exit(u.id, Some(0), None, lip_at(clock, t0 + 10L), exited)
+  }
+  lip_assert(lg.manager.get_run(first.id) is None, "first login entry evicted from manager")
+  lip_assert(lg.procs.contains(first.id) && lg.events.contains(proc_event), "LoginProc still awaiting exit/EOF")
+
+  // Evicted ended proc must not keep `delay` at 0L (busy-spin), even after a late stdout chunk.
+  let t_late = lip_at(clock, clock[0] + LOGIN_STALL_MS + 10L)
+  lip_assert(lg.delay(t_late) == -1L, "evicted ended LoginProc must not schedule 0-wait delay")
+  lg.tick(t_late)
+  lip_assert(lg.delay(t_late) == -1L, "delay stays -1L after tick")
+  let out_ev = Bytes::new(3)
+  out_ev[0] = 10 as Byte
+  out_ev[1] = 111 as Byte
+  out_ev[2] = 107 as Byte
+  lip_assert(lg.on_sys(proc_event, out_ev), "late stdout handled")
+  lip_assert(lg.delay(t_late) == -1L, "late stdout on evicted proc must not re-arm quiet/stall timers")
+
+  // Delivering EOF + exit to `on_sys` must still unlink `.opened` and remove the leaked proc/event.
+  let eof_out = Bytes::new(1)
+  eof_out[0] = 12 as Byte
+  let eof_err = Bytes::new(1)
+  eof_err[0] = 13 as Byte
+  let exit_ev = Bytes::new(9)
+  exit_ev[0] = 14 as Byte
+  lip_assert(lg.on_sys(proc_event, eof_out), "stdout eof handled")
+  lip_assert(lg.on_sys(proc_event, eof_err), "stderr eof handled")
+  lip_assert(lg.on_sys(proc_event, exit_ev), "exit handled")
+  lip_assert(!lg.procs.contains(first.id), "evicted LoginProc removed on exit+EOF")
+  lip_assert(!lg.events.contains(proc_event), "evicted LoginProc event removed on exit+EOF")
+  lip_assert(station_sys::read_file_strict(opened_path) is Err(_), "opened marker unlinked on exit+EOF")
+  lip_assert(host_runtime::update_holds_count() == holds_before, "UpdateHold count stays balanced")
+
+  lg.stop()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "Logins::record preserves persisted history again chain while reopened login is active" (w : World) {
+  station_sys::set_world(w)
+  let dir = station_sys::tmpdir() + "/sf-lip-again-hist-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  lip_assert(station_sys::mkdir_p(dir + "/logins"), "mkdir logins")
+  let script_path = dir + "/hold.sh"
+  lip_assert(station_sys::write_file_mode(script_path, "#!/bin/sh\nread hold\n".to_bytes(), 448, false), "write hold.sh")
+
+  // Seed a persisted failed login in history.json (as after a station restart), then reopen it via `again`.
+  let seed_row = base_codec::json_obj([
+    ("id", base_codec::json_str("hist0")),
+    ("name", base_codec::json_str("sh")),
+    ("command", base_codec::json_arr([base_codec::json_str("sh"), base_codec::json_str(script_path)])),
+    ("state", base_codec::json_str("failed")),
+    ("waiting", base_codec::json_bool(false)),
+    ("by", base_codec::json_obj([("email", base_codec::json_str("lin@example.com")), ("name", base_codec::json_str("Lin"))])),
+    ("workspace", base_codec::json_str("ws1")),
+    ("startedAt", base_codec::json_int64(1L)),
+    ("expiresAt", base_codec::json_int64(2L)),
+    ("endedAt", base_codec::json_int64(2L)),
+  ])
+  let seed = base_codec::json_stringify(base_codec::json_arr([seed_row]))
+  lip_assert(station_sys::write_file_mode(dir + "/logins/history.json", seed.to_bytes(), 420, false), "write history.json")
+
+  let clock = lip_clock()
+  let lg = open_logins(dir, now_fn=fn() -> Int64 { clock[0] })
+  let inws = station_devices::InWorkspace::{ workspace: "ws1", home: true }
+  let decider = station_devices::LoginPerson::{ email: "lin@example.com", name: "Lin" }
+  let starter = station_devices::LoginStarter::{
+    by: decider,
+    workspace: Some("ws1"),
+    chat: Some("chat:c-again"),
+    chat_title: Some("Again"),
+  }
+
+  let reopened = match lg.again("hist0", inws, decider) {
+    Ok(v) => v
+    Err((_, m)) => panic("again from history failed: " + m)
+  }
+
+  // Record > LOGIN_HISTORY_MOST unrelated ended logins while `reopened` is still active.
+  let exited = fn(code : String) -> String { "exited " + code }
+  for i in 0..<(LOGIN_HISTORY_MOST + 5) {
+    let t0 = lip_at(clock, clock[0] + 100L)
+    let u = match lg.manager.start_words(["unrelated-" + i.to_string(), "login"], starter, None, false, t0) {
+      Ok(v) => v
+      Err(e) => panic(e.message)
+    }
+    match lg.manager.finish_exit(u.id, Some(0), None, lip_at(clock, t0 + 10L), exited) {
+      Some(v) => lg.record(v)
+      None => panic("missing ended view")
+    }
+  }
+
+  let mut found_again = ""
+  for h in lg.history {
+    if field(h, "id") == "hist0" {
+      found_again = field(h, "again")
+    }
+  }
+  lip_assert(found_again == reopened.id, "persisted ancestor hist0 must stay in history while reopened login is active")
+
+  // Once `reopened` ends, `hist0` is no longer an ancestor of an active login and is evicted.
+  lg.cancel(reopened.id, Some(decider))
+  let mut still_has_hist0 = false
+  for h in lg.history {
+    if field(h, "id") == "hist0" { still_has_hist0 = true }
+  }
+  lip_assert(!still_has_hist0, "hist0 must be evicted once reopened login ends")
+  lip_assert(lg.history.length() == LOGIN_HISTORY_MOST, "history returns to cap once reopened login ends")
 
   lg.stop()
   let _ = (station_jobs::sys_fs().remove_dir_all)(dir)

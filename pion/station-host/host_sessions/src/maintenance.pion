@@ -50,7 +50,6 @@ struct RoomUses {
   usage_waits : Mutex[Map[String,Int64]]
   delete_ops : Mutex[Map[String,Int64]]
   delete_op_seq : AtomicInt
-  cascades : Mutex[Map[Int64,CascadeDeleteState]]
   cascade_usage_waits : Mutex[Map[String,Int64]]
   pending_cascade_steps : Mutex[Array[Int64]]
   pending_publish_overview : Mutex[Bool]
@@ -76,7 +75,6 @@ fn RoomUses::new(pack_control : Option[host_upkeep::ColdPackControl] = None) -> 
     usage_waits: Mutex::new(Map::new()),
     delete_ops: Mutex::new(Map::new()),
     delete_op_seq: AtomicInt::new(0),
-    cascades: Mutex::new(Map::new()),
     cascade_usage_waits: Mutex::new(Map::new()),
     pending_cascade_steps: Mutex::new([]),
     pending_publish_overview: Mutex::new(false),
@@ -137,29 +135,21 @@ fn RoomUses::take_cascade_usage_wait(self : RoomUses, key : String) -> Option[In
   out
 }
 
-fn RoomUses::drain_cascades_stopping(self : RoomUses) -> Array[CascadeWaiter] {
-  self.cascades.with_lock(fn(map) {
-    self.cascade_usage_waits.with_lock(fn(cuw) {
-      self.closing.with_lock(fn(closing) {
-        let all : Array[CascadeWaiter] = []
-        let ids = map.keys()
-        for id in ids {
-          match map.get(id) {
-            Some(st) => {
-              for k in st.closing_keys { let _ = closing.remove(k) }
-              all.push(st.waiter)
-            }
-            None => ()
-          }
-          let _ = map.remove(id)
-        }
-        let ukeys = cuw.keys()
-        for k in ukeys { let _ = cuw.remove(k) }
-        self.pending_cascade_steps.with_lock(fn(q) { q.clear() })
-        all
-      })
-    })
-  })
+fn drain_cascades_stopping(owner : TurnOwner) -> Array[CascadeWaiter] {
+  let rooms = owner.rooms
+  let all : Array[CascadeWaiter] = []
+  let closed : Array[String] = []
+  for id in owner.cascades.keys() {
+    if let Some(st) = owner.cascades.get(id) {
+      for k in st.closing_keys { closed.push(k) }
+      all.push(st.waiter)
+    }
+  }
+  owner.cascades.clear()
+  rooms.cascade_usage_waits.with_lock(fn(cuw) { cuw.clear() })
+  rooms.clear_cascade_closing(closed)
+  rooms.pending_cascade_steps.with_lock(fn(q) { q.clear() })
+  all
 }
 
 fn RoomUses::schedule_cascade_step(self : RoomUses, op_id : Int64) -> Unit {
@@ -718,7 +708,7 @@ fn room_job_path_for_hold(workspace : String, archived : Bool) -> Result[Option[
 // armed, held with it: it goes on as the chat is let go, and of one that went it is ended as its devices are told
 // (`handle_moved_keys`). Ended here, a chat whose move did not go would say for ever that it goes on by itself.
 fn hold_for_move(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String) -> MoveHoldResult {
-  if owner.active.contains(key) || has_suspended_turn(owner, key) || owner.rooms.writing(key) || owner.failover.handoff_in_flight.contains(key) || calls_behind(owner, key) { return MoveHoldResult::Busy }
+  if owner.active.contains(key) || has_suspended_turn(owner, key) || owner.rooms.writing(key) || owner.failover.handoff_in_flight.contains(key) || calls_behind(owner, key) || crash_resume_waits(owner, key) { return MoveHoldResult::Busy }
   detach_warm_for_retry(owner,key)
   if owner.warm.contains(key) { return MoveHoldResult::Busy }
   let row = match db.first("SELECT archived_at, COALESCE(running,0) AS running, workspace, COALESCE(ws,'') AS ws FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
@@ -797,7 +787,7 @@ fn handle_release(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,job
   complete_pending_closes_at(Some(w), clock_now_ms(w), db, jobs, owner, key, connects, passwords, copies, devices=devices, remoting=remoting)
   if !owner.rooms.held(key) {
     match owner.rooms.take_deferred_recovery(key) {
-      Some((turn, tid)) => launch_auto_resume_turn(w, s, engine, db, owner, key, turn, tid)
+      Some((turn, tid)) => put_off_resume_begun(s, owner, key, turn, tid, fn(s : Scope, k : String, t : String, th : Int64) -> Unit { launch_auto_resume_turn(w, s, engine, db, owner, k, t, th) })
       None => ()
     }
     match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
@@ -810,7 +800,7 @@ fn handle_release_stopped(w : World,s : Scope,engine : SessionEngine,db : sql_db
   complete_pending_closes_at(Some(w), clock_now_ms(w), db, jobs, owner, key, connects, passwords, copies, devices=devices, remoting=remoting)
   if !owner.rooms.held(key) {
     match owner.rooms.take_deferred_recovery(key) {
-      Some((turn, tid)) => launch_auto_resume_turn(w, s, engine, db, owner, key, turn, tid)
+      Some((turn, tid)) => put_off_resume_begun(s, owner, key, turn, tid, fn(s : Scope, k : String, t : String, th : Int64) -> Unit { launch_auto_resume_turn(w, s, engine, db, owner, k, t, th) })
       None => ()
     }
     match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }

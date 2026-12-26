@@ -183,8 +183,10 @@ static void *turns(void *arg) {
     (void)sem_post(&h->go);
     turn_waits(h);
     ctw_end();
-    int64_t n = ctw_take(out, CTW_SAID_MAX);
-    assert(n > 0 && n < CTW_SAID_MAX);
+    // (nothing is taken while the watcher writes: what it saw of this turn stays until it is taken)
+    int64_t n;
+    while ((n = ctw_take(out, CTW_SAID_MAX)) == 0) (void)sched_yield();
+    assert(n < CTW_SAID_MAX);
     out[n] = '\0';
     printf("seen: %s\n", out);
     assert(strstr(out, "\"st\":\"S") != NULL && (!SEES_FRAMES || strstr(out, "\"pc\":[") != NULL) && strstr(out, "\"top\":[[\"") != NULL);

@@ -438,7 +438,7 @@ class TestFetchArtifact(unittest.TestCase):
             "pion/client-core/packages/sync/src/foo_test.pion",
             "pion/client-core/test/sfreplay-audit.test.mjs",
             "cloud/src/x.ts",
-            "station/src/api/x.ts",
+            "station/assets/agents/x.mjs",
             "pion/app/packages/sfapp_pages_test/src/a.pion",
             "pion/app/packages/sfreplay_flows/src/flow.pion",
             "pion/app/packages/sfrealsize/src/a.pion",

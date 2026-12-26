@@ -236,13 +236,32 @@ pub fn present_overview(value : base_codec::Json, c : PresentClock, station : Op
   present_overview_inner(value, c, station, false)
 }
 
-fn overview_updates(us : Array[base_codec::Json], c : PresentClock) -> base_codec::Json {
-  let out : Array[base_codec::Json] = []
-  for i in 0..<us.length() {
-    let u = if cj_string(us[i], "id") == Some("station") { cj_with(us[i], "name", base_codec::json_str("Station")) } else { us[i] }
-    out.push(present_software(u, c.lang))
+/// Conformed `Overview` JSON plus typed parts built alongside it in one pass.
+pub struct OverviewShownTyped {
+  pub shown : base_codec::Json
+  pub profiles : core_bus::Rows[core_bus::TypedProfile]
+  pub machine_logins : core_bus::Rows[core_bus::TypedMachineLogin]
+  pub archiving : Option[core_bus::TypedArchivingView]
+  pub updates : core_bus::Rows[core_bus::TypedSoftwareVersion]
+  pub copies : Option[core_bus::TypedStationCopies]
+  pub connects : core_bus::Rows[core_bus::TypedStationConnect]
+  pub processes : core_bus::Rows[core_bus::TypedAgentProcess]
+  pub processes_text : String
+  pub permissions : Option[core_bus::TypedStationPermissions]
+  pub elevation : Option[core_bus::TypedStationElevation]
+  pub screen_service : Option[core_bus::TypedStationScreenService]
+}
+
+fn station_connect_of(t : core_bus::TypedConnect) -> core_bus::TypedStationConnect {
+  core_bus::TypedStationConnect::{
+    id: t.id,
+    name: t.name,
+    team: t.team,
+    presence: t.presence,
+    status_text: t.status_text,
+    run_text: t.run_text,
+    model_name: t.model_name,
   }
-  base_codec::json_arr(out)
 }
 
 fn ps_cmp_typed(ap : Double, a : core_bus::TypedProfile, bp : Double, b : core_bus::TypedProfile) -> Int {
@@ -351,66 +370,116 @@ pub fn station_part_view(overview : Option[base_codec::Json], station : String, 
 }
 
 fn present_overview_inner(value : base_codec::Json, c : PresentClock, station : Option[String], fit_only : Bool) -> base_codec::Json {
+  present_overview_with_parts(value, c, station, fit_only).shown
+}
+
+fn present_overview_with_parts(
+  value : base_codec::Json,
+  c : PresentClock,
+  station : Option[String],
+  fit_only : Bool,
+) -> OverviewShownTyped {
   let mut v = value
+  let known = if fit_only { [] } else { runtime_words() }
+  // (the core's own words, always of their shape: whether an overview fits never turns on them)
   let permissions = match station {
-    Some(st) => po_permissions(cj_at(v, "permissions"), st, c)
-    None => None
+    Some(st) if !fit_only => po_permissions_shown(cj_at(v, "permissions"), st, c)
+    _ => None
   }
   v = match permissions {
-    Some(p) => cj_with(v, "permissions", p)
+    Some(p) => cj_with(v, "permissions", po_permissions_json(p))
     None => cj_without(v, "permissions")
   }
-  v = match po_elevation(cj_at(v, "elevation"), c.lang) {
-    Some(e) => cj_with(v, "elevation", e)
+  let elevation = if fit_only { None } else { po_elevation_shown(cj_at(v, "elevation"), c.lang) }
+  v = match elevation {
+    Some(e) => cj_with(v, "elevation", po_service_json(e.on, e.busy, e.line, e.failed, e.can_change))
     None => cj_without(v, "elevation")
   }
-  v = match po_screen_service(cj_at(v, "screenService"), c.lang) {
-    Some(s) => cj_with(v, "screenService", s)
+  let screen_service = if fit_only { None } else { po_screen_service_shown(cj_at(v, "screenService"), c.lang) }
+  v = match screen_service {
+    Some(s) => cj_with(v, "screenService", po_service_json(s.on, s.busy, s.line, s.failed, s.can_change))
     None => cj_without(v, "screenService")
   }
-  v = match present_copies(cj_at(v, "copies"), c) {
-    Some(x) => cj_with(v, "copies", x)
+  let copies_typed = copies_shown(cj_at(v, "copies"), c)
+  v = match copies_typed {
+    Some(cp) => match copies_json_of(cp) {
+      Some(x) => cj_with(v, "copies", x)
+      None => cj_without(v, "copies")
+    }
     None => cj_without(v, "copies")
   }
   // (a station from before still says its archive review: gone with it)
   v = cj_without(v, "automaticDecisions")
-  if cj_is_obj(cj_at(v, "archiving")) {
-    v = cj_with(v, "archiving", present_archiving(cj_at(v, "archiving"), c.lang))
-  }
-  match cj_get(v, "processes") {
+  let arch_raw = cj_at(v, "archiving")
+  let archiving_typed = if cj_is_obj(arch_raw) {
+    let t = archiving_shown(arch_raw, c.lang)
+    v = cj_with(v, "archiving", archiving_json_of(arch_raw, t))
+    Some(t)
+  } else { None }
+  let mut processes_text = ""
+  let processes_typed = match cj_get(v, "processes") {
     Some(base_codec::Json::Arr(ps)) => {
       let mut mb = 0.0
-      for i in 0..<ps.length() {
-        match cj_num(ps[i], "rssMb") {
-          Some(n) => mb = mb + n
-          None => ()
+      let typed : Array[core_bus::TypedAgentProcess] = if fit_only { [] } else { Array::with_capacity(ps.length()) }
+      for row in ps {
+        let rss = cj_num(row, "rssMb")
+        match rss { Some(n) => mb = mb + n; None => () }
+        if !fit_only {
+          match known_runtime(known, cj_string(row, "runtime")) {
+            Some(rt) => typed.push(core_bus::TypedAgentProcess::{
+              pgid: po_finite_num(row, "pgid").unwrap_or(0.0).to_int64(),
+              started_at: po_finite_num(row, "startedAt").unwrap_or(0.0).to_int64(),
+              runtime: rt,
+              label: cj_string(row, "label").unwrap_or(""),
+              rss_mb: match rss { Some(n) if n - n == 0.0 => Some(if n == 0.0 { 0.0 } else { n }); _ => None },
+            })
+            None => ()
+          }
         }
       }
       let size = if mb >= 1024.0 { pcp_fixed_any(mb / 1024.0) + " GB" } else { ch_num_text(mb) + " MB" }
-      let text = if ps.length() == 0 {
+      processes_text = if ps.length() == 0 {
         i18n::tr(c.lang, "core-views.present.processes.none")
       } else {
         i18n::tr(c.lang, "core-views.present.processes.running", args=[("n", ps.length().to_string()), ("size", size)])
       }
-      v = cj_with(v, "processesText", base_codec::json_str(text))
+      v = cj_with(v, "processesText", base_codec::json_str(processes_text))
+      core_bus::Rows::of(typed)
     }
-    _ => ()
+    _ => core_bus::Rows::of([])
   }
-  match cj_get(v, "connects") {
+  let connects_typed = match cj_get(v, "connects") {
     Some(base_codec::Json::Arr(cs)) => {
-      let out : Array[base_codec::Json] = []
+      let out : Array[base_codec::Json] = Array::with_capacity(cs.length())
+      let typed : Array[core_bus::TypedStationConnect] = if fit_only { [] } else { Array::with_capacity(cs.length()) }
       for i in 0..<cs.length() {
-        out.push(present_connect(cs[i], c.lang))
+        if cj_is_obj(cs[i]) {
+          let ct = connect_shown(cs[i], c.lang)
+          out.push(connect_json_of(cs[i], ct))
+          // (one on a runtime this core does not know is left out, as its shape leaves it out of `shown`)
+          if !fit_only && known_runtime(known, cj_string(cj_at(cs[i], "bind"), "runtime")).is_some() { typed.push(station_connect_of(ct)) }
+        } else {
+          // (no connect: its shape refuses the overview whole)
+          out.push(cs[i])
+        }
       }
       v = cj_with(v, "connects", base_codec::json_arr(out))
+      core_bus::Rows::of(typed)
     }
-    _ => ()
+    _ => core_bus::Rows::of([])
   }
-  match cj_get(v, "updates") {
+  let updates_typed = match cj_get(v, "updates") {
     Some(base_codec::Json::Arr(us)) => {
-      v = cj_with(v, "updates", overview_updates(us, c))
+      let ts = updates_shown(us, c.lang)
+      let out : Array[base_codec::Json] = Array::with_capacity(us.length())
+      for i in 0..<us.length() {
+        let u = if cj_string(us[i], "id") == Some("station") { cj_with(us[i], "name", base_codec::json_str("Station")) } else { us[i] }
+        out.push(software_json_of(u, ts.items[i]))
+      }
+      v = cj_with(v, "updates", base_codec::json_arr(out))
+      ts
     }
-    _ => ()
+    _ => core_bus::Rows::of([])
   }
   let profiles = match cj_get(v, "profiles") {
     Some(base_codec::Json::Arr(ps)) => {
@@ -434,7 +503,11 @@ fn present_overview_inner(value : base_codec::Json, c : PresentClock, station : 
     }
     _ => ()
   }
-  v
+  OverviewShownTyped::{
+    shown: v, profiles: core_bus::Rows::of([]), machine_logins: core_bus::Rows::of([]),
+    archiving: archiving_typed, updates: updates_typed, copies: copies_typed, connects: connects_typed,
+    processes: processes_typed, processes_text, permissions, elevation, screen_service,
+  }
 }
 
 /// Rust's `{:.1}` as `format.ts` `fixed1` says it (`toFixed(1)`), of a number not below 0.
@@ -461,15 +534,33 @@ pub fn overview_shown(value : base_codec::Json, c : PresentClock, station : Stri
   as_shaped("Overview", decorate_overview(value, c, Some(station)))
 }
 
-/// Build the full conformed `Overview` JSON together with `TypedProfile` and `TypedMachineLogin` rows in a single pass
-/// (no duplicate `pp_eval`, `profile_catalog`, `present_times`, or `overview_fits` walk).
-pub fn overview_shown_with_typed(value : base_codec::Json, c : PresentClock, station : String) -> (base_codec::Json, core_bus::Rows[core_bus::TypedProfile], core_bus::Rows[core_bus::TypedMachineLogin]) {
+/// Build the full conformed `Overview` JSON together with typed `profiles`, `machineLogins`, `archiving`, `updates`,
+/// `copies`, `connects`, `processes`, `processesText`, `permissions`, `elevation`, and `screenService` in a single pass
+/// (no duplicate `pp_eval`, `profile_catalog`, `present_times`, or `overview_fits`; `permissions`, `elevation`,
+/// `screenService`, and `processes` emit JSON directly, while `archiving_json_of` and `copies_json_of` still serialize
+/// and re-parse to match baseline JSON output).
+pub fn overview_shown_with_typed(value : base_codec::Json, c : PresentClock, station : String) -> OverviewShownTyped {
+  let empty_typed = OverviewShownTyped::{
+    shown: base_codec::Json::Null,
+    profiles: core_bus::Rows::of([]),
+    machine_logins: core_bus::Rows::of([]),
+    archiving: None,
+    updates: core_bus::Rows::of([]),
+    copies: None,
+    connects: core_bus::Rows::of([]),
+    processes: core_bus::Rows::of([]),
+    processes_text: "",
+    permissions: None,
+    elevation: None,
+    screen_service: None,
+  }
   if !cj_is_obj(value) || cj_get(value, "profiles").is_none() {
-    return (base_codec::Json::Null, core_bus::Rows::of([]), core_bus::Rows::of([]))
+    return empty_typed
   }
   let empty = base_codec::json_arr([])
-  let mut shell = cj_with(cj_with(value, "profiles", empty), "machineLogins", empty)
-  shell = decorate_overview(shell, c, Some(station))
+  let shell_in = cj_with(cj_with(value, "profiles", empty), "machineLogins", empty)
+  let dec = present_overview_with_parts(shell_in, c, Some(station), false)
+  let shell = present_times(dec.shown, c)
   let (ps_json, ps_typed) = match cj_get(value, "profiles") {
     Some(base_codec::Json::Arr(ps)) => {
       let catalogs = if ps.length() >= 2 {
@@ -505,9 +596,9 @@ pub fn overview_shown_with_typed(value : base_codec::Json, c : PresentClock, sta
   }
   let shown = as_shaped("Overview", pre)
   if !cj_is_obj(shown) {
-    return (base_codec::Json::Null, core_bus::Rows::of([]), core_bus::Rows::of([]))
+    return empty_typed
   }
-  (shown, ps_typed, mls_typed)
+  OverviewShownTyped::{ ..dec, shown, profiles: ps_typed, machine_logins: mls_typed }
 }
 
 /// Fast, zero-conformed-clone shape-fit check equivalent to `cj_is_obj(overview_shown(value, c, station))`:

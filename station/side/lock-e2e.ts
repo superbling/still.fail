@@ -5,21 +5,20 @@
 // a new device approved face to face (its core dialling the owner's straight, the code typed: client/core-ts/src/views/
 // pair.ts) among them.
 //
-//   node station/side/lock-e2e.ts          (from a worktree with `pnpm run build` done in station/, the iroh dev relay
+//   node scripts/native.ts run station-pion -- node station/side/lock-e2e.ts
+//                                           (from a worktree with `pnpm run build` done in station/, the iroh dev relay
 //                                            on :3340; PORT, default 8877, and PORT+1..+4 free)
 //
 // It prints a line per check and a table at the end, and exits 1 if any check failed. Real processes and a real relay:
 // a side test (scripts/side.sh), not one of the deterministic ones.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createPrivateKey, createPublicKey, randomBytes, sign } from "node:crypto";
 import { mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { StationKey } from "../src/cloud/key.ts";
-import { Cloud } from "../src/cloud/state.ts";
-import { loadMesh, type Connection, type Endpoint } from "../src/mesh/native.ts";
-import { PEER_ALPN, peerCall } from "../src/mesh/peer.ts";
-import { ALPN } from "../src/mesh/serve.ts";
 import { stationProgram } from "../test/node-engine.ts";
+import { ADMIN_ALPN, PEER_BYTES_ALPN } from "../test/support/mesh/alpns.ts";
+import { loadMesh, type Connection, type Endpoint } from "../test/support/mesh/native.ts";
+import { Reader, writeLine } from "../test/support/mesh/wire.ts";
 // The core, as the desktop app runs it (still.fail's Pion core in a process of its own, e2e/pion-core-driver.ts):
 // imported by its path at run time, so the station's typecheck does not take in the driver's sources and the client's
 // they import (checked under their own settings).
@@ -93,7 +92,7 @@ async function api(who: Account, method: string, path: string, body?: unknown): 
 
 // ── stations ──
 
-const env = () => ({ ...process.env, PATH: `${join(ROOT, "station/test/fake")}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner") });
+const env = () => ({ ...process.env, PATH: `${join(ROOT, "station/test/fake")}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner") });
 type Station = { name: string; data: string; id: string; proc: ChildProcess | null; enrolled: string };
 function makeStation(name: string, enroll: string[]): Station {
   const dir = join(WORK, name);
@@ -137,7 +136,7 @@ async function asDevice(endpoint: Endpoint, station: string, credential: string)
   }
 }
 async function asDeviceOnce(endpoint: Endpoint, station: string, credential: string): Promise<{ hello: any; overview: number | null }> {
-  const conn: Connection = await endpoint.connect({ id: station, relays: [RELAY] }, ALPN);
+  const conn: Connection = await endpoint.connect({ id: station, relays: [RELAY] }, ADMIN_ALPN);
   try {
     const first = await conn.openBi();
     await first.write(Buffer.from(JSON.stringify({ credential, protocol: 2 }) + "\n"));
@@ -255,7 +254,10 @@ async function main() {
   const phone = core("phone");
   await phone.call("migrate", { accounts: [await account("alice")] });
   await until(async () => (await phone.call("lock.state", { workspace: ws })).me.device, "phone core up");
-  const waits = await phone.call("tools.access", { station: `${ws}/${A.id}` }).then(() => "admitted", (e) => `${e.code}: ${e.message}`);
+  // Not on the lock, it waits: its core turns every call to the station away until the station lets it in. It asks once
+  // it has heard that the workspace's lock names alice's own, on which its request goes (as e2e/locks.ts waits).
+  await until(async () => { const { me } = await phone.call("lock.state", { workspace: ws }); return me.waiting && me.ownLock; }, "the phone waits");
+  const waits = await phone.call("tools.access", { station: `${ws}/${A.id}` }).then(() => "admitted", (e) => `refused: ${e.code}`);
   await phone.call("lock.pair", { workspace: ws });
   const reached = await until(async () => ((await phone.call("lock.state", { workspace: ws })).me.pair?.state === "code" ? true : null), "the owner's device shows a code", 60).catch(() => false);
   const shown = (await owner.call("lockPrompt.state", {})).pairing[0];
@@ -264,7 +266,7 @@ async function main() {
   await phone.call("lock.pairCode", { workspace: ws, code: shown?.code ?? "" }).catch((e) => console.log("  pairCode:", e.message));
   const gone = (await owner.call("lockPrompt.state", {})).pairing.length === 0;
   const after = await until(async () => phone.call("tools.access", { station: `${ws}/${A.id}` }).then(() => "admitted", () => null), "phone admitted", 50).catch(() => "refused");
-  check("a new device met face to face: refused, asks, the code typed lets it in", `${A.name}: before ${waits}; reached the owner's device ${reached}, its code ${shown?.code ?? "(none)"} for ${shown?.name ?? "?"}; a wrong code ${wrong}, ${left} left; prompt gone ${gone}; after ${after}`, "-", waits.startsWith("lock_unconfirmed") && reached === true && typeof shown?.code === "string" && wrong.startsWith("refused") && left === 2 && gone && after === "admitted");
+  check("a new device met face to face: refused, asks, the code typed lets it in", `${A.name}: before ${waits}; reached the owner's device ${reached}, its code ${shown?.code ?? "(none)"} for ${shown?.name ?? "?"}; a wrong code ${wrong}, ${left} left; prompt gone ${gone}; after ${after}`, "-", waits.startsWith("refused") && reached === true && typeof shown?.code === "string" && wrong.startsWith("refused") && left === 2 && gone && after === "admitted");
 
   say("a new station joins with the lock's hash and is confirmed by the code it printed");
   await nextMinute();
@@ -275,11 +277,12 @@ async function main() {
   await until(async () => JSON.parse(readFileSync(join(D.data, "mesh/lock.json"), "utf8")).entries.length > 0, "joined-d pinned");
   const printed = /(?:安全码为|security code) ([A-Z0-9]{3}-[A-Z0-9]{3})/.exec(D.enrolled)?.[1] ?? "";
   await owner.call("lock.addStation", { workspace: ws, station: D.id, code: printed });
-  await until(async () => stationState(A).peers.some((p: any) => p.id === D.id) && stationState(D).peers.some((p: any) => p.id === A.id), "joined-d in the rosters");
-  check("a station enrolled with the lock, confirmed by its code", `command ends ${made.command.split(" ").slice(-2).join(" ").slice(0, 24)}…; printed ${printed}; ${D.name}: ${lockLine(D)}; in ${A.name}'s roster`, "-", made.command.includes("--lock") && printed !== "");
+  const holds = (s: Station, station: Station) => JSON.parse(readFileSync(join(s.data, "mesh/lock.json"), "utf8")).entries.some((e: any) => e.kind === "station" && e.body.key === station.id);
+  await until(async () => holds(A, D) && holds(D, D) && stationState(D).peers.some((p: any) => p.id === A.id), "joined-d on the lock");
+  check("a station enrolled with the lock, confirmed by its code", `command ends ${made.command.split(" ").slice(-2).join(" ").slice(0, 24)}…; printed ${printed}; ${D.name}: ${lockLine(D)}; on ${A.name}'s lock`, "-", made.command.includes("--lock") && printed !== "");
 
   say("1. the cloud mints a credential for a device of its own (as the owner)");
-  const intruderDevice = await endpointOf(randomBytes(32), ALPN);
+  const intruderDevice = await endpointOf(randomBytes(32), ADMIN_ALPN);
   const cred = await credentialFor(alice, ws, intruderDevice.id());
   const onA = await asDevice(intruderDevice, A.id, cred);
   const onB = await asDevice(intruderDevice, B.id, cred);
@@ -287,20 +290,36 @@ async function main() {
 
   say("2. the cloud puts a station of its own in the roster");
   const evilSeed = randomBytes(32);
-  const evilKey = new StationKey(evilSeed);
+  // (an Ed25519 seed as PKCS#8: this header, then its 32 bytes; a station's id is its public key)
+  const evilKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), evilSeed]), format: "der", type: "pkcs8" });
+  const evilId = Buffer.from(createPublicKey(evilKey).export({ format: "jwk" }).x!, "base64url").toString("hex");
   const t = (await api(alice, "POST", `/v1/workspaces/${ws}/enrollments`, { name: "intruder" })).token as string;
-  await fetch(`${ORIGIN}/v1/stations/enroll`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: t, station: evilKey.id, signature: evilKey.sign(`stillfail-station-enroll-v1:${ORIGIN}:${t}:${evilKey.id}`), version: "9" }) });
-  for (const s of [A, B]) await until(async () => (await api(alice, "GET", `/v1/workspaces/${ws}`)).stations.some((x: any) => x.id === evilKey.id) && true, "intruder in the roster");
+  const signature = sign(null, Buffer.from(`stillfail-station-enroll-v1:${ORIGIN}:${t}:${evilId}`), evilKey).toString("hex");
+  await fetch(`${ORIGIN}/v1/stations/enroll`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: t, station: evilId, signature, version: "9" }) });
+  for (const s of [A, B]) await until(async () => (await api(alice, "GET", `/v1/workspaces/${ws}`)).stations.some((x: any) => x.id === evilId) && true, "intruder in the roster");
   // Each station's roster as it keeps it, once the cloud's new one came.
-  await until(async () => stationState(B).peers.some((p: any) => p.id === evilKey.id), "unlocked-b heard the roster");
-  const evilEndpoint = await endpointOf(evilSeed, PEER_ALPN);
-  // Its own cloud.json, read as a station reads one (Cloud's own memberships).
-  const evilCloud = Object.assign(Object.create(Cloud.prototype), { state: { workspace: ws, workspace_name: "", name: "", station: evilKey.id, peers: [{ id: A.id }, { id: B.id }], revocations: [] }, lock: null, peersCurrent: true, relays: () => [RELAY] });
-  const asPeer = peerCall(evilEndpoint, evilCloud);
-  const ask = (id: string) => asPeer(id, ws, { method: "task.prepare", session: "s", key: "k", spec: { command: "id" } }).then((r) => `answered ${JSON.stringify(r)}`, (e) => `refused: ${e.message}`);
+  await until(async () => stationState(B).peers.some((p: any) => p.id === evilId), "unlocked-b heard the roster");
+  const evilEndpoint = await endpointOf(evilSeed, PEER_BYTES_ALPN);
+  // As a station asks another: a line there, a line back.
+  const ask = async (id: string) => {
+    let conn: Connection | null = null;
+    try {
+      conn = await evilEndpoint.connect({ id, relays: [RELAY] }, PEER_BYTES_ALPN);
+      const stream = await conn.openBi();
+      await writeLine(stream, { workspace: ws, request: { workspace: ws, method: "task.prepare", session: "s", key: "k", spec: { command: "id" } } });
+      await stream.finish();
+      const answer = await new Reader(stream, 1024 * 1024).line();
+      if (answer === null || answer.error !== undefined) throw new Error(answer?.error ?? "no answer");
+      return `answered ${JSON.stringify(answer.result)}`;
+    } catch (e) {
+      return `refused: ${(e as Error).message}`;
+    } finally {
+      conn?.close(0, "done");
+    }
+  };
   const peerA = await ask(A.id);
   const peerB = await ask(B.id);
-  check("a station of the cloud's own, calling task.prepare (runs a command)", `${A.name}: roster ${stationState(A).peers.map((p: any) => p.id.slice(0, 6)).join(",")}; ${peerA}`, `${B.name}: roster has it; ${peerB}`, peerA.startsWith("refused") && peerB.startsWith("answered") && !stationState(A).peers.some((p: any) => p.id === evilKey.id));
+  check("a station of the cloud's own, calling task.prepare (runs a command)", `${A.name}: roster ${stationState(A).peers.map((p: any) => p.id.slice(0, 6)).join(",")}; ${peerA}`, `${B.name}: roster has it; ${peerB}`, peerA.startsWith("refused") && peerB.startsWith("answered") && !stationState(A).peers.some((p: any) => p.id === evilId));
 
   say("3. the cloud moves the stations into a workspace of bob's");
   const evilWs = (await api(bob, "POST", "/v1/workspaces", { name: "Evil" })).id as string;
@@ -311,7 +330,7 @@ async function main() {
   await move(A);
   await move(B);
   await until(async () => stationState(B).workspace === evilWs, "unlocked-b moved");
-  const bobDevice = await endpointOf(randomBytes(32), ALPN);
+  const bobDevice = await endpointOf(randomBytes(32), ADMIN_ALPN);
   const bobCred = await credentialFor(bob, evilWs, bobDevice.id());
   const mA = await asDevice(bobDevice, A.id, bobCred);
   const mB = await asDevice(bobDevice, B.id, bobCred);

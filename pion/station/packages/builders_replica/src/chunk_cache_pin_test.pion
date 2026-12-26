@@ -1,0 +1,142 @@
+// Deterministic unit tests for `ChunkCache` dual-queue eviction (O(1) soft trim + exact global LRU hard trim).
+
+test "ChunkCache: soft trim evicts unpinned only, hard trim evicts true global oldest pinned chunk" {
+  let cache = ChunkCache::new()
+  let pinned : Map[String, Bool] = Map::new()
+  let names = ["A", "B", "C", "D", "E", "F"]
+  for i in 0..<names.length() {
+    pinned.set(names[i], true)
+  }
+  let removed : Array[String] = []
+  let mut hard_evicts = 0
+  // Write A, X, B, C, D, E, F (1 byte each; only X is unpinned).
+  // Soft budget (3) must evict X; hard budget (5) must evict A (true global oldest), NOT B.
+  let seq = [("A", true), ("X", false), ("B", true), ("C", true), ("D", true), ("E", true), ("F", true)]
+  for i in 0..<seq.length() {
+    let (name, is_pin) = seq[i]
+    cache.put(name, 1.0, pinned=is_pin)
+    hard_evicts = hard_evicts + chunk_cache_trim_with(
+      cache,
+      3.0,
+      5.0,
+      [],
+      fn(n : String) -> Bool { pinned.contains(n) },
+      fn(n : String) -> Bool { removed.push(n); true },
+    )
+  }
+  debug_assert(!cache.sizes.contains("X"), "soft trim evicted unpinned X")
+  debug_assert(!cache.sizes.contains("A"), "hard trim evicted true global oldest A, not B")
+  debug_assert(removed.length() == 2 && removed[0] == "X" && removed[1] == "A", "eviction sequence must be X then A")
+  for i in 1..<names.length() {
+    debug_assert(cache.sizes.contains(names[i]), "kept newer pinned chunk " + names[i])
+  }
+  debug_assert(cache.bytes == 5.0, "total bytes bounded at hard limit 5")
+  debug_assert(hard_evicts == 1, "exactly one hard eviction occurred")
+  // Verify remaining global order is strictly B, C, D, E, F.
+  let remaining : Array[String] = []
+  for i in cache.head..<cache.order.length() {
+    let (n, t) = cache.order[i]
+    match cache.sizes.get(n) {
+      Some((_, cur)) if cur == t => remaining.push(n)
+      _ => ()
+    }
+  }
+  debug_assert(remaining.length() == 5 && remaining[0] == "B" && remaining[4] == "F", "global order preserved")
+}
+
+test "ChunkCache: 1200 pinned chunks perform zero soft-trim scans" {
+  let cache = ChunkCache::new()
+  let pinned : Map[String, Bool] = Map::new()
+  let hashes : Array[String] = []
+  for i in 0..<1200 {
+    let h = "p-" + i.to_string()
+    hashes.push(h)
+    pinned.set(h, true)
+    cache.put(h, 1.0, pinned=true)
+    let _ = chunk_cache_trim_with(
+      cache,
+      100.0,
+      5000.0,
+      [],
+      fn(n : String) -> Bool { pinned.contains(n) },
+      fn(_n : String) -> Bool { true },
+    )
+  }
+  debug_assert(cache.soft_trim_steps == 0, "expected 0 soft-trim scans for 1200 pinned chunks, got " + cache.soft_trim_steps.to_string())
+  debug_assert(cache.bytes == 1200.0, "all 1200 pinned chunks kept under hard limit")
+  // Releasing pins moves all 1200 to `unpinned_order` and trims back to soft budget 100.
+  for i in 0..<hashes.length() {
+    let _ = pinned.remove(hashes[i])
+    cache.note_unpinned(hashes[i])
+  }
+  let hard = chunk_cache_trim_with(
+    cache,
+    100.0,
+    5000.0,
+    [],
+    fn(n : String) -> Bool { pinned.contains(n) },
+    fn(_n : String) -> Bool { true },
+  )
+  debug_assert(hard == 0 && cache.bytes <= 100.0, "trimmed back to soft budget after unpin without hard eviction")
+}
+
+test "ChunkCache: repeated pin/unpin cycles do not duplicate heap entries" {
+  let cache = ChunkCache::new()
+  let pinned : Map[String, Bool] = Map::new()
+  let names : Array[String] = []
+  for i in 0..<256 {
+    let h = "c-" + i.to_string()
+    names.push(h)
+    cache.put(h, 1.0, pinned=false)
+  }
+  debug_assert(cache.unpinned_heap.length() == 256, "initial heap size 256")
+  for round in 0..<6 {
+    for i in 0..<names.length() { pinned.set(names[i], true) }
+    for i in 0..<names.length() {
+      let _ = pinned.remove(names[i])
+      cache.note_unpinned(names[i])
+    }
+    debug_assert(cache.unpinned_heap.length() == 256, "round " + round.to_string() + " heap stayed 256, got " + cache.unpinned_heap.length().to_string())
+    debug_assert(cache.compact_unpinned_count == 0, "round " + round.to_string() + " did not trigger compaction")
+  }
+  // Writing one more chunk over soft budget 256 must evict the oldest chunk (`c-0`).
+  let removed : Array[String] = []
+  cache.put("c-new", 1.0, pinned=false)
+  let hard = chunk_cache_trim_with(
+    cache,
+    256.0,
+    1000.0,
+    [],
+    fn(n : String) -> Bool { pinned.contains(n) },
+    fn(n : String) -> Bool { removed.push(n); true },
+  )
+  debug_assert(hard == 0 && removed.length() == 1 && removed[0] == "c-0", "evicted oldest c-0 after 6 cycles")
+}
+
+test "ChunkCache: soft trim preserves oldest-first order after unpinning an earlier chunk" {
+  let cache = ChunkCache::new()
+  let pinned : Map[String, Bool] = Map::new()
+  let removed : Array[String] = []
+  let trim = fn() -> Int {
+    chunk_cache_trim_with(
+      cache,
+      2.0,
+      5.0,
+      [],
+      fn(n : String) -> Bool { pinned.contains(n) },
+      fn(n : String) -> Bool { removed.push(n); true },
+    )
+  }
+  // Pin A -> write A, B (unpinned) -> unpin A -> write C (unpinned): soft limit 2 must evict A, not B.
+  pinned.set("A", true)
+  cache.put("A", 1.0, pinned=true)
+  let _ = trim()
+  cache.put("B", 1.0, pinned=false)
+  let _ = trim()
+  let _ = pinned.remove("A")
+  cache.note_unpinned("A")
+  cache.put("C", 1.0, pinned=false)
+  let hard = trim()
+  debug_assert(hard == 0 && removed.length() == 1 && removed[0] == "A", "soft trim must evict older A, not B")
+  debug_assert(cache.sizes.contains("B") && cache.sizes.contains("C"), "newer B and C kept")
+}

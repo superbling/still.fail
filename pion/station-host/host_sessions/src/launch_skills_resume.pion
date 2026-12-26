@@ -213,6 +213,27 @@ fn claude_bring_transcript(w : World, home : String, session_id : String, cwd : 
   }
 }
 
+// How much of a transcript is read for its first message: a longer one has one.
+let CLAUDE_BARE_MAX_BYTES : Int64 = 262144L
+
+// Whether a transcript holds no message yet: Claude Code writes what it queued first, and killed before the message
+// itself is there, its `--resume` ends at once with "No conversation found with session ID". One not read, cut short or
+// with a line not known here is taken to hold one: its session is not given up on a guess.
+fn claude_transcript_bare(path : String) -> Bool {
+  let text = match station_sys::read_range(path, 0L, CLAUDE_BARE_MAX_BYTES) {
+    Some(b) if b.length().to_int64() < CLAUDE_BARE_MAX_BYTES => b.to_string()
+    _ => return false
+  }
+  for line in text.split("\n") {
+    if line == "" { continue }
+    match base_codec::json_parse(line) {
+      Ok(entry) => match field(entry, "type") { "queue-operation" | "api-request-route" => (); _ => return false }
+      Err(_) => return false
+    }
+  }
+  true
+}
+
 // Off-actor Claude Code `--resume` transcript verification and linking (`station/src/agents/claude.ts` `open`):
 // never runs on the sessions actor; validates transcript existence (and links across project dirs if cwd moved)
 // right before spawning the Claude process. When the transcript is truly missing, falls back to a fresh
@@ -234,7 +255,11 @@ fn resolve_claude_resume_spec(
   }
   if idx < 0 { return (spec, false) }
   let sid = spec.args[idx + 1]
-  match claude_transcript_lookup(profile_home, sid, spec.cwd) {
+  let there = match claude_transcript_lookup(profile_home, sid, spec.cwd) {
+    ClaudeTranscriptLookup::Found(found) if claude_transcript_bare(found) => ClaudeTranscriptLookup::Missing
+    other => other
+  }
+  match there {
     ClaudeTranscriptLookup::Found(found) => {
       claude_bring_transcript(w, profile_home, sid, spec.cwd, found)
       (spec, false)

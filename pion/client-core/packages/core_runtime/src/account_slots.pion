@@ -122,6 +122,8 @@ struct SlotSet {
   auth_epoch_checked_subs : Map[String, Bool]
   /// Shared device-level guard ensuring at most one account slot runs shared-`sign_key` self-healing at a time.
   self_heal_busy : Array[Bool]
+  /// A read again of `device/choice` that could not be read at start is on its way (`try_hydrate_device_choice`).
+  mut choice_hydrating : Bool
 }
 
 let CALLS_KEPT : Int = 256
@@ -162,6 +164,7 @@ fn SlotSet::new() -> SlotSet {
     local_door: None,
     auth_epoch_checked_subs: Map::new(),
     self_heal_busy: [false],
+    choice_hydrating: false,
   }
 }
 
@@ -333,7 +336,6 @@ fn new_slot_runtime_session(dev : RuntimeSession, db : sql::Sql, core : sync::Cl
     live_sync_enabled: false,
     desired_live_sync: dev.desired_live_sync,
     startup_sync_pending: false,
-    choice_hydrating: false,
     startup_sync_fiber: None,
     wakes: 0,
     refreshes: FrameRefreshes::new(),
@@ -367,8 +369,8 @@ fn new_slot_session(dev : RuntimeSession, account_db : Option[sql::Sql] = None) 
   core.set_maint_web(runtime_web())
   core.defer_station_wants()
   core.utc_offset_min = dev.core.utc_offset_min
-  core.utc_offset_at = Some(fn(at : Int64) -> Int { pion_core_utc_offset_min(at) })
-  core.set_spent_clock_us(Some(fn() -> Int64 { pion_core_mono_us() }))
+  core.utc_offset_at = Some(fn(at : Int64) -> Int { unsafe { pion_core_utc_offset_min(at) } })
+  core.set_spent_clock_us(Some(fn() -> Int64 { unsafe { pion_core_mono_us() } }))
   core.init_client_reporting_from(dev.core)
   match account_db {
     None => {
@@ -404,12 +406,14 @@ fn new_slot_session(dev : RuntimeSession, account_db : Option[sql::Sql] = None) 
   }
   // (one store of a drive's files kept for the device, the primary's)
   core.drive_kept = dev.core.drive_kept
+  core.push_order = dev.core.push_order
   // (one record of what this phone's adb took back for the device, the primary's: `cc_adb_slots.pion`)
   core.adb_share_device(dev.core)
   // (one runner of speech-to-text on this device, the primary's: its limit of sessions at once the device's)
   core.stt_device_share(dev.core)
   // (one keeper of the person's sign-ins to plugins, the primary's: each record has one writer)
   core.plugin_net_share(dev.core)
+  core.push_address = dev.core.push_address
   wire_app_calls(core)
   core.set_browse_collation(host_collate_names)
   wire_adb_kept(core, dev.sh)
@@ -513,7 +517,7 @@ fn wire_slot_identity(slot : RuntimeSession) -> Unit {
     Some(i) => i
     None => return
   }
-  let e2e_mode = pion_core_e2e_device_mode()
+  let e2e_mode = unsafe { pion_core_e2e_device_mode() }
   if e2e_mode == 2 {
     slot.core.device_kind = "web"
     tell_slot_identity(slot, identity)

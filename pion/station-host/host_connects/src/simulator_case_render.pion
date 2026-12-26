@@ -45,15 +45,42 @@ struct SimCaseBase {
   buttons : Array[SimCaseBaseButton]
 }
 
-let SIM_CASE_BASE_CACHE : Mutex[Map[String, SimCaseBase]] = Mutex::new(Map::new())
-let SIM_CASE_RENDER_LOCK : Mutex[Int] = Mutex::new(0)
+// A base as the cache keeps it: pixels no one changes, given to any thread.
+struct SimPixelsKept { width : Int; height : Int; bytes : ImmBytes }
 
-// A copy whose pixels are its own.
-fn SimPixels::copied(self : SimPixels) -> SimPixels {
-  SimPixels::{ width: self.width, height: self.height, bytes: self.bytes.slice(0, self.bytes.length()) }
+struct SimCaseBaseButtonKept {
+  name : String
+  up : SimPixelsKept
+  down : Option[SimPixelsKept]
 }
 
-fn SimCaseBase::copied(self : SimCaseBase) -> SimCaseBase {
+struct SimCaseBaseKept {
+  frame : SimPixelsKept
+  buttons : ImmArray[SimCaseBaseButtonKept]
+}
+
+let SIM_CASE_BASE_CACHE : Mutex[Map[String, SimCaseBaseKept]] = Mutex::new(Map::new())
+let SIM_CASE_RENDER_LOCK : Mutex[Int] = Mutex::new(0)
+
+fn SimPixels::kept(self : SimPixels) -> SimPixelsKept {
+  SimPixelsKept::{ width: self.width, height: self.height, bytes: self.bytes.to_imm() }
+}
+
+// Pixels of one's own, to paint on.
+fn SimPixelsKept::copied(self : SimPixelsKept) -> SimPixels {
+  SimPixels::{ width: self.width, height: self.height, bytes: self.bytes.to_bytes() }
+}
+
+fn SimCaseBase::kept(self : SimCaseBase) -> SimCaseBaseKept {
+  let buttons : Array[SimCaseBaseButtonKept] = []
+  for b in self.buttons {
+    let down = match b.down { Some(d) => Some(d.kept()); None => None }
+    buttons.push(SimCaseBaseButtonKept::{ name: b.name, up: b.up.kept(), down })
+  }
+  SimCaseBaseKept::{ frame: self.frame.kept(), buttons: buttons.take_imm() }
+}
+
+fn SimCaseBaseKept::copied(self : SimCaseBaseKept) -> SimCaseBase {
   let buttons : Array[SimCaseBaseButton] = []
   for b in self.buttons {
     let down = match b.down { Some(d) => Some(d.copied()); None => None }
@@ -62,13 +89,10 @@ fn SimCaseBase::copied(self : SimCaseBase) -> SimCaseBase {
   SimCaseBase::{ frame: self.frame.copied(), buttons }
 }
 
-// The base kept for `bkey`, copied out under the cache's lock.
+// The base kept for `bkey`, copied after the cache's lock is let go.
 fn sim_case_base_cached(bkey : String) -> Option[SimCaseBase] {
-  let mut hit : Option[SimCaseBase] = None
-  SIM_CASE_BASE_CACHE.with_lock(fn(cache) {
-    if let Some(base) = cache.get(bkey) { hit = Some(base.copied()) }
-  })
-  hit
+  let hit = SIM_CASE_BASE_CACHE.with_lock(fn(cache) { cache.get(bkey) })
+  match hit { Some(base) => Some(base.copied()); None => None }
 }
 
 fn SimCase::base_cache_key(self : SimCase, cache_dir : String) -> String {
@@ -133,7 +157,7 @@ fn SimCase::render_base_with(
   if let Ok(base) = built {
     if cache_dir != "" {
       // (the cache keeps its own copy: what is handed out is never what it holds)
-      let kept = base.copied()
+      let kept = base.kept()
       SIM_CASE_BASE_CACHE.with_lock(fn(cache) {
         if cache.length() >= 32 { cache.clear() }
         cache.set(bkey, kept)

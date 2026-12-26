@@ -352,6 +352,7 @@ fn ClientCore::forget_chat_held(self : ClientCore, station : String, thread : In
   }
   let th = thread.to_int()
   self.md_ahead_cancel_chat(station, th)
+  self.abort_publish_preview_for(Some(station), Some(th))
   self.md_stores.clear_station(station)
   let tk = station + "\u{1}" + th.to_string()
   self.chat_page_reads.wholes.remove(tk)
@@ -419,6 +420,7 @@ fn ClientCore::clear_all_held(self : ClientCore) -> Unit {
   self.transcripts.probing.clear()
   self.transcripts.unbroken.clear()
   self.md_ahead_reset()
+  self.abort_publish_preview_for(None, None)
   match self.md_ahead.upgrade {
     Some(scan) => {
       scan.station = ""
@@ -542,7 +544,8 @@ fn ClientCore::call_push_unregister(self : ClientCore, id : Int64) -> Option[pro
 fn ClientCore::push_unregister_k(self : ClientCore, done : () -> Unit) -> Unit {
   // (`attend.setPushing(false)`; a giving on its way writes nothing back after this)
   self.push_pushing = false
-  self.push_gen += 1L
+  self.push_order.off += 1L
+  let off = self.push_order.off
   let host = match self.asks.host {
     Some(h) => h
     None => {
@@ -573,6 +576,8 @@ fn ClientCore::push_unregister_k(self : ClientCore, done : () -> Unit) -> Unit {
               None => ()
             }
           }
+          if self.push_order.run == "" { self.push_order.run = base_codec::hex_encode(self.db.shell.random(12)) }
+          gone.push(("pushOrder", self.push_order_json(off)))
           let subs : Array[String] = []
           for a in self.auth_store.accounts {
             subs.push(a.sub)
@@ -583,6 +588,12 @@ fn ClientCore::push_unregister_k(self : ClientCore, done : () -> Unit) -> Unit {
       }
     })
   })
+}
+
+/// After an off request times out, a new registration can reach the server first.
+/// Compare the two only within this run. A settings update does not advance the counter.
+fn ClientCore::push_order_json(self : ClientCore, off : Int64) -> base_codec::Json {
+  base_codec::json_obj([("run", base_codec::json_str(self.push_order.run)), ("off", base_codec::json_int64(off))])
 }
 
 /// One account told the registration is gone, then the next (`for (const account of core.accounts.list())`), each only
@@ -615,6 +626,12 @@ fn ClientCore::push_gone_k(
   exec(sub, "DELETE", "/v1/push", Some(gone), false, still, fn(_r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
     self.push_gone_k(done, exec, subs, i + 1, gone)
   })
+}
+
+/// All accounts on a device write the same saved address. A reply for an earlier
+/// registration must not put it back, even if a different account now answers the device.
+pub struct PushAddress {
+  mut revision : Int64
 }
 
 /// `push.register {kind, endpoint?, keys?, token?}` (`core/calls.ts` `push.register`, `attention.ts`
@@ -675,23 +692,34 @@ fn ClientCore::call_push_register(self : ClientCore, id : Int64, params : base_c
     Some(h) => h
     None => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
+  self.push_address.revision += 1L
+  let start_rev = self.push_address.revision
+  let ok_reply = fn() -> Unit { self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None)) }
   let kept = base_codec::json_obj([("registration", params), ("with", base_codec::json_arr([])), ("lang", base_codec::json_null())])
-  // (a letting go meanwhile, `push.unregister` or `notify.set` off, moves `push_gen`: what this giving says after it
+  // (a letting go meanwhile, `push.unregister` or `notify.set` off, moves `push_order.off`: what this giving says after it
   // puts no `#pushing` back)
-  let gen = self.push_gen
+  let gen = self.push_order.off
   // (kept whatever the host says of it: `Effect.ignore`)
   (host.kept.set_k)(PUSH_KEY, base_codec::json_stringify(kept).to_bytes(), fn(_r : Result[Unit, String]) -> Unit {
+    if self.push_address.revision != start_rev {
+      ok_reply()
+      return
+    }
+    // A refresh that started during the write may still have read the old address.
+    self.push_address.revision += 1L
+    let revision = self.push_address.revision
     self.push_registered_k(fn(r : Result[Unit, protocol::CoreError]) -> Unit {
       // (`#registered`: given, the push says a notice while no page is in view)
       match r {
+        Ok(_) if self.push_address.revision != revision => ok_reply()
         Ok(_) => {
-          if self.push_gen == gen {
+          if self.push_order.off == gen {
             self.push_pushing = true
           }
-          self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          ok_reply()
         }
         Err(e) => {
-          self.push_pushing = false
+          if self.push_address.revision == revision { self.push_pushing = false }
           self.reply_later(protocol::CoreEvent::Err(id, e))
         }
       }
@@ -725,10 +753,7 @@ fn ClientCore::push_shows(self : ClientCore) -> base_codec::Json {
   ])
 }
 
-/// Whether account `sub` is a console's (`cloud.ts` `#isConsole`: its `/v1/me` says `console: true`), as the core of
-/// that account here holds its `/v1/me` (each account's own database: `#meOf`); one whose core does not run here, or
-/// whose `/v1/me` is not kept yet, is taken as none, as a cloud from before.
-fn ClientCore::push_console(self : ClientCore, sub : String) -> Bool {
+fn ClientCore::push_core(self : ClientCore, sub : String) -> Option[ClientCore] {
   // (a core is its account's as soon as its database is bound to it, before it says who views it)
   let of = fn(c : ClientCore) -> Bool { c.viewer_sub == sub || c.db_account_sub == Some(sub) }
   let mut core : Option[ClientCore] = if of(self) { Some(self) } else { None }
@@ -744,7 +769,14 @@ fn ClientCore::push_console(self : ClientCore, sub : String) -> Bool {
       None => ()
     }
   }
-  match core {
+  core
+}
+
+/// Whether account `sub` is a console's (`cloud.ts` `#isConsole`: its `/v1/me` says `console: true`), as the core of
+/// that account here holds its `/v1/me` (each account's own database: `#meOf`); one whose core does not run here, or
+/// whose `/v1/me` is not kept yet, is taken as none, as a cloud from before.
+fn ClientCore::push_console(self : ClientCore, sub : String) -> Bool {
+  match self.push_core(sub) {
     Some(c) =>
     match account_doc_json(c.db, "me") {
       Some(me) =>
@@ -758,20 +790,108 @@ fn ClientCore::push_console(self : ClientCore, sub : String) -> Bool {
   }
 }
 
-/// `accountsChanged`'s last step: someone signed in here, so their devices hear pushes too (`pushRegistered`, given
-/// only to the accounts its kept `with` does not name), by the core that answers the device.
-pub fn ClientCore::push_accounts_changed(self : ClientCore) -> Unit {
-  if !self.answers_device() {
+struct PushLanguageUpdate {
+  // A request queued before notifications were turned off must not run after they are turned on again.
+  mut again : Option[Int64]
+  mut replaced : Bool
+}
+
+/// A language change can update a subscription but never create one. Run each account's request on
+/// its own core so signing out of the first account does not interrupt another account's update.
+fn ClientCore::refresh_push_languages(self : ClientCore) -> Unit {
+  if !self.notify_on { return }
+  for a in self.auth_store.accounts {
+    if !self.push_console(a.sub) {
+      self.push_core(a.sub).unwrap_or(self).push_language_k(a.sub)
+    }
+  }
+}
+
+fn ClientCore::push_language_k(self : ClientCore, sub : String) -> Unit {
+  let (host, exec) = match (self.asks.host, self.cloud_op_exec) {
+    (Some(h), Some(e)) => (h, e)
+    _ => return
+  }
+  if !self.notify_on || !self.signed_in_here(sub) { return }
+  if self.push_languages.get(sub) is Some(pending) {
+    pending.again = Some(self.push_order.off)
     return
   }
-  self.push_registered_k(fn(_r : Result[Unit, protocol::CoreError]) -> Unit { () })
+  let update = PushLanguageUpdate::{ again: None, replaced: false }
+  self.push_languages.set(sub, update)
+  let gen = self.push_order.off
+  let current = fn() -> Bool { !update.replaced && self.push_order.off == gen && self.notify_on && self.signed_in_here(sub) }
+  let done = fn() -> Unit {
+    self.push_languages.remove(sub)
+    if update.again == Some(self.push_order.off) { self.push_language_k(sub) }
+  }
+  (host.kept.get_k)(PUSH_KEY, fn(got : Result[Option[Bytes], String]) -> Unit {
+    guard current() && got is Ok(Some(b)) else { done(); return }
+    guard base_codec::json_parse(bytes_to_str(b)) is base_codec::JsonParseResult::Ok(kept) else { done(); return }
+    let reg = present::cj_at(kept, "registration")
+    let channel = present::cj_string(reg, "kind").unwrap_or("")
+    let key = if channel == "web" { "endpoint" } else { "token" }
+    guard channel == "web" || channel == "apns" || channel == "fcm" else { done(); return }
+    guard present::cj_string(reg, key) is Some(value) && value != "" else { done(); return }
+    let address = [
+      ("kind", base_codec::json_str("language")),
+      ("channel", base_codec::json_str(channel)),
+      (key, base_codec::json_str(value)),
+    ]
+    // Ask for the existing row first. A later registration at the same address has a different id.
+    exec(sub, "POST", "/v1/push", Some(base_codec::json_obj(address)), false, current, fn(result : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      guard current() && result is Ok(row) else { done(); return }
+      guard present::cj_string(row, "id") is Some(id) && present::cj_string(row, "lang") is Some(from) else { done(); return }
+      guard present::cj_string(row, "ticket") is Some(ticket) else { done(); return }
+      let lang = self.lang
+      if from == lang { done(); return }
+      let change = fn(t : String) -> base_codec::Json {
+        let fields = address.copy()
+        fields.push(("id", base_codec::json_str(id)))
+        fields.push(("ticket", base_codec::json_str(t)))
+        fields.push(("from", base_codec::json_str(from)))
+        fields.push(("lang", base_codec::json_str(lang)))
+        base_codec::json_obj(fields)
+      }
+      let still = fn() -> Bool { current() && self.lang == lang && update.again.is_none() }
+      if !still() { done(); return }
+      // A restart can ask for confirmation. A delayed lookup can also have replaced the
+      // ticket. In either case only the same choice on the same row gets one more write.
+      let confirm = fn(reply : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+        guard still() && reply is Ok(next) && present::cj_string(next, "id") == Some(id) && present::cj_string(next, "lang") == Some(from) else { done(); return }
+        guard present::cj_string(next, "ticket") is Some(fresh) && fresh != "" && fresh != ticket else { done(); return }
+        exec(sub, "POST", "/v1/push", Some(change(fresh)), false, still, fn(_) { done() })
+      }
+      exec(sub, "POST", "/v1/push", Some(change(ticket)), false, still, fn(reply : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+        if still() && reply is Err(e) && e.code == "push_ticket_changed" {
+          exec(sub, "POST", "/v1/push", Some(base_codec::json_obj(address)), false, still, confirm)
+        } else {
+          confirm(reply)
+        }
+      })
+    })
+  })
+}
+
+/// `accountsChanged`'s last step: someone signed in here, so their devices hear pushes too (`pushRegistered`, given
+/// to accounts without a current registration), by the core that answers the device.
+pub fn ClientCore::push_accounts_changed(self : ClientCore, signed_in? : String) -> Unit {
+  if !self.answers_device() || !self.notify_on {
+    return
+  }
+  self.push_registered_k(fn(_r : Result[Unit, protocol::CoreError]) -> Unit { () }, signed_in?=signed_in)
 }
 
 /// `cloudSync.pushRegistered`: this device's push registration as kept given to the accounts signed in here that do
 /// not have it yet (a console's none), each `POST /v1/push` one after another; all of them again where what it shows
 /// of notices or its language changed since it was given (`lang`, `shows`); what each took kept (`with`), the last
 /// refusal said after.
-fn ClientCore::push_registered_k(self : ClientCore, k : (Result[Unit, protocol::CoreError]) -> Unit) -> Unit {
+fn ClientCore::push_registered_k(
+  self : ClientCore,
+  k : (Result[Unit, protocol::CoreError]) -> Unit,
+  signed_in? : String,
+) -> Unit {
+  let revision = self.push_address.revision
   let (host, exec) = match (self.asks.host, self.cloud_op_exec) {
     (Some(h), Some(e)) => (h, e)
     _ => {
@@ -779,9 +899,9 @@ fn ClientCore::push_registered_k(self : ClientCore, k : (Result[Unit, protocol::
       return
     }
   }
-  let gen = self.push_gen
+  let gen = self.push_order.off
   (host.kept.get_k)(PUSH_KEY, fn(got : Result[Option[Bytes], String]) -> Unit {
-    if self.push_gen != gen {
+    if self.push_order.off != gen {
       k(Ok(()))
       return
     }
@@ -807,11 +927,12 @@ fn ClientCore::push_registered_k(self : ClientCore, k : (Result[Unit, protocol::
       }
     }
     let with : Array[String] = []
+    // The saved list can still name a returning account. Signing out removed its old session's registration.
     match base_codec::json_get(raw, "with") {
       Some(base_codec::Json::Arr(xs)) => {
         for x in xs {
           match x {
-            base_codec::Json::Str(s) => if subs.contains(s) && !with.contains(s) { with.push(s) }
+            base_codec::Json::Str(s) => if signed_in != Some(s) && subs.contains(s) && !with.contains(s) { with.push(s) }
             _ => ()
           }
         }
@@ -832,7 +953,7 @@ fn ClientCore::push_registered_k(self : ClientCore, k : (Result[Unit, protocol::
       base_codec::Json::Obj(fs) => {
         let out : Array[(String, base_codec::Json)] = []
         for f in fs {
-          if f.0 != "lang" && f.0 != "kinds" && f.0 != "preview" && f.0 != "muted" && f.0 != "dndUntil" && f.0 != "suppressWhenActive" {
+          if f.0 != "pushOrder" && f.0 != "lang" && f.0 != "kinds" && f.0 != "preview" && f.0 != "muted" && f.0 != "dndUntil" && f.0 != "suppressWhenActive" {
             out.push(f)
           }
         }
@@ -855,12 +976,13 @@ fn ClientCore::push_registered_k(self : ClientCore, k : (Result[Unit, protocol::
         left.push(s)
       }
     }
-    self.push_give_k(PushGiving::{ host, exec, reg, code, shows, with, left, at: 0, failed: None, gen, k })
+    self.push_give_k(PushGiving::{ host, exec, revision, reg, code, shows, with, left, at: 0, failed: None, gen, k })
   })
 }
 
 /// What `push_registered_k` carries from one account to the next.
 struct PushGiving {
+  revision : Int64
   host : AsksHost
   exec : (String, String, String, Option[base_codec::Json], Bool, () -> Bool, (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit
   reg : base_codec::Json
@@ -870,16 +992,27 @@ struct PushGiving {
   left : Array[String]
   at : Int
   failed : Option[protocol::CoreError]
-  /// `push_gen` as it began: let go of since, nothing more given or written back.
+  /// `push_order.off` as it began: let go of since, nothing more given or written back.
   gen : Int64
   k : (Result[Unit, protocol::CoreError]) -> Unit
+}
+
+fn PushGiving::answer(self : PushGiving) -> Unit {
+  match self.failed {
+    Some(e) => (self.k)(Err(e))
+    None => (self.k)(Ok(()))
+  }
 }
 
 /// One account given the registration, then the next; after the last what each took kept, whatever the host says of
 /// it, and the last refusal said.
 fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
-  if self.push_gen != g.gen {
+  if self.push_order.off != g.gen {
     (g.k)(Ok(()))
+    return
+  }
+  if self.push_address.revision != g.revision {
+    g.answer()
     return
   }
   if g.at >= g.left.length() {
@@ -890,10 +1023,7 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
       ("shows", g.shows),
     ])
     (g.host.kept.set_k)(PUSH_KEY, base_codec::json_stringify(kept).to_bytes(), fn(_r : Result[Unit, String]) -> Unit {
-      match g.failed {
-        Some(e) => (g.k)(Err(e))
-        None => (g.k)(Ok(()))
-      }
+      g.answer()
     })
     return
   }
@@ -911,13 +1041,39 @@ fn ClientCore::push_give_k(self : ClientCore, g : PushGiving) -> Unit {
     self.push_give_k(PushGiving::{ ..g, at: g.at + 1 })
     return
   }
-  (g.exec)(sub, "POST", "/v1/push", Some(g.reg), false, still, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+  let owner = self.push_core(sub).unwrap_or(self)
+  let pending = owner.push_languages.get(sub)
+  let body = match g.reg {
+    base_codec::Json::Obj(fields) if self.push_order.run != "" && g.gen > 0L && self.notify_on => {
+      let payload = fields.copy()
+      payload.push(("pushOrder", self.push_order_json(g.gen)))
+      base_codec::json_obj(payload)
+    }
+    _ => g.reg
+  }
+  (g.exec)(sub, "POST", "/v1/push", Some(body), false, still, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
     match r {
       Ok(_) => {
+        if self.push_address.revision != g.revision {
+          g.answer()
+          return
+        }
         g.with.push(sub)
+        // Only the language update that preceded this registration belongs to the old row.
+        if pending is Some(update) { update.replaced = true }
+        if g.code != self.lang && self.push_order.off == g.gen { owner.push_language_k(sub) }
         self.push_give_k(PushGiving::{ ..g, at: g.at + 1 })
       }
-      Err(e) => self.push_give_k(PushGiving::{ ..g, at: g.at + 1, failed: Some(e) })
+      Err(e) if self.push_address.revision != g.revision => (g.k)(Err(e))
+      Err(e) => {
+        // The first account can sign out after the server saves another account's
+        // registration but before the reply. Let the remaining account check its
+        // own row if the language changed while the registration was in flight.
+        if self.slot_peers.is_none() && owner.slot_peers.is_some() && self.push_order.off == g.gen && g.code != owner.lang {
+          owner.push_language_k(sub)
+        }
+        self.push_give_k(PushGiving::{ ..g, at: g.at + 1, failed: Some(e) })
+      }
     }
   })
 }

@@ -518,3 +518,48 @@ test "logins: loopback callback decodes urlencoded GET and POST form_post state 
     Ok(_) => t_assert(false, "POST mismatched state must fail")
   }
 }
+
+test "vt100 ignores non-question private CSI, intermediate CSI, and parameterized s/u" {
+  let term = VtTerminal::new(50, 8, 20)
+  term.write("Header URL\r\nPrompt: ")
+  // Kitty keyboard protocol (>1u / <u / =1u) must not trigger SCORC and overwrite row 0.
+  term.write("\u{1b}[>1uOK\u{1b}[<u!\u{1b}[=1u?")
+  let s1 = term.screen()
+  t_assert(s1.rows[0] == "Header URL", "kitty CSI u must not overwrite row 0, got: " + s1.rows[0])
+  t_assert(s1.rows[1] == "Prompt: OK!?", "kitty CSI u must keep writing on row 1, got: " + s1.rows[1])
+  t_assert(s1.cursor_y == 1 && s1.cursor_x == 12, "cursor stays at (12, 1)")
+
+  // Secondary/tertiary DA (>c, >0c, =c) and private DSR (>6n, =6n, ?6n) must not emit DA1 or CPR replies.
+  term.write("\u{1b}[>c\u{1b}[>0c\u{1b}[=c\u{1b}[>6n\u{1b}[=6n\u{1b}[?6n")
+  let bad_replies = term.take_responses()
+  t_assert(bad_replies.length() == 0, "private DA/DSR must emit zero replies")
+
+  // Standard DA1 (c) and DSR (6n) continue to reply.
+  term.write("\u{1b}[c\u{1b}[6n")
+  let ok_replies = term.take_responses()
+  t_assert(ok_replies.length() == 2, "standard DA1 and DSR emit 2 replies")
+  t_assert(ok_replies[0] == "\u{1b}[?1;2c", "standard DA1 reply")
+  t_assert(ok_replies[1] == "\u{1b}[2;13R", "standard DSR 6n reply")
+
+  // Intermediate-byte CSI sequences (SR `1 A`, SL `1 @`, DECSCUSR `2 q`) must not dispatch to CUU/ICH.
+  term.write("\u{1b}[1 A\u{1b}[1 @\u{1b}[2 q")
+  let s2 = term.screen()
+  t_assert(s2.cursor_y == 1 && s2.cursor_x == 12, "intermediate CSI must not move cursor")
+  t_assert(s2.rows[0] == "Header URL" && s2.rows[1] == "Prompt: OK!?", "intermediate CSI must not edit cells")
+
+  // Private or parameterized `s`/`u` (>0s, DECSLRM 1;20s, 1u) must not act as SCOSC/SCORC; bare `s`/`u` still works.
+  term.write("\u{1b}[s\u{1b}[1;1H\u{1b}[>0s\u{1b}[1;20s\u{1b}[1u")
+  let s3 = term.screen()
+  t_assert(s3.cursor_y == 0 && s3.cursor_x == 0, "parameterized CSI u must not restore cursor")
+  term.write("\u{1b}[u")
+  let s4 = term.screen()
+  t_assert(s4.cursor_y == 1 && s4.cursor_x == 12, "bare CSI s/u still saves and restores cursor")
+
+  // End-to-end LoginRun: Kitty keyboard push/pop and DA2 neither corrupt row 0 nor queue PTY writes.
+  let run = LoginRun::new("login-kitty", ["codex", "login"], 1000L)
+  run.output("Open https://auth.example.com/device\r\n\u{1b}[>1u\u{1b}[>0cEnter code: ABCD\u{1b}[<u")
+  t_assert(run.take_writes().length() == 0, "LoginRun must not write DA1 reply for DA2 query")
+  let ls = run.screen()
+  t_assert(ls.rows[0] == "Open https://auth.example.com/device", "LoginRun row 0 preserved")
+  t_assert(ls.rows[1] == "Enter code: ABCD", "LoginRun row 1 preserved")
+}

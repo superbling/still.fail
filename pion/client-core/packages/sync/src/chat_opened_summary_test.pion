@@ -27,18 +27,37 @@ fn summary_list(c : ClientCore, q : String = "") -> base_codec::Json {
   }
 }
 
+fn summary_item(led : Bool = false, archived : Bool = false, tone : Option[String] = None, mark : Option[String] = None, state_lead : Option[String] = None) -> core_bus::TypedOpenedChat {
+  core_bus::TypedOpenedChat::{
+    station: "", session: "", title: "",
+    station_name: None, station_emoji: None, station_icon: None,
+    agents: None, mark, tone, state_text: None, state_lead, state_lead_text: None, state_rest: None,
+    last: None, archived: if archived { Some(true) } else { None }, note: None,
+    led: if led { Some(true) } else { None }, since: None,
+  }
+}
+
 test "opened summary: led active marks follow the bar priority and old-core fallbacks" {
-  let items : Array[base_codec::Json] = [b6a_q("{'led':true,'archived':true,'tone':'alert'}"), b6a_q("{'mark':'failed'}")]
-  om_must(opened_summary_tone_of_items(items) == "", "archived and not led")
+  let items : Array[core_bus::TypedOpenedChat] = [
+    summary_item(led=true, archived=true, tone=Some("alert")),
+    summary_item(mark=Some("failed")),
+  ]
+  om_must(opened_summary_tone_of_items(core_bus::Rows::of(items).items) == "", "archived and not led")
   for pair in [
-    ("'tone':'busy','stateLead':'wait'", "waiting"), ("'mark':'run','stateLead':'wait'", "waiting"),
-    ("'mark':'run'", "run"), ("'tone':'busy'", "run"), ("'stateLead':'need'", "need"),
-    ("'stateLead':'decision'", "need"), ("'mark':'block'", "need"), ("'tone':'wait'", "need"),
-    ("'mark':'failed'", "fail"), ("'tone':'alert'", "fail"),
+    (Some("busy"), None, Some("wait"), "waiting"),
+    (None, Some("run"), Some("wait"), "waiting"),
+    (None, Some("run"), None, "run"),
+    (Some("busy"), None, None, "run"),
+    (None, None, Some("need"), "need"),
+    (None, None, Some("decision"), "need"),
+    (None, Some("block"), None, "need"),
+    (Some("wait"), None, None, "need"),
+    (None, Some("failed"), None, "fail"),
+    (Some("alert"), None, None, "fail"),
   ] {
-    let o = b6a_q("{'led':true," + pair.0 + "}")
+    let o = summary_item(led=true, tone=pair.0, mark=pair.1, state_lead=pair.2)
     items.push(o)
-    om_must(opened_item_tone(o) == pair.1 && opened_summary_tone_of_items(items) == pair.1, pair.0)
+    om_must(opened_item_tone(o) == pair.3 && opened_summary_tone_of_items(core_bus::Rows::of(items).items) == pair.3, pair.3)
   }
 }
 
@@ -153,12 +172,12 @@ test "opened summary: column decisions agree with full records" {
     let tone = opened_item_tone(item)
     let malformed = row.1 == "{'process':'running'}" || row.1.starts_with("{'lastTurn'") || row.1.contains("'future'") ||
     row.2.starts_with(",'last'") || doc.contains("startedAt")
-    om_must(present::opened_row_summary_tone(b6a_q(doc)) == (if malformed { None } else { Some(tone) }), "row tone " + doc + " item=" + b6a_json(item))
+    om_must(present::opened_row_summary_tone(b6a_q(doc)) == (if malformed { None } else { Some(tone) }), "row tone " + doc + " item=" + base_codec::json_stringify(present::typed_to_json(item)))
     if row.3 || row.1 == done { om_must(tone == "", "empty tone " + doc) }
     if row.1 == queued { om_must(tone == "run", "queued " + doc) }
     if row.1.starts_with(aborted) && row.1.contains("'need'") { om_must(tone == "need", "aborted lead " + doc) }
     let view = st_view_json(c.with_opened_summary(st_view_of(base_codec::json_obj([])), CO_ST, parent, c.lang, None))
-    om_must(j_str(base_codec::json_get(view, "openedSummary").unwrap_or(base_codec::Json::Null), "tone") == opened_item_tone(item), "full tone " + doc + " view=" + b6a_json(view) + " item=" + b6a_json(item))
+    om_must(j_str(base_codec::json_get(view, "openedSummary").unwrap_or(base_codec::Json::Null), "tone") == opened_item_tone(item), "full tone " + doc + " view=" + b6a_json(view) + " item=" + base_codec::json_stringify(present::typed_to_json(item)))
   }
   sh.dispose()
 }
@@ -536,4 +555,27 @@ test "switch_station: station_switches_chats_cached reads station_part.chat and 
   om_must(ro.station_switches_chats_cached("ws/s0") && !ro.overview_cache.switch_chats.contains("ws/s0"), "read-only does not populate switch_chats")
   ro.db.close()
   sh.dispose()
+}
+
+test "chatSubchats: one child told of makes one item again, the rest stay the very ones sent before" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let c = co_open(rt, s, "subchats-by-reference", 0, fresh_schema=true)
+  let raw : Array[base_codec::Json] = []
+  for i in 0..<40 { raw.push(pack_child(i, title="Raw")) }
+  let rows : Array[base_codec::Json] = [co_parent("parent-0", 7, raw)]
+  for i in 0..<40 { rows.push(projection_sub(i, "Review " + i.to_string())) }
+  let _ = pcb_ok(c.events.apply_snapshot(base_codec::json_arr(rows)))
+  let before = summary_list(c)
+  let _ = pcb_ok(c.events.apply_snapshot(base_codec::json_arr([projection_sub(1, "Renamed")])))
+  match (before, summary_list(c)) {
+    (base_codec::Json::Arr(was), base_codec::Json::Arr(now)) => {
+      let mut kept = 0
+      for i in 0..<now.length() { if i < was.length() && physical_equal(was[i], now[i]) { kept += 1 } }
+      // The list is compared with what was sent by reference first: an item made again is walked field by field.
+      om_must(now.length() == 40 && kept == 39, "kept by reference: " + kept.to_string() + " of " + now.length().to_string())
+    }
+    _ => panic("no list")
+  }
+  s.dispose()
 }

@@ -1178,6 +1178,8 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
   let copying : signals::Signal[Bool] = signals::signal(false, same=fn(a, b) { a == b })
   let copied : signals::Signal[Bool] = signals::signal(false, same=fn(a, b) { a == b })
   let saving : signals::Signal[Bool] = signals::signal(false, same=fn(a, b) { a == b })
+  // (保存本页's own: the foot's 保存全部 is not at work for it)
+  let saving_page : signals::Signal[Bool] = signals::signal(false, same=fn(a, b) { a == b })
 
   let qr_shapes = excerpt_qr_shapes(encode_excerpt_qr(ex_product_url()), ex_qr_side, ex_ink)
   let active_plan = fn() -> ExcerptPlan {
@@ -1198,7 +1200,7 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
     }
   }
   let shot_seq : signals::Ref[Int] = signals::ref_new(0)
-  let busy = fn() -> Bool { copying.get() || saving.get() }
+  let busy = fn() -> Bool { copying.get() || saving.get() || saving_page.get() }
   let take_one : (String, Int, ExcerptPlan, (Option[Bytes]) -> Unit) -> Unit = fn(op : String, idx : Int, p : ExcerptPlan, done : (Option[Bytes]) -> Unit) {
     let single_plan = fn() { p }
     let single_idx = fn() { idx }
@@ -1206,14 +1208,14 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
     let key = ex_shot_prefix + "/" + op + "/" + idx.to_string() + "/" + shot_seq.v.to_string()
     ui::take_picture(key, ex_card_w, fn(paper) { excerpt_card_node(paper, single_plan, single_idx, payload.source_title, payload.date_label, qr_shapes, true) }, done, scale=share_scale)
   }
-  let do_save_one = fn(idx : Int) {
-    if copying.untracked() || saving.untracked() {
+  let do_save_one = fn(idx : Int, by : signals::Signal[Bool]) {
+    if signals::untracked(busy) {
       return
     }
     let p = signals::untracked(active_plan)
-    saving.set(true)
+    by.set(true)
     take_one("save", idx, p, fn(png) {
-      saving.set(false)
+      by.set(false)
       match png {
         Some(bytes) => sfbase::keep_bytes_now(ex_file_name(payload.date_label, idx, p.cards.length()), "image/png", bytes)
         Option::None => sfbase::toast_later(sf::t(if sf::picture_to_album() { "web-main.stations.saveToPhotosFailed" } else { "android-chat.file.saveFailed" }))
@@ -1221,13 +1223,13 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
     })
   }
   let do_save_all = fn() {
-    if copying.untracked() || saving.untracked() {
+    if signals::untracked(busy) {
       return
     }
     let p : ExcerptPlan = signals::untracked(active_plan)
     let total : Int = p.cards.length()
     if total <= 1 {
-      do_save_one(0)
+      do_save_one(0, saving)
       return
     }
     saving.set(true)
@@ -1271,7 +1273,7 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
           |> ignore
           sf::button_node(pager, fn() { "›" }, fn() { step_page(1) }, on_night=true, disabled=fn() { page_idx.get() >= active_plan().cards.length() - 1 }, loc="src/sfpages/share_excerpt_card.pion@stillfail")
           |> ignore
-          sf::button_node(pager, fn() { sf::t("web-main.chat.shareExcerpt.savePage") }, fn() { do_save_one(page_idx.untracked()) }, icon="download", on_night=true, busy=fn() { saving.get() }, disabled=fn() { copying.get() }, loc="src/sfpages/share_excerpt_card.pion@stillfail")
+          sf::button_node(pager, fn() { sf::t("web-main.chat.shareExcerpt.savePage") }, fn() { do_save_one(page_idx.untracked(), saving_page) }, icon="download", on_night=true, busy=fn() { saving_page.get() }, disabled=busy, loc="src/sfpages/share_excerpt_card.pion@stillfail")
           |> ignore
         }, loc="src/sfpages/share_excerpt_card.pion@stillfail")
         // Length summary notice on night.
@@ -1321,8 +1323,8 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
     // Desktop / Web: Copy image + Save image (or Save all when paged).
     // Phone (iOS / Android): Save to Photos (or Save all) beside stage's Close button so 390pt @ 1.3x never overflows.
     if !sf::picture_to_album() {
-      sf::button_node(f, fn() { sf::t(if copied.get() { "common.copied" } else { "desktop.contextMenu.copyImage" }) }, icon="copy", on_night=true, busy=fn() { copying.get() }, disabled=busy, done=fn() { copied.get() }, fn() {
-        if copying.untracked() || saving.untracked() {
+      sf::button_node(f, fn() { sf::t(if copied.get() { "common.copied" } else { "desktop.contextMenu.copyImage" }) }, icon="copy", on_night=true, busy=fn() { copying.get() }, disabled=busy, done=fn() { copied.get() }, in_turn=fn() { [sf::t("desktop.contextMenu.copyImage"), sf::t("common.copied")] }, fn() {
+        if signals::untracked(busy) {
           return
         }
         let p = signals::untracked(active_plan)
@@ -1338,19 +1340,13 @@ pub fn open_excerpt_share(share : ExcerptShare, mode? : ExcerptMode, page? : Int
       |> ignore
     }
     // Primary action: Save image / Save to Photos (or Save all when paged).
-    sf::button_node(f, fn() {
-      if active_plan().cards.length() > 1 {
-        sf::t("web-main.chat.shareExcerpt.saveAll")
-      } else if sf::picture_to_album() {
-        sf::t("web-main.stations.saveToPhotos")
-      } else {
-        sf::t("web-main.chat.shareExcerpt.save")
-      }
-    }, tone=.Primary, icon="download", on_night=true, busy=fn() { saving.get() }, disabled=busy, fn() {
+    let one = fn() { sf::t(if sf::picture_to_album() { "web-main.stations.saveToPhotos" } else { "web-main.chat.shareExcerpt.save" }) }
+    let all = fn() { sf::t("web-main.chat.shareExcerpt.saveAll") }
+    sf::button_node(f, fn() { if active_plan().cards.length() > 1 { all() } else { one() } }, tone=.Primary, icon="download", on_night=true, busy=fn() { saving.get() }, disabled=busy, in_turn=fn() { [one(), all()] }, fn() {
       if signals::untracked(active_plan).cards.length() > 1 {
         do_save_all()
       } else {
-        do_save_one(page_idx.untracked())
+        do_save_one(page_idx.untracked(), saving)
       }
     }, loc="src/sfpages/share_excerpt_card.pion@stillfail")
     |> ignore

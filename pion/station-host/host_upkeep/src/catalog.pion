@@ -19,6 +19,7 @@ struct Catalog {
   access : Option[CatalogAccess]
   sync_pending : (station_replica::FencePin,CatalogPending,Bool) -> Result[Unit,String]
   stage_pending : (CatalogPending) -> Unit
+  clear_deferred : (String,Int64,CatalogPending) -> Result[Bool,String]
   read : Option[CatalogRead]
   round_leaves : Option[CatalogRoundLeaves]
   owner : String
@@ -48,8 +49,14 @@ struct Catalog {
   mut attachment_budget : Int
   pending : Map[String,station_replica::BundleItem]
   opened : Map[String,CatalogPack]
+  opened_used : Map[String,Int64]
+  mut opened_tick : Int64
+  mut opened_seeded : Bool
+  mut opened_replay_slot : String
   mut frame : String
   mut plain : Bytes
+  mut deferred_delete : Option[CatalogDeferredDelete]
+  mut deferred_superseded : Bool
   last_stats : CatalogCommitStats
 }
 
@@ -169,11 +176,13 @@ fn Catalog::open(client : station_replica::S3Client, ws : String, origin : Strin
   let pin = match access { Some(a) => a.pin; None => match read { Some(r) => r.pin; None => None } }
   let mut batch_sync : (station_replica::FencePin,CatalogPending,Bool) -> Result[Unit,String] = fn(_,_,_){ Ok(()) }
   let mut stage_pending : (CatalogPending) -> Unit = fn(_){ () }
+  let mut clear_deferred : (String,Int64,CatalogPending) -> Result[Bool,String] = fn(_,_,_){ Ok(true) }
   let mut state = match access {
     Some(a) => {
       let batch = (a.replay)(client.target,ws,origin)
       batch_sync = batch.sync
       stage_pending = batch.stage
+      clear_deferred = batch.clear_deferred
       let verified = catalog_s3(fence.read(pin,batch.observe))?
       (a.check)()?
       if let Some(s) = verified {
@@ -218,12 +227,12 @@ fn Catalog::open(client : station_replica::S3Client, ws : String, origin : Strin
     station_replica::ReplicaSinkKind::ByoS3 => ca_key_bytes(client.target)?
   }
   let cat = Catalog::{
-    client:client, sink:eff_sink, ws:ws, origin:origin, key:key_bytes, base:fence.base, fence:fence, state:state, access:access, read:read, round_leaves:round_leaves, stage_pending:stage_pending, sync_pending:batch_sync,
+    client:client, sink:eff_sink, ws:ws, origin:origin, key:key_bytes, base:fence.base, fence:fence, state:state, access:access, read:read, round_leaves:round_leaves, stage_pending:stage_pending, sync_pending:batch_sync, clear_deferred:clear_deferred,
     owner:match state { Some(s) => s.pin.owner; None => "" }, present:state.is_some(), replayed:replayed,
     committed_hash:"",root_rows:Map::new(), root_dirty:false, pages:Map::new(), page_parents:Map::new(), loaded:Map::new(), loaded_limit:8, opened_limit:4, dirty:Map::new(), previous:[], retired:Map::new(), released:Map::new(), archive_mutated:false,
     allocated:Map::new(), unpublished:None, seed:crypto::bytes_to_hex(ca_nonce()?), seq:0, closed:false, snapshot:false, snap_base:Map::new(), attachment_budget:8388608,
-    pending:Map::new(), opened:Map::new(),
-    frame:"", plain:Bytes::new(0),
+    pending:Map::new(), opened:Map::new(), opened_used:Map::new(), opened_tick:0L, opened_seeded:false, opened_replay_slot:"",
+    frame:"", plain:Bytes::new(0), deferred_delete:None, deferred_superseded:false,
     last_stats:CatalogCommitStats::new(),
   }
   let root = match state { Some(s) => s.root; None => None }
@@ -261,12 +270,6 @@ fn Catalog::open(client : station_replica::S3Client, ws : String, origin : Strin
   cat.check_read()?
   if let Some(s) = state { batch_sync(s.pin,cat.pending_work(),false)? }
   Ok(cat)
-}
-
-fn Catalog::pending_work(self : Catalog) -> CatalogPending {
-  let mut compact = false
-  for key in self.root_rows.keys() { if key.starts_with("d:") { compact=true; break } }
-  CatalogPending::{legacy:self.root_rows.contains("v:pending"),compaction:compact}
 }
 
 fn catalog_root_key(k : String) -> Bool {
@@ -657,29 +660,15 @@ fn Catalog::delete_retired(self : Catalog, state : station_replica::FenceState, 
   }
 }
 
-fn Catalog::discard_unpublished(self : Catalog) -> Result[Unit,String] {
-  if self.snapshot { return Err(catalog_bad) }
-  let keys = self.unpublished
-  self.unpublished = None
-  match keys {
-    Some(paths) => match self.sink.kind {
-      station_replica::ReplicaSinkKind::CloudBroker => match self.state {
-        Some(s) => self.delete_retired(s,paths)
-        None => if paths.length() == 0 { Ok(()) } else { Err("Missing fence state for broker delete") }
-      }
-      station_replica::ReplicaSinkKind::ByoS3 => ca_delete_objects_strict(self.client,paths)
-    }
-    None => Ok(())
-  }
-}
-
 // `publish`: given the step that publishes, all uploaded by then, it runs it with what must follow it at once. What this
 // commit retired is deleted after that, so a deletion that fails or is cut short takes nothing from it.
 fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone], now : Int64 = -1L, before_publish : Option[() -> Result[Unit,String]] = None,
   publish : (() -> Result[Unit,String]) -> Result[Unit,String] = fn(step) { step() },
   archive_releases : Option[ArchiveReleaseCheck] = None,
   prewritten : Option[Map[String, PrewrittenLeaf]] = None,
-  on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {}) -> Result[Unit,String] {
+  on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {},
+  defer_delete : Bool = false,
+  prewritten_root : Option[PrewrittenRoot] = None) -> Result[Unit,String] {
   let a = match self.access { Some(v) => v; None => return Err(catalog_bad) }
   let state = match self.state { Some(v) => v; None => return Err(catalog_bad) }
   if self.closed { return Err(catalog_bad) }
@@ -689,8 +678,13 @@ fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone],
   for k in self.allocated.keys() { if !self.live_object(k) { return Err(catalog_bad) } }
   self.closed = true
   let t_del_prev0 = clock_monotonic_us() / 1000L
-  self.delete_retired(state,self.previous)?
+  let del_prev_res = self.delete_retired(state, catalog_unconfirmed_previous(self.client.target, self.ws, self.origin, state.pin.hash, self.previous))
   let del_prev_ms = clock_monotonic_us() / 1000L - t_del_prev0
+  if del_prev_res.is_err() {
+    self.last_stats.delete_ms = del_prev_ms
+    self.last_stats.commit_ms = clock_monotonic_us() / 1000L - t_commit0
+  }
+  del_prev_res?
   let mut root = state.root
   if self.root_dirty || self.dirty.length() > 0 || self.retired.length() > 0 {
     let t_pages0 = clock_monotonic_us() / 1000L
@@ -722,19 +716,29 @@ fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone],
         None => return Err(catalog_bad)
       }
     }
+    let base_root_id = root
     match root { Some(id) => self.retired.set(self.path(id),true); None => () }
     let rows : Map[String,String] = Map::new()
     for k in self.pages.keys() { rows.set(k,self.pages.get(k).unwrap_or("")) }
     for k in self.root_rows.keys() { rows.set(k,self.root_rows.get(k).unwrap_or("")) }
     for k in self.retired.keys() { rows.set("-"+k,"") }
-    root = Some(self.write_page("C1",catalog_encode("C1",rows))?)
+    root = Some(match catalog_adopt_prewritten_root(self, base_root_id, rows, prewritten_root, on_adopt_prewritten) {
+      Some(id) => { self.last_stats.pw_root = "hit"; id }
+      None => {
+        self.last_stats.pw_root = if prewritten_root.is_some() { "miss" } else { "none" }
+        self.write_page("C1",catalog_encode("C1",rows))?
+      }
+    })
     self.last_stats.write_pages_ms = clock_monotonic_us() / 1000L - t_pages0
   }
   (a.check)()?
+  let base_pending = self.base_pending_work()
   let published : Array[station_replica::FenceState] = []
   publish(fn() {
     match before_publish { Some(check) => check()?; None => () }
-    let pending = self.pending_work()
+    let pending = if defer_delete && self.retired.length() > 0 {
+      CatalogPending::{ legacy: base_pending.legacy, compaction: true }
+    } else { base_pending }
     if pending.legacy || pending.compaction { (self.sync_pending)(state.pin,pending,true)? }
     // A failed fence request can have published these keys.
     self.unpublished = None
@@ -753,9 +757,14 @@ fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone],
     Ok(())
   })?
   if published.length() == 0 { return Err(catalog_bad) }
-  let t_del0 = clock_monotonic_us() / 1000L
-  self.delete_retired(published[0],self.retired.keys())?
-  self.last_stats.delete_ms = del_prev_ms + (clock_monotonic_us() / 1000L - t_del0)
+  if defer_delete {
+    self.arm_deferred_delete(published[0], self.retired.keys(), base_pending)
+    self.last_stats.delete_ms = del_prev_ms
+  } else {
+    let t_del0 = clock_monotonic_us() / 1000L
+    self.delete_retired(published[0],self.retired.keys())?
+    self.last_stats.delete_ms = del_prev_ms + (clock_monotonic_us() / 1000L - t_del0)
+  }
   self.last_stats.commit_ms = clock_monotonic_us() / 1000L - t_commit0
   self.committed_hash = published[0].pin.hash
   self.release_caches()
@@ -766,6 +775,10 @@ fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone],
 /// committed catalog takes no more writes; a read after it loads its leaves again.
 fn Catalog::release_caches(self : Catalog) -> Unit {
   self.opened.clear()
+  self.opened_used.clear()
+  self.opened_tick = 0L
+  self.opened_seeded = false
+  self.opened_replay_slot = ""
   self.loaded.clear()
   self.snap_base.clear()
   self.pending.clear()

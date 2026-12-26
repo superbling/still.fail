@@ -83,11 +83,17 @@ pub(super) async fn get_state() -> State {
     .unwrap_or_default();
     #[cfg(not(target_os = "windows"))]
     let raw = netdev::interface::get_interfaces();
-    let local_addresses = local_addresses(&raw);
     #[cfg(target_os = "windows")]
     let default_route_interface =
         best_route.and_then(|route| super::windows::name_of(&raw, route.index));
+    #[cfg(not(target_os = "windows"))]
+    let default_route_interface = super::default_route_interface().await;
 
+    state_from_raw(raw, default_route_interface)
+}
+
+fn state_from_raw(raw: Vec<netdev::Interface>, default_route_interface: Option<String>) -> State {
+    let local_addresses = local_addresses(&raw);
     let mut interfaces = std::collections::HashMap::new();
     let mut have_v6 = false;
     let mut have_v4 = false;
@@ -106,9 +112,6 @@ pub(super) async fn get_state() -> State {
         }
         interfaces.insert(iface.name().to_string(), iface);
     }
-
-    #[cfg(not(target_os = "windows"))]
-    let default_route_interface = super::default_route_interface().await;
 
     State {
         interfaces,
@@ -141,6 +144,21 @@ pub(super) fn home_router() -> Option<super::HomeRouter> {
         gateway,
         my_ip: local_ip(),
     })
+}
+
+/// RFC 2544 benchmarking range (`198.18.0.0/15`), commonly assigned to local fake-IP proxy TUN
+/// adapters (Clash, sing-box, Surge, etc.). Excluded from advertised `local_addresses` so it does
+/// not trigger futile QUIC NAT-traversal probes or address-change churn, while still counting
+/// toward `have_v4` (hosts such as OrbStack Linux VMs may only carry a `198.18.x.x` address).
+/// Outbound routing through the TUN via the OS routing table is unaffected.
+fn is_benchmark_v4(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }
+        IpAddr::V6(_) => false,
+    }
 }
 
 /// Reports whether `ip` is a usable IPv4 address which should have Internet connectivity.
@@ -226,6 +244,9 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
 
             if ip.is_loopback() || ifc_is_loopback {
                 loopback.push(ip);
+            } else if is_benchmark_v4(&ip) {
+                // Skip RFC 2544 benchmark / proxy TUN fake-IP adapters (198.18.0.0/15).
+                continue;
             } else if is_link_local(ip) {
                 if ip.is_ipv4() {
                     linklocal4.push(ip);
@@ -304,5 +325,44 @@ mod tests {
 
         let random_2603 = Ipv6Addr::new(0x2603, 0x3ff, 0xf1, 0xc3aa, 0x1, 0x2, 0x3, 0x1);
         assert!(is_usable_v6(&random_2603.into()));
+    }
+
+    #[test]
+    fn test_benchmark_v4_excluded_from_local_addresses_but_keeps_have_v4() {
+        use std::net::Ipv4Addr;
+        assert!(is_benchmark_v4(&IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_benchmark_v4(&IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(!is_benchmark_v4(&IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        assert!(is_usable_v4(&IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_usable_v4(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+
+        let mut tun = netdev::Interface::dummy();
+        tun.name = "utun9".to_string();
+        tun.index = 9;
+        tun.flags = IFF_UP;
+        tun.ipv4 = vec![netdev::ipnet::Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 1), 15).unwrap()];
+        let state = state_from_raw(vec![tun.clone()], Some("utun9".to_string()));
+        assert!(state.have_v4, "198.18.0.0/15-only host must keep have_v4 = true");
+        assert!(
+            state.local_addresses.regular.is_empty(),
+            "198.18.0.0/15 must not be advertised in local_addresses.regular: {:?}",
+            state.local_addresses.regular
+        );
+
+        let mut lan = netdev::Interface::dummy();
+        lan.name = "eth0".to_string();
+        lan.index = 10;
+        lan.flags = IFF_UP;
+        lan.ipv4 = vec![netdev::ipnet::Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap()];
+        let mixed = state_from_raw(vec![tun, lan], Some("eth0".to_string()));
+        assert!(mixed.have_v4);
+        assert_eq!(mixed.local_addresses.regular, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))]);
+
+        let addrs = LocalAddresses::new();
+        assert!(
+            addrs.regular.iter().all(|ip| !is_benchmark_v4(ip)),
+            "198.18.0.0/15 TUN addresses must not appear in LocalAddresses::regular: {:?}",
+            addrs.regular
+        );
     }
 }

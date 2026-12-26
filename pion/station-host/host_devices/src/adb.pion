@@ -42,7 +42,7 @@ pub fn write_all_bytes_nosig(
       return Err("write cancelled")
     }
     let slice_bytes = if offset == 0 { bytes } else { bytes.slice(offset, total) }
-    let n = hd_tcp_write_nosig(fd, bytes_data_ptr(slice_bytes), slice_bytes.length())
+    let n = unsafe { hd_tcp_write_nosig(fd, bytes_data_ptr(slice_bytes), slice_bytes.length()) }
     let _ = slice_bytes.length()
     if n > 0 {
       offset = offset + n
@@ -91,17 +91,17 @@ pub fn write_all_bytes_nosig(
 // `Ok(None)` for clean EOF, `Err(-2)` for EAGAIN, `Err(-1)` for socket error).
 pub fn read_bytes_nb(fd : Int, max_bytes : Int) -> Result[Option[Bytes], Int] {
   let cap = if max_bytes <= 0 { 1 } else { max_bytes }
-  let buf = ptr_alloc(cap.to_int64())
-  let n = hd_tcp_read_nb(fd, buf, cap)
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { hd_tcp_read_nb(fd, buf, cap) }
   if n > 0 {
-    let out = bytes_from_ptr(buf, n)
-    ptr_free(buf)
+    let out = unsafe { bytes_from_ptr(buf, n) }
+    unsafe { ptr_free(buf) }
     Ok(Some(out))
   } else if n == 0 {
-    ptr_free(buf)
+    unsafe { ptr_free(buf) }
     Ok(None)
   } else {
-    ptr_free(buf)
+    unsafe { ptr_free(buf) }
     Err(n)
   }
 }
@@ -136,7 +136,7 @@ pub fn read_ndjson_line(
     reactor.close(w)
     return Err("cannot watch socket for read")
   }
-  let buf = ptr_alloc(4096L)
+  let buf = unsafe { ptr_alloc(4096L) }
   let acc = StringBuilder()
   let mut acc_len = 0
   let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
@@ -152,26 +152,26 @@ pub fn read_ndjson_line(
       }
     }
     if nl >= 0 {
-      sqlite_ffi::free_ptr(buf)
+      unsafe { sqlite_ffi::free_ptr(buf) }
       reactor.close(w)
       let line = cur.slice(0, nl).trim()
       return Ok((line, saw_fin))
     }
-    let n = hd_tcp_read_nb(fd, buf, 4096)
+    let n = unsafe { hd_tcp_read_nb(fd, buf, 4096) }
     if n > 0 {
       acc_len = acc_len + n
       if acc_len > max_bytes {
-        sqlite_ffi::free_ptr(buf)
+        unsafe { sqlite_ffi::free_ptr(buf) }
         reactor.close(w)
         return Err("ndjson line exceeds limit")
       }
-      acc.write_string(bytes_from_ptr(buf, n).to_string())
+      acc.write_string(unsafe { bytes_from_ptr(buf, n) }.to_string())
       continue
     }
     if n == 0 {
       saw_fin = true
       let final_str = acc.to_string().trim()
-      sqlite_ffi::free_ptr(buf)
+      unsafe { sqlite_ffi::free_ptr(buf) }
       reactor.close(w)
       if final_str.length() > 0 {
         return Ok((final_str, true))
@@ -179,20 +179,20 @@ pub fn read_ndjson_line(
       return Err("empty stream before head line")
     }
     if n == -1 {
-      sqlite_ffi::free_ptr(buf)
+      unsafe { sqlite_ffi::free_ptr(buf) }
       reactor.close(w)
       return Err("socket read failed")
     }
     let remaining = deadline - clock_monotonic_us()
     if remaining <= 0L {
-      sqlite_ffi::free_ptr(buf)
+      unsafe { sqlite_ffi::free_ptr(buf) }
       reactor.close(w)
       return Err("read timed out")
     }
     let batch = match reactor.wait(w, ((remaining + 999L) / 1000L).to_int()) {
       Ok(b) => b
       Err(e) => {
-        sqlite_ffi::free_ptr(buf)
+        unsafe { sqlite_ffi::free_ptr(buf) }
         reactor.close(w)
         return Err(e)
       }
@@ -200,18 +200,18 @@ pub fn read_ndjson_line(
     for ready in batch {
       match ready {
         host_runtime::Ready::Cancelled => {
-          sqlite_ffi::free_ptr(buf)
+          unsafe { sqlite_ffi::free_ptr(buf) }
           reactor.close(w)
           return Err("read cancelled")
         }
         host_runtime::Ready::Timeout => {
-          sqlite_ffi::free_ptr(buf)
+          unsafe { sqlite_ffi::free_ptr(buf) }
           reactor.close(w)
           return Err("read timed out")
         }
         host_runtime::Ready::Source(_, mask) => {
           if (mask & net::EV_ERR) != 0 && (mask & net::EV_READ) == 0 {
-            sqlite_ffi::free_ptr(buf)
+            unsafe { sqlite_ffi::free_ptr(buf) }
             reactor.close(w)
             return Err("socket error")
           }
@@ -219,7 +219,7 @@ pub fn read_ndjson_line(
       }
     }
   }
-  sqlite_ffi::free_ptr(buf)
+  unsafe { sqlite_ffi::free_ptr(buf) }
   reactor.close(w)
   Err("unreachable")
 }
@@ -272,7 +272,7 @@ fn run_phone_share_body(
   let mut client_fin = saw_initial_fin
   let peer_mask = if client_fin { 0 } else { net::EV_READ }
   let _ = reactor.add(w, conn_fd, ShareWatch::PeerConn, peer_mask)
-  let read_buf = ptr_alloc(1024L)
+  let read_buf = unsafe { ptr_alloc(1024L) }
 
   while !host_runtime::cancelled(token) {
     let batch = match reactor.wait(w, 250) {
@@ -284,7 +284,7 @@ fn run_phone_share_body(
       match ready {
         host_runtime::Ready::Cancelled => should_exit = true
         host_runtime::Ready::Timeout => {
-          if hd_poll_write_broken(conn_fd) != 0 {
+          if (unsafe { hd_poll_write_broken(conn_fd) }) != 0 {
             should_exit = true
           }
         }
@@ -305,7 +305,7 @@ fn run_phone_share_body(
         }
         host_runtime::Ready::Source(ShareWatch::PeerConn, mask) => {
           if !client_fin && (mask & net::EV_READ) != 0 {
-            let n = hd_tcp_read_nb(conn_fd, read_buf, 1024)
+            let n = unsafe { hd_tcp_read_nb(conn_fd, read_buf, 1024) }
             if n == 0 {
               // Client sent FIN (SHUT_WR): switch to interest=0 (keeping EPOLLERR/EPOLLHUP) and stay ONLINE!
               client_fin = true
@@ -323,7 +323,7 @@ fn run_phone_share_body(
     if should_exit { break }
   }
 
-  sqlite_ffi::free_ptr(read_buf)
+  unsafe { sqlite_ffi::free_ptr(read_buf) }
   reactor.close(w)
 }
 
@@ -346,7 +346,7 @@ pub fn run_phone_share_connection(
 ) -> Unit {
   run_phone_share_body(w, conn_fd, is_share_op, saw_initial_fin, initial_state_json, state_wake, state_queue, token, online_ch)
   host_runtime::cancel(token)
-  let _ = hd_shutdown_wr(conn_fd)
+  let _ = unsafe { hd_shutdown_wr(conn_fd) }
   tcp_close(w, conn_fd)
   let _ = alive.load()
   let _ = actor_mailbox.send(DeviceCommand::ReclaimRetiredPhone(phone_key, offer_id))
@@ -371,7 +371,7 @@ pub fn read_ndjson_line_with_carry(
   }
   let deadline = clock_now_ms(w) + timeout_ms.to_int64()
   let acc : Array[Byte] = []
-  let tmp = ptr_alloc(4096L)
+  let tmp = unsafe { ptr_alloc(4096L) }
   let mut line_end = -1
   let mut err_msg = ""
   while !host_runtime::cancelled(token) {
@@ -399,12 +399,12 @@ pub fn read_ndjson_line_with_carry(
           stop = true
         }
         host_runtime::Ready::Source(_, _) => {
-          let n = hd_tcp_read_nb(fd, tmp, 4096)
+          let n = unsafe { hd_tcp_read_nb(fd, tmp, 4096) }
           if n == 0 {
             err_msg = "peer closed stream before line"
             stop = true
           } else if n > 0 {
-            let chunk = bytes_from_ptr(tmp, n)
+            let chunk = unsafe { bytes_from_ptr(tmp, n) }
             for i in 0..<chunk.length() {
               let b = chunk[i]
               acc.push(b)
@@ -428,7 +428,7 @@ pub fn read_ndjson_line_with_carry(
     }
     if stop { break }
   }
-  sqlite_ffi::free_ptr(tmp)
+  unsafe { sqlite_ffi::free_ptr(tmp) }
   reactor.close(w)
   if line_end < 0 {
     return Err(if err_msg.length() > 0 { err_msg } else { "cancelled" })

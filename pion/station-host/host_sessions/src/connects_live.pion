@@ -41,10 +41,17 @@ fn resolve_connect_profile(
             if prop(p, "enabled") is Bool(false) { continue }
             if (ws.is_some() || home.is_some()) && (!profile_serves_ws(p, ws, home) || !copy_serves(p, ws, home)) { continue }
             if console_only && !is_pool_borrowed_profile(p) { continue }
-            let prt = field(p, "runtime")
-            if prt == "acp" { continue }
+            let eff = effective_profile_runtimes(p)
+            if eff.length() == 0 { continue }
+            let chosen_rt = if want_runtime != "" {
+              if !eff.contains(rt) { continue }
+              rt
+            } else {
+              eff[0]
+            }
+            if chosen_rt == "acp" { continue }
             let m = optional(field(p, "model"))
-            return (if prt != "" { prt } else { rt }, want_profile, m)
+            return (chosen_rt, want_profile, m)
           }
         }
       }
@@ -52,9 +59,7 @@ fn resolve_connect_profile(
         if prop(p, "enabled") is Bool(false) { continue }
         if (ws.is_some() || home.is_some()) && (!profile_serves_ws(p, ws, home) || !copy_serves(p, ws, home)) { continue }
         if console_only && !is_pool_borrowed_profile(p) { continue }
-        let prt = field(p, "runtime")
-        let runs_rt = prt == rt || has_name(string_items(prop(p, "runtimes")), rt) || resolved_profile_runtimes(p).contains(rt)
-        if runs_rt {
+        if effective_profile_runtimes(p).contains(rt) {
           let pid = field(p, "id")
           if pid != "" { return (rt, pid, optional(field(p, "model"))) }
         }
@@ -366,6 +371,7 @@ fn handle_connect_inbound_in_db(
   auto : Option[AutoRun] = None,
   made : Array[String] = [],
   picked : Option[InboundRun] = None,
+  workspace_pick~ : Option[() -> (Option[InboundRun], String)] = None,
   // (the chat this message began, where it began one: a new session's listing is of it alone)
   begun : Array[Int64] = [],
   // (why the workspace's scheduling policy lets no account run a new chat of it here, "" where it does or none is in
@@ -404,7 +410,12 @@ fn handle_connect_inbound_in_db(
     }
   }
   // (a connect plugin's external user a member claimed as themselves: that member, in a thread of their own)
-  let ev = if ev.kind == "plugin" { plugin_claimed_event(db, ev, ev.workspace) } else { ev }
+  let ev = if workspace_channel(ev) {
+    if !station_store::plugin_workspace_open(ev.workspace, plugin_of_connect(ev.connect_id).unwrap_or("")) {
+      return Err("workspace channel not approved here")
+    }
+    ev
+  } else if ev.kind == "plugin" { plugin_claimed_event(db, ev, ev.workspace) } else { ev }
   let single = field(hub_description,"mode") == "single-session"
   let hub_bind = prop(hub_description,"bind")
   let target_ws = if ev.workspace != "" { Some(ev.workspace) } else { home_ws }
@@ -447,7 +458,8 @@ fn handle_connect_inbound_in_db(
       return Ok(false)
     }
     let body = fn() -> Result[Bool, sql_db::SqlError] {
-      let default_key = ev.connect_id + ":" + ev.channel + ":" + ev.thread_ts
+      let key_connect = if workspace_channel(ev) { host_upkeep::plugin_route_id(target_ws_str, plugin_of_connect(ev.connect_id).unwrap_or("")) } else { ev.connect_id }
+      let default_key = key_connect + ":" + ev.channel + ":" + ev.thread_ts
       let key = if single {
         let args = [base_codec::json_str(ev.connect_id),base_codec::json_str(home_ws_str),base_codec::json_str(target_ws_str)]
         let binding = t.first("SELECT b.session_key FROM bindings b JOIN sessions s ON s.key=b.session_key WHERE b.connect=?1 AND COALESCE(s.ws,?2)=?3 LIMIT 1",args)?
@@ -490,7 +502,12 @@ fn handle_connect_inbound_in_db(
             Ok(true)
           }
           None => {
+            let (picked, refused) = match workspace_pick {
+              Some(pick) if workspace_channel(ev) => pick()
+              _ => (picked, refused)
+            }
             if refused != "" { return Err(reject(CONNECT_REFUSED + refused)) }
+            if workspace_channel(ev) && picked.is_none() { return Err(reject(CONNECT_REFUSED + "choose a model for this workspace channel")) }
             let target_ws_opt = optional(target_ws_str)
             let home_ws_opt = optional(home_ws_str)
             let run = inbound_run(data, ev, hub_bind, auto, picked=picked, ws=target_ws_opt, home=home_ws_opt, console_only=console_only)
@@ -515,8 +532,7 @@ fn handle_connect_inbound_in_db(
                 if pid == "" || pid == run.profile || prop(p, "enabled") is Bool(false) || is_login_expired(pid) { return false }
                 if !profile_serves_ws(p, target_ws_opt, home_ws_opt) || !copy_serves(p, target_ws_opt, home_ws_opt) { return false }
                 if console_only && !is_pool_borrowed_profile(p) { return false }
-                let prt = field(p, "runtime")
-                prt == run.runtime || has_name(string_items(prop(p, "runtimes")), run.runtime) || resolved_profile_runtimes(p).contains(run.runtime)
+                effective_profile_runtimes(p).contains(run.runtime)
               }
               let all_profs = values(prop(cfg_json, "profiles"))
               let mut replacement = ""
@@ -828,11 +844,15 @@ fn connect_picked(w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : b
 fn handle_connect_inbound(w : Option[World], db : sql_db::Db, owner : TurnOwner, ev : host_connects::ConnectInboundEvent, quoted : String = "", quoted_text : String = "", quoted_files_json : String = "", refusal : Option[Array[String]] = None) -> Bool {
   let data = owner.data
   let ack = ev.ack
-  let (cfg, local_desc) = match read_local_connect_config(w, data, ev.connect_id) {
-    Ok(pair) => pair
-    Err(e) => return refuse_connect_inbound(w, ack, ev.connect_id, e)
+  let (cfg, local_desc) = if workspace_channel(ev) {
+    (base_codec::json_null(), base_codec::json_null())
+  } else {
+    match read_local_connect_config(w, data, ev.connect_id) {
+      Ok(pair) => pair
+      Err(e) => return refuse_connect_inbound(w, ack, ev.connect_id, e)
+    }
   }
-  let auto = resolve_inbound_auto(cfg, ev)
+  let auto = if workspace_channel(ev) { None } else { resolve_inbound_auto(cfg, ev) }
   let home = match w {
     Some(world) => home_workspace(world, data)
     None => match read_inbound_json_opt(None, data + "/mesh/cloud.json") {
@@ -841,7 +861,7 @@ fn handle_connect_inbound(w : Option[World], db : sql_db::Db, owner : TurnOwner,
     }
   }
   let ws = if ev.workspace != "" { Some(ev.workspace) } else { home }
-  let picked = connect_picked(w, db, owner, cfg, ws, home, ev, auto)
+  let picked = if workspace_channel(ev) { None } else { connect_picked(w, db, owner, cfg, ws, home, ev, auto) }
   let now = owner.wall_ms_opt(w)
   // (where the workspace's scheduling policy is in force a new chat's account is its pick, and a chat it lets no
   // account run is not begun here: connect_account_sched.pion)
@@ -855,12 +875,18 @@ fn handle_connect_inbound(w : Option[World], db : sql_db::Db, owner : TurnOwner,
   } else {
     filter_connect_bound_profiles_in(cfg, raw_bound, ws=ws, home=home, console_only=console_only)
   }
-  let (picked, refused) = connect_run(w, db, owner, ws, picked, fn() -> InboundRun { inbound_run(data, ev, bind, auto, ws=ws, home=home, console_only=console_only) }, now, bound=eff_bound)
+  let workspace_pick = fn() -> (Option[InboundRun], String) {
+    match read_local_connect_config(w, data, ev.connect_id) {
+      Ok((config, _)) => workspace_channel_run(w, db, owner, config, home, ev, now)
+      Err(e) => (None, e)
+    }
+  }
+  let (picked, refused) = if workspace_channel(ev) { (None, "") } else { connect_run(w, db, owner, ws, picked, fn() -> InboundRun { inbound_run(data, ev, bind, auto, ws=ws, home=home, console_only=console_only) }, now, bound=eff_bound) }
   let made : Array[String] = []
   let begun : Array[Int64] = []
   let said : Array[(Int64, base_codec::Json)] = []
   let eff_quoted = if quoted != "" { quoted } else { ev.quoted }
-  match handle_connect_inbound_in_db(db, data, home, now, ev, auto=auto, made=made, hub_description=local_desc, picked=picked, begun=begun, refused=refused, said=said, quoted=eff_quoted, quoted_text=quoted_text, quoted_files_json=quoted_files_json, own_bots=owner.connect_bots, cfg_json=cfg, on_rows=owner_rows_sink(owner), console_only=Some(console_only)) {
+  match handle_connect_inbound_in_db(db, data, home, now, ev, auto=auto, made=made, hub_description=local_desc, workspace_pick=Some(workspace_pick), picked=picked, begun=begun, refused=refused, said=said, quoted=eff_quoted, quoted_text=quoted_text, quoted_files_json=quoted_files_json, own_bots=owner.connect_bots, cfg_json=cfg, on_rows=owner_rows_sink(owner), console_only=Some(console_only)) {
     Ok(v) => {
       match ack { Some(ch) => { let _ = ch.send(true) }; None => () }
       // Fence 4: `prepared` S_B never self-activates on inbound; real non-bot messages trigger off-actor route-truth check.
@@ -1369,6 +1395,14 @@ struct ConnectPostSent {
 
 // Sends `out`, the post or its words alone, from here or through the station that runs its connect.
 fn ConnectPostSent::send(self : ConnectPostSent, w : World, out : ConnectPostJob, staged_files : Array[String], forwards : Option[PeerForwards]) -> Unit {
+  // (the page of a login on another station is asked of it first, as it is now)
+  match (login_page_ask(w, out), out.plane) {
+    (Some((station, request)), Some(plane)) => peer_work_ask(w, WorkLoginCard(self, out, staged_files.to_imm()), out.stop, plane, station, out.want_ws, request, None, forwards, until=gather_now() + LOGIN_PAGE_WAIT_MS)
+    _ => self.send_shown(w, login_shown(w, out), staged_files, forwards)
+  }
+}
+
+fn ConnectPostSent::send_shown(self : ConnectPostSent, w : World, out : ConnectPostJob, staged_files : Array[String], forwards : Option[PeerForwards]) -> Unit {
   match connect_post_open(out, staged_files) {
     Some(step) => PostedChat(self).go_on(w, step, forwards)
     None => self.posted(w, post_to_own_connect(w, out, staged_files), forwards)
@@ -1568,10 +1602,9 @@ fn try_post_connect_async(
       Err(e) => return Some(Some(text_result(e.message, true)))
     }
   }
-  let about = match prop(args, "about") {
-    Null => None
-    Str(ts) if kind != "" && ts.trim() != "" => Some(ts.trim())
-    _ => return Some(Some(text_result("about needs a state and a message timestamp", true)))
+  let about = match post_about_arg(args, kind) {
+    Ok(v) => v
+    Err(e) => return Some(Some(text_result(e, true)))
   }
   if new_feishu.is_some() && about.is_some() {
     return Some(Some(text_result("about must be the ts of a message in an existing conversation (leave about out when starting a new Feishu chat)", true)))
@@ -1602,9 +1635,10 @@ fn try_post_connect_async(
   let session_model = text_column(sess_row, "model")
   let session_workspace = text_column(sess_row, "workspace")
   let identity = run_as.unwrap_or(run_identity(sql_db::row_val(sess_row, "model"), sql_db::row_val(sess_row, "effort"), sql_db::row_val(sess_row, "runtime")))
-  let card_raw : Option[String] = match prop(args, "card") {
+  let card_arg = effective_card_arg(args)
+  let card_raw : Option[String] = match card_arg {
     Null => None
-    v => match validate_and_serialize_card(v) {
+    v => match validate_and_serialize_card(v, data=owner.data) {
       Ok(s) => Some(s)
       Err(e) => return Some(Some(text_result(e, true)))
     }
@@ -1635,7 +1669,7 @@ fn try_post_connect_async(
   if card_raw.is_some() && about.is_some() {
     return Some(Some(text_result("omit about when posting a new card", true)))
   }
-  match runner_assignee_refusal(db, owner.data, if existing_tid > 0L { Some(sql_db::int64_to_json(existing_tid)) } else { None }, prop(args, "card")) {
+  match runner_assignee_refusal(db, owner.data, if existing_tid > 0L { Some(sql_db::int64_to_json(existing_tid)) } else { None }, card_arg) {
     Ok(None) => ()
     Ok(Some(e)) => return Some(Some(text_result(e, true)))
     Err(e) => return Some(Some(text_result(e.message, true)))

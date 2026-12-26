@@ -1,0 +1,328 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+// Shared non-routed connect identity, directory ownership, and dependency helpers used by
+// `back_chat_stopped_for` (`handover_accounts.pion`) and arrived-stopped reconciliation (`move_arrive.pion`).
+
+fn is_native_connect_id(id : String) -> Bool {
+  id == "" || id == "chat" || id == "stillfail" || id == "ember" || id == station_store::STILLFAIL_CONNECT
+}
+
+fn is_non_routed_connect(kind : String, mode : String) -> Bool {
+  !(kind == "slack" || kind == "feishu") || mode == "single-session"
+}
+
+fn connect_known_pair(raw : String, here : String) -> (String, String) {
+  if raw.starts_with("plugin:") {
+    let rest = raw.slice(7, raw.length())
+    let at = rest.index_of("@")
+    let pid = if at >= 0 { rest.slice(0, at) } else { rest }
+    return (pid, "plugin")
+  }
+  let k = known_of(raw, here)
+  (jstr(k, "id"), jstr(k, "origin"))
+}
+
+fn connect_wire_id(bare : String, origin : String) -> String {
+  if origin != "" { bare + "@" + origin } else { bare }
+}
+
+fn connect_ids_match(a : String, b : String, here : String) -> Bool {
+  let (ab, ao) = connect_known_pair(a, here)
+  let (bb, bo) = connect_known_pair(b, here)
+  if ab == "" || ab != bb { return false }
+  if ao == "plugin" || bo == "plugin" { return ao == bo }
+  ao != "" && bo != "" && ao == bo
+}
+
+fn config_connects_disk(data : String) -> Array[base_codec::Json] {
+  match read_json_disk(data + "/config.json") {
+    Some(cfg) => match jget(cfg, "connects") { Arr(cs) => cs; _ => [] }
+    None => []
+  }
+}
+
+// Collects distinct non-native connect IDs across `sessions`, `thread_sessions`, and `bindings`
+// (matching `handover_out.pion` `connects_there`), sorted deterministically by `(origin, bare)`.
+fn chat_group_connect_ids(db : sql_db::Db, keys : Array[String], here : String) -> Result[Array[String], String] {
+  if keys.length() == 0 { return Ok([]) }
+  let ks_json : Array[base_codec::Json] = []
+  for k in keys { ks_json.push(base_codec::json_str(k)) }
+  let arg = base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ks_json)))
+  let sql = "SELECT connect FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) UNION SELECT connect FROM thread_sessions WHERE session IN (SELECT value FROM json_each(?1)) UNION SELECT connect FROM bindings WHERE session_key IN (SELECT value FROM json_each(?1))"
+  let rows = match db.all(sql, [arg]) { Ok(r) => r; Err(e) => return Err(e.message) }
+  let seen : Map[String, String] = Map::new()
+  let sort_keys : Array[String] = []
+  for r in rows {
+    let raw_cid = match sql_db::row_val(r, "connect") { Str(c) => c; _ => "" }
+    if is_native_connect_id(raw_cid) { continue }
+    let (bare, origin) = connect_known_pair(raw_cid, here)
+    if bare == "" { continue }
+    let sk = origin + "\u{0}" + bare
+    if !seen.contains(sk) {
+      seen.set(sk, raw_cid)
+      sort_keys.push(sk)
+    }
+  }
+  sort_keys.sort()
+  let out : Array[String] = []
+  for sk in sort_keys {
+    match seen.get(sk) {
+      Some(cid) => out.push(cid)
+      None => ()
+    }
+  }
+  Ok(out)
+}
+
+fn remote_connect_agrees(
+  remote_kept : base_codec::Json,
+  bare : String,
+  origin : String,
+  here : String,
+  ws : String,
+  holder : String,
+  claim_kind : String,
+  claim_mode : String,
+) -> Bool {
+  if !(remote_kept is Obj(_)) { return true }
+  let candidates : Array[String] = [connect_wire_id(bare, origin)]
+  if here != "" && origin == here { candidates.push(bare) }
+  else if origin == "" || here == "" { candidates.push(bare) }
+  for cid in candidates {
+    match base_codec::json_get(remote_kept, cid) {
+      Some(rc) if jstr(rc, "station") != "" => {
+        let st = jstr(rc, "station")
+        let desc = jget(rc, "described")
+        let dws = jstr(desc, "workspace")
+        if st == "hub" || st != holder || (dws != "" && dws != ws) {
+          return false
+        }
+        let dkind = jstr(desc, "kind")
+        let dmode = jstr(desc, "mode")
+        if (dkind != "" || dmode != "") && is_non_routed_connect(if dkind != "" { dkind } else { claim_kind }, if dmode != "" { dmode } else { claim_mode }) != is_non_routed_connect(claim_kind, claim_mode) {
+          return false
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+fn local_connect_match(
+  local_connects : Array[base_codec::Json],
+  bare : String,
+  origin : String,
+  here : String,
+  home : String,
+  ws : String,
+) -> Option[base_codec::Json] {
+  for c in local_connects {
+    let cid = jstr(c, "id")
+    if cid == "" { continue }
+    let (cb, co) = connect_known_pair(cid, here)
+    if cb != bare { continue }
+    if origin != co { continue }
+    if connect_ws(c, home) != ws { continue }
+    return Some(c)
+  }
+  None
+}
+
+fn remote_connect_points_elsewhere(
+  remote_kept : base_codec::Json,
+  ws : String,
+  bare : String,
+  origin : String,
+  here : String,
+  local_id~ : String = "",
+) -> Bool {
+  if !(remote_kept is Obj(_)) { return false }
+  let candidates : Array[String] = [connect_wire_id(bare, origin)]
+  if here != "" && origin == here { candidates.push(bare) }
+  else if origin == "" || here == "" { candidates.push(bare) }
+  if local_id != "" && !candidates.contains(local_id) { candidates.push(local_id) }
+  for cid in candidates {
+    match base_codec::json_get(remote_kept, cid) {
+      Some(rc) if jstr(rc, "station") != "" && (here == "" || jstr(rc, "station") != here) => {
+        let dws = jstr(jget(rc, "described"), "workspace")
+        if dws != "" && ws != "" && dws != ws { continue }
+        return true
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+// Returns whether connect `(bare, origin)` is enabled locally in `ws` and not claimed by another station.
+// Plugin connects live in `connects-directory.json` (origin `"plugin"`), never in `config.json.connects`.
+fn connect_usable_here(
+  data : String,
+  here : String,
+  home : String,
+  ws : String,
+  bare : String,
+  origin : String,
+) -> Bool {
+  if bare == "" || ws == "" || here == "" { return false }
+  if origin == "plugin" {
+    return match directory_claim_of(data, ws, bare, "plugin") {
+      Some(claim) => !jtrue(claim, "removed") && jstr(claim, "holder") == here
+      None => false
+    }
+  }
+  let eff_origin = if origin != "" { origin } else { here }
+  let local_connects = config_connects_disk(data)
+  let c = match local_connect_match(local_connects, bare, eff_origin, here, home, ws) {
+    Some(entry) => entry
+    None => return false
+  }
+  if jget(c, "enabled") is Bool(false) { return false }
+  match directory_claim_of(data, ws, bare, eff_origin) {
+    Some(claim) if !jtrue(claim, "removed") => {
+      let holder = jstr(claim, "holder")
+      if holder != "" && holder != here { return false }
+    }
+    _ => ()
+  }
+  let remote_kept = read_json_disk(data + "/remote-connects.json").unwrap_or(base_codec::json_null())
+  if remote_connect_points_elsewhere(remote_kept, ws, bare, eff_origin, here, local_id=jstr(c, "id")) {
+    return false
+  }
+  true
+}
+
+// Inspects deduplicated, deterministically sorted connect IDs for a non-routed connect missing locally.
+// When `host_filter` is `Some(from)` (sender-side `back_chat_stopped_for`), returns a candidate only when
+// `connects-directory.json` confirms `!removed && holder == from` and `remote-connects.json` agrees (fail-closed).
+// When `host_filter` is `None` (receiver-side release check), returns any non-routed connect not usable here.
+fn chat_missing_non_routed_connect_ids(
+  data : String,
+  here : String,
+  home : String,
+  ws : String,
+  raw_cids : Array[String],
+  host_filter~ : Option[String] = None,
+) -> Option[(String, String, String)] {
+  if data == "" || ws == "" || raw_cids.length() == 0 { return None }
+  let local_connects = config_connects_disk(data)
+  let remote_kept = read_json_disk(data + "/remote-connects.json").unwrap_or(base_codec::json_null())
+  for raw_cid in raw_cids {
+    if is_native_connect_id(raw_cid) { continue }
+    let (bare, origin) = connect_known_pair(raw_cid, here)
+    if bare == "" { continue }
+    if origin == "plugin" {
+      match directory_claim_of(data, ws, bare, "plugin") {
+        Some(claim) if jtrue(claim, "removed") => continue
+        Some(claim) => {
+          let holder = jstr(claim, "holder")
+          let label = if jstr(claim, "name") != "" { jstr(claim, "name") } else { bare }
+          let wid = bare + "@plugin"
+          match host_filter {
+            Some(from) => {
+              if holder == from { return Some((wid, label, holder)) }
+            }
+            None => {
+              if holder == here && here != "" { continue }
+              return Some((wid, label, holder))
+            }
+          }
+        }
+        None => match host_filter {
+          Some(_) => ()
+          None => return Some((bare + "@plugin", bare, ""))
+        }
+      }
+      continue
+    }
+    let eff_origin = if origin != "" { origin } else { here }
+    match local_connect_match(local_connects, bare, eff_origin, here, home, ws) {
+      Some(c) => {
+        if !is_non_routed_connect(jstr(c, "kind"), jstr(c, "mode")) { continue }
+        let enabled = !(jget(c, "enabled") is Bool(false))
+        let claimed_elsewhere = match directory_claim_of(data, ws, bare, eff_origin) {
+          Some(claim) if !jtrue(claim, "removed") => {
+            let h = jstr(claim, "holder")
+            h != "" && here != "" && h != here
+          }
+          _ => false
+        }
+        let remote_elsewhere = remote_connect_points_elsewhere(remote_kept, ws, bare, eff_origin, here, local_id=jstr(c, "id"))
+        if enabled && here != "" && !claimed_elsewhere && !remote_elsewhere { continue }
+      }
+      None => ()
+    }
+    match directory_claim_of(data, ws, bare, eff_origin) {
+      Some(claim) if !jtrue(claim, "removed") => {
+        let kind = jstr(claim, "kind")
+        let mode = jstr(claim, "mode")
+        if !is_non_routed_connect(kind, mode) { continue }
+        let holder = jstr(claim, "holder")
+        let label = if jstr(claim, "name") != "" { jstr(claim, "name") } else if kind != "" { kind } else { bare }
+        let wid = connect_wire_id(bare, eff_origin)
+        match host_filter {
+          Some(from) => {
+            if holder == from && remote_connect_agrees(remote_kept, bare, eff_origin, here, ws, holder, kind, mode) {
+              return Some((wid, label, holder))
+            }
+          }
+          None => {
+            if holder == here && here != "" && connect_usable_here(data, here, home, ws, bare, eff_origin) {
+              continue
+            }
+            return Some((wid, label, holder))
+          }
+        }
+      }
+      _ => match host_filter {
+        Some(_) => ()
+        None => {
+          // Ignore remote records belonging explicitly to another workspace.
+          // For local origin, prefer the canonical bare key (matching `remote_post.pion`) before falling back to `<id>@<here>`.
+          // For foreign origin, inspect only the canonical qualified key `<id>@<origin>`.
+          let candidates : Array[String] = []
+          let qual_key = connect_wire_id(bare, eff_origin)
+          if here != "" && eff_origin == here {
+            candidates.push(bare)
+            if qual_key != bare { candidates.push(qual_key) }
+          } else if here != "" && eff_origin != "" {
+            candidates.push(qual_key)
+          } else {
+            candidates.push(qual_key)
+            if bare != qual_key { candidates.push(bare) }
+            if !candidates.contains(raw_cid) { candidates.push(raw_cid) }
+          }
+          let mut rc_opt : Option[base_codec::Json] = None
+          for cid in candidates {
+            match base_codec::json_get(remote_kept, cid) {
+              Some(rc) => {
+                let dws = jstr(jget(rc, "described"), "workspace")
+                if dws != "" && ws != "" && dws != ws { continue }
+                rc_opt = Some(rc)
+                break
+              }
+              None => ()
+            }
+          }
+          match rc_opt {
+            Some(rc) => {
+              let st = jstr(rc, "station")
+              let desc = jget(rc, "described")
+              if st == "hub" || !is_non_routed_connect(jstr(desc, "kind"), jstr(desc, "mode")) {
+                continue
+              }
+              return Some((connect_wire_id(bare, eff_origin), if jstr(desc, "name") != "" { jstr(desc, "name") } else { bare }, st))
+            }
+            None => {
+              return Some((connect_wire_id(bare, eff_origin), bare, ""))
+            }
+          }
+        }
+      }
+    }
+  }
+  None
+}

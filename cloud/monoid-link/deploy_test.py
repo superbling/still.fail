@@ -89,6 +89,7 @@ class MonoidLinkDeployTests(unittest.TestCase):
             self.assertIn("env.CLI_ASSETS", output)
             self.assertIn("env.CONNECT_RATE_LIMITER", output)
             self.assertIn("env.PAIR_RATE_LIMITER", output)
+            self.assertIn("env.GUEST_SIGNUP_LIMITER", output)
             self.assertIn("env.CF_VERSION_METADATA", output)
             self.assertIn("--dry-run: exiting now.", output)
 
@@ -217,13 +218,13 @@ new_sqlite_classes = ["UserDO"]
 
         extra_ratelimit = copy.deepcopy(base)
         extra_ratelimit["ratelimits"].append(
-            {"name": "EXTRA_RATE_LIMITER", "namespace_id": "1003", "simple": {"limit": 10, "period": 60}}
+            {"name": "EXTRA_RATE_LIMITER", "namespace_id": "1004", "simple": {"limit": 10, "period": 60}}
         )
         mutations.append(("extra ratelimit binding", extra_ratelimit))
 
         fewer_ratelimits = copy.deepcopy(base)
-        fewer_ratelimits["ratelimits"] = fewer_ratelimits["ratelimits"][:1]
-        mutations.append(("missing second ratelimit binding", fewer_ratelimits))
+        fewer_ratelimits["ratelimits"] = fewer_ratelimits["ratelimits"][:2]
+        mutations.append(("missing third ratelimit binding", fewer_ratelimits))
 
         reordered_ratelimits = copy.deepcopy(base)
         reordered_ratelimits["ratelimits"] = list(reversed(reordered_ratelimits["ratelimits"]))
@@ -299,7 +300,7 @@ new_sqlite_classes = ["UserDO"]
                     **rendered_base,
                     "ratelimits": [
                         *copy.deepcopy(rendered_base["ratelimits"]),
-                        {"name": "EXTRA", "namespace_id": "1003", "simple": {"limit": 1, "period": 60}},
+                        {"name": "EXTRA", "namespace_id": "1004", "simple": {"limit": 1, "period": 60}},
                     ],
                 },
             ),
@@ -313,6 +314,7 @@ new_sqlite_classes = ["UserDO"]
                             "simple": {"limit": True, "period": 60},
                         },
                         copy.deepcopy(rendered_base["ratelimits"][1]),
+                        copy.deepcopy(rendered_base["ratelimits"][2]),
                     ],
                 },
             ),
@@ -326,6 +328,7 @@ new_sqlite_classes = ["UserDO"]
                             **rendered_base["ratelimits"][1],
                             "simple": {"limit": 20, "period": False},
                         },
+                        copy.deepcopy(rendered_base["ratelimits"][2]),
                     ],
                 },
             ),

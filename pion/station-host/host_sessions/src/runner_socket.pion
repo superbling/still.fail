@@ -38,6 +38,9 @@ struct RunnerSocket {
   mut mark : String
   mut told : Bool
   mut marks : String
+  // Which run of the runner it said this is, as it leaves it where the system ends it (stop_ended.pion): "" for one that
+  // leaves nothing.
+  mut run : String
   // The names of the writes not known to be read, and of those read since the last ack, told with the next
   // (`RunnerNames`).
   written : Array[String]
@@ -123,17 +126,17 @@ fn RunnerSocket::send(self : RunnerSocket, line : String) -> Result[Unit,String]
 fn runner_sent(fd : Int, line : String, cut : Bool) -> Option[RunnerBreak] {
   let line = if cut { "\n" + line } else { line }
   let length = line.to_bytes().length().to_int64()
-  let went = ptr_alloc(8L)
-  let said = host_runner_send(fd,line.as_cstr(),length,went)
-  let sent = ptr_read_i64(went,0L)
-  ptr_free(went)
+  let went = unsafe { ptr_alloc(8L) }
+  let said = unsafe { host_runner_send(fd,line.as_cstr(),length,went) }
+  let sent = unsafe { ptr_read_i64(went,0L) }
+  unsafe { ptr_free(went) }
   if said == 0 { return None }
   // (nothing went: a line cut before is cut still)
   Some(RunnerBreak::{unsent:sent < length - 1L,cut:if sent == 0L { cut } else { sent > (if cut { 1L } else { 0L }) },late:said == 1})
 }
 
 fn runner_send(fd : Int, line : String) -> Result[Unit,String] {
-  if host_runner_write(fd,line.as_cstr(),line.to_bytes().length().to_int64()) < 0 { Err(RUNNER_LINE_LOST) } else { Ok(()) }
+  if (unsafe { host_runner_write(fd,line.as_cstr(),line.to_bytes().length().to_int64()) }) < 0 { Err(RUNNER_LINE_LOST) } else { Ok(()) }
 }
 
 // A runner attached (`runner_linked`) and not read yet: what is handed to the thread that follows it, which opens its
@@ -148,7 +151,7 @@ struct RunnerLinked {
 fn RunnerLinked::open(self : RunnerLinked, w : World) -> Result[RunnerSocket,String] {
   let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,self.stop)
   let reactor = match opened { Ok(r) => r; Err(e) => { tcp_close(w,self.fd); if self.exit_handle >= 0 { tcp_close(w,self.exit_handle) }; return Err(e) } }
-  let link = RunnerSocket::{pid:self.pid,exit_handle:self.exit_handle,fd:self.fd,reactor:reactor,parts:pieces::Pieces::new(),queue:station_common::FifoQueue::new(),out_from:-1L,taken:0L,err:0L,keep:-1L,kept:-1L,unheard:false,mark:"",told:false,marks:"",written:[],read:[],broke:None}
+  let link = RunnerSocket::{pid:self.pid,exit_handle:self.exit_handle,fd:self.fd,reactor:reactor,parts:pieces::Pieces::new(),queue:station_common::FifoQueue::new(),out_from:-1L,taken:0L,err:0L,keep:-1L,kept:-1L,unheard:false,mark:"",told:false,marks:"",run:"",written:[],read:[],broke:None}
   if !reactor.add(w,self.fd,1,net::EV_READ) { let _ = link.close(w); return Err(RUNNER_NOT_ATTACHED) }
   Ok(link)
 }
@@ -215,9 +218,9 @@ fn runner_link(w : World, socket : String, pid : Int, stop : host_runtime::Cance
 // The runner `pid` serving on `socket` attached, to be read on the thread that opens it (`RunnerLinked::open`).
 fn runner_linked(w : World, socket : String, pid : Int, stop : host_runtime::CancelToken) -> Result[RunnerLinked,String] {
   if pid<2 { return Err("invalid runner id") }
-  let fd = host_runner_connect(socket.as_cstr(),pid)
+  let fd = unsafe { host_runner_connect(socket.as_cstr(),pid) }
   if fd < 0 { return Err("cannot connect to agent runner") }
-  let linked = RunnerLinked::{pid:pid,exit_handle:host_runner_exit_handle(fd),fd:fd,stop:stop}
+  let linked = RunnerLinked::{pid:pid,exit_handle:unsafe { host_runner_exit_handle(fd) },fd:fd,stop:stop}
   if runner_send(fd,RunnerCommand::{op:"attach",signal:None,group:None}.to_json()+"\n").is_err() { let _ = linked.close(w); return Err(RUNNER_NOT_ATTACHED) }
   Ok(linked)
 }
@@ -248,6 +251,7 @@ fn RunnerSocket::frame(self : RunnerSocket, w : World, raw : Bytes) -> Result[Un
         match prop(j,"out") { Num(n,_) if n >= 0.0 && self.out_from < 0L => self.out_from = n.to_int64(); _ => () }
         match prop(j,"keep") { Num(n,_) if n >= 0.0 => self.kept = n.to_int64(); _ => () }
         self.marks_said(prop(j,"marks"),prop(j,"read"))
+        self.run = field(j,"run")
       }
       Err(_) => ()
     }
@@ -344,7 +348,7 @@ fn runner_close_fds(w : World, pid : Int, fd : Int, exit_handle : Int, cut~ : Bo
   let done = RunnerCommand::{op:"done",signal:None,group:None}
   let wrote_ok = runner_sent(fd,signal.to_json()+"\n"+done.to_json()+"\n",cut).is_none()
   if wrote_ok {
-    host_runner_wait_exit(exit_handle)
+    unsafe { host_runner_wait_exit(exit_handle) }
   } else if exit_handle >= 0 {
     tcp_close(w,exit_handle)
   }

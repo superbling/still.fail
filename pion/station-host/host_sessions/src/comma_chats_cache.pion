@@ -142,19 +142,19 @@ fn chats_kept_stands(k : ChatsKept, db : sql_db::Db, dv : Option[Int64]) -> Bool
 // Lets go of what can never be answered again: kept before a chat was written since (`outflow_chats_write_gen`), and,
 // with `reads` (the connection the keeper reads on), past the window with another process's commit to its file since
 // (or, with no token, another version of the connection it was read on). One nothing moved under is kept whatever its
-// age. What `reads` is asked is asked outside the cache's lock (`with_cache`), the file's stamp once a token.
-fn chats_prune_in(with_cache : ((ChatsCache) -> Unit) -> Unit, now_ms : Int64, reads : Option[sql_db::Db]) -> Unit {
+// age. What `reads` is asked is asked outside the cache's lock, the file's stamp once a token.
+fn chats_prune(cache : Mutex[ChatsCache], now_ms : Int64, reads : Option[sql_db::Db]) -> Unit {
   let gen = sql_db::outflow_chats_write_gen()
   let db = match reads {
     Some(d) if !d.is_closed() => d
     _ => {
-      with_cache(fn(c : ChatsCache) -> Unit { c.retain(fn(k : ChatsKept) -> Bool { k.chat_gen == gen }) })
+      cache.with_lock(fn(c : ChatsCache) -> Unit { c.retain(fn(k : ChatsKept) -> Bool { k.chat_gen == gen }) })
       return
     }
   }
   let tokens : Array[(String, Int)] = []
   let mut any_versioned = false
-  with_cache(fn(c : ChatsCache) -> Unit {
+  cache.with_lock(fn(c : ChatsCache) -> Unit {
     c.retain(fn(k : ChatsKept) -> Bool { k.chat_gen == gen })
     for k in c.kept {
       if chats_kept_fresh(k, now_ms) { continue }
@@ -169,13 +169,14 @@ fn chats_prune_in(with_cache : ((ChatsCache) -> Unit) -> Unit, now_ms : Int64, r
     }
   })
   if tokens.length() == 0 && !any_versioned { return }
-  let ok_tokens : Array[(String, Int)] = []
-  for t in tokens { if db.external_unchanged(t.0, t.1) { ok_tokens.push(t) } }
+  let unchanged : Array[(String, Int)] = []
+  for t in tokens { if db.external_unchanged(t.0, t.1) { unchanged.push(t) } }
+  let ok_tokens = unchanged.take_imm()
   let dv = if any_versioned { usage_data_version(db) } else { None }
   let conn_id = db.handle_id()
   // (a chat written meanwhile lets go of what was kept before it too)
   let gen1 = sql_db::outflow_chats_write_gen()
-  with_cache(fn(c : ChatsCache) -> Unit {
+  cache.with_lock(fn(c : ChatsCache) -> Unit {
     c.retain(fn(k : ChatsKept) -> Bool {
       if k.chat_gen != gen1 { return false }
       if chats_kept_fresh(k, now_ms) { return true }
@@ -189,11 +190,6 @@ fn chats_prune_in(with_cache : ((ChatsCache) -> Unit) -> Unit, now_ms : Int64, r
       }
     })
   })
-}
-
-fn ChatsCache::prune_stale(self : ChatsCache, now_ms : Int64, reads : Option[sql_db::Db]) -> Unit {
-  if self.kept.length() == 0 { return }
-  chats_prune_in(fn(f : (ChatsCache) -> Unit) -> Unit { f(self) }, now_ms, reads)
 }
 
 /// What an `outflowChats` answer of the workspace `ws` (`home`: and of no workspace) is asked by, but for the asker's
@@ -239,22 +235,10 @@ fn comma_chats_cache_key(
 }
 
 /// The `outflowChats` asked under `key`, kept as it is answered. `fill` reads it (the answer, and whether it changed
-/// the store on `db` itself as it read: then not kept).
-fn ChatsCache::answer(
-  self : ChatsCache,
-  db : sql_db::Db,
-  data : String,
-  key : String,
-  now_ms : Int64,
-  fill : () -> Result[(String, Bool), String],
-) -> Result[String, String] {
-  chats_answer_in(fn(f : (ChatsCache) -> Unit) -> Unit { f(self) }, db, data, key, now_ms, fill)
-}
-
-/// `ChatsCache::answer` on the cache `with_cache` hands its body (under a lock, where it is shared): what is read of
-/// the store or the files is read outside it, the cache only looked at and kept in it.
-fn chats_answer_in(
-  with_cache : ((ChatsCache) -> Unit) -> Unit,
+/// the store on `db` itself as it read: then not kept). What is read of the store or the files is read outside the
+/// cache's lock, the cache only looked at and kept in it.
+fn chats_answer(
+  cache : Mutex[ChatsCache],
   db : sql_db::Db,
   data : String,
   key : String,
@@ -272,7 +256,7 @@ fn chats_answer_in(
   if sql_db::outflow_chats_committing() { return fill_only() }
   let mut hit : Option[String] = None
   let mut aged : Option[ChatsKept] = None
-  with_cache(fn(c : ChatsCache) -> Unit {
+  cache.with_lock(fn(c : ChatsCache) -> Unit {
     // (what no ask can be answered by again goes first: of another store, other people files or config, or before a
     // chat was written; one only past the window is looked at as it is asked)
     c.retain(fn(k : ChatsKept) -> Bool { k.path == path && k.aux == aux && k.chat_gen == gen0 })
@@ -294,7 +278,7 @@ fn chats_answer_in(
     Some(k) => {
       let dv = match k.ext_token { Some(_) => None; None => usage_data_version(db) }
       let stands = chats_kept_stands(k, db, dv) && !sql_db::outflow_chats_committing() && sql_db::outflow_chats_write_gen() == gen0
-      with_cache(fn(c : ChatsCache) -> Unit {
+      cache.with_lock(fn(c : ChatsCache) -> Unit {
         if stands {
           for i in 0..<c.kept.length() {
             let now = c.kept[i]
@@ -339,7 +323,7 @@ fn chats_answer_in(
   } else {
     None
   }
-  with_cache(fn(c : ChatsCache) -> Unit { c.keep(key, last) })
+  cache.with_lock(fn(c : ChatsCache) -> Unit { c.keep(key, last) })
   Ok(answer)
 }
 
@@ -367,7 +351,7 @@ fn CommaReadCache::usage_answer(
   args : base_codec::Json,
   fill : () -> Result[(String, Bool), String],
 ) -> Result[String, String] {
-  usage_answer_in(fn(f : (UsageCache) -> Unit) -> Unit { self.usage.with_lock(fn(c : UsageCache) -> Unit { f(c) }) }, db, data, ws, home, args, fill)
+  usage_answer(self.usage, db, data, ws, home, args, fill)
 }
 
 fn CommaReadCache::chats_answer(
@@ -378,11 +362,11 @@ fn CommaReadCache::chats_answer(
   now_ms : Int64,
   fill : () -> Result[(String, Bool), String],
 ) -> Result[String, String] {
-  chats_answer_in(fn(f : (ChatsCache) -> Unit) -> Unit { self.chats.with_lock(fn(c : ChatsCache) -> Unit { f(c) }) }, db, data, key, now_ms, fill)
+  chats_answer(self.chats, db, data, key, now_ms, fill)
 }
 
 fn CommaReadCache::prune_stale(self : CommaReadCache, now_ms : Int64, reads : Option[sql_db::Db]) -> Unit {
-  chats_prune_in(fn(f : (ChatsCache) -> Unit) -> Unit { self.chats.with_lock(fn(c : ChatsCache) -> Unit { f(c) }) }, now_ms, reads)
+  chats_prune(self.chats, now_ms, reads)
 }
 
 fn CommaReadCache::clear(self : CommaReadCache) -> Unit {

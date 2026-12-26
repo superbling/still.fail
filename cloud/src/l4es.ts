@@ -15,6 +15,8 @@ import { serveRelease, upstreamRelease } from "./releases.ts";
 import type { Directory } from "./directory";
 import type { L4esAccess, ManagedSize, ManagedSystem, Unstarted } from "./directory/l4es";
 import { MANAGED_SIZES, MANAGED_SYSTEMS } from "./directory/l4es";
+import { DirectoryError } from "./directory/types";
+import { cloudEnterprise } from "./enterprise";
 import type { Env } from "./env";
 import { validKeyHex } from "./grants";
 import { hubBearerToken, readRequestBytes, sha256B64Url } from "./hub-identity";
@@ -200,22 +202,65 @@ export async function finishL4esConnect(dir: DurableObjectStub<Directory>, sub: 
   };
   if (!SCOPES.every((s) => granted.includes(s))) return unkept(reply({ error: "l4es_scope" }, 409));
   if (!positiveId(workspace_id) || typeof workspace_name !== "string" || !workspace_name.trim() || workspace_name.length > 256) return unkept(unavailable());
+  let saved: Awaited<ReturnType<DurableObjectStub<Directory>["l4esConnect"]>>;
   try {
-    const said = await dir.l4esConnect(sub, workspace, { url: issuer.origin, org_id: workspace_id, org_name: workspace_name, token: token.access_token });
-    // (connecting again replaced a token: given back now)
-    await revokeRetired(env);
-    return said;
+    saved = await dir.l4esConnect(
+      sub,
+      workspace,
+      { url: issuer.origin, org_id: workspace_id, org_name: workspace_name, token: token.access_token },
+      { structured: true },
+    );
   } catch (error) {
-    await revoke(issuer.origin, token.access_token, env);
+    // Mixed-version New Worker x Old Directory: older DO throws coded pre-commit refusals instead of returning `{ saved: false }`.
+    // Revoke only on confirmed coded Directory refusals, never on transport or post-commit errors.
+    if (isPreCommitDirectoryRefusal(error)) {
+      await revoke(issuer.origin, token.access_token, env);
+    }
     throw error;
   }
+  if ("saved" in saved && saved.saved === false) {
+    await revoke(issuer.origin, token.access_token, env);
+    return reply({ error: saved.internal ? "internal_error" : saved.error }, saved.internal ? 500 : saved.status);
+  }
+  // (connecting again replaced a token: given back now; best effort because the minute cron retries l4es_retired)
+  await revokeRetiredBestEffort(env, "l4esConnect");
+  return { l4es: saved.l4es };
+}
+
+/** Pre-commit Directory refusal codes that an older Directory DO throws from `l4esConnect` (never transport or post-commit errors). */
+const L4ES_PRECOMMIT_CODES = new Set([
+  "forbidden",
+  "workspace_not_found",
+  "workspace_deleted",
+  "workspace_suspended",
+  "org_suspended",
+  "byod_forbidden",
+  "l4es_in_use",
+]);
+
+function isPreCommitDirectoryRefusal(error: unknown): boolean {
+  if (error instanceof DirectoryError) return true;
+  if (!(error instanceof Error)) return false;
+  const code = error.message;
+  if (L4ES_PRECOMMIT_CODES.has(code)) return true;
+  const extra = cloudEnterprise().extraErrorStatus;
+  return Boolean(extra && Object.hasOwn(extra, code));
 }
 
 /** `DELETE /v1/workspaces/:id/l4es`: the binding dropped, its token given back to L4ES (`revokeRetired`). */
 export async function disconnectL4es(dir: DurableObjectStub<Directory>, sub: string, workspace: string, env: Env): Promise<{ l4es: null }> {
   const said = await dir.l4esDisconnect(sub, workspace);
-  await revokeRetired(env);
+  await revokeRetiredBestEffort(env, "l4esDisconnect");
   return said;
+}
+
+/** Best-effort revocation of retired L4ES tokens after a binding change commits (the minute cron retries failures). */
+async function revokeRetiredBestEffort(env: Env, after: string): Promise<void> {
+  try {
+    await revokeRetired(env);
+  } catch (error) {
+    console.error(`revokeRetired: failed after ${after}`, error);
+  }
 }
 
 /** One token given back to the L4ES at `url` (RFC 7009): true once L4ES answered for it. */

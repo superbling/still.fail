@@ -73,6 +73,7 @@ while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
   next "n-$sid"
   printf '%s %s %s\\n' "$FAKE_STATION" "$tok" "$line" >> "$FAKE_OUT/prompts.log"
+  case "$line" in *hold-this-turn*) while [ -e "$FAKE_OUT/hold" ]; do /bin/sleep 0.05; done ;; esac
   say '{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"default","tools":[],"mcp_servers":[]}'
   to=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*thread=\\\\"\\([^\\\\]*\\)\\\\".*/\\1/p')
   if [ -n "$to" ]; then printf '%s' "$to" > "$FAKE_OUT/to-$sid"; else to=$(/bin/cat "$FAKE_OUT/to-$sid" 2>/dev/null); fi
@@ -147,6 +148,18 @@ export function createHandoverLiveHarness() {
   const children: ChildProcess[] = [];
   const closers: (() => void)[] = [];
 
+  const killRunners = (d: string) => {
+    const runners = join(d, "run", "runners");
+    if (!existsSync(runners)) return;
+    for (const f of readdirSync(runners).filter((n) => n.endsWith(".json"))) {
+      try {
+        const info = JSON.parse(readFileSync(join(runners, f), "utf8"));
+        if (isSafePid(info.pgid)) try { process.kill(-info.pgid, "SIGKILL"); } catch {}
+        if (isSafePid(info.runner)) try { process.kill(info.runner, "SIGKILL"); } catch {}
+      } catch {}
+    }
+  };
+
   const cleanup = async () => {
     for (const c of closers.splice(0).reverse()) {
       try { c(); } catch {}
@@ -157,15 +170,7 @@ export function createHandoverLiveHarness() {
     }
     await Promise.all(left.map((c) => (c.exitCode === null && c.signalCode === null ? new Promise<void>((r) => c.once("exit", () => r())) : undefined)));
     for (const d of dirs) {
-      const runners = join(d, "run", "runners");
-      if (!existsSync(runners)) continue;
-      for (const f of readdirSync(runners).filter((n) => n.endsWith(".json"))) {
-        try {
-          const info = JSON.parse(readFileSync(join(runners, f), "utf8"));
-          if (isSafePid(info.pgid)) try { process.kill(-info.pgid, "SIGKILL"); } catch {}
-          if (isSafePid(info.runner)) try { process.kill(info.runner, "SIGKILL"); } catch {}
-        } catch {}
-      }
+      killRunners(d);
     }
     if (process.env.STATION_KEEP !== "1") {
       for (const d of dirs) {
@@ -344,5 +349,13 @@ export function createHandoverLiveHarness() {
     return { dirs: dirsList, launched, out, path, plane: p, peers, logs, moveChat, chatOn };
   }
 
-  return { launch, startCluster, cleanup };
+  // The machine of station `l` loses power: the station, its runners and what they run, at once and told nothing.
+  const cutPower = async (data: string, l: Launched) => {
+    const gone = new Promise<void>((r) => l.child.once("exit", () => r()));
+    if (isSafePid(l.child.pid)) l.child.kill("SIGKILL");
+    await gone;
+    killRunners(data);
+  };
+
+  return { launch, startCluster, cleanup, cutPower };
 }

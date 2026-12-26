@@ -530,8 +530,10 @@ test "控制中心 says how long it has been seen; its 连接 row pressed, the v
   if !(r.t.find("JPEG") is Some(_)) { panic("assertion failed at screen_panel_wbtest.mbt:542: expected true") }
   if !(r.t.find("ScreenCaptureKit") is Some(_)) { panic("assertion failed at screen_panel_wbtest.mbt:543: expected true") }
   if !(r.t.find(tr("web-pages.screen.stat.hardware")) is Some(_)) { panic("assertion failed at screen_panel_wbtest.mbt:544: expected true") }
+  let key = r.t.get(.Button, label=tr("web-pages.screen.stat.copy")).rect
   r.tap_label(tr("web-pages.screen.stat.copy"))
   r.t.draw()
+  if r.t.get(.Button, label=tr("web-pages.screen.stat.copied")).rect != key { panic("said to be copied, its key elsewhere or of another width") }
   let said = match codec::parse_json(r.t.clipboard()) { Ok(v) => v, Err(_) => halt::saying("not JSON", loc="src/sfpages/screen_panel_wbtest.mbt:547:110-547:134@stillfail") }
   if !(settings::text(Some(said), "picture") == "1280x720") { panic("assert_eq failed at screen_panel_wbtest.mbt:548") }
   if !(settings::text(Some(said), "codec") == "jpeg") { panic("assert_eq failed at screen_panel_wbtest.mbt:549") }
@@ -1210,10 +1212,10 @@ test "录屏: started, with the panel in use, and ended" {
   r.t.draw()
   if !(r.t.find(tr("web-pages.screen.debug.recordStart")) is Some(_)) { panic("assertion failed at screen_panel_wbtest.mbt:1126: expected true") }
   let (sess, d) = (r.sess(), r.ui().logs)
-  debug_record_pressed(sess, d, false)
+  debug_record_pressed(sess, d)
   if !(settings::text(Some(r.told("screen.recordStart")[0]), "panel") == "inner") { panic("assert_eq failed at screen_panel_wbtest.mbt:1129") }
   if !(d.recording.get()) { panic("assertion failed at screen_panel_wbtest.mbt:1130: expected true") }
-  debug_record_pressed(sess, d, true)
+  debug_record_pressed(sess, d)
   if !(r.told("screen.recordStop").length() == 1) { panic("assert_eq failed at screen_panel_wbtest.mbt:1132") }
   if !(!d.recording.get()) { panic("assertion failed at screen_panel_wbtest.mbt:1133: expected true") }
   screen_done(r.t)
@@ -1321,6 +1323,46 @@ test "＋ opens a new tab at once, by an id made here, before its station answer
     sfbase::Page::Screen(at) => { if !(at.screen == ("browser:" + id)) { panic("assert_eq failed at screen_panel_wbtest.mbt:1292") } }
     _ => { panic("abort: fail at screen_panel_wbtest.mbt:1293: expected the new tab shown at once") }
   }
+  screen_done(r.t)
+}
+
+///|
+/// `v` (a station's screens, its terminals) as the station said it in a run before, its answer not here in this one yet.
+fn said_last(v : codec::Json) -> codec::Json {
+  guard v is codec::Json::Object(m) else { return v }
+  let said = m.copy()
+  said.set("confirmed", codec::Json::False)
+  codec::Json::Object(said)
+}
+
+///|
+test "a browser's tabs before its station answers in this run: the one pressed is shown at once; the ＋ and each × are there as it said last, and they, ⌘T and ⌘W say what they wait for, none made or closed till it answers" {
+  let r = screen_rig(w=1280.0, h=800.0, platform=0, screen="browser:u_mail", screens=said_last(browser_screens()))
+  r.state("live", more=({ let pairs : Array[(String, codec::Json)] = [("kind", codec::Json::String("browser")), ("openUrl", codec::Json::True), ("userTab", codec::Json::True)]; collections::ordered_map_from_array(pairs) }))
+  r.config()
+  r.frame(1000.0)
+  let tabs = view_tabs(r.sess())
+  if !tabs.1 || !collections::arr_any(tabs.0, fn(t) { t.current && t.close is Some(_) }) { panic("its ＋ and the shown one's × as it said last") }
+  let key = fn(k : String, code : String) {
+    r.key_in(true, k, code, mod_meta)
+    r.key_in(false, k, code, mod_meta)
+  }
+  for x in [
+    ("＋", fn() { r.tap_label(tr("web-pages.screen.newTab")) }),
+    ("×", fn() { r.tap_label(tr("web-pages.screen.closeTab")) }),
+    ("⌘T", fn() { key("t", "KeyT") }),
+    ("⌘W", fn() { key("w", "KeyW") }),
+  ] {
+    let (what, press) = x
+    sfbase::toast_later("")
+    press()
+    r.t.run_for(ui::move_most_ms)
+    if sfbase::toast_words() != sf::t("web-pages.remote.connectWaiting", args=[("name", "st-1")]) { panic(what + " says what it waits for: " + sfbase::toast_words()) }
+    if !r.told("screen.openBrowser").is_empty() || !r.told("screen.close").is_empty() { panic(what + ": none made, none closed") }
+  }
+  r.tap_label("GitHub")
+  r.t.run_for(ui::move_most_ms)
+  if !(sfbase::app.nav.top() is .Screen(at) && at.screen == "browser:u_gh") { panic("the tab pressed is shown") }
   screen_done(r.t)
 }
 
@@ -1841,18 +1883,259 @@ test "切换远程会话: terminal only shows 新建终端 directly; browser onl
 }
 
 ///|
-test "terminal 控制中心: 切换远程会话 shows 新建 submenu with 新建终端 and 新建浏览器" {
+/// 切换远程会话 of a browser's tab on a Mac, its station not heard in this run yet (what it said last: its display, the
+/// tab shown, terminal term-1), `words` chosen in its menus one after the other: the page shown after them, what was
+/// said, and how many new tabs the station was asked for.
+fn switch_said_last(words : Array[String]) -> (sfbase::Page, String, Int) {
+  let r = screen_rig(w=1280.0, h=800.0, platform=0, screen="browser:u_mail", screens=said_last(switch_screens(true, true)), terminals=said_last(switch_terminals(true)))
+  sfbase::toast_later("")
+  r.state("live", more=collections::ordered_map_from_array([("kind", codec::Json::String("browser")), ("openUrl", codec::Json::True), ("userTab", codec::Json::True)]))
+  r.config()
+  r.frame(1000.0)
+  r.tap_label(tr("web-pages.remote.switchSession"))
+  for w in words {
+    r.t.run_for(ui::move_most_ms)
+    to_sheet_rest(r.t)
+    r.t.tap_text(w)
+  }
+  r.t.run_for(ui::move_most_ms)
+  let out = (sfbase::app.nav.top(), sfbase::toast_words(), r.told("screen.openBrowser").length())
+  screen_done(r.t)
+  out
+}
+
+///|
+test "切换远程会话 before its station answers in this run: what it said last is there at one press and opens at the next, a new terminal too; a new browser tab says what it waits for" {
+  let shown = switch_said_last(["Willow 的屏幕"])
+  if !(shown.0 is .Screen(at) && at.screen == "desktop" && at.title == "Willow 的屏幕" && !at.until_gone) { panic("the display opens at once") }
+  let term = switch_said_last(["station"])
+  if !(term.0 is .Terminal(at) && at.terminal == "term-1" && !at.watch) { panic("its terminal opens at once") }
+  let new_term = switch_said_last([tr("web-pages.remote.newSession"), tr("web-pages.terminal.new")])
+  if !(new_term.0 is .Terminal(at) && at.terminal == "new") { panic("a new terminal opens at once") }
+  let new_tab = switch_said_last([tr("web-pages.remote.newSession"), tr("web-pages.remote.newBrowser")])
+  if !(new_tab.0 is .Screen(at) && at.screen == "browser:u_mail") { panic("the tab shown stays") }
+  if new_tab.2 != 0 { panic("no new tab is asked for before its station answers") }
+  if new_tab.1 != sf::t("web-pages.remote.connectWaiting", args=[("name", "st-1")]) { panic("said what it waits for: " + new_tab.1) }
+}
+
+///|
+/// What the core says of station capability `name` (`screens`, `terminals`) where the station has said nothing (`denied`:
+/// where it lets the person in to none of it): an empty list, and what the person's role lets them do all the same.
+fn switch_nothing(name : String, denied : Bool) -> codec::Json {
+  let role = if name == "terminals" { "open" } else { "control" }
+  codec::Json::Object(collections::ordered_map_from_array([(name, codec::Json::Array([])), (role, codec::Json::True), ("known", codec::Json::False), ("confirmed", codec::Json::False), ("outdated", codec::Json::False), ("denied", if denied { codec::Json::True } else { codec::Json::False })]))
+}
+
+///|
+/// A browser's tab on a Mac whose station says `terms` and `screens` as they change, 切换远程会话 not pressed yet.
+fn switch_saying(terms : signals::Signal[codec::Json], screens : signals::Signal[codec::Json]) -> ScreenRig {
+  let r = screen_rig(w=1280.0, h=800.0, platform=0, screen="browser:u_mail", said=fn(name) { Some(if name == "terminals" { terms.get() } else { screens.get() }) })
+  sfbase::toast_later("")
+  r.state("live", more=collections::ordered_map_from_array([("kind", codec::Json::String("browser")), ("openUrl", codec::Json::True), ("userTab", codec::Json::True)]))
+  r.config()
+  r.frame(1000.0)
+  r
+}
+
+///|
+/// The station's next word `v` of one of its lists (switch_saying's `terms`, `screens`), told as the core's client tells
+/// one: an answer, so what it brings (the tab's ×) is there at once.
+fn switch_told(list : signals::Signal[codec::Json], v : codec::Json) -> Unit {
+  view::answering(fn() { list.set(v) })
+}
+
+///|
+/// `said`, what a station says of its `name` (`screens`, `terminals`), with those of its list alone that `keep` keeps.
+fn switch_only(said : codec::Json, name : String, keep : (codec::Json) -> Bool) -> codec::Json {
+  guard said is codec::Json::Object(m) else { panic("what its station says of its " + name) }
+  m.set(name, codec::Json::Array(collections::arr_filter(settings::items(Some(said), name), keep)))
+  said
+}
+
+///|
+/// Whether a station's screen `sc` is a tab of its browser.
+fn switch_tab(sc : codec::Json) -> Bool {
+  settings::text(Some(sc), "kind") == "browser"
+}
+
+///|
+/// 切换远程会话 pressed in `r`, `ms` later: which of a display, a terminal, a new terminal and a new tab its menu offers, or
+/// that there is none.
+fn switch_offers(r : ScreenRig, ms : Double) -> String {
+  r.tap_label(tr("web-pages.remote.switchSession"))
+  r.t.run_for(ms)
+  switch_shown(r)
+}
+
+///|
+/// What switch_offers says, of the menu as it is now.
+fn switch_shown(r : ScreenRig) -> String {
+  to_sheet_rest(r.t)
+  if !sf::presenting() { return "none" }
+  let drawn = collections::arr_map(r.t.text_runs(), fn(x) { x.text })
+  collections::arr_filter(["Willow 的屏幕", "station", tr("web-pages.remote.openBrowser"), tr("web-pages.remote.newSession"), tr("web-pages.terminal.new"), tr("web-pages.remote.newBrowser")], fn(w) { drawn.contains(w) }).join(", ")
+}
+
+///|
+test "切换远程会话 where the station lets the person in to none of its terminals: its screens and its browser are there and stay, no terminal among them; refused as it is open, it closes and opens again with the rest" {
+  let terms = signals::signal(switch_nothing("terminals", true))
+  let screens = signals::signal(switch_screens(true, true))
+  let r = switch_saying(terms, screens)
+  let rest = "Willow 的屏幕, 浏览器, 新建浏览器"
+  let now = switch_offers(r, 1000.0)
+  if now != rest { panic("terminals refused: " + now) }
+  r.t.tap_text("Willow 的屏幕")
+  r.t.run_for(ui::move_most_ms)
+  if !(sfbase::app.nav.top() is .Screen(at) && at.screen == "desktop") { panic("its display opens") }
+  screen_done(r.t)
+  let terms = signals::signal(said_last(switch_terminals(true)))
+  let screens = signals::signal(said_last(switch_screens(true, true)))
+  let r = switch_saying(terms, screens)
+  let now = switch_offers(r, 1000.0)
+  if now != "Willow 的屏幕, station, 浏览器, 新建" { panic("what it said last: " + now) }
+  switch_told(screens, switch_screens(true, true))
+  switch_told(terms, switch_nothing("terminals", true))
+  r.t.run_for(ui::move_most_ms)
+  let now = switch_shown(r)
+  if now != "none" { panic("refused as it is open: " + now) }
+  let now = switch_offers(r, 1000.0)
+  if now != rest { panic("pressed again: " + now) }
+  screen_done(r.t)
+}
+
+///|
+test "切换远程会话 of a station that has said nothing yet: its menu waits for the answers and opens with them; none in 5 s, or let in to nothing, or too old, or with only what is shown: said so, no menu then nor later" {
+  let terms = signals::signal(switch_nothing("terminals", false))
+  let screens = signals::signal(switch_nothing("screens", false))
+  let r = switch_saying(terms, screens)
+  let now = switch_offers(r, 1000.0)
+  if now != "none" || sfbase::toast_words() != "" { panic("not answered yet: " + now + ", said: " + sfbase::toast_words()) }
+  switch_told(terms, switch_terminals(true))
+  switch_told(screens, switch_screens(true, true))
+  r.t.run_for(ui::move_most_ms)
+  let now = switch_shown(r)
+  if now != "Willow 的屏幕, station, 浏览器, 新建" { panic("answered: " + now) }
+  screen_done(r.t)
+  let old = codec::Json::Object(collections::ordered_map_from_array([("screens", codec::Json::Array([])), ("control", codec::Json::True), ("known", codec::Json::True), ("confirmed", codec::Json::True), ("outdated", codec::Json::True), ("note", codec::Json::String("此 station 需要更新才能远程查看屏幕"))]))
+  for x in [
+    (switch_nothing("terminals", false), switch_nothing("screens", false), 5000.0, "正在连接 st-1，稍等片刻再点"),
+    (switch_nothing("terminals", true), switch_nothing("screens", true), 0.0, "你没有 st-1 的远程权限，请联系工作区管理员"),
+    (switch_nothing("terminals", true), old, 0.0, "此 station 需要更新才能远程查看屏幕"),
+    // (the tab shown is all there is: ticked in a menu of its own it would be nothing to choose)
+    (switch_nothing("terminals", false), switch_only(switch_screens(false, true), "screens", switch_tab), 5000.0, "正在连接 st-1，稍等片刻再点"),
+    (switch_nothing("terminals", true), switch_only(switch_screens(false, true), "screens", switch_tab), 0.0, "没有其他远程会话"),
+    (switch_only(switch_terminals(false), "terminals", fn(_) { false }), switch_only(switch_screens(true, false), "screens", switch_tab), 0.0, "没有其他远程会话"),
+  ] {
+    let (terms_first, screens, ms, words) = x
+    let terms = signals::signal(terms_first)
+    let r = switch_saying(terms, signals::signal(screens))
+    let now = switch_offers(r, ms + 50.0)
+    if now != "none" || sfbase::toast_words() != words { panic(words + ": " + now + ", said: " + sfbase::toast_words()) }
+    // (its terminals told a moment after: the press is over)
+    switch_told(terms, switch_terminals(true))
+    r.t.run_for(ui::move_most_ms)
+    let now = switch_shown(r)
+    if now != "none" { panic(words + ", its terminals told after: " + now) }
+    screen_done(r.t)
+  }
+}
+
+///|
+test "切换远程会话 of a station that has said one of its lists and not the other: what that one has is there at one press, not held up by the other; 新建终端 stands in its place, quiet until its terminals are told" {
+  let terms = signals::signal(switch_nothing("terminals", false))
+  let r = switch_saying(terms, signals::signal(said_last(switch_screens(true, true))))
+  let now = switch_offers(r, 1000.0)
+  if now != "Willow 的屏幕, 浏览器, 新建" { panic("its screens alone: " + now) }
+  let pick = fn(words : String) {
+    r.t.tap_text(tr(words))
+    r.t.run_for(ui::move_most_ms)
+    to_sheet_rest(r.t)
+  }
+  pick("web-pages.remote.newSession")
+  pick("web-pages.terminal.new")
+  if !(sfbase::app.nav.top() is .Screen(at) && at.screen == "browser:u_mail") { panic("no terminal before its station lets one be made") }
+  switch_told(terms, switch_terminals(true))
+  pick("web-pages.terminal.new")
+  if !(sfbase::app.nav.top() is .Terminal(at) && at.terminal == "new") { panic("told, a new terminal opens, in the menu opened before") }
+  screen_done(r.t)
+  let r = switch_saying(signals::signal(said_last(switch_terminals(true))), signals::signal(switch_nothing("screens", false)))
+  let now = switch_offers(r, 1000.0)
+  if now != "station, 新建终端" { panic("its terminals alone: " + now) }
+  r.t.tap_text("station")
+  r.t.run_for(ui::move_most_ms)
+  if !(sfbase::app.nav.top() is .Terminal(at) && at.terminal == "term-1") { panic("its terminal opens") }
+  screen_done(r.t)
+}
+
+///|
+test "切换远程会话 waiting for somewhere to go: the first of its station's lists with somewhere opens its menu, the other in it too where it is told a moment after; one refused, empty or with only what is shown is waited past" {
+  for x in [
+    ("its screens", switch_nothing("terminals", false), switch_nothing("screens", false), Option::None, Some(switch_screens(true, true)), "Willow 的屏幕, 浏览器, 新建"),
+    ("its terminals", switch_nothing("terminals", false), switch_nothing("screens", false), Some(switch_terminals(true)), Option::None, "station, 新建终端"),
+    ("one a moment after the other", switch_nothing("terminals", false), switch_nothing("screens", false), Some(switch_terminals(true)), Some(switch_screens(true, true)), "Willow 的屏幕, station, 浏览器, 新建"),
+    ("its terminals refused", switch_nothing("terminals", true), switch_nothing("screens", false), Option::None, Some(switch_screens(true, true)), "Willow 的屏幕, 浏览器, 新建浏览器"),
+    ("no terminal, none to be made", switch_only(switch_terminals(false), "terminals", fn(_) { false }), switch_nothing("screens", false), Option::None, Some(switch_screens(true, true)), "Willow 的屏幕, 浏览器, 新建浏览器"),
+    ("the tab shown alone", switch_nothing("terminals", false), switch_only(switch_screens(false, true), "screens", switch_tab), Some(switch_terminals(true)), Option::None, "station, 浏览器, 新建终端"),
+  ] {
+    let (what, terms_first, screens_first, terms_then, screens_then, offers) = x
+    let terms = signals::signal(terms_first)
+    let screens = signals::signal(screens_first)
+    let r = switch_saying(terms, screens)
+    let now = switch_offers(r, 1000.0)
+    if now != "none" || sfbase::toast_words() != "" { panic(what + ", nowhere to go yet: " + now + ", said: " + sfbase::toast_words()) }
+    match terms_then { Some(v) => switch_told(terms, v); Option::None => () }
+    r.t.run_for(sf::open_hold_ms / 2.0)
+    match screens_then { Some(v) => switch_told(screens, v); Option::None => () }
+    r.t.run_for(ui::move_most_ms)
+    let now = switch_shown(r)
+    if now != offers { panic(what + ": " + now) }
+    screen_done(r.t)
+  }
+  // (what it said last of its terminals taken back as its screens are waited for)
+  let terms = signals::signal(said_last(switch_terminals(true)))
+  let screens = signals::signal(switch_nothing("screens", false))
+  let r = switch_saying(terms, screens)
+  r.tap_label(tr("web-pages.remote.switchSession"))
+  r.t.run_for(sf::open_hold_ms / 4.0)
+  switch_told(terms, switch_nothing("terminals", true))
+  r.t.run_for(sf::open_hold_ms / 4.0)
+  switch_told(screens, switch_screens(true, true))
+  r.t.run_for(ui::move_most_ms)
+  let now = switch_shown(r)
+  if now != "Willow 的屏幕, 浏览器, 新建浏览器" { panic("its terminals taken back, its screens told after: " + now + ", said: " + sfbase::toast_words()) }
+  screen_done(r.t)
+}
+
+///|
+/// Terminal term-1 of a station that says `terminals` and `screens` in a Mac's window, its 控制中心 (a dialog there) open:
+/// what the station is asked in `calls`.
+fn terminal_center(terminals : codec::Json, screens : codec::Json, calls : Array[(String, codec::Json)]) -> ui::Tester {
+  terminal_center_saying(signals::signal(terminals), screens, calls)
+}
+
+///|
+/// terminal_center of a station whose word of its terminals, `terms`, changes.
+fn terminal_center_saying(terms : signals::Signal[codec::Json], screens : codec::Json, calls : Array[(String, codec::Json)]) -> ui::Tester {
+  let t = terminal_saying(terms, screens, calls)
+  terminal_center_up(t)
+  t
+}
+
+///|
+/// Terminal term-1 of a station that says `terms` (its terminals, as they change) and `screens`, in a Mac's window or a
+/// `phone`'s, typed into and `shown` on its first line where given (in `folder`): what the station is asked in `calls`.
+fn terminal_saying(terms : signals::Signal[codec::Json], screens : codec::Json, calls : Array[(String, codec::Json)], shown? : String, folder? : String, phone? : Bool) -> ui::Tester {
+  let (w, h, platform) = if phone is Some(true) { (390.0, 844.0, 2) } else { (1280.0, 800.0, 0) }
   sfbase::reset()
   reset()
   sf::presenters_reset()
   sf::set_words(sfbase::fill)
   sf::set_dark(Some(false))
-  let calls : Array[(String, codec::Json)] = []
   let base = sfbase::made_source(topic=fn(name, _) {
     if name == "terminals" {
-      Some(switch_terminals(true, cwd=""))
+      Some(terms.get())
     } else if name == "screens" {
-      Some(switch_screens(true, true))
+      Some(screens)
     } else if name == "prefs" {
       Some(codec::Json::Object(collections::ordered_map_new()))
     } else {
@@ -1862,7 +2145,12 @@ test "terminal 控制中心: 切换远程会话 shows 新建 submenu with 新建
     calls.push((name, params))
     done(Ok(codec::Json::Null))
   })
-  let src : sfbase::Source = sfbase::Source::{ ..base, asks_terminals: fn() { true } }
+  let src : sfbase::Source = sfbase::Source::{ ..base, asks_terminals: fn() { true }, stream: fn(name, params, bytes, value, done) {
+    guard name == "terminal.view" && shown is Some(line) else { return (base.stream)(name, params, bytes, value, done) }
+    value(codec::Json::Object(collections::ordered_map_from_array([("state", codec::Json::Object(collections::ordered_map_from_array([("id", settings::str("term-1")), ("phase", settings::str("live")), ("types", codec::Json::True), ("cwd", settings::str(folder.unwrap_or("")))])))])), Option::None)
+    value(codec::Json::Object(collections::ordered_map_from_array([("screen", codec::Json::True)])), Some(utf16::encode_utf8(line)))
+    1
+  } }
   let t = ui::Tester::new(fn(c) {
     sf::begin(c) |> ignore
     c.with_theme(sf::ui_theme(), fn() { ui::old_views_here(c) })
@@ -1884,14 +2172,25 @@ test "terminal 控制中心: 切换远程会话 shows 新建 submenu with 新建
     ui::old(root, fn(c) { sf::presented(c) }, loc="src/sfpages/screen_panel_wbtest.mbt:1845:7-1845:48@stillfail").over(.Is(true), loc="src/sfpages/screen_panel_wbtest.mbt:1845:7-1845:63@stillfail") |> ui::old_takes_own |> ignore
     sf::presented_nodes(root, loc="src/sfpages/screen_panel_wbtest.mbt:1846:7-1846:32@stillfail")
     sfbase::toasts_node(root, fn() { sf::toast_bottom }) |> ignore
-  }, w=1280.0, h=800.0, platform=0, loc="src/sfpages/screen_panel_wbtest.mbt:1818:11-1852:4@stillfail")
+  }, w=w, h=h, platform=platform, loc="src/sfpages/screen_panel_wbtest.mbt:1818:11-1852:4@stillfail")
   t.draw()
   sfbase::app.nav.push(.Terminal({ station: "ws-1/st-1", terminal: "term-1", watch: false, cwd: "" }))
   nav_rested(t)
-  // open 控制中心
+  t
+}
+
+///|
+/// The terminal page's 控制中心 pressed open, at rest.
+fn terminal_center_up(t : ui::Tester) -> Unit {
   t.click(.Button, label=tr("web-pages.screen.panel"))
   t.run_for(sf::later_ms + ui::move_most_ms)
   to_sheet_rest(t)
+}
+
+///|
+test "terminal 控制中心: 切换远程会话 shows 新建 submenu with 新建终端 and 新建浏览器" {
+  let calls : Array[(String, codec::Json)] = []
+  let t = terminal_center(switch_terminals(true, cwd=""), switch_screens(true, true), calls)
   if !(t.find(tr("web-pages.remote.switchSession")) is Some(_)) { panic("assertion failed at screen_panel_wbtest.mbt:1860: expected true") }
   if !(t.find(tr("web-pages.remote.newSession")) is Some(_)) { panic("assertion failed at screen_panel_wbtest.mbt:1861: expected true") }
   if !(t.find(tr("web-pages.terminal.new")) is Option::None) { panic("assertion failed at screen_panel_wbtest.mbt:1862: expected true") }
@@ -1914,9 +2213,7 @@ test "terminal 控制中心: 切换远程会话 shows 新建 submenu with 新建
     _ => { panic("abort: fail at screen_panel_wbtest.mbt:1879: expected new terminal page") }
   }
   // reopen 控制中心 -> 新建 -> 新建浏览器
-  t.click(.Button, label=tr("web-pages.screen.panel"))
-  t.run_for(sf::later_ms + ui::move_most_ms)
-  to_sheet_rest(t)
+  terminal_center_up(t)
   t.tap_text(tr("web-pages.remote.newSession"))
   t.run_for(ui::move_most_ms)
   to_sheet_rest(t)
@@ -1935,6 +2232,237 @@ test "terminal 控制中心: 切换远程会话 shows 新建 submenu with 新建
   }
   if !(screen_ui(screen_key("ws-1/st-1", target)).address_asked.get() > 0) { panic("assertion failed at screen_panel_wbtest.mbt:1901: expected true") }
   screen_done(t)
+}
+
+///|
+test "terminal 控制中心 before its station answers in this run: what it said last opens as it is pressed, a new terminal too; a new tab of its browser and 结束会话 make and end nothing and say what they wait for" {
+  sf::set_words(sfbase::fill)
+  let calls : Array[(String, codec::Json)] = []
+  let waits = sf::t("web-pages.remote.connectWaiting", args=[("name", "st-1")])
+  // what is chosen in it (the two 新建 opens under it), its page then
+  let chosen = fn(words : String) {
+    let t = terminal_center(said_last(switch_terminals(true, cwd="")), said_last(switch_screens(true, true)), calls)
+    sfbase::toast_later("")
+    if words == tr("web-pages.terminal.new") || words == tr("web-pages.remote.newBrowser") {
+      t.tap_text(tr("web-pages.remote.newSession"))
+      t.run_for(ui::move_most_ms)
+      to_sheet_rest(t)
+    }
+    t.tap_text(words)
+    t.run_for(motion::presence_out_ms + ui::move_most_ms)
+    let page = sfbase::app.nav.top()
+    screen_done(t)
+    page
+  }
+  if !(chosen("Willow 的屏幕") is .Screen(at) && at.screen == "desktop") { panic("the display opens at once") }
+  if !(chosen(tr("web-pages.remote.openBrowser")) is .Screen(at) && at.screen == "browser:u_mail") { panic("its browser opens at once on the tab it has") }
+  if !(chosen(tr("web-pages.terminal.new")) is .Terminal(at) && at.terminal == "new") { panic("a new terminal opens at once") }
+  if !(chosen(tr("web-pages.remote.newBrowser")) is .Terminal(at) && at.terminal == "term-1") || sfbase::toast_words() != waits { panic("a new tab, what it waits for: " + sfbase::toast_words()) }
+  let t = terminal_center(said_last(switch_terminals(true, cwd="")), said_last(switch_screens(true, true)), calls)
+  sfbase::toast_later("")
+  t.tap_text(tr("web-pages.terminal.end"))
+  t.run_for(ui::move_most_ms)
+  if collections::arr_any(calls, fn(c) { c.0 == "terminal.end" || c.0 == "screen.openBrowser" }) { panic("nothing ended, no tab made") }
+  if sfbase::toast_words() != waits { panic("said what it waits for: " + sfbase::toast_words()) }
+  t.press("Escape")
+  t.run_for(motion::presence_out_ms + sf::later_ms)
+  screen_done(t)
+}
+
+///|
+test "terminal 控制中心 offers a new terminal by its station's word, never by the person's role alone: where they are refused or it is too old, none, the rest there all the same; where it has not answered yet, a quiet row that opens one once it has" {
+  sf::set_words(sfbase::fill)
+  let calls : Array[(String, codec::Json)] = []
+  let new_term = tr("web-pages.terminal.new")
+  let old = codec::Json::Object(collections::ordered_map_from_array([("terminals", codec::Json::Array([])), ("open", codec::Json::True), ("known", codec::Json::True), ("confirmed", codec::Json::True), ("outdated", codec::Json::True)]))
+  for x in [("refused", switch_nothing("terminals", true)), ("too old", old)] {
+    let t = terminal_center(x.1, switch_screens(true, true), calls)
+    let drawn = collections::arr_map(t.text_runs(), fn(r) { r.text })
+    // (新建 opens on both: with a terminal to make it stands in the place of 新建浏览器)
+    if drawn.contains(new_term) || drawn.contains(tr("web-pages.remote.newSession")) { panic(x.0 + ", a new terminal offered: " + drawn.join(" | ")) }
+    if !drawn.contains("Willow 的屏幕") || !drawn.contains(tr("web-pages.remote.newBrowser")) { panic(x.0 + ", its display and a new tab: " + drawn.join(" | ")) }
+    t.press("Escape")
+    t.run_for(motion::presence_out_ms + sf::later_ms)
+    screen_done(t)
+  }
+  let terms = signals::signal(switch_nothing("terminals", false))
+  let t = terminal_center_saying(terms, switch_screens(false, true), calls)
+  let pressed = fn() {
+    t.tap_text(new_term)
+    t.run_for(motion::presence_out_ms + ui::move_most_ms)
+    if sfbase::app.nav.top() is .Terminal(at) { at.terminal } else { "" }
+  }
+  let before = pressed()
+  if before != "term-1" { panic("not answered yet: " + before) }
+  terms.set(switch_terminals(true, cwd=""))
+  t.run_for(ui::move_most_ms)
+  let after = pressed()
+  if after != "new" { panic("answered: " + after) }
+  screen_done(t)
+}
+
+///|
+test "an address on a terminal's screen: 在远程浏览器中打开 is offered by its station's word, said now or last, never by the person's role alone, in a right click's menu and over the words a finger holds; pressed, it opens a tab on the address once the station has answered, and says what it waits for before" {
+  sf::set_words(sfbase::fill)
+  let calls : Array[(String, codec::Json)] = []
+  let open_there = tr("web-pages.remote.openInRemoteBrowser")
+  let url = "http://localhost:3000"
+  // what can be done with it asked for: a right click on it, or a finger held on its start and drawn to its end
+  let asked_of = fn(screens : codec::Json, phone : Bool) {
+    let t = terminal_saying(signals::signal(switch_terminals(true)), screens, calls, shown=url + " ready", phone=phone)
+    let y = sf::viewer_bar_h_now() + terminal_over + terminal_line / 2.0
+    let x = fn(cell : Int) { terminal_in + terminal_cell() * (cell.to_double() + 0.5) }
+    if phone {
+      let last = url.length() - 1
+      t.touch(0, x(0), y)
+      t.run_for(ui::long_press_ms)
+      t.touch(1, x(last / 2), y)
+      t.touch(1, x(last), y)
+      t.touch(2, x(last), y)
+    } else {
+      t.right_click(x(3), y)
+    }
+    t.run_for(ui::move_most_ms)
+    sfbase::toast_later("")
+    t
+  }
+  let words = fn(t : ui::Tester) { collections::arr_map(t.text_runs(), fn(r) { r.text }) }
+  for phone in [false, true] {
+    // (what is there all the same: the menu's, the pills')
+    let beside = tr(if phone { "web-pages.terminal.copySelection" } else { "web-pages.terminal.copyScreen" })
+    for x in [
+      ("refused, the role told all the same", switch_nothing("screens", true)),
+      ("nothing said yet", switch_nothing("screens", false)),
+      ("no browser there, as it said last", said_last(switch_screens(false, true))),
+      ("no control, as it said last", said_last(switch_screens(true, false))),
+    ] {
+      let t = asked_of(x.1, phone)
+      let drawn = words(t)
+      if !drawn.contains(beside) || drawn.contains(open_there) { panic((if phone { "held, " } else { "right-clicked, " }) + x.0 + ": " + drawn.join(" | ")) }
+      screen_done(t)
+    }
+    let t = asked_of(said_last(switch_screens(true, true)), phone)
+    t.tap_text(open_there)
+    t.run_for(ui::move_most_ms)
+    if sfbase::toast_words() != sf::t("web-pages.remote.connectWaiting", args=[("name", "st-1")]) || !calls.is_empty() { panic("not answered in this run: " + sfbase::toast_words()) }
+    screen_done(t)
+    let t = asked_of(switch_screens(true, true), phone)
+    t.tap_text(open_there)
+    t.run_for(ui::move_most_ms)
+    if !(calls.length() == 1 && calls[0].0 == "screen.openBrowser" && settings::text(Some(calls[0].1), "url") == url) { panic("a tab on the address: " + collections::arr_map(calls, fn(c) { c.0 }).join(", ")) }
+    if !(sfbase::app.nav.top() is .Screen(at) && at.screen == "browser:" + settings::text(Some(calls[0].1), "id")) { panic("it is shown") }
+    calls.clear()
+    screen_done(t)
+  }
+}
+
+///|
+test "what a menu's item, a row of 控制中心 or a phone's button copies off a terminal is said, a copy refused too, and that there is nothing on it to copy; no folder to copy where the terminal says none" {
+  sf::set_words(sfbase::fill)
+  let (screen, folder) = (tr("web-pages.terminal.copyScreen"), tr("web-pages.terminal.copyCwd"))
+  let made = fn(shown : String, folder : String, phone : Bool) {
+    terminal_saying(signals::signal(switch_terminals(true)), switch_screens(true, true), [], shown=shown, folder=folder, phone=phone)
+  }
+  // what is on the clipboard once `words` is pressed, and what is said of it
+  let copied = fn(t : ui::Tester, words : String) {
+    sfbase::toast_later("")
+    t.tap_text(words)
+    t.run_for(motion::presence_out_ms + ui::move_most_ms)
+    (t.clipboard(), sfbase::toast_words())
+  }
+  let (done, path, refused) = (tr("common.copied"), tr("web-pages.drive.pathCopied"), tr("common.copyFailed"))
+  let t = made("ready", "~/code", false)
+  terminal_center_up(t)
+  if copied(t, folder) != ("~/code", path) { panic("its folder: " + t.clipboard() + ", said: " + sfbase::toast_words()) }
+  terminal_center_up(t)
+  if copied(t, screen) != ("ready", done) { panic("its screen: " + t.clipboard() + ", said: " + sfbase::toast_words()) }
+  t.clipboard_refuses(true)
+  t.right_click(640.0, 400.0)
+  t.run_for(ui::move_most_ms)
+  if copied(t, screen).1 != refused { panic("refused, said: " + sfbase::toast_words()) }
+  screen_done(t)
+  // (nothing on it yet)
+  let t = made("", "", false)
+  let none = ("", tr("web-pages.terminal.copyNone"))
+  terminal_center_up(t)
+  if copied(t, screen) != none { panic("a blank screen, from 控制中心: " + t.clipboard() + ", said: " + sfbase::toast_words()) }
+  t.right_click(640.0, 400.0)
+  t.run_for(ui::move_most_ms)
+  if copied(t, screen) != none { panic("a blank screen, from the menu: " + t.clipboard() + ", said: " + sfbase::toast_words()) }
+  screen_done(t)
+  let t = made("ready", "", true)
+  terminal_center_up(t)
+  if t.find(folder) is Some(_) || t.find(screen) is None { panic("no folder said: its screen alone to copy") }
+  t.press("Escape")
+  t.run_for(motion::presence_out_ms + sf::later_ms)
+  to_sheet_rest(t)
+  let (x, y) = (terminal_in + terminal_cell() * 1.5, sf::viewer_bar_h_now() + terminal_over + terminal_line / 2.0)
+  t.touch(0, x, y)
+  t.run_for(ui::long_press_ms)
+  t.touch(2, x, y)
+  t.run_for(ui::move_most_ms)
+  if copied(t, tr("web-pages.terminal.copySelection")) != ("ready", done) { panic("the word held: " + t.clipboard() + ", said: " + sfbase::toast_words()) }
+  screen_done(t)
+}
+
+///|
+test "terminal 控制中心's 字号 is a row as 适应 80 列 under it is, on a computer and a phone: its words begin where that one's do, its ＋ ends where that one's switch ends; what it is now stands between − and ＋, a press moves neither, so the next steps again, and what it is now goes back to 100%; with 80 columns fitted it is never larger than chosen, a step is from what that made it, and lets go of it" {
+  sf::set_words(sfbase::fill)
+  let fit = tr("web-pages.terminal.fit80")
+  for x in [(false, 1.0), (true, 1.0), (true, 3.0)] {
+    let (phone, words_scale) = x
+    let on = (if phone { "a phone" } else { "a computer" }) + ", words at \{words_scale}: "
+    let t = terminal_saying(signals::signal(switch_terminals(true)), switch_screens(true, true), [], shown="ready", phone=phone)
+    t.set_font_scale(words_scale)
+    // (as tall as all of it takes in words this large)
+    if phone { t.resize(390.0, 844.0 * words_scale) }
+    terminal_center_up(t)
+    // (its first line's, where words this large take more than one)
+    let begins = fn(words : String) {
+      match collections::arr_find_first(t.text_runs(), fn(r) { r.text != "" && words.starts_with(r.text.trim()) }) {
+        Some(r) => r.x0
+        None => panic(on + words + " is not there")
+      }
+    }
+    let (words, under) = (begins(tr("web-pages.remote.fontSize")), begins(fit))
+    if (words - under).abs() > 0.5 { panic(on + "its words at \{words}, the switch's at \{under}") }
+    let ends = fn(r : (Double, Double, Double, Double)) { r.0 + r.2 }
+    let (plus, switch) = (ends(t.get(.Button, label="+").rect), ends(t.get(.Switch, label=fit).rect))
+    if (plus - switch).abs() > 0.5 { panic(on + "its ＋ ends at \{plus}, the switch at \{switch}") }
+    // (pressed where it was at first, whatever stands there now)
+    let step = fn(label : String, times : Int, to : String) {
+      let (x, y, w, h) = t.get(.Button, label=label).rect
+      for _ in 0..<times {
+        t.tap(x + w / 2.0, y + h / 2.0)
+        t.run_for(ui::move_most_ms)
+      }
+      if t.query(.Button, label=to) is None { panic(on + label + " pressed \{times} times: not " + to + "\n" + t.semantics_dump()) }
+      if t.get(.Button, label=label).rect != (x, y, w, h) { panic(on + label + " moved at " + to) }
+    }
+    t.get(.Button, label="100%", disabled=true) |> ignore
+    step("−", 2, "80%")
+    step("−", 2, "60%")
+    t.click(.Switch, label=fit)
+    t.run_for(ui::move_most_ms)
+    t.get(.Switch, label=fit, checked=.On) |> ignore
+    t.get(.Button, label="−", disabled=true) |> ignore
+    t.click(.Button, label="60%")
+    t.run_for(ui::move_most_ms)
+    t.get(.Switch, label=fit, checked=.Off) |> ignore
+    step("+", 10, "200%")
+    t.get(.Button, label="+", disabled=true) |> ignore
+    // (80 columns take all but the least of it on a phone, nothing on a computer this wide)
+    t.click(.Switch, label=fit)
+    t.run_for(ui::move_most_ms)
+    t.get(.Button, label=if phone { "68%" } else { "200%" }) |> ignore
+    if phone { step("+", 1, "78%") } else { step("−", 1, "190%") }
+    t.get(.Switch, label=fit, checked=.Off) |> ignore
+    // (in words of the usual size: larger ones, a phone's keys under the panel take more room than they have)
+    if words_scale == 1.0 && (t.audit() != [] || t.corner_faults() != []) { panic(on + t.audit().join("; ") + t.corner_faults().join("; ")) }
+    t.press("Escape")
+    t.run_for(motion::presence_out_ms + sf::later_ms)
+    screen_done(t)
+  }
 }
 
 ///|

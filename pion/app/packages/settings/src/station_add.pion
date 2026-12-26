@@ -1,5 +1,6 @@
 import "codec"
 import "collections"
+import "core_bus"
 import "sf"
 import "signals"
 import "ui"
@@ -26,7 +27,7 @@ struct Adding {
   run_tab : signals::Signal[String]
   error : signals::Signal[String]
   own_step : signals::Signal[Bool]
-  took : sf::LiveArray[codec::Json]
+  took : sf::LiveArray[core_bus::TypedJoinableStation]
   order : sf::LiveMap[String, Int]
   picked : signals::Signal[String]
   serial : signals::Signal[Int]
@@ -202,23 +203,23 @@ fn open_add_station(core : Core, here : Here, known : Array[String], existing? :
 /// What the adding offers now: the joinable stations to show (joinable_rows), whether another workspace's are offered,
 /// and whether no command is made yet.
 struct AddingNow {
-  rows : () -> Array[codec::Json]
+  rows : () -> Array[core_bus::TypedJoinableStation]
   offered : () -> Bool
   joining : () -> Bool
 }
 
 ///|
 fn adding_now(flow : Adding, core : Core, here : Here) -> AddingNow {
-  let joinable = fn() { (core.topic)("joinable", ({ let pairs : Array[(String, codec::Json)] = [("workspace", str(here.workspace))]; collections::ordered_map_from_array(pairs) })).get().value }
+  let joinable = fn() { joinable_now(core, here) }
   let rows = fn() { joinable_rows(flow, joinable()) }
-  let offered = fn() { flag(joinable(), "offered") && rows().length() > 0 }
+  let offered = fn() { (match joinable() { Some(jv) => jv.offered; Option::None => false }) && rows().length() > 0 }
   AddingNow::{ rows: rows, offered: offered, joining: fn() { offered() && flow.made.get() is Option::None } }
 }
 
 ///|
 /// Whether a joinable station item supports joining in full mode (not a rig and `canFull` not false).
-fn joinable_can_full(s : codec::Json) -> Bool {
-  !flag(Some(s), "rig") && (field(Some(s), "canFull") is Option::None || flag(Some(s), "canFull"))
+fn joinable_can_full(s : core_bus::TypedJoinableStation) -> Bool {
+  !s.rig && s.can_full
 }
 
 ///|
@@ -227,7 +228,12 @@ fn joinable_can_full(s : codec::Json) -> Bool {
 /// another workspace's while there is one, the one-time command.
 /// Keep the order joinable items first arrived in so rows joined here stay in place.
 fn keep_join_order(v : view::View, flow : Adding, core : Core, here : Here) -> Unit {
-  v.reacts(fn() { collections::arr_map(items((core.topic)("joinable", ({ let pairs : Array[(String, codec::Json)] = [("workspace", str(here.workspace))]; collections::ordered_map_from_array(pairs) })).get().value, "items"), fn(s) { text(Some(s), "station") }) }, fn(ids) {
+  v.reacts(fn() {
+    match joinable_now(core, here) {
+      Some(jv) => collections::arr_map(jv.items.items.to_array(), fn(s) { s.station })
+      _ => []
+    }
+  }, fn(ids) {
     for id in ids {
       if !flow.order.contains(id) {
         flow.order.put(id, flow.order.length())
@@ -496,12 +502,13 @@ fn joined_foot_nodes(v : view::View, core : Core, here : Here, flow : Adding, cl
 fn join_existing_foot(v : view::View, core : Core, here : Here, manager : Bool, flow : Adding, now : AddingNow, close : () -> Unit) -> Unit {
   let has_primary = fn() { join_chosen(flow, core, here, (now.rows)()).0 is Some(_) }
   let dismiss_label = fn() { tr(if flow.took.length() > 0 { "common.done" } else { "common.cancel" }) }
+  let dismiss_says = fn() { [tr("common.cancel"), tr("common.done")] }
   sf::foot_place_node(v, has_primary, fn(p) {
-    sf::button_node(p, dismiss_label, fn() { close() }, loc="src/sfapp/settings/station_add.pion@stillfail")
+    sf::button_node(p, dismiss_label, fn() { close() }, in_turn=dismiss_says, loc="src/sfapp/settings/station_add.pion@stillfail")
     |> ignore
   }, loc="src/sfapp/settings/station_add.pion@stillfail")
   sf::foot_place_node(v, fn() { !has_primary() }, fn(p) {
-    sf::button_node(p, dismiss_label, fn() { close() }, loc="src/sfapp/settings/station_add.pion@stillfail")
+    sf::button_node(p, dismiss_label, fn() { close() }, in_turn=dismiss_says, loc="src/sfapp/settings/station_add.pion@stillfail")
     |> ignore
   }, loc="src/sfapp/settings/station_add.pion@stillfail")
   sf::foot_place_node(v, has_primary, fn(p) {
@@ -934,24 +941,23 @@ fn first_default_name(core : Core, here : Here) -> String {
 ///|
 /// The joinable stations to show (the core's `joinable`, with those joined from here kept where they were, in the order
 /// they came in: `flow.order`).
-fn joinable_rows(flow : Adding, joinable : Option[codec::Json]) -> Array[codec::Json] {
-  let items_now = items(joinable, "items")
+fn joinable_rows(flow : Adding, joinable : Option[core_bus::TypedJoinableView]) -> Array[core_bus::TypedJoinableStation] {
+  let items_now = match joinable { Some(jv) => jv.items.items.to_array(); _ => [] }
   let rows = collections::arr_filter(items_now, fn(s) { !took_it(flow, s) })
   { let it = (flow.took).iter(); while true { match (it.next)() { Some(t) => {
     rows.push(t)
   }, None => break } } }
   // (each row's place worked out once, then the rows sorted by it)
-  let placed = collections::arr_map(rows, fn(s) { (flow.order.get(text(Some(s), "station")).unwrap_or(0), s) })
+  let placed = collections::arr_map(rows, fn(s) { (flow.order.get(s.station).unwrap_or(0), s) })
   collections::arr_sort_by_key(placed, fn(p) { p.0 })
   collections::arr_map(placed, fn(p) { p.1 })
 }
 
 ///|
 /// Whether a station of another workspace was joined from this flow instance.
-fn took_it(flow : Adding, s : codec::Json) -> Bool {
-  let station = text(Some(s), "station")
+fn took_it(flow : Adding, s : core_bus::TypedJoinableStation) -> Bool {
   for i in 0..<flow.took.length() {
-    if text(Some(flow.took.at(i)), "station") == station {
+    if flow.took.at(i).station == s.station {
       return true
     }
   }
@@ -962,7 +968,7 @@ fn took_it(flow : Adding, s : codec::Json) -> Bool {
 /// Merges all entries from `lockedWorkspaces` while preserving first-seen order; if any entry marks
 /// `owner == true` for the same workspace ID, that workspace is treated as owner-manageable.
 /// Falls back to `workspace`/`workspaceName` for older fixtures without `lockedWorkspaces`.
-fn join_lock_sources(rows : Array[codec::Json], flow? : Adding) -> Array[(String, String, Bool)] {
+fn join_lock_sources(rows : Array[core_bus::TypedJoinableStation], flow? : Adding) -> Array[(String, String, Bool)] {
   let out : Array[(String, String, Bool)] = []
   let index_by_id : Map[String, Int] = Map::new()
   let add = fn(ws_id : String, ws_name : String, is_owner : Bool) {
@@ -983,16 +989,12 @@ fn join_lock_sources(rows : Array[codec::Json], flow? : Adding) -> Array[(String
   }
   for s in rows {
     let taken = match flow { Some(f) => took_it(f, s), None => false }
-    if taken || !flag(Some(s), "needsLock") {
+    if taken || !s.needs_lock {
       continue
     }
-    let locked_list = items(Some(s), "lockedWorkspaces")
-    if !locked_list.is_empty() {
-      for lw in locked_list {
-        add(text(Some(lw), "id"), text(Some(lw), "name"), flag(Some(lw), "owner"))
-      }
-    } else {
-      add(text(Some(s), "workspace"), text(Some(s), "workspaceName"), false)
+    match s.locked_workspaces {
+      Some(lws) if !lws.items.is_empty() => { for lw in lws.items { add(lw.id, lw.name, lw.owner) } }
+      _ => add(s.workspace, s.workspace_name, false)
     }
   }
   out
@@ -1005,14 +1007,14 @@ fn here_can_open_security(core : Core, here : Here) -> Bool {
 }
 
 /// Whether any direct security action button will be shown for `rows`.
-fn join_lock_has_actions(core : Core, here : Here, rows : Array[codec::Json], flow? : Adding) -> Bool {
+fn join_lock_has_actions(core : Core, here : Here, rows : Array[core_bus::TypedJoinableStation], flow? : Adding) -> Bool {
   let list = join_lock_sources(rows, flow?=flow)
   if list.is_empty() { return false }
   here_can_open_security(core, here) || collections::arr_iter(list).any(fn(s) { s.2 })
 }
 
 ///|
-fn local_blocked_rows(core : Core, here : Here) -> Array[codec::Json] {
+fn local_blocked_rows(core : Core, here : Here) -> Array[core_bus::TypedJoinableStation] {
   match local_here_join_blocked_item(core, here) {
     Some(j) => [j]
     Option::None => []
@@ -1064,7 +1066,7 @@ fn join_lock_hint_text(list : Array[(String, String, Bool)], open : Bool, here_n
 
 ///|
 /// Shared security-mode mismatch hint strip with direct action buttons (used by blocked local add).
-fn join_lock_hint_node(v : view::View, core : Core, here : Here, rows : () -> Array[codec::Json], close : () -> Unit, bare? : Bool, centered? : Bool) -> Unit {
+fn join_lock_hint_node(v : view::View, core : Core, here : Here, rows : () -> Array[core_bus::TypedJoinableStation], close : () -> Unit, bare? : Bool, centered? : Bool) -> Unit {
   let bare = bare.unwrap_or(false)
   let centered = centered.unwrap_or(false)
   let here_name = here_workspace_name(here)
@@ -1131,9 +1133,9 @@ fn lock_resolve_body_text(station_name : String, src_list : Array[(String, Strin
 ///|
 /// Explicit chooser dialog for resolving a station's security-mode mismatch: lists each owner-manageable source
 /// workspace to turn off and (when permitted) the destination workspace by name to turn on.
-fn open_lock_resolve_dialog(core : Core, here : Here, station_item : codec::Json, close_parent : () -> Unit) -> Unit {
+fn open_lock_resolve_dialog(core : Core, here : Here, station_item : core_bus::TypedJoinableStation, close_parent : () -> Unit) -> Unit {
   let here_name = here_workspace_name(here)
-  let station_name = text(Some(station_item), "name")
+  let station_name = station_item.name
   let src_list = join_lock_sources([station_item])
   let owner_sources = collections::arr_filter(src_list, fn(x) { x.2 })
   let can_open = fn() { here_can_open_security(core, here) }
@@ -1188,7 +1190,7 @@ fn open_lock_resolve_dialog(core : Core, here : Here, station_item : codec::Json
 /// place, said so, and the next one open is picked. Rows blocked by security mode render inline with `item_row_node`
 /// (uncheckable, no shield badge, explicit mismatch reason and a single `Change` button opening the chooser dialog).
 /// In the sheet's column, its rows reaching out across its sides (@sf.sheet_column_node).
-fn join_existing_node(v : view::View, core : Core, here : Here, manager : Bool, flow : Adding, rows : () -> Array[codec::Json], close : () -> Unit) -> Unit {
+fn join_existing_node(v : view::View, core : Core, here : Here, manager : Bool, flow : Adding, rows : () -> Array[core_bus::TypedJoinableStation], close : () -> Unit) -> Unit {
   keep_join_order(v, flow, core, here)
   flow.reshape.v = fn() { sf::panel_reshaped_node(v) }
   v.owns(fn() { flow.reshape.v = fn() { () } }) |> ignore
@@ -1209,13 +1211,13 @@ fn join_existing_node(v : view::View, core : Core, here : Here, manager : Bool, 
     }, loc="src/sfapp/settings/station_add.pion@stillfail")
     |> ignore
     sf::group_node(col, fn(g) {
-      g.each(rows, fn(s) { text(Some(s), "station") }, fn(r, s) {
-        let id = text(Some(s.untracked()), "station")
+      g.each(rows, fn(s) { s.station }, fn(r, s) {
+        let u = s.untracked()
+        let id = u.station
         let took = fn() { took_it(flow, s.get()) }
-        let st = fn() { Some(s.get()) }
-        let marked = sf::has_station_mark(text(Some(s.untracked()), "emoji"), text(Some(s.untracked()), "icon"))
-        let is_rig = flag(Some(s.untracked()), "rig")
-        let is_locked = fn() { !took() && flag(st(), "needsLock") }
+        let marked = sf::has_station_mark(u.emoji.unwrap_or(""), u.icon.unwrap_or(""))
+        let is_rig = u.rig
+        let is_locked = fn() { !took() && s.get().needs_lock }
         let row_disabled = fn() { !took() && join_chosen(flow, core, here, rows()).1 }
         r.pick(is_locked, fn(slot, locked) {
           if locked {
@@ -1229,12 +1231,12 @@ fn join_existing_node(v : view::View, core : Core, here : Here, manager : Bool, 
               }
               let locked_names = fn() {
                 let names = join_lock_names(item_sources())
-                if names != "" { names } else { text(st(), "workspaceName") }
+                if names != "" { names } else { s.get().workspace_name }
               }
               if marked {
                 row.box(fn(m) {
                   m.shrink(.Is(0.0), loc="src/sfapp/settings/station_add.pion@stillfail").alpha(.Is(0.45), loc="src/sfapp/settings/station_add.pion@stillfail") |> ignore
-                  station_mark_node_of(m, st, 15.0)
+                  sf::station_mark_node(m, fn() { s.get().emoji.unwrap_or("") }, fn() { s.get().icon.unwrap_or("") }, 15.0, fn() { sf::theme().p.text }, fn() { 1 }, loc="src/sfapp/settings/station_add.pion@stillfail")
                 }, loc="src/sfapp/settings/station_add.pion@stillfail") |> ignore
               } else {
                 let icon = if is_rig { "boxes" } else { "server" }
@@ -1245,7 +1247,7 @@ fn join_existing_node(v : view::View, core : Core, here : Here, manager : Bool, 
                 if !narrow {
                   w.gap(.Is(ui::Space::S0_5.px()), loc="src/sfapp/settings/station_add.pion@stillfail") |> ignore
                 }
-                sf::words_node(w, fn() { text(st(), "name") }, fn() { if narrow { sf::pg_row_title } else { sf::desk_list_title } }, loc="src/sfapp/settings/station_add.pion@stillfail")
+                sf::words_node(w, fn() { s.get().name }, fn() { if narrow { sf::pg_row_title } else { sf::desk_list_title } }, loc="src/sfapp/settings/station_add.pion@stillfail")
                 .ink(.By(fn() { sf::theme().p.muted }), loc="src/sfapp/settings/station_add.pion@stillfail") |> ignore
                 let note_style = fn() { if narrow { sf::pg_link_note } else { sf::wide_list_note } }
                 sf::words_node(w, fn() {
@@ -1261,17 +1263,17 @@ fn join_existing_node(v : view::View, core : Core, here : Here, manager : Bool, 
               }, loc="src/sfapp/settings/station_add.pion@stillfail")
             }, loc="src/sfapp/settings/station_add.pion@stillfail")
           } else {
-            sf::choice_row_node(slot, fn() { text(st(), "name") }, fn() { took() || collections::opt_map(join_chosen(flow, core, here, rows()).0, fn(ch) { text(Some(ch), "station") == id }).unwrap_or(false) }, press=fn() {
+            sf::choice_row_node(slot, fn() { s.get().name }, fn() { took() || collections::opt_map(join_chosen(flow, core, here, rows()).0, fn(ch) { ch.station == id }).unwrap_or(false) }, press=fn() {
               if !signals::untracked(took) {
                 sf::panel_reshaped_node(v)
                 flow.picked.set(id)
                 flow.error.set("")
                 flow.own_step.set(false)
               }
-            }, note=fn() { if took() { tr("web-pages.settings.stations.joinedRow") } else { text(st(), "line") } }, lead=fn(m) {
+            }, note=fn() { if took() { tr("web-pages.settings.stations.joinedRow") } else { s.get().line } }, lead=fn(m) {
               if marked {
                 m.alpha(.By(fn() { if row_disabled() { 0.45 } else { 1.0 } }), loc="src/sfapp/settings/station_add.pion@stillfail") |> ignore
-                station_mark_node_of(m, st, 15.0)
+                sf::station_mark_node(m, fn() { s.get().emoji.unwrap_or("") }, fn() { s.get().icon.unwrap_or("") }, 15.0, fn() { sf::theme().p.text }, fn() { 1 }, loc="src/sfapp/settings/station_add.pion@stillfail")
               } else {
                 let icon = if is_rig { "boxes" } else { "server" }
                 sf::icon_node(m, icon, 15.0, .By(fn() { if row_disabled() { sf::theme().p.subtle } else { sf::theme().p.muted } }), loc="src/sfapp/settings/station_add.pion@stillfail") |> ignore
@@ -1342,7 +1344,7 @@ fn station_mark_node_of(m : view::View, s : () -> Option[codec::Json], size : Do
 
 ///|
 /// The one picked joined (`station.join`): kept where it was, as the station calls it; why not, said under the list.
-fn join_station(flow : Adding, core : Core, here : Here, manager : Bool, chosen : Option[codec::Json]) -> Unit {
+fn join_station(flow : Adding, core : Core, here : Here, manager : Bool, chosen : Option[core_bus::TypedJoinableStation]) -> Unit {
   guard chosen is Some(s) else { return }
   if flow.error.untracked() != "" || flow.own_step.untracked() {
     (flow.reshape.v)()
@@ -1350,7 +1352,7 @@ fn join_station(flow : Adding, core : Core, here : Here, manager : Bool, chosen 
   flow.error.set("")
   flow.own_step.set(false)
   let gen = flow.serial.untracked()
-  let station = text(Some(s), "station")
+  let station = s.station
   let mode = if !manager || !joinable_can_full(s) || flow.tasks.untracked() { "tasks" } else { "full" }
   (core.call)("station.join", obj([("station", str(station)), ("workspace", str(here.workspace)), ("mode", str(mode))]), fn(r) {
     if flow.serial.untracked() != gen { return }
@@ -1358,19 +1360,11 @@ fn join_station(flow : Adding, core : Core, here : Here, manager : Bool, chosen 
       Ok(v) => {
         // as it is called here, when the station says
         let name = match text(field(Some(v), "joined"), "name") {
-          "" => text(Some(s), "name")
+          "" => s.name
           n => n
         }
-        let kept = match s {
-          codec::Json::Object(m) => {
-            let m2 = m.copy()
-            m2.set("name", str(name))
-            codec::Json::Object(m2)
-          }
-          other => other
-        }
         (flow.reshape.v)()
-        flow.took.push(kept, loc="src/sfapp/settings/station_add.pion@stillfail")
+        flow.took.push(core_bus::TypedJoinableStation::{ ..s, name: name }, loc="src/sfapp/settings/station_add.pion@stillfail")
       }
       Err(e) => {
         (flow.reshape.v)()
@@ -1384,18 +1378,18 @@ fn join_station(flow : Adding, core : Core, here : Here, manager : Bool, chosen 
 ///|
 /// Which joinable station is picked (the one picked, else the first open: one blocked by security mode is shown inline
 /// and never selected) and whether it is being joined.
-fn join_chosen(flow : Adding, core : Core, here : Here, rows : Array[codec::Json]) -> (Option[codec::Json], Bool) {
-  let open = collections::arr_filter(rows, fn(s) { !flag(Some(s), "needsLock") && !took_it(flow, s) })
+fn join_chosen(flow : Adding, core : Core, here : Here, rows : Array[core_bus::TypedJoinableStation]) -> (Option[core_bus::TypedJoinableStation], Bool) {
+  let open = collections::arr_filter(rows, fn(s) { !s.needs_lock && !took_it(flow, s) })
   let mut chosen = collections::arr_get(open, 0)
   let picked = flow.picked.get()
   for i in 0..<open.length() {
-    if text(Some(open[i]), "station") == picked {
+    if open[i].station == picked {
       chosen = Some(open[i])
       break
     }
   }
   let busy = match chosen {
-    Some(s) => is_doing(core, ["station.join"], [("station", text(Some(s), "station")), ("workspace", here.workspace)])
+    Some(s) => is_doing(core, ["station.join"], [("station", s.station), ("workspace", here.workspace)])
     Option::None => false
   }
   (chosen, busy)
@@ -1734,9 +1728,10 @@ fn station_joined(core : Core, here : Here, flow : Adding) -> Option[codec::Json
   let is_manual = flow.manual.get() || flow.made.get() is Some(_)
   if !is_manual {
     // (the one that proved the code, once the workspace lists it)
-    let p = pair_now(core, here)
-    if text(p, "stage") != "joined" { return Option::None }
-    let id = text(p, "station")
+    let id = match pair_now(core, here) {
+      Some(p) if p.stage == "joined" => p.station.unwrap_or("")
+      _ => return Option::None
+    }
     if flow.tasks.get() {
       return collections::arr_iter(rigs_listed(core, here)).find_first(fn(r) { text(Some(r), "id") == id })
     }

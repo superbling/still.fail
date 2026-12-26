@@ -4,6 +4,7 @@
 
 import "base_codec"
 import "host_shim"
+import "imm_map"
 import "js_json"
 import "builders_core"
 import "readops_core"
@@ -338,21 +339,23 @@ fn add_quarter_sig(sigs : Map[Int64, (Int64, Int64)], q : Int64, calls : Int64, 
 /// A scope-first scan can return to the same quarter, so append rows and add each scope's totals.
 fn usage_totals_span_into(
   conn : sql_db::Db, q_lo : Int64, q_hi : Int64, offset : Int64, viewer : Option[Viewer],
-  slots : Array[KeptGroupSlot], ids : Map[String, Int], quarters : Map[Int64, QuarterRows], sigs : Map[Int64, (Int64, Int64)],
+  slots : Mutex[Array[KeptGroupSlot]], ids : Map[String, Int], quarters : Map[Int64, KeptQuarter],
+  sigs : Map[Int64, (Int64, Int64)],
 ) -> Result[Unit, sql_db::SqlError] {
   if q_lo >= q_hi { return Ok(()) }
   let args : Array[base_codec::Json] = []
   let parts = usage_parts(q_lo * quarter_ms(), q_hi * quarter_ms(), offset, viewer, args, true)
   if parts.length() == 0 { return Ok(()) }
   let date = usage_date(floor_div(q_lo + offset / 15L, 96L))
+  let read_rows : Map[Int64, QuarterRows] = Map::new()
   let mut q = q_lo
   while q < q_hi {
-    quarters.set(q, empty_quarter_rows())
+    read_rows.set(q, empty_quarter_rows())
     sigs.set(q, (0L, 0L))
     q += 1L
   }
   let mut current = q_lo
-  let mut rows = quarters[current]
+  let mut rows = read_rows[current]
   let mut calls = 0L
   let mut tokens = 0L
   conn.each_row(parts[0].sql, args, fn(cur : sql_db::RowCursor) -> Unit {
@@ -360,7 +363,7 @@ fn usage_totals_span_into(
     if current != bucket {
       add_quarter_sig(sigs, current, calls, tokens)
       current = bucket
-      rows = quarters[bucket]
+      rows = read_rows[bucket]
       calls = 0L
       tokens = 0L
     }
@@ -375,10 +378,12 @@ fn usage_totals_span_into(
     let gid = match ids.get(id) {
       Some(i) => i
       None => {
-        let i = slots.length()
-        slots.push(KeptGroupSlot::{
-          day: date, session: session, thread: thread, person: person, profile: profile, runtime: runtime, model: model, fast: fast,
-          count: 0, calls: 0L, input: 0L, cache_read: 0L, cache_write: 0L, cache_write_long: 0L, output: 0L,
+        let i = slots.with_lock(fn(ss) {
+          ss.push(KeptGroupSlot::{
+            day: date, session: session, thread: thread, person: person, profile: profile, runtime: runtime, model: model, fast: fast,
+            count: 0, calls: 0L, input: 0L, cache_read: 0L, cache_write: 0L, cache_write_long: 0L, output: 0L,
+          })
+          ss.length() - 1
         })
         ids.set(id, i)
         i
@@ -395,6 +400,7 @@ fn usage_totals_span_into(
     add_quarter_row(rows, slots, gid, n, input, read, write, long_write, output)
   })?
   add_quarter_sig(sigs, current, calls, tokens)
+  for b in read_rows.keys() { quarters.set(b, read_rows[b].kept()) }
   Ok(())
 }
 

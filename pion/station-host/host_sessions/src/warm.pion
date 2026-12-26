@@ -1,5 +1,7 @@
 import "builders_legacy"
 import "crypto"
+import "host_mesh"
+import "host_plugins"
 import "base_codec"
 import "host_runtime"
 import "host_upkeep"
@@ -228,11 +230,14 @@ fn run_agy_spawn_retries(
   let mut attempt = 0
   let mut base = spec
   let mut active_turn = first
+  let mut forced_fold = false
   let mut final_res : (Result[Unit,String], Bool, WarmTurn) = (Err("agent stopped"), true, active_turn)
-  while attempt < max_attempts {
+  while attempt < max_attempts || forced_fold {
     let can_retry = spec.runtime is Agy && attempt < retry_ms.length()
     let attempt_spec = agy_spec_for_attempt(base,data,key,attempt,next_id,sep=sep)
     let (r, ex) = run_attempt(attempt,active_turn,attempt_spec,can_retry)
+    let was_forced_fold = forced_fold
+    forced_fold = false
     match r {
       RetryOpen(e, retry_turn) => {
         let refused = if spec.runtime is Agy && attempt == 0 && e == AGY_NO_CATALOG_ERR && !is_stopped() && !is_leaving() { probe_no_catalog() } else { None }
@@ -253,14 +258,15 @@ fn run_agy_spawn_retries(
           base = bridge_spec_afresh(base,retry_turn.input.resume,next_id())
           continue
         }
-        if can_retry && agy_retryable_open_error(e) {
+        if (can_retry && agy_retryable_open_error(e)) || (spec.runtime is Agy && e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR && !was_forced_fold) {
           active_turn = retry_turn
-          let wait_ms = retry_ms[attempt]
+          let wait_ms = if attempt < retry_ms.length() { retry_ms[attempt] } else { 0 }
           on_retry(attempt,e,wait_ms,attempt_spec,ex)
-          if !wait_retry(wait_ms) || is_stopped() || is_leaving() {
+          if wait_ms > 0 && (!wait_retry(wait_ms) || is_stopped() || is_leaving()) {
             final_res = (Err(warm_unstarted_stop_reason(is_leaving())), ex, active_turn)
             break
           }
+          if e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR && !can_retry { forced_fold = true }
           attempt = attempt + 1
         } else {
           final_res = (Err(bridge_open_said(e)), ex, retry_turn)
@@ -310,9 +316,11 @@ fn warm_session_run(
   leave_link : () -> Unit,
   close_link : () -> Bool,
   retry_open~ : Bool = false,
+  force_fold~ : Bool = false,
   stamp~ : String = "",
   leaving~ : RenewalStop = STATION_RENEWALS,
   broken~ : () -> Bool = fn() -> Bool { false },
+  run~ : () -> Option[String] = fn() -> Option[String] { None },
 ) -> (WarmSessionResult, Bool, Bool) {
   let mut unstarted : Option[WarmTurn] = Some(first)
   let mut first_turn = true
@@ -335,7 +343,7 @@ fn warm_session_run(
     let fail_kind : Array[TurnFailKind] = [TurnFailKind::Other]
     let result = (agent.turn)(t, fail_kind)
     match result {
-      Err(e) if retry_open && first_turn && agy_retryable_open_error(e) && !(agent.leavable)() && !host_runtime::cancelled(stop) && !host_runtime::cancelled(leave) => {
+      Err(e) if (retry_open || (e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR && !force_fold)) && first_turn && agy_retryable_open_error(e) && !(agent.leavable)() && !host_runtime::cancelled(stop) && !host_runtime::cancelled(leave) => {
         let _ = (agent.close)(false)
         let exited = close_link()
         return (WarmSessionResult::RetryOpen(e, t), false, exited)
@@ -354,7 +362,7 @@ fn warm_session_run(
     // (a turn cut as the station stops while it opened its process, its prompt not written: ended as a turn the station's
     // stop ends, its message given again by the next process; its process ended with it)
     let (error, kind) = match result {
-      Err(_) if host_runtime::cancelled(leave) && !(agent.leavable)() => (Some("station stopped"), TurnFailKind::Other)
+      Err(_) if host_runtime::cancelled(leave) && !(agent.leavable)() && !(fail_kind[0] is TurnFailKind::Exited) => (Some("station stopped"), TurnFailKind::Other)
       Err(e) => (Some(bridge_open_said(e)), fail_kind[0])
       Ok(_) => (None, TurnFailKind::Other)
     }
@@ -370,6 +378,7 @@ fn warm_session_run(
         }
       }
     }
+    if error.is_some() { t.input.failed_on(run()) }
     // (its connection broken, nothing more is said to this runner, however whole the reply. It is closed first, as a
     // Claude Code's is that goes with its turn or whose slot was told to close, so that the end says whether the process is
     // over: what it was not said to have read is given again by that, written_held.pion. One not seen to be has its slot go
@@ -421,7 +430,7 @@ fn warm_session_run(
   (WarmSessionResult::Done(Ok(())), left, exited)
 }
 
-fn warm_session(w : World, stamp : String, link : RunnerSocket, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, agent : WarmAgent, told : Channel[String], retry_open~ : Bool = false) -> (WarmSessionResult, Bool, Bool) {
+fn warm_session(w : World, stamp : String, link : RunnerSocket, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, agent : WarmAgent, told : Channel[String], retry_open~ : Bool = false, force_fold~ : Bool = false) -> (WarmSessionResult, Bool, Bool) {
   let reactor : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
   let wait = match reactor { Ok(r) => r; Err(err) => { let _ = (agent.close)(false); let exited = link.close(w); return (WarmSessionResult::Done(Err(err)), false, exited) } }
   if !wait.add(w,box.fd,1,net::EV_READ) || (agent.idle.is_some() && !wait.add(w,link.fd,2,net::EV_READ)) { wait.close(w); let _ = (agent.close)(false); let exited = link.close(w); return (WarmSessionResult::Done(Err("cannot register warm runner")), false, exited) }
@@ -435,7 +444,7 @@ fn warm_session(w : World, stamp : String, link : RunnerSocket, stop : host_runt
         return (WarmSessionResult::Done(Err("cannot watch background tasks")), false, exited)
       }
       if link.pid > 0 {
-        let efd = host_agent_exit_handle(link.pid)
+        let efd = unsafe { host_agent_exit_handle(link.pid) }
         if efd < 0 || !wait.add(w,efd,4,net::EV_READ) {
           if efd >= 0 { tcp_close(w,efd) }
           wait.close(w)
@@ -529,8 +538,10 @@ fn warm_session(w : World, stamp : String, link : RunnerSocket, stop : host_runt
     fn() -> Unit { link.leave(w) },
     fn() -> Bool { link.close(w) },
     retry_open=retry_open,
+    force_fold=force_fold,
     stamp=stamp,
     broken=fn() -> Bool { link.broke.is_some() },
+    run=fn() -> Option[String] { link.said_run() },
   )
   wait.close(w)
   if bg_exit_fd >= 0 { tcp_close(w,bg_exit_fd) }
@@ -636,13 +647,13 @@ fn finalize_spawned_exit(outcome : SpawnedOutcome, child_waited : Bool, runners 
 }
 
 // A new runner for the session's agent, its turns run on it.
-fn spawned(w : World, stamp : String, data : String, runners : String, id : String, argv : Array[String], options : proc::SpawnOptions, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, told : Channel[String], agent_of : (RunnerSocket) -> Result[WarmAgent,String], retry_open~ : Bool = false) -> (WarmSessionResult, Bool) {
+fn spawned(w : World, stamp : String, data : String, runners : String, id : String, argv : Array[String], options : proc::SpawnOptions, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, box : host_runtime::Mailbox[WarmTurn], first : WarmTurn, told : Channel[String], agent_of : (RunnerSocket) -> Result[WarmAgent,String], retry_open~ : Bool = false, force_fold~ : Bool = false) -> (WarmSessionResult, Bool) {
   // (in the agents' cgroup scope where there is one: runner_scope.pion)
   let (child, attached) = match runner_spawn_attach(w,data,runners,id,move argv,move options,stop,fn() -> Bool { !host_runtime::cancelled(leave) }) { Ok(c) => c; Err(e) => return (WarmSessionResult::Done(Err(e)), true) }
   let (ran, outcome) = match attached {
     Attached(link) => match agent_of(link) {
       Ok(agent) => {
-        let (r, left, ex) = warm_session(w,stamp,link,stop,leave,box,first,agent,told,retry_open=retry_open)
+        let (r, left, ex) = warm_session(w,stamp,link,stop,leave,box,first,agent,told,retry_open=retry_open,force_fold=force_fold)
         (r, if left { SpawnedOutcome::LeftLink } else { SpawnedOutcome::AttachedLink(ex) })
       }
       Err(e) => {
@@ -692,7 +703,7 @@ fn left_runners_sys(runners : String) -> Result[Array[String], String] {
     match base_codec::json_get(info,"runner") {
       Some(Num(n,_)) if n > 1.0 && n.to_int().to_double() == n => {
         let pid = n.to_int()
-        if !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid,station_sys::SIG_PROBE,false)) {
+        if !host_upkeep::process_over(pid) {
           out.push(id)
         }
       }
@@ -926,7 +937,7 @@ fn read_left_runner(runners : String, id : String, unheld : Bool) -> Result[Opti
   if socket == "" {
     return Err("corrupt runner metadata " + id + ": missing socket")
   }
-  if station_sys::proc_kill(pid,station_sys::SIG_PROBE,false) == 0 { return Ok(Some((socket,pid))) }
+  if station_sys::proc_kill(pid,station_sys::SIG_PROBE,false) == 0 && !host_upkeep::process_over(pid) { return Ok(Some((socket,pid))) }
   // (one out of reach is ended as the new one starts)
   match end_left_on_actor(runners,id).kept() { Some(why) => Err(why); None => Ok(None) }
 }
@@ -1063,7 +1074,24 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
   }
   let profile_id = text_column(row,"profile")
   let base_signature = warm_signature(spec.runtime,row,claude_artifacts=claude_artifacts,agent_env=agent_env_of(disk_json(w,owner.data + "/config.json").unwrap_or(base_codec::json_null())),git=git,no_local=spec.no_local_tools,cmft_mounts=owner.cmft.shadowed_servers(key),mcp_mounts=mcp_mounts,agy_cap=if spec.runtime is Agy { spec.env_var("AGY_CLI_AUTO_COMPACT_OVERRIDE") } else { None })
-  let signature = if spec.runtime is Acp { base_signature + generic_acp_digest(spec,profile_id) } else { base_signature }
+  let signature = if spec.runtime is Acp {
+    let plugin_fp = match generic_runtime_plugin(spec) {
+      Some(pid) => match owner.failover.handoff_plugins {
+        Some(pt) => {
+          let eff_ws = plugin_runtime_workspace(Some(w), owner.data, text_column(row, "ws"))
+          match pt.policy(w, eff_ws) {
+            Some(pol) => "|fp:" + host_plugins::RuntimeDriver::new(pt).fingerprint(eff_ws, pid, policy=Some(pol))
+            None => "|fp:"
+          }
+        }
+        None => "|fp:"
+      }
+      None => ""
+    }
+    base_signature + generic_acp_digest(spec,profile_id) + plugin_fp
+  } else {
+    base_signature
+  }
   let tuned = claude_tuned(spec)
   let signed = signed_as(signature,tuned)
   let tui = claude_tui_row(row)
@@ -1108,7 +1136,7 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
     id,
     owner.mono_ms(),
     previous.is_none(),
-    fn() -> Bool { !fresh && runs_as(runners,id,spec,signature,profile_id=profile_id) && usable() && still_open(w,spec.runtime,first.input.profile_home,first.input.resume) },
+    fn() -> Bool { !fresh && !(spec.runtime is Acp && generic_runtime_plugin(spec).is_some()) && runs_as(runners,id,spec,signature,profile_id=profile_id) && usable() && still_open(w,spec.runtime,first.input.profile_home,first.input.resume) },
     fn(socket : String, pid : Int) -> Result[RunnerLinked,String] { runner_linked(w,socket,pid,slot_stop) },
   ) {
     Ok(v) => v
@@ -1143,6 +1171,8 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
   owner.failover.tools.note_warm_process_opened(key, text_column(row, "runtime"), adopted is Adopted(_))
   owner.failover.spans.opening(key, first.input.turn, text_column(row, "runtime"), text_column(row, "model"), if is_adopted { "recover" } else if first.warm_only { "warm" } else { "kick" })
   let data = owner.data
+  let plugins = owner.failover.handoff_plugins
+  let vault = owner.vault
   let vibe_share = owner.borrow.share
   let vibe_ws = text_column(row, "workspace")
   let stop = slot.stop
@@ -1152,7 +1182,7 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
   let joined = slot.joined
   let told = slot.told
   let before = match previous { Some(old) => Some(old.joined); None => None }
-  spawn(s,fn() -> Unit { host_upkeep::sessions_thread("warm_agent", fn() -> Unit {
+  spawn(s,fn() -> Unit { host_upkeep::sessions_thread(s, "warm_agent", fn(s : Scope) -> Unit {
     let spec = move spec
     let prev_ok = match before {
       Some(ch) => match ch.recv() { Some(true) => true; _ => false }
@@ -1199,7 +1229,7 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
         Err(e) => (Err(warm_attach_cancel_error(e, host_runtime::cancelled(leave))), false, first)
         Ok(link) => {
           let env = match left_agent_env(runners,id) { Some((_,e)) => e; None => [] }
-          match agent_opened(first, warm_agent(w,spec,id,link,first,stop,leave,true,said,env,!(spec.runtime is Claude) || env_value(env,CLAUDE_TOKEN_VAR) == spec.env_var(CLAUDE_TOKEN_VAR).unwrap_or(""),profile_id=profile_id,vibe_share=vibe_share,vibe_ws=vibe_ws,expires~)) {
+          match agent_opened(first, warm_agent(w,spec,id,link,first,stop,leave,true,said,env,!(spec.runtime is Claude) || env_value(env,CLAUDE_TOKEN_VAR) == spec.env_var(CLAUDE_TOKEN_VAR).unwrap_or(""),profile_id=profile_id,vibe_share=vibe_share,vibe_ws=vibe_ws,expires~,plugins=plugins,vault=vault)) {
             Ok(agent) => {
               let (ws, _left, ex) = warm_session(w,stamp,link,stop,leave,box,first,agent,told)
               match ws {
@@ -1211,80 +1241,138 @@ fn warm_start(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_cod
           }
         }
       }
-      SpawnFresh => run_agy_spawn_retries(
-        spec,
-        data,
-        key,
-        first,
-        fn() -> Bool { host_runtime::cancelled(stop) },
-        fn() -> Bool { host_runtime::cancelled(leave) },
-        fn() -> String { new_id(w) },
-        fn(ms : Int) -> Bool { agy_wait_retry(w,stop,leave,ms) },
-        fn(_attempt : Int, e : String, wait_ms : Int, attempt_spec : station_drivers::DriverLaunchSpec, ex : Bool) -> Unit {
-          if ex { forget_who(runners,id) }
-          remove_agy_state_dir(data,key,attempt_spec.env_var("STILLFAIL_AGY_STATE_DIR"))
-          io_eprintln(w,station_drivers::runtime_kind_to_str(attempt_spec.runtime) + ": " + e + "; retrying after " + wait_ms.to_string() + " ms")
-        },
-        fn(_attempt : Int, turn : WarmTurn, attempt_spec : station_drivers::DriverLaunchSpec, can_retry : Bool) -> (WarmSessionResult, Bool) {
-          let (attempt_spec, claude_resume_lost) = if attempt_spec.runtime is Mar {
-            match host_upkeep::probe_mar(w, stop, assets) {
-              Some((program, _)) => (station_drivers::DriverLaunchSpec::{ ..attempt_spec, program }, false)
-              None => return (WarmSessionResult::Done(Err("Install Monoid Agent Runtime with monoid-rpc/1 support")), true)
+      SpawnFresh => {
+        let agy_force_fold : Array[Bool] = [false]
+        run_agy_spawn_retries(
+          spec,
+          data,
+          key,
+          first,
+          fn() -> Bool { host_runtime::cancelled(stop) },
+          fn() -> Bool { host_runtime::cancelled(leave) },
+          fn() -> String { new_id(w) },
+          fn(ms : Int) -> Bool { agy_wait_retry(w,stop,leave,ms) },
+          fn(_attempt : Int, e : String, wait_ms : Int, attempt_spec : station_drivers::DriverLaunchSpec, ex : Bool) -> Unit {
+            if e == AGY_MCP_STATE_FAILED_FORCE_FOLD_ERR { agy_force_fold[0] = true }
+            if ex { forget_who(runners,id) }
+            remove_agy_state_dir(data,key,attempt_spec.env_var("STILLFAIL_AGY_STATE_DIR"))
+            io_eprintln(w,station_drivers::runtime_kind_to_str(attempt_spec.runtime) + ": " + e + "; retrying after " + wait_ms.to_string() + " ms")
+          },
+          fn(_attempt : Int, turn : WarmTurn, attempt_spec : station_drivers::DriverLaunchSpec, can_retry : Bool) -> (WarmSessionResult, Bool) {
+            let fold_now = agy_force_fold[0]
+            let (attempt_spec, claude_resume_lost) = if attempt_spec.runtime is Mar {
+              match host_upkeep::probe_mar(w, stop, assets) {
+                Some((program, _)) => (station_drivers::DriverLaunchSpec::{ ..attempt_spec, program }, false)
+                None => return (WarmSessionResult::Done(Err("Install Monoid Agent Runtime with monoid-rpc/1 support")), true)
+              }
+            } else { resolve_claude_resume_spec(w, attempt_spec, turn.input.profile_home) }
+            if claude_resume_lost && turn.input.compact {
+              return (WarmSessionResult::Done(Err(CLAUDE_COMPACT_NO_TRANSCRIPT_ERR)), true)
             }
-          } else { resolve_claude_resume_spec(w, attempt_spec, turn.input.profile_home) }
-          if claude_resume_lost && turn.input.compact {
-            return (WarmSessionResult::Done(Err(CLAUDE_COMPACT_NO_TRANSCRIPT_ERR)), true)
-          }
-          if claude_resume_lost && turn.warm_only {
-            box.stop()
-            match box.receive() {
-              None => return (WarmSessionResult::Done(Err(CLAUDE_WARM_NO_TRANSCRIPT_ERR)), true)
-              Some(queued) => {
-                turn.input.inbox.stop()
-                turn.input.inbox.release(w)
-                if queued.warm_only {
-                  queued.input.inbox.stop()
-                  queued.input.inbox.release(w)
-                  return (WarmSessionResult::Done(Ok(())), true)
-                }
-                if queued.input.compact {
-                  queued.input.inbox.stop()
-                  let _ = queued.input.report(Request::Ended(key, queued.input.turn, Some(CLAUDE_COMPACT_NO_TRANSCRIPT_ERR), TurnFailKind::Other))
-                  return (WarmSessionResult::Done(Ok(())), true)
-                }
-                let (argv, options) = warm_spawn_params(prepare_runner_binary(w, binary), runners, id, attempt_spec)
-                let (ws, ex) = spawned(w,stamp,data,runners,id,move argv,move options,stop,leave,box,queued,told,fn(link : RunnerSocket) -> Result[WarmAgent,String] {
-                  match write_who(runners,id,link.pid,attempt_spec,signature,profile_id=profile_id) { Err(e) => io_eprintln(w,e); Ok(_) => () }
-                  agent_opened(queued, warm_agent(w,attempt_spec,id,link,queued,stop,leave,false,"",[],true,retry_open=can_retry,profile_id=profile_id,vibe_share=vibe_share,vibe_ws=vibe_ws,resume_lost=claude_resume_lost,expires~))
-                },retry_open=can_retry)
-                match ws {
-                  Done(Err(e)) => {
+            if claude_resume_lost && turn.warm_only {
+              box.stop()
+              match box.receive() {
+                None => return (WarmSessionResult::Done(Err(CLAUDE_WARM_NO_TRANSCRIPT_ERR)), true)
+                Some(queued) => {
+                  turn.input.inbox.stop()
+                  turn.input.inbox.release(w)
+                  if queued.warm_only {
                     queued.input.inbox.stop()
-                    let _ = queued.input.report(Request::Ended(key, queued.input.turn, Some(e), TurnFailKind::Other))
+                    queued.input.inbox.release(w)
+                    return (WarmSessionResult::Done(Ok(())), true)
                   }
-                  RetryOpen(e, rt) => {
-                    rt.input.inbox.stop()
-                    let _ = rt.input.report(Request::Ended(key, rt.input.turn, Some(e), TurnFailKind::Other))
+                  if queued.input.compact {
+                    queued.input.inbox.stop()
+                    let _ = queued.input.report(Request::Ended(key, queued.input.turn, Some(CLAUDE_COMPACT_NO_TRANSCRIPT_ERR), TurnFailKind::Other))
+                    return (WarmSessionResult::Done(Ok(())), true)
                   }
-                  Done(Ok(())) => ()
+                  let (argv, options) = warm_spawn_params(prepare_runner_binary(w, binary), runners, id, attempt_spec)
+                  let (ws, ex) = spawned(w,stamp,data,runners,id,move argv,move options,stop,leave,box,queued,told,fn(link : RunnerSocket) -> Result[WarmAgent,String] {
+                    match write_who(runners,id,link.pid,attempt_spec,signature,profile_id=profile_id) { Err(e) => io_eprintln(w,e); Ok(_) => () }
+                    agent_opened(queued, warm_agent(w,attempt_spec,id,link,queued,stop,leave,false,"",[],true,retry_open=can_retry,force_fold=fold_now,profile_id=profile_id,vibe_share=vibe_share,vibe_ws=vibe_ws,resume_lost=claude_resume_lost,expires~,plugins=plugins,vault=vault))
+                  },retry_open=can_retry,force_fold=fold_now)
+                  match ws {
+                    Done(Err(e)) => {
+                      queued.input.inbox.stop()
+                      let _ = queued.input.report(Request::Ended(key, queued.input.turn, Some(e), TurnFailKind::Other))
+                    }
+                    RetryOpen(e, rt) => {
+                      rt.input.inbox.stop()
+                      let _ = rt.input.report(Request::Ended(key, rt.input.turn, Some(e), TurnFailKind::Other))
+                    }
+                    Done(Ok(())) => ()
+                  }
+                  return (WarmSessionResult::Done(Ok(())), ex)
                 }
-                return (WarmSessionResult::Done(Ok(())), ex)
               }
             }
-          }
-          let (argv, options) = warm_spawn_params(prepare_runner_binary(w, binary), runners, id, attempt_spec)
-          spawned(w,stamp,data,runners,id,move argv,move options,stop,leave,box,turn,told,fn(link : RunnerSocket) -> Result[WarmAgent,String] {
-            match write_who(runners,id,link.pid,attempt_spec,signature,profile_id=profile_id) { Err(e) => io_eprintln(w,e); Ok(_) => () }
-            agent_opened(turn, warm_agent(w,attempt_spec,id,link,turn,stop,leave,false,"",[],true,retry_open=can_retry,profile_id=profile_id,vibe_share=vibe_share,vibe_ws=vibe_ws,resume_lost=claude_resume_lost,expires~))
-          },retry_open=can_retry)
-        },
-        fn() -> Option[String] {
-          let said = agy_subscription_no_catalog_probe(w,stop,data,profile_id,first.input.profile_home)
-          if said is Some(_) { refused[0] = true }
-          said
-        },
-        retry_ms=agy_catalog_retry_ms(env_get(w,"STILLFAIL_TEST_AGY_RETRY_MS")),
-      )
+            if attempt_spec.runtime is Acp && attempt_spec.program == "" {
+              match generic_runtime_plugin(attempt_spec) {
+                Some(plugin_id) => {
+                  let eff_ws = plugin_runtime_workspace(Some(w), data, turn.input.ws)
+                  let agent = match agent_opened(turn, plugin_runtime_http_agent(w, attempt_spec, plugin_id, eff_ws, turn, stop, leave, profile_id=profile_id, plugins=plugins, vault=vault)) {
+                    Ok(a) => a
+                    Err(e) => return (WarmSessionResult::Done(Err(e)), true)
+                  }
+                  let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+                  let wait = match reactor {
+                    Ok(r) => r
+                    Err(err) => {
+                      let _ = (agent.close)(false)
+                      return (WarmSessionResult::Done(Err(err)), true)
+                    }
+                  }
+                  if !wait.add(w, box.fd, 1, net::EV_READ) {
+                    wait.close(w)
+                    let _ = (agent.close)(false)
+                    return (WarmSessionResult::Done(Err("cannot register warm HTTP runtime")), true)
+                  }
+                  let res = warm_session_run(
+                    stop,
+                    leave,
+                    turn,
+                    agent,
+                    told,
+                    fn() -> Bool {
+                      match wait.wait(w, -1) {
+                        Ok(events) => {
+                          for ev in events {
+                            if ev is Source(1, _) { return true }
+                          }
+                          false
+                        }
+                        Err(_) => false
+                      }
+                    },
+                    fn() -> Option[WarmTurn] { box.receive() },
+                    fn() -> Unit { box.stop() },
+                    fn(inbox : host_runtime::Mailbox[String]) -> Unit { inbox.release(w) },
+                    fn() -> Unit { () },
+                    fn() -> Bool { true },
+                    retry_open=can_retry,
+                    force_fold=fold_now,
+                    stamp=stamp,
+                  )
+                  wait.close(w)
+                  return (res.0, res.2)
+                }
+                None => ()
+              }
+            }
+            let (argv, options) = warm_spawn_params(prepare_runner_binary(w, binary), runners, id, attempt_spec)
+            spawned(w,stamp,data,runners,id,move argv,move options,stop,leave,box,turn,told,fn(link : RunnerSocket) -> Result[WarmAgent,String] {
+              match write_who(runners,id,link.pid,attempt_spec,signature,profile_id=profile_id) { Err(e) => io_eprintln(w,e); Ok(_) => () }
+              agent_opened(turn, warm_agent(w,attempt_spec,id,link,turn,stop,leave,false,"",[],true,retry_open=can_retry,force_fold=fold_now,profile_id=profile_id,vibe_share=vibe_share,vibe_ws=vibe_ws,resume_lost=claude_resume_lost,expires~,plugins=plugins,vault=vault))
+            },retry_open=can_retry,force_fold=fold_now)
+          },
+          fn() -> Option[String] {
+            let said = agy_subscription_no_catalog_probe(w,stop,data,profile_id,first.input.profile_home)
+            if said is Some(_) { refused[0] = true }
+            said
+          },
+          retry_ms=agy_catalog_retry_ms(env_get(w,"STILLFAIL_TEST_AGY_RETRY_MS")),
+        )
+      }
     }
     if exited { forget_who(runners,id) }
     host_runtime::cancel(stop)

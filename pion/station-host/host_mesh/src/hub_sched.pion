@@ -28,6 +28,7 @@ struct HubSchedKept {
   hash : String
   value : String
   mut put : String
+  mut put_id : String
   mut again_at : Int64
   mut again_ms : Int64
   mut refused : Bool
@@ -98,14 +99,14 @@ fn Plane::hub_sched_set(self : Plane, ws : String, epoch : Int64, hash : String,
   if ws == "" || epoch < 1L || hash == "" { return }
   let s = self.hub.sched
   match s.kept.get(ws) { Some(k) if k.epoch == epoch && k.hash == hash => return; _ => () }
-  s.kept.set(ws,HubSchedKept::{epoch:epoch,hash:hash,value:value,put:"",again_at:0L,again_ms:0L,refused:false})
+  s.kept.set(ws,HubSchedKept::{epoch:epoch,hash:hash,value:value,put:"",put_id:"",again_at:0L,again_ms:0L,refused:false})
   self.hub_publish_sched(ws,secs)
 }
 
 // A hub connection welcomed: what stands here is put on it once, whatever the one before was put or refused.
 fn Plane::hub_sched_welcome(self : Plane, ws : String, secs : Int64) -> Unit {
   match self.hub.sched.kept.get(ws) {
-    Some(k) => { k.put = ""; k.again_at = 0L; k.again_ms = 0L; k.refused = false }
+    Some(k) => { k.put = ""; k.put_id = ""; k.again_at = 0L; k.again_ms = 0L; k.refused = false }
     None => return
   }
   self.hub_publish_sched(ws,secs)
@@ -120,7 +121,7 @@ fn Plane::hub_publish_sched(self : Plane, ws : String, secs : Int64) -> Unit {
   match self.client.store.membership(ws,secs.to_double()) { Some(m) if !m.is_restricted() => (); _ => return }
   let deadline = clock_monotonic_us() / 1000L + HUB_REQUEST_MS
   match self.hub_state_put_tracked(ws,HUB_SCHED_KIND,self.client.key.id,decoded(kept.value),deadline,0L,HubPutConfirm::NoConfirm) {
-    Some(_) => kept.put = kept.mark()
+    Some(id) => { kept.put = kept.mark(); kept.put_id = id }
     None => kept.wait()
   }
 }
@@ -139,19 +140,23 @@ fn Plane::hub_sched_of(self : Plane, key : String) -> Option[HubSchedKept] {
   self.hub.sched.kept.get(key.slice(0,key.length() - tail.length()))
 }
 
-// The hub took the put of `key`: nothing of it waits.
-fn Plane::hub_sched_put_done(self : Plane, key : String) -> Unit {
-  match self.hub_sched_of(key) { Some(k) => { k.again_at = 0L; k.again_ms = 0L }; None => () }
+// The hub took the put `id` of `key`: nothing of it waits (a superseded put's answer is ignored).
+fn Plane::hub_sched_put_done(self : Plane, id : String, key : String) -> Unit {
+  match self.hub_sched_of(key) {
+    Some(k) if k.put_id == id => { k.put_id = ""; k.again_at = 0L; k.again_ms = 0L }
+    _ => ()
+  }
 }
 
-// The hub refused or did not answer the put of `key` (`code`: the hub's, or "timeout", or "closed" for a connection
-// gone, whose next welcome puts it anyway): where it was this station's policy record it counts as not put. One the
-// hub did not answer, lost to another write or could not take for now (Monoid Hub says a write that failed as
-// `error`) is put again after a backoff; any other refusal stands for this connection (a hub from before, which knows
-// no such kind, says `invalid` each time).
-fn Plane::hub_sched_put_failed(self : Plane, key : String, code : String) -> Unit {
-  let k = match self.hub_sched_of(key) { Some(k) => k; None => return }
+// The hub refused or did not answer the put `id` of `key` (`code`: the hub's, or "timeout", or "closed" for a connection
+// gone, whose next welcome puts it anyway): where it is still the put of what stands here it counts as not put (a
+// superseded put's refusal or timeout is ignored). One the hub did not answer, lost to another write or could not take
+// for now (Monoid Hub says a write that failed as `error`) is put again after a backoff; any other refusal stands for
+// this connection (a hub from before, which knows no such kind, says `invalid` each time).
+fn Plane::hub_sched_put_failed(self : Plane, id : String, key : String, code : String) -> Unit {
+  let k = match self.hub_sched_of(key) { Some(k) if k.put_id == id => k; _ => return }
   k.put = ""
+  k.put_id = ""
   if code == "closed" { return }
   if code == "timeout" || code == "error" || code == "cas_mismatch" || code == "busy" || code == "unavailable" || code == "rate_limited" || code == "internal" { k.wait() } else { k.refused = true }
 }

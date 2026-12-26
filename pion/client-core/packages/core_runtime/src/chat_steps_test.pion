@@ -1,0 +1,82 @@
+// Sub-stage telemetry for `topic:chat` (`subscribe.pion`): `chat:make`, `chat:shown`, and `chat:emit` are noted as
+// non-overlapping parts inside `topic:chat`, so `CoreSteps::turn_top` attributes them separately and subtracts them
+// from outer `topic:chat`'s own time (alongside `drain_in:topic:chat` without double counting).
+
+import "base_codec"
+
+fn cs_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("chat steps: " + msg)
+  }
+}
+
+fn cs_step_us(steps : CoreSteps, kind : String, name : String) -> Int64 {
+  for i in 0..<steps.turn_names.length() {
+    if steps.turn_kinds[i] == kind && steps.turn_names[i] == name {
+      return steps.turn_us[i]
+    }
+  }
+  -1L
+}
+
+test "chat steps: subscribe:chat attributes chat:make, chat:shown and chat:emit apart from topic:chat" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let station = IT_WS1 + "/" + IT_ST1
+  sess.station_online.set(station, true)
+  set_current_session(Some(sess))
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  let _ = unsafe { pion_core_runtime_on_wake() }
+  unsafe { pion_rt_test_set_mono_us(10_000L) }
+  unsafe { pion_rt_test_set_mono_step(1_000L) }
+  send(h, sess, "{\"id\":301,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"thread\":42}}")
+  unsafe { pion_rt_test_set_mono_step(0L) }
+  unsafe { pion_rt_test_set_mono_us(0L) }
+  let steps = sess.telemetry.steps
+  let make_us = cs_step_us(steps, "chat", "make")
+  let shown_us = cs_step_us(steps, "chat", "shown")
+  let emit_us = cs_step_us(steps, "chat", "emit")
+  let topic_us = cs_step_us(steps, "topic", "chat")
+  cs_must(make_us > 0L, "recorded chat:make, got " + make_us.to_string())
+  cs_must(shown_us > 0L, "recorded chat:shown, got " + shown_us.to_string())
+  cs_must(emit_us > 0L, "recorded chat:emit, got " + emit_us.to_string())
+  cs_must(topic_us > 0L, "recorded topic:chat own time, got " + topic_us.to_string())
+  match steps.turn_top(100_000L, 64) {
+    base_codec::Json::Arr(items) => {
+      let mut saw_make = false
+      let mut saw_shown = false
+      let mut saw_emit = false
+      let mut saw_topic = false
+      for it in items {
+        match base_codec::json_get(it, "step") {
+          Some(base_codec::Json::Str("chat:make")) => saw_make = true
+          Some(base_codec::Json::Str("chat:shown")) => saw_shown = true
+          Some(base_codec::Json::Str("chat:emit")) => saw_emit = true
+          Some(base_codec::Json::Str("topic:chat")) => saw_topic = true
+          _ => ()
+        }
+      }
+      cs_must(saw_make && saw_shown && saw_emit && saw_topic, "turn_top includes chat:make, chat:shown, chat:emit and topic:chat")
+    }
+    _ => panic("turn_top returned non-array")
+  }
+  stop_runtime_session(sess)
+}
+
+test "chat steps: CoreSteps::turn_note subtracts chat:make, chat:shown, chat:emit and drain_in:topic:chat exactly" {
+  let steps = CoreSteps::new()
+  steps.turn_begin()
+  steps.note_part("chat", "make", 10_000L, 18_000L)
+  steps.note_part("chat", "shown", 18_000L, 21_000L)
+  steps.note_part("chat", "emit", 21_000L, 25_000L)
+  steps.note_part("drain_in", "topic:chat", 25_000L, 27_000L)
+  steps.turn_note("topic", "chat", 9_000L, 30_000L)
+  cs_must(cs_step_us(steps, "chat", "make") == 8_000L, "chat:make = 8 ms")
+  cs_must(cs_step_us(steps, "chat", "shown") == 3_000L, "chat:shown = 3 ms")
+  cs_must(cs_step_us(steps, "chat", "emit") == 4_000L, "chat:emit = 4 ms")
+  cs_must(cs_step_us(steps, "drain_in", "topic:chat") == 2_000L, "drain_in:topic:chat = 2 ms")
+  cs_must(cs_step_us(steps, "topic", "chat") == 4_000L, "topic:chat own = 21 - 17 = 4 ms")
+}

@@ -1,0 +1,203 @@
+import "base_codec"
+
+fn gap_parse(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) {
+    Ok(v) => v
+    Err(e) => panic("bad json: " + e)
+  }
+}
+
+fn gap_overlong(n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string("a") }
+  sb.to_string()
+}
+
+test "generic ACP acp.plugin parsing, serialization, digest, and launch setup" {
+  // Legacy profile without plugin stays byte-identical.
+  let plain = match acp_spec(gap_parse("{\"command\":\"my-acp\",\"args\":[\"--acp\"]}")) {
+    Some(s) => s
+    None => panic("plain spec rejected")
+  }
+  expect(plain.plugin is None, "plain plugin is None")
+  expect(base_codec::json_stringify(acp_spec_json(plain)) == "{\"command\":\"my-acp\",\"args\":[\"--acp\"]}", "plain json unchanged")
+  let d_plain_default = acp_spec_digest("my-acp", ["--acp"], env=[("K", "V")])
+  let d_plain_empty = acp_spec_digest("my-acp", ["--acp"], env=[("K", "V")], plugin="")
+  expect(d_plain_default == d_plain_empty, "empty plugin digest matches default")
+
+  // Null plugin is accepted as None.
+  let with_null = match acp_spec(gap_parse("{\"command\":\"my-acp\",\"args\":[],\"plugin\":null}")) {
+    Some(s) => s
+    None => panic("null plugin rejected")
+  }
+  expect(with_null.plugin is None, "null plugin parsed as None")
+
+  // Valid plugin ids (aligned with plugin_proto::is_valid_plugin_id: 2..=63 bytes, >=1 dot, no dash-led/ended label).
+  for pid in ["a.b", "monoid.example.runtime-acp", "a_b-c.0", "0.a_b"] {
+    let parsed = match acp_spec(gap_parse("{\"command\":\"my-acp\",\"args\":[],\"plugin\":\"" + pid + "\"}")) {
+      Some(s) => s
+      None => panic("valid plugin rejected: " + pid)
+    }
+    expect(parsed.plugin == Some(pid), "parsed plugin " + pid)
+    let j = base_codec::json_stringify(acp_spec_json(parsed))
+    expect(j == "{\"command\":\"my-acp\",\"args\":[],\"plugin\":\"" + pid + "\"}", "plugin serialized: " + j)
+  }
+
+  // Invalid plugin ids: empty, no dot, uppercase, space, double dot, leading/trailing/label dash or dot, overlong (>63), non-string.
+  let over = gap_overlong(62) + ".a"
+  for bad in [
+    "{\"command\":\"my-acp\",\"plugin\":\"\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"a\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"nodot\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"_lead.a\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"Has.Upper\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"bad space.a\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"bad..dots\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\".leading\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"trailing.\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"-lead.a\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"lead-.a\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"a.-trail\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"a.trail-\"}",
+    "{\"command\":\"my-acp\",\"plugin\":\"" + over + "\"}",
+    "{\"command\":\"my-acp\",\"plugin\":123}",
+    "{\"command\":\"my-acp\",\"plugin\":true}",
+    "{\"command\":\"my-acp\",\"plugin\":[]}",
+    "{\"command\":\"my-acp\",\"plugin\":{}}",
+  ] {
+    expect(acp_spec(gap_parse(bad)) is None, "invalid plugin must fail: " + bad)
+  }
+
+  // Exact 63-byte boundary is accepted.
+  let exact63 = gap_overlong(61) + ".a"
+  match acp_spec(gap_parse("{\"command\":\"my-acp\",\"plugin\":\"" + exact63 + "\"}")) {
+    Some(s) => expect(s.plugin == Some(exact63), "63-byte plugin accepted")
+    None => panic("63-byte plugin rejected")
+  }
+
+  // Builtin rejects non-null plugin, while plugin: null is treated as absent (None).
+  expect(acp_spec(gap_parse("{\"builtin\":\"qoder\",\"plugin\":\"monoid.example.runtime-acp\"}")) is None, "builtin+plugin rejected")
+  match acp_spec(gap_parse("{\"builtin\":\"qoder\",\"plugin\":null}")) {
+    Some(s) => expect(s.builtin == Some("qoder") && s.plugin is None, "builtin+null plugin accepted as None")
+    None => panic("builtin+null plugin rejected")
+  }
+  match acp_spec(gap_parse("{\"builtin\":\"qoder\"}")) {
+    Some(s) => expect(s.builtin == Some("qoder") && s.plugin is None, "builtin without plugin accepted")
+    None => panic("plain builtin rejected")
+  }
+
+  // Digest changes when plugin changes.
+  let d_a = acp_spec_digest("my-acp", ["--acp"], env=[("K", "V")], plugin="monoid.example.a")
+  let d_b = acp_spec_digest("my-acp", ["--acp"], env=[("K", "V")], plugin="monoid.example.b")
+  expect(d_plain_default != d_a && d_a != d_b, "plugin alters acp_spec_digest")
+
+  // build_generic_acp_launch writes runtimePlugin only when plugin is set.
+  let p_plain = Profile::{
+    ..Profile::default("p-plain", Some(RuntimeKind::Acp), "/homes/p"),
+    access_kind: AccessKind::Env,
+    acp: Some(AcpSpec::{ builtin: None, command: "my-acp", args: ["--acp"], plugin: None, config: None }),
+  }
+  let p_plug = Profile::{
+    ..Profile::default("p-plug", Some(RuntimeKind::Acp), "/homes/p"),
+    access_kind: AccessKind::Env,
+    acp: Some(AcpSpec::{ builtin: None, command: "my-acp", args: ["--acp"], plugin: Some("monoid.example.runtime-acp"), config: None }),
+  }
+  let o_plain = OpenOptions::new("chat:plain", p_plain, "/ws", "http://127.0.0.1:9000/mcp", "tok", "/home", fn(_ : String) -> Bool { true }, fn() -> String { "11111111-1111-4111-8111-111111111111" })
+  let o_plug = OpenOptions::new("chat:plug", p_plug, "/ws", "http://127.0.0.1:9000/mcp", "tok", "/home", fn(_ : String) -> Bool { true }, fn() -> String { "11111111-1111-4111-8111-111111111111" })
+  match (build_generic_acp_launch(o_plain), build_generic_acp_launch(o_plug)) {
+    (Ok(sp), Ok(spl)) => {
+      let jp = gap_parse(sp.setup_json.unwrap_or("{}"))
+      let jpl = gap_parse(spl.setup_json.unwrap_or("{}"))
+      expect(base_codec::json_get(jp, "runtimePlugin") is None, "plain launch omits runtimePlugin")
+      expect(station_common::json_str_field(jpl, "runtimePlugin") == Some("monoid.example.runtime-acp"), "plugin launch sets runtimePlugin")
+      expect(station_common::json_str_field(jp, "acpSpec") != station_common::json_str_field(jpl, "acpSpec"), "launch acpSpec reflects plugin")
+    }
+    _ => panic("launch specs failed")
+  }
+
+  // Empty command is allowed iff plugin is set (with empty args and no builtin).
+  expect(acp_spec(gap_parse("{\"command\":\"\",\"args\":[]}")) is None, "empty command without plugin rejected")
+  expect(acp_spec(gap_parse("{\"command\":\"   \",\"args\":[]}")) is None, "blank command without plugin rejected")
+  expect(acp_spec(gap_parse("{\"command\":\"\",\"args\":[\"--acp\"],\"plugin\":\"monoid.example.runtime-http-sse\"}")) is None, "empty command with args rejected")
+  match acp_spec(gap_parse("{\"command\":\"\",\"args\":[],\"plugin\":\"monoid.example.runtime-http-sse\"}")) {
+    Some(s) => expect(s.command == "" && s.args.length() == 0 && s.plugin == Some("monoid.example.runtime-http-sse"), "empty command with plugin accepted")
+    None => panic("empty command with plugin rejected")
+  }
+  match acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\"}")) {
+    Some(s) => expect(s.command == "" && s.args.length() == 0 && s.plugin == Some("monoid.example.runtime-http-sse"), "omitted command with plugin accepted")
+    None => panic("omitted command with plugin rejected")
+  }
+  expect(acp_runtime_transport("my-acp", None) == Some("stdio"), "stdio transport when command present")
+  expect(acp_runtime_transport("my-acp", Some("a.b")) == Some("stdio"), "stdio transport when command + plugin present")
+  expect(acp_runtime_transport("", Some("a.b")) == Some("http_sse"), "http_sse transport when command empty + plugin present")
+  expect(acp_runtime_transport("", None) is None, "no transport when command empty + no plugin")
+  let p_http = Profile::{
+    ..Profile::default("p-http", Some(RuntimeKind::Acp), "/homes/p"),
+    access_kind: AccessKind::Env,
+    acp: Some(AcpSpec::{ builtin: None, command: "", args: [], plugin: Some("monoid.example.runtime-http-sse"), config: None }),
+  }
+  let o_http = OpenOptions::new("chat:http", p_http, "/ws", "http://127.0.0.1:9000/mcp", "tok", "/home", fn(_ : String) -> Bool { true }, fn() -> String { "11111111-1111-4111-8111-111111111111" })
+  match build_generic_acp_launch(o_http) {
+    Ok(sh) => expect(sh.program == "" && sh.args.length() == 0, "http_sse launch keeps empty program and args")
+    Err(e) => panic("http_sse launch failed: " + e)
+  }
+
+  // acp.config validation: flat object with str/bool/int/null only, requires plugin, <= 1024 B, no NUL/dup/float.
+  let valid_cfg_json = "{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"endpoint\":\"https://runtime.example.com/v1/stream\",\"secretRef\":\"api_key\",\"retries\":3,\"stream\":true,\"note\":null}}"
+  let cfg_spec = match acp_spec(gap_parse(valid_cfg_json)) {
+    Some(s) => s
+    None => panic("valid acp.config rejected")
+  }
+  expect(cfg_spec.config.is_some(), "acp.config parsed")
+  match acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":null}")) {
+    Some(s) => expect(s.config.is_none(), "null config treated as None")
+    None => panic("null config rejected")
+  }
+  expect(acp_spec(gap_parse("{\"command\":\"my-acp\",\"config\":{\"endpoint\":\"https://x.example.com\"}}")) is None, "config without plugin rejected")
+  expect(acp_spec(gap_parse("{\"builtin\":\"qoder\",\"config\":{\"endpoint\":\"https://x.example.com\"}}")) is None, "builtin with config rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":[]}")) is None, "array config rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"nested\":{\"a\":1}}}")) is None, "nested object rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"arr\":[1]}}")) is None, "array value rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"f\":1.5}}")) is None, "float rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"f\":1e2}}")) is None, "exponent rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"f\":-0}}")) is None, "-0 rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"\":1}}")) is None, "empty key rejected")
+  expect(acp_spec(gap_parse("{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"s\":\"a\\u0000b\"}}")) is None, "NUL value rejected")
+  expect(acp_plugin_config(base_codec::json_obj([("k", base_codec::json_str("a")), ("k", base_codec::json_str("b"))])) is None, "duplicate key rejected")
+  let big_cfg = "{\"plugin\":\"monoid.example.runtime-http-sse\",\"config\":{\"blob\":\"" + gap_overlong(1020) + "\"}}"
+  expect(acp_spec(gap_parse(big_cfg)) is None, "config > 1024 B rejected")
+
+  // Digest changes on config change and ignores key order.
+  let cfg_a = gap_parse("{\"b\":2,\"a\":\"x\"}")
+  let cfg_b = gap_parse("{\"a\":\"x\",\"b\":2}")
+  let cfg_c = gap_parse("{\"a\":\"y\",\"b\":2}")
+  let d_no_cfg = acp_spec_digest("", [], plugin="monoid.example.runtime-http-sse")
+  let d_cfg_a = acp_spec_digest("", [], plugin="monoid.example.runtime-http-sse", config=Some(cfg_a))
+  let d_cfg_b = acp_spec_digest("", [], plugin="monoid.example.runtime-http-sse", config=Some(cfg_b))
+  let d_cfg_c = acp_spec_digest("", [], plugin="monoid.example.runtime-http-sse", config=Some(cfg_c))
+  expect(d_no_cfg != d_cfg_a && d_cfg_a == d_cfg_b && d_cfg_a != d_cfg_c, "digest reflects canonical config")
+
+  // acp.config integer helper rejects leading zeros and overflow.
+  expect(acp_plugin_config_int64(0.0, "01") is None, "leading zero rejected")
+  expect(acp_plugin_config_int64(0.0, "9223372036854775808") is None, "int64 overflow rejected")
+  expect(acp_plugin_config_int64(0.0, "-9223372036854775808") == Some(-9223372036854775808L), "int64 min accepted")
+
+  // build_generic_acp_launch writes runtimePluginConfig into setup_json.
+  let p_cfg = Profile::{
+    ..Profile::default("p-cfg", Some(RuntimeKind::Acp), "/homes/p"),
+    access_kind: AccessKind::Env,
+    acp: Some(cfg_spec),
+  }
+  let o_cfg = OpenOptions::new("chat:cfg", p_cfg, "/ws", "http://127.0.0.1:9000/mcp", "tok", "/home", fn(_ : String) -> Bool { true }, fn() -> String { "11111111-1111-4111-8111-111111111111" })
+  match build_generic_acp_launch(o_cfg) {
+    Ok(sc) => {
+      let jc = gap_parse(sc.setup_json.unwrap_or("{}"))
+      match base_codec::json_get(jc, "runtimePluginConfig") {
+        Some(Obj(_)) => expect(station_common::json_str_field(base_codec::json_get(jc, "runtimePluginConfig").unwrap_or(base_codec::json_null()), "endpoint") == Some("https://runtime.example.com/v1/stream"), "runtimePluginConfig propagated")
+        _ => panic("missing runtimePluginConfig in setup_json")
+      }
+      expect(station_common::json_str_field(jc, "acpSpec") != Some(d_no_cfg), "launch acpSpec includes config")
+    }
+    Err(e) => panic("config launch failed: " + e)
+  }
+}

@@ -1,6 +1,7 @@
 // A fresh core on the same SQLite database has none of the previous core's caches.
 import "base_codec"
 import "effect"
+import "present"
 import "shell"
 import "sql"
 import "sqlite_shell"
@@ -21,7 +22,23 @@ fn pack_children(n : Int) -> Array[base_codec::Json] {
 }
 
 fn pack_show(core : ClientCore, raw : Array[base_codec::Json], lang : String = "en", id : String = "big", draw : Option[DrawReads] = None) -> String {
-  pack_array(core.chat_opened(CO_ST, co_parent(id, 9, raw), lang, draw=draw))
+  pack_typed_rows(core.chat_opened(CO_ST, co_parent(id, 9, raw), lang, draw=draw))
+}
+
+fn pack_typed_array(xs : Array[core_bus::TypedOpenedChat]) -> String {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(present::typed_to_json(x)) }
+  pack_array(out)
+}
+
+fn pack_typed_json(xs : core_bus::Rows[core_bus::TypedOpenedChat]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs.items { out.push(present::typed_to_json(x)) }
+  base_codec::json_arr(out)
+}
+
+fn pack_typed_rows(xs : core_bus::Rows[core_bus::TypedOpenedChat]) -> String {
+  base_codec::json_stringify(pack_typed_json(xs))
 }
 
 fn pack_full(rt : effect::Runtime, s : sqlite_shell::SqliteShell, name : String, raw : Array[base_codec::Json], lang : String = "en") -> String {
@@ -570,7 +587,9 @@ fn pack_write_v1(db : sql::Sql, entry : OpenedKeptEntry) -> Unit {
   }
   for r in entry.ranks_by_idx { ranks.push(base_codec::json_int(r)) }
   let args : Array[base_codec::Json] = []
-  for a in [prefix, asked, targets, entry.items_by_idx, ranks] { args.push(base_codec::json_str(pack_array(a))) }
+  let items_json : Array[base_codec::Json] = []
+  for x in entry.items_by_idx { items_json.push(present::typed_to_json(x)) }
+  for a in [prefix, asked, targets, items_json, ranks] { args.push(base_codec::json_str(pack_array(a))) }
   let _ = dns_ok(db.run("UPDATE chat_opened_pack SET raw_prefix_json=?,asked_json=?,targets_json=?,items_json=?,ranks_json=?", params=args))
 }
 
@@ -616,7 +635,7 @@ test "opened_pack mixed SQLite v2 and v1 preserve ordered bytes and reject broke
     let cold = om_core_again(rt, s, name)
     cold.membership.revoked.set("gone", true)
     let hit = match read(cold) { Some(v) => v; None => panic("miss " + version) }
-    om_must(pack_array(hit.items_by_idx) == pack_array(entry.items_by_idx) && !hit.dep_targets.holds("gone/c\u{1}sub-449"), "indexed bytes " + version)
+    om_must(pack_typed_array(hit.items_by_idx) == pack_typed_array(entry.items_by_idx) && !hit.dep_targets.holds("gone/c\u{1}sub-449"), "indexed bytes " + version)
     om_must(pack_show(cold, raw, lang="zh") == full, "cold bytes " + version)
     if version == "v2" {
       for bad in ["raw_prefix_json=json_set(raw_prefix_json,'$[1][0][0]',-1)", "asked_json=json_set(asked_json,'$[1][0]',0.5)", "targets_json=json_set(targets_json,'$[1]',9)", "targets_json=json_set(targets_json,'$[449]',-1)", "items_json=json_set(items_json,'$[2]',json('[false,{}]'))", "items_json='['"] {
@@ -667,5 +686,109 @@ test "opened pack preserves raw archived flag for absent local targets and handl
   cold2.flush_all_md_stores()
   let cold3 = om_core_again(rt, s, name)
   om_must(pack_show(cold3, legacy_raw, id="legacy") == legacy_exp, "legacy flag=1 pack decodes cleanly")
+  s.dispose()
+}
+
+test "opened_pack direct JSON codec preserves all four token shapes, exact bytes, and rejects malformed items" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let name = "pack-codec-compat"
+  let c = co_open(rt, s, name, 0, fresh_schema=true)
+  let db = c.db
+  let raw : Array[base_codec::Json] = []
+  let rows : Array[base_codec::Json] = []
+  let odd_title = "Quoted \"title\" [a,b] {c} \\ end"
+  for i in 0..<32 {
+    if i == 1 {
+      raw.push(pack_child(i, title=odd_title, led=true))
+    } else if i == 2 {
+      raw.push(pack_child(i, title="Raw2"))
+      rows.push(oi_sub(i, odd_title, false))
+    } else if i == 6 {
+      raw.push(pack_child(i, title="Raw6"))
+      rows.push(j_set_field(projection_sub(i, "Working"), "title", base_codec::json_str("Other6")))
+    } else if i == 8 {
+      raw.push(pack_child(i, title="Raw8", led=true))
+      rows.push(projection_sub(i, "Raw8"))
+    } else if i == 22 {
+      raw.push(pack_child(i, title="Raw22"))
+      rows.push(projection_sub(i, "Raw22"))
+    } else {
+      raw.push(pack_child(i, title="Same" + i.to_string(), led=i % 5 == 0))
+    }
+  }
+  let _ = dns_ok(c.events.apply_snapshot(base_codec::json_arr(rows)))
+  let shown = pack_show(c, raw, lang="zh")
+  let entry = oi_entry(c)
+  let key = match c.opened_pack.pending.get(entry.parent_key) { Some(p) => p.key; None => panic("missing queued pack") }
+  c.flush_all_md_stores()
+  om_must(om_int(db, "SELECT count(*) FROM chat_opened_pack WHERE json_type(items_json,'$[20]')='integer' AND json_extract(items_json,'$[20]')=0") == 1, "token 0 shape")
+  om_must(om_int(db, "SELECT count(*) FROM chat_opened_pack WHERE json_type(items_json,'$[2]')='text'") == 1, "token text shape")
+  om_must(om_int(db, "SELECT count(*) FROM chat_opened_pack WHERE json_type(items_json,'$[22]')='array' AND json_type(items_json,'$[22][0]')='null' AND json_type(items_json,'$[22][1]')='object'") == 1, "token [null,mid] shape")
+  om_must(om_int(db, "SELECT count(*) FROM chat_opened_pack WHERE json_type(items_json,'$[6]')='array' AND json_type(items_json,'$[6][0]')='text' AND json_type(items_json,'$[6][1]')='object'") == 1, "token [title,mid] shape")
+  om_must(om_int(db, "SELECT count(*) FROM chat_opened_pack WHERE json_type(items_json,'$[8]')='object' AND json_extract(items_json,'$[8].since') IS NOT NULL") == 1, "token object shape")
+  // Verify direct encoder matches the ordered `TypedOpenedChat` JSON bytes (stripped of nulls) verbatim.
+  let encode = pack_encode_items(entry, key)
+  let arch_none : Array[Option[Bool]] = []
+  let mut k = 0
+  while k < entry.asked.length() { arch_none.push(None); k += 1 }
+  let full_str = fn(i : Int) -> String { core_bus::strip_null_fields(json::to_string(entry.items_by_idx[i])) }
+  let tok8 = encode(8, None, entry.items_by_idx[8])
+  om_must(tok8 == full_str(8), "full object token matches exact ordered JSON bytes")
+  let toks_sb = StringBuilder::new()
+  toks_sb.write_char('[')
+  for idx in 0..<entry.asked.length() {
+    if idx > 0 { toks_sb.write_char(',') }
+    toks_sb.write_string(encode(idx, None, entry.items_by_idx[idx]))
+  }
+  toks_sb.write_char(']')
+  let rt_items = match pack_read_items(entry, key, toks_sb.to_string(), arch_none) { Some(v) => v; None => panic("round-trip decode") }
+  for idx in [2, 6, 8, 20, 22] {
+    om_must(core_bus::strip_null_fields(json::to_string(rt_items[idx])) == full_str(idx), "round-trip bytes " + idx.to_string())
+  }
+  // Verify legacy `[null, {...}]` and `[title, {...}]` read identically on a fresh core.
+  let cold = om_core_again(rt, s, name)
+  let read = fn(core : ClientCore) -> Option[OpenedKeptEntry] {
+    core.read_opened_pack(CO_ST, entry.parent_key, key, raw, opened_raw_prefix_of(raw, None), 0L, 0L, 0L)
+  }
+  let hit = match read(cold) { Some(v) => v; None => panic("cold read") }
+  om_must(pack_typed_array(hit.items_by_idx) == pack_typed_array(entry.items_by_idx) && pack_show(cold, raw, lang="zh") == shown, "cold direct decode matches")
+  // Reject malformed top-level arrays and element tokens cleanly.
+  let one_arch : Array[Option[Bool]] = [None]
+  for bad_arr in ["", "{}", "[", "[0,]", "[,0]", "[0] trailing", "[\"bad\nline\"]", "[{]}]", "[0,\"unclosed]", "[0.0]", "[1]", "[null]", "[true]", "[\"0\"x]", "[[null,[]]]", "[[1,{}]]", "[[null,{\"mark\":123}]]", "[[null,{},1]]", "[0,0]"] {
+    om_must(pack_read_items(entry, key, bad_arr, one_arch).is_none(), "pack_read_items rejects " + bad_arr)
+  }
+  // When raw_prefix metadata length differs from asked length, non-object tokens are rejected.
+  let mm_entry = OpenedKeptEntry::{ ..entry, raw_prefix: [] }
+  om_must(pack_read_items(mm_entry, key, "[0]", one_arch).is_none(), "meta mismatch rejects non-object token")
+  om_must(pack_read_items(mm_entry, key, "[" + full_str(0) + "]", one_arch).is_some(), "meta mismatch accepts full object token")
+  s.dispose()
+}
+
+test "opened_pack keeps `since` where released clients wrote it" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let name = "pack-since"
+  let c = co_open(rt, s, name, 0, fresh_schema=true)
+  let raw : Array[base_codec::Json] = []
+  for i in 0..<32 { raw.push(pack_child(i, title="Raw", led=i == 12)) }
+  let rows : Array[base_codec::Json] = []
+  for i in [8, 12] {
+    let turn = base_codec::json_obj([("startedAt", base_codec::json_int64(1_790_000_000_000L))])
+    let agent = present::cj_with(com_agent("worker-" + i.to_string(), true), "lastTurn", turn)
+    rows.push(present::cj_with(opb_sub(i, "Working", false), "agents", base_codec::json_arr([agent])))
+  }
+  let _ = dns_ok(c.events.apply_snapshot(base_codec::json_arr(rows)))
+  let shown = pack_show(c, raw)
+  om_must(shown.contains("\"since\":1790000000000"), "a turn under way says since when")
+  c.flush_all_md_stores()
+  let written = sql::col_text(dns_ok(c.db.all("SELECT json_extract(items_json,'$[8]') FROM chat_opened_pack"))[0], 0)
+  // The bytes a released client wrote of 8 (not led): `since` ends the part between its place and its flags.
+  let released = "[\"Working\",{\"agents\":[{\"runtime\":\"claude\",\"agentText\":\"Opus 5.5\",\"maker\":{\"id\":\"anthropic\"}}],\"mark\":\"run\",\"tone\":\"busy\",\"since\":1790000000000}]"
+  om_run(c.db, "UPDATE chat_opened_pack SET items_json=json_set(items_json,'$[8]',json('" + released + "'))")
+  om_must(pack_show(om_core_again(rt, s, name), raw) == shown, "a released client's pack is read whole")
+  om_must(written == released, "written as released clients write it: " + written)
+  // Led, `since` follows `led`: that one is kept whole.
+  om_must(om_int(c.db, "SELECT json_type(items_json,'$[12]')='object' AND json_extract(items_json,'$[12].since')=1790000000000 FROM chat_opened_pack") == 1, "a led one stays whole")
   s.dispose()
 }

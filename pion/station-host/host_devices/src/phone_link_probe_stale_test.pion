@@ -1,0 +1,474 @@
+// Regression tests for superseded phone connect probe completions (`phone_link.pion`).
+
+import "base_codec"
+import "host_runtime"
+import "sqlite_ffi"
+import "station_ops"
+import "station_sys"
+
+fn plps_expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn plps_drain_state_queue(ph : ActivePhone) -> Array[String] {
+  let out : Array[String] = []
+  ph.state_queue.with_lock(fn(q) {
+    for item in q { out.push(item) }
+    while q.length() > 0 { let _ = q.pop() }
+  })
+  out
+}
+
+fn plps_adb_grant_events(q : DeviceEventsQueue) -> Array[DeviceEvent] {
+  let out : Array[DeviceEvent] = []
+  for ev in q.drain() {
+    if ev.name == "adb-grant" { out.push(ev) }
+  }
+  out
+}
+
+fn plps_card_outcome_link(store : DevicesStore, thread : Int64) -> Option[String] {
+  let stmt = match store.db.prepare("SELECT card FROM entries WHERE thread = ?1 AND kind = 'edit' ORDER BY n DESC LIMIT 1") {
+    Ok(s) => s
+    Err(e) => panic(sql_err(e))
+  }
+  let _ = stmt.bind_int64(1, thread)
+  let raw = if stmt.step() == sqlite_ffi::SQLITE_ROW { stmt.column_text(0) } else { "" }
+  let _ = stmt.finalize()
+  if raw == "" { return None }
+  let card = match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(e) => panic("parse card: " + e)
+  }
+  let adb = match base_codec::json_get(card, "adb") {
+    Some(v) => v
+    None => return None
+  }
+  let outcome = match base_codec::json_get(adb, "outcome") {
+    Some(v) => v
+    None => return None
+  }
+  match base_codec::json_get(outcome, "link") {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn plps_complete_queued_probe(
+  w : World,
+  s : Scope,
+  store : DevicesStore,
+  mb : host_runtime::Mailbox[DeviceCommand],
+  phones : Map[String, ActivePhone],
+  subs : Array[DeviceEventsQueue],
+  tcp_asked : Mutex[Map[String, Bool]],
+  product : station_ops::Product,
+  ph : ActivePhone,
+  finish_ms : Int64,
+) -> Unit {
+  let open_cmd = match mb.recv_timeout(2000L) {
+    Ok(Some(cmd)) => cmd
+    _ => panic("expected queued probe OpenPhoneReverseTunnel command")
+  }
+  let peer_fd = match open_cmd {
+    DeviceCommand::OpenPhoneReverseTunnel(pk, ws, _, _, kind, is_internal, _, _, reply) => {
+      plps_expect(pk == ph.key && ws == ph.workspace && kind == "connect" && is_internal, "queued probe opens internal connect tunnel")
+      let (local_fd, pfd) = match host_runtime::socketpair() {
+        Ok(pair) => pair
+        Err(e) => panic("socketpair: " + e)
+      }
+      let child_tok = host_runtime::CancelToken::new()
+      let ready : Channel[Result[Unit, String]] = Channel::new(1)
+      let _ = ready.send(Ok(()))
+      let _ = reply.send(Ok((local_fd, child_tok, ready)))
+      let peer_tok = host_runtime::CancelToken::new()
+      let (cmd, _, _, _) = match adb_read_msg(w, pfd, peer_tok, 2000) {
+        Ok(m) => m
+        Err(e) => {
+          tcp_close(w, pfd)
+          panic("queued probe CNXN read failed: " + e)
+        }
+      }
+      plps_expect(cmd == ADB_CMD_CNXN, "queued probe sends ADB CNXN")
+      let cnxn_ok = adb_pack_msg(ADB_CMD_CNXN, ADB_VERSION, ADB_MAXDATA, adb_cstr_bytes("device::"))
+      match write_raw_bytes_nosig(w, pfd, cnxn_ok, peer_tok, 2000) {
+        Ok(_) => ()
+        Err(e) => {
+          tcp_close(w, pfd)
+          panic("queued probe CNXN write failed: " + e)
+        }
+      }
+      pfd
+    }
+    _ => panic("unexpected command before FinishPhoneConnectProbe")
+  }
+  let fin_cmd = match mb.recv_timeout(2000L) {
+    Ok(Some(cmd)) => cmd
+    _ => {
+      tcp_close(w, peer_fd)
+      panic("expected queued probe FinishPhoneConnectProbe command")
+    }
+  }
+  tcp_close(w, peer_fd)
+  match fin_cmd {
+    DeviceCommand::FinishPhoneConnectProbe(fpk, foid, fadb, fmsg) => {
+      plps_expect(fpk == ph.key && foid == ph.offer_id && fadb == "connected" && fmsg == "", "queued probe finishes connected for current offer")
+      handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, fpk, foid, fadb, fmsg, finish_ms)
+    }
+    _ => panic("unexpected command instead of FinishPhoneConnectProbe")
+  }
+}
+
+test "phone connect probe skips stale state push on connect_again re-offer and restores connecting" (w : World) {
+  station_sys::set_world(w)
+  let (store, path) = pnt_setup_store("probe-stale")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  pnt_seed_session(store, "s1", "ws-a", 1L, "Chat 1")
+  let q = DeviceEventsQueue::new()
+  let subs = [q]
+  pnt_create_card(store, pnt_make_req("g1", "s1", "lin@example.com", s0), t0)
+  plps_expect(pnt_control_decide(store, subs, "g1", "lin@example.com", "ws-a", "\"chat\"", t0 + 1000L).status == 200, "grant g1")
+  notify_phone_link_change(store, subs, "lin@example.com", "ws-a", "unpaired", t0 + 1500L)
+  plps_expect(pnt_get_req(store, "g1").link == Some("unpaired"), "precondition: grant link starts unpaired")
+  plps_expect(plps_card_outcome_link(store, 1L) == Some("unpaired"), "precondition: card outcome.link starts unpaired")
+  let _ = q.drain()
+  let _ = q.drain_notices()
+
+  let mb_res : Result[host_runtime::Mailbox[DeviceCommand], String] = host_runtime::Mailbox::new(8)
+  let mb = match mb_res {
+    Ok(m) => m
+    Err(e) => panic(e)
+  }
+  let tcp_asked : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+  let product = station_ops::stillfail_product()
+
+  let ph1 = pnt_active_phone("ws-a/lin/dev1", "lin@example.com", "ws-a", "off", offer_id=2L, adbd=false, package_name="", wake_cap=8)
+  ph1.link.connecting = true
+  ph1.link.connect_again = true
+  ph1.link.streams = 1
+
+  let ph_miss = pnt_active_phone("ws-a/lin/dev-miss", "lin@example.com", "ws-a", "missing", offer_id=2L, adbd=true, package_name="", wake_cap=8)
+  ph_miss.link.connecting = true
+  ph_miss.link.connect_again = true
+  ph_miss.link.streams = 1
+
+  let ph2 = pnt_active_phone("ws-a/lin/dev2", "lin@example.com", "ws-a", "connecting", offer_id=2L, adbd=true, package_name="", wake_cap=8)
+  ph2.link.connecting = true
+  ph2.link.connect_again = true
+  ph2.link.streams = 0
+
+  let ph3 = pnt_active_phone("ws-a/lin/dev3", "lin@example.com", "ws-a", "connecting", offer_id=2L, adbd=true, package_name="", wake_cap=8)
+  ph3.link.connecting = true
+  ph3.link.connect_again = true
+  ph3.link.streams = 1
+
+  let ph4 = pnt_active_phone("ws-a/lin/dev4", "lin@example.com", "ws-a", "unpaired", offer_id=1L, adbd=true, package_name="", wake_cap=8)
+  ph4.link.connecting = true
+  ph4.link.connect_again = true
+  ph4.link.streams = 1
+
+  let phones : Map[String, ActivePhone] = Map::new()
+  phones.set(ph1.key, ph1)
+  phones.set(ph_miss.key, ph_miss)
+  phones.set(ph2.key, ph2)
+  phones.set(ph3.key, ph3)
+  phones.set(ph4.key, ph4)
+
+  scope(w, fn(s : Scope) -> Unit {
+    // 1. Replaced offer turned Wireless debugging off (adbd = false, state = "off") while grant is "unpaired":
+    //    Offer 1's stale "connected" must not push to Offer 2's stream or fire a grant notice,
+    //    yet the grant record and card outcome.link must still sync to "off" with exactly one adb-grant event.
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph1.key, 1L, "connected", "", t0 + 2000L)
+    let sq1 = plps_drain_state_queue(ph1)
+    let ev1 = plps_adb_grant_events(q)
+    let n1 = q.drain_notices()
+    plps_expect(sq1.length() == 0, "adbd=false re-offer must not emit duplicate or stale stream frame")
+    plps_expect(n1.length() == 0, "adbd=false re-offer must not emit spurious connected grant notice")
+    plps_expect(pnt_get_req(store, "g1").link == Some("off"), "adbd=false re-offer syncs grant link from unpaired to off")
+    plps_expect(plps_card_outcome_link(store, 1L) == Some("off"), "adbd=false re-offer updates card outcome.link to off")
+    plps_expect(ev1.length() == 1 && ev1[0].data_json.contains("\"link\":\"off\""), "adbd=false re-offer emits adb-grant event once")
+    plps_expect(ph1.state.adb == "off" && !ph1.link.connecting && !ph1.link.connect_again, "ph1 stays off and idle")
+
+    // Repeating with grant already "off" emits zero duplicate frames, events, or notices.
+    ph1.link.connecting = true
+    ph1.link.connect_again = true
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph1.key, 1L, "connected", "", t0 + 2100L)
+    plps_expect(plps_drain_state_queue(ph1).length() == 0, "repeat off emits zero stream frames")
+    plps_expect(plps_adb_grant_events(q).length() == 0, "repeat off emits zero duplicate adb-grant events")
+    plps_expect(q.drain_notices().length() == 0, "repeat off emits zero notices")
+
+    // 2. Replaced offer with adbd = true while adb is missing (state = "missing") and grant is "unpaired":
+    //    Must drop stale "connected", avoid duplicating "missing" on stream, and sync grant + card to "missing" once.
+    notify_phone_link_change(store, subs, "lin@example.com", "ws-a", "unpaired", t0 + 2500L)
+    let _ = q.drain()
+    let _ = q.drain_notices()
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph_miss.key, 1L, "connected", "", t0 + 2600L, adb_available=Some(false))
+    let sqm = plps_drain_state_queue(ph_miss)
+    let evm = plps_adb_grant_events(q)
+    let nm = q.drain_notices()
+    plps_expect(sqm.length() == 0, "missing adb re-offer must not emit duplicate or stale stream frame")
+    plps_expect(nm.length() == 0, "missing adb re-offer must not emit spurious grant notice")
+    plps_expect(pnt_get_req(store, "g1").link == Some("missing"), "missing adb re-offer syncs grant link from unpaired to missing")
+    plps_expect(plps_card_outcome_link(store, 1L) == Some("missing"), "missing adb re-offer updates card outcome.link to missing")
+    plps_expect(evm.length() == 1 && evm[0].data_json.contains("\"link\":\"missing\""), "missing adb re-offer emits adb-grant event once")
+    plps_expect(ph_miss.state.adb == "missing" && !ph_miss.link.connecting && !ph_miss.link.connect_again, "ph_miss stays missing and idle")
+
+    ph_miss.link.connecting = true
+    ph_miss.link.connect_again = true
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph_miss.key, 1L, "connected", "", t0 + 2700L, adb_available=Some(false))
+    plps_expect(plps_drain_state_queue(ph_miss).length() == 0, "repeat missing emits zero stream frames")
+    plps_expect(plps_adb_grant_events(q).length() == 0, "repeat missing emits zero duplicate adb-grant events")
+    plps_expect(q.drain_notices().length() == 0, "repeat missing emits zero notices")
+
+    // 3. Replaced offer already entered GRACE (streams == 0, state = "connecting"):
+    //    Offer 1's stale "unpaired" must not overwrite state or notify grants, and a later offer during GRACE must reconnect.
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph2.key, 1L, "unpaired", "old offer", t0 + 3000L)
+    let sq2 = plps_drain_state_queue(ph2)
+    let ev2 = plps_adb_grant_events(q)
+    let n2 = q.drain_notices()
+    plps_expect(sq2.length() == 0, "GRACE re-offer must not emit stale unpaired state")
+    plps_expect(ev2.length() == 0, "GRACE re-offer must not emit stale adb-grant event")
+    plps_expect(n2.length() == 0, "GRACE re-offer must not emit spurious unpaired grant notice")
+    plps_expect(ph2.state.adb == "connecting" && !ph2.link.connecting && !ph2.link.connect_again, "ph2 keeps connecting and clears flags")
+    plps_expect(should_reconnect_phone(true, Some(5555), ph2.state.adb, true, Some(5555)), "later offer during GRACE reconnects from idle connecting")
+
+    // 4. Replaced offer is re-probing (adbd = true, streams = 1, state = "connecting"):
+    //    Offer 1's stale "unpaired" must be dropped and the queued probe must actually run and finish connected.
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph3.key, 1L, "unpaired", "old offer", t0 + 4000L, adb_available=Some(true))
+    let sq3 = plps_drain_state_queue(ph3)
+    let ev3 = plps_adb_grant_events(q)
+    let n3 = q.drain_notices()
+    plps_expect(sq3.length() == 0, "ph3 already connecting does not duplicate state event or emit stale unpaired")
+    plps_expect(ev3.length() == 0 && n3.length() == 0, "adbd=true re-offer emits no stale grant event or notice")
+    plps_expect(ph3.state.adb == "connecting" && ph3.link.connecting && !ph3.link.connect_again, "ph3 stays connecting and spawns fresh probe")
+    plps_complete_queued_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph3, t0 + 4100L)
+    let sq3_done = plps_drain_state_queue(ph3)
+    let ev3_done = plps_adb_grant_events(q)
+    let n3_done = q.drain_notices()
+    plps_expect(ph3.state.adb == "connected" && !ph3.link.connecting && !ph3.link.connect_again, "ph3 queued probe finishes connected")
+    plps_expect(sq3_done.length() == 1 && sq3_done[0].contains("\"connected\""), "ph3 queued probe pushes connected once")
+    plps_expect(pnt_get_req(store, "g1").link == Some("connected") && plps_card_outcome_link(store, 1L) == Some("connected"), "ph3 queued probe updates grant and card to connected")
+    plps_expect(ev3_done.length() == 1 && n3_done.length() == 1, "ph3 queued probe emits connected grant event and notice once")
+
+    // 5. Same-offer mid-probe trigger (offer_id == 1, connect_again = true, state = "unpaired"):
+    //    Superseded probe's "failed" must be dropped, "connecting" pushed once, and queued probe completes connected.
+    notify_phone_link_change(store, subs, "lin@example.com", "ws-a", "unpaired", t0 + 4500L)
+    let _ = q.drain()
+    let _ = q.drain_notices()
+    handle_finish_phone_connect_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph4.key, 1L, "failed", "pre-pair error", t0 + 5000L, adb_available=Some(true))
+    let sq4 = plps_drain_state_queue(ph4)
+    let ev4 = plps_adb_grant_events(q)
+    let n4 = q.drain_notices()
+    plps_expect(sq4.length() == 1 && sq4[0].contains("\"connecting\""), "ph4 drops failed and pushes connecting once")
+    plps_expect(ev4.length() == 0 && n4.length() == 0, "ph4 connecting transition emits no grant event or notice")
+    plps_expect(ph4.state.adb == "connecting" && ph4.link.connecting && !ph4.link.connect_again, "ph4 restores connecting and spawns fresh probe")
+    plps_complete_queued_probe(w, s, store, mb, phones, subs, tcp_asked, product, ph4, t0 + 5100L)
+    let sq4_done = plps_drain_state_queue(ph4)
+    let ev4_done = plps_adb_grant_events(q)
+    let n4_done = q.drain_notices()
+    plps_expect(ph4.state.adb == "connected" && !ph4.link.connecting && !ph4.link.connect_again, "ph4 queued probe finishes connected")
+    plps_expect(sq4_done.length() == 1 && sq4_done[0].contains("\"connected\""), "ph4 queued probe pushes connected once")
+    plps_expect(pnt_get_req(store, "g1").link == Some("connected") && plps_card_outcome_link(store, 1L) == Some("connected"), "ph4 queued probe updates grant and card to connected")
+    plps_expect(ev4_done.length() == 1 && n4_done.length() == 1, "ph4 queued probe emits connected grant event and notice once")
+  })
+
+  mb.stop()
+  mb.release(w)
+  for ph in [ph1, ph_miss, ph2, ph3, ph4] {
+    ph.state_wake.stop()
+    ph.state_wake.release(w)
+  }
+  store.close()
+  let _ = station_sys::unlink(path)
+}
+
+test "phone connect probe: reverse share syncs off grants across GRACE re-offer and back-to-back off offers" (w : World) {
+  station_sys::set_world(w)
+  let (store, path) = pnt_setup_store("probe-stale-reverse")
+  let t0 = 1800000000000L
+  let s0 = t0 / 1000L
+  pnt_seed_session(store, "s1", "ws-a", 1L, "Chat 1")
+  let q = DeviceEventsQueue::new()
+  let subs = [q]
+  pnt_create_card(store, pnt_make_req("g1", "s1", "lin@example.com", s0), t0)
+  plps_expect(pnt_control_decide(store, subs, "g1", "lin@example.com", "ws-a", "\"chat\"", t0 + 1000L).status == 200, "grant g1")
+  notify_phone_link_change(store, subs, "lin@example.com", "ws-a", "unpaired", t0 + 1500L)
+  plps_expect(pnt_get_req(store, "g1").link == Some("unpaired"), "precondition: grant link starts unpaired")
+  plps_expect(plps_card_outcome_link(store, 1L) == Some("unpaired"), "precondition: card outcome.link starts unpaired")
+  let _ = q.drain()
+  let _ = q.drain_notices()
+
+  let mb_res : Result[host_runtime::Mailbox[DeviceCommand], String] = host_runtime::Mailbox::new(32)
+  let mb = match mb_res {
+    Ok(m) => m
+    Err(e) => panic(e)
+  }
+  let actor_tok = host_runtime::CancelToken::new()
+  let cfg = DevicesConfig::{ db_path: path, home_workspace: "ws-a", self_pid: 1 }
+  let phones : Map[String, ActivePhone] = Map::new()
+  let retired : Map[Int64, ActivePhone] = Map::new()
+  let tcp_asked : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+  let product = station_ops::stillfail_product()
+  let doors : Map[String, ActiveDoor] = Map::new()
+  let grant_server_pids : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  let grant_servers = GrantServers::new(fn() -> Result[Option[String], String] { Ok(None) }, None)
+  let sends : Map[String, ActiveSend] = Map::new()
+  let rigs : Map[String, RigState] = Map::new()
+  let rig_tunnels : Map[Int64, ActiveRigTunnel] = Map::new()
+  let rig_mod = make_station_rig_module(w, cfg, rigs, subs)
+  let rig_reqs = build_host_rig_requests(store, fn() -> Int64 { t0 }, [1L], tell=subs)
+  let peer_fds : Array[Int] = []
+
+  let key_a = "ws-a/lin/dev-grace"
+  let key_b = "ws-a/lin/dev-double-off"
+
+  scope(w, fn(s : Scope) -> Unit {
+    let starts : Array[(Scope) -> Unit] = []
+    let phone_displays = make_actor_phone_displays(w, starts, cfg, store, subs, mb, actor_tok)
+    let dispatch = fn(s : Scope, seq : Int64, cmd : DeviceCommand, now_ms : Int64) -> Unit {
+      handle_command(
+        w, s, starts, cfg, store, mb, actor_tok, phones, retired, tcp_asked, product,
+        doors, grant_server_pids, grant_servers, phone_displays, sends,
+        rigs, rig_tunnels, rig_mod, rig_reqs, subs,
+        seq, cmd, now_ms_override=Some(now_ms),
+      )
+      run_starts(s, starts)
+    }
+    let share_off = fn(s : Scope, key : String, offer_id : Int64, now_ms : Int64) -> Unit {
+      let (peer_fd, host_fd) = match host_runtime::socketpair() {
+        Ok(p) => p
+        Err(e) => panic("socketpair: " + e)
+      }
+      peer_fds.push(peer_fd)
+      let head = "{\"adb\":{\"op\":\"share\",\"phone\":\"" + key + "\",\"device\":\"Pixel 9\",\"adbd\":false}}\n"
+      plps_expect(tcp_write(w, peer_fd, head) > 0, "write off share head")
+      let handoff : Channel[ReverseTunnelHandoff] = Channel::new(1)
+      let reply : Channel[Result[SharePhoneResult, String]] = Channel::new(1)
+      dispatch(s, offer_id, DeviceCommand::SharePhoneReverse(host_fd, key, "lin@example.com", "Lin", "ws-a", handoff, reply), now_ms)
+      match reply.recv() {
+        Some(Ok(r)) => plps_expect(r.offer_id == offer_id, "share reply matches offer_id")
+        Some(Err(e)) => panic("reverse share failed: " + e)
+        None => panic("reverse share reply closed")
+      }
+    }
+
+    // Case A: GRACE between stale probe A and re-offer C.
+    // Share A has a probe in flight while grant/card are "unpaired".
+    let ph_a = pnt_active_phone(key_a, "lin@example.com", "ws-a", "unpaired", offer_id=1L, adbd=true, package_name="", wake_cap=8)
+    ph_a.link.connecting = true
+    ph_a.link.streams = 1
+    phones.set(key_a, ph_a)
+
+    // Share B reports "off" and enters GRACE (streams == 0), then stale probe A completes while streams == 0.
+    share_off(s, key_a, 2L, t0 + 2000L)
+    match phones.get(key_a) {
+      Some(p) => plps_expect(p.offer_id == 2L && p.state.adb == "off" && p.link.connecting && p.link.connect_again, "share B sets off and carries connect_again")
+      None => panic("missing share B")
+    }
+    let grace_reply : Channel[Result[Unit, String]] = Channel::new(1)
+    dispatch(s, 2L, DeviceCommand::NotifyPhoneTransportClosed(key_a, 2L, 0, grace_reply), t0 + 2100L)
+    plps_expect(grace_reply.recv() is Some(Ok(_)), "share B enters GRACE")
+    match phones.get(key_a) {
+      Some(p) => plps_expect(p.link.streams == 0 && p.link.grace_at_ms == Some(t0 + 2100L + PHONE_GRACE_MS), "share B holds GRACE with streams=0")
+      None => panic("missing share B in GRACE")
+    }
+    dispatch(s, 2L, DeviceCommand::FinishPhoneConnectProbe(key_a, 1L, "connected", ""), t0 + 2200L)
+    match phones.get(key_a) {
+      Some(p) => plps_expect(p.state.adb == "off" && !p.link.connecting && !p.link.connect_again, "stale probe A clears connect_again during GRACE without clobbering off")
+      None => panic("missing share B after stale probe")
+    }
+    // Share C reconnects within 5s GRACE with the same "off" state.
+    share_off(s, key_a, 3L, t0 + 2500L)
+    let ev_a = plps_adb_grant_events(q)
+    let n_a = q.drain_notices()
+    plps_expect(pnt_get_req(store, "g1").link == Some("off"), "Case A: grant leaves unpaired and syncs to off")
+    plps_expect(plps_card_outcome_link(store, 1L) == Some("off"), "Case A: card outcome.link leaves unpaired and syncs to off")
+    plps_expect(ev_a.length() == 1 && ev_a[0].data_json.contains("\"link\":\"off\""), "Case A: emits adb-grant once with link=off")
+    plps_expect(n_a.length() == 0, "Case A: emits zero spurious grant notices")
+    match phones.get(key_a) {
+      Some(p) => plps_expect(p.offer_id == 3L && p.state.adb == "off" && !p.link.connecting && !p.link.connect_again, "Case A: share C stays off and idle")
+      None => panic("missing share C")
+    }
+
+    // Case A (keep_state recovery): re-offer during GRACE also syncs if grant drifted to unpaired while in GRACE.
+    notify_phone_link_change(store, subs, "lin@example.com", "ws-a", "unpaired", t0 + 2800L)
+    let _ = q.drain()
+    let _ = q.drain_notices()
+    let grace_reply2 : Channel[Result[Unit, String]] = Channel::new(1)
+    dispatch(s, 3L, DeviceCommand::NotifyPhoneTransportClosed(key_a, 3L, 0, grace_reply2), t0 + 2900L)
+    plps_expect(grace_reply2.recv() is Some(Ok(_)), "share C enters GRACE")
+    share_off(s, key_a, 4L, t0 + 3000L)
+    let ev_a2 = plps_adb_grant_events(q)
+    plps_expect(pnt_get_req(store, "g1").link == Some("off"), "Case A keep_state: grant syncs from unpaired to off")
+    plps_expect(plps_card_outcome_link(store, 1L) == Some("off"), "Case A keep_state: card outcome.link syncs to off")
+    plps_expect(ev_a2.length() == 1 && ev_a2[0].data_json.contains("\"link\":\"off\""), "Case A keep_state: emits adb-grant once")
+    plps_expect(q.drain_notices().length() == 0, "Case A keep_state: emits zero notices")
+
+    // Case B: two back-to-back "off" offers before stale probe A completes.
+    notify_phone_link_change(store, subs, "lin@example.com", "ws-a", "unpaired", t0 + 4000L)
+    plps_expect(pnt_get_req(store, "g1").link == Some("unpaired"), "Case B precondition: grant link starts unpaired")
+    plps_expect(plps_card_outcome_link(store, 1L) == Some("unpaired"), "Case B precondition: card starts unpaired")
+    let _ = q.drain()
+    let _ = q.drain_notices()
+
+    let ph_ba = pnt_active_phone(key_b, "lin@example.com", "ws-a", "unpaired", offer_id=10L, adbd=true, package_name="", wake_cap=8)
+    ph_ba.link.connecting = true
+    ph_ba.link.streams = 1
+    phones.set(key_b, ph_ba)
+
+    // Share B reports "off", then Share C also reports "off" before probe A finishes.
+    share_off(s, key_b, 11L, t0 + 4100L)
+    share_off(s, key_b, 12L, t0 + 4200L)
+    match phones.get(key_b) {
+      Some(p) => plps_expect(p.offer_id == 12L && p.state.adb == "off" && !p.link.connecting && !p.link.connect_again, "Case B: share C reuses off without connect_again")
+      None => panic("missing Case B share C")
+    }
+    // Stale probe A returns after share C replaced share B.
+    dispatch(s, 12L, DeviceCommand::FinishPhoneConnectProbe(key_b, 10L, "connected", ""), t0 + 4300L)
+    let ev_b = plps_adb_grant_events(q)
+    let n_b = q.drain_notices()
+    plps_expect(pnt_get_req(store, "g1").link == Some("off"), "Case B: grant leaves unpaired and syncs to off")
+    plps_expect(plps_card_outcome_link(store, 1L) == Some("off"), "Case B: card outcome.link leaves unpaired and syncs to off")
+    plps_expect(ev_b.length() == 1 && ev_b[0].data_json.contains("\"link\":\"off\""), "Case B: emits adb-grant once with link=off")
+    plps_expect(n_b.length() == 0, "Case B: emits zero spurious grant notices")
+    match phones.get(key_b) {
+      Some(p) => plps_expect(p.offer_id == 12L && p.state.adb == "off" && !p.link.connecting && !p.link.connect_again, "Case B: stale probe A dropped cleanly")
+      None => panic("missing Case B share C after stale probe")
+    }
+
+    let gone_a : Channel[Result[Unit, String]] = Channel::new(1)
+    retire_phone_entry(phones, retired, key_a, None, gone_a)
+    let gone_b : Channel[Result[Unit, String]] = Channel::new(1)
+    retire_phone_entry(phones, retired, key_b, None, gone_b)
+  })
+
+  while mb.receive() is Some(_) {}
+  for k in retired.keys() {
+    match retired.get(k) {
+      Some(p) if !p.link.state_wake_released => {
+        p.state_wake.stop()
+        p.state_wake.release(w)
+        p.link.state_wake_released = true
+      }
+      _ => ()
+    }
+  }
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(p) if !p.link.state_wake_released => {
+        p.state_wake.stop()
+        p.state_wake.release(w)
+        p.link.state_wake_released = true
+      }
+      _ => ()
+    }
+  }
+  for pfd in peer_fds { tcp_close(w, pfd) }
+  mb.stop()
+  mb.release(w)
+  store.close()
+  let _ = station_sys::unlink(path)
+}

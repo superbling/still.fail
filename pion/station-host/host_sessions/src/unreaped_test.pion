@@ -1,0 +1,132 @@
+// A process that has ended and that nobody reaps, as a runner a station before started is in a container whose first
+// process reaps none: a probe by signal takes it for one that runs, and what asks here whether it is over must not.
+
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "proc"
+import "station_drivers"
+import "station_sys"
+
+// Starts two that only wait, the first leading a group that both are in, says their pids, and never reaps them. Its own
+// end is that of its stdin.
+let UR_PARENT_PY : String = "import os, signal, sys\ndef one(group):\n  pid = os.fork()\n  if pid == 0:\n    try:\n      os.setpgid(0, group); os.close(0); signal.alarm(120)\n      while True: signal.pause()\n    finally: os._exit(1)\n  os.setpgid(pid, group or pid)\n  return pid\na = one(0)\nb = one(a)\nprint(a, b, flush=True)\nsys.stdin.read()\n"
+
+// One whose first thread has ended while another of its own runs on, which Linux says the same of as of one that is over.
+let UR_THREADS_PY : String = "import ctypes, os, sys, threading\ndef rest():\n  while open('/proc/self/stat').read().rsplit(')', 1)[1].split()[0] != 'Z': pass\n  print(os.getpid(), flush=True)\n  sys.stdin.read()\n  os._exit(0)\nthreading.Thread(target=rest).start()\nctypes.CDLL(None).syscall(93 if os.uname().machine == 'aarch64' else 60, 0)\n"
+
+fn ur_start(w : World, py : String) -> (proc::Child, Array[Int]) {
+  let child = match proc::child_spawn(w, ["python3", "-c", py], proc::spawn_options()) { Ok(c) => c; Err(e) => panic(e.to_string()) }
+  let said = match proc::child_read_stdout_timeout(w, child, 64, 10000) { Ok(Data(b)) => b.to_string().trim(); _ => panic("it said nothing") }
+  let pids : Array[Int] = []
+  for p in said.split(" ") { match p.to_int() { Some(n) if n > 1 => pids.push(n); _ => panic("its pids: " + said) } }
+  (child, pids)
+}
+
+fn ur_end(w : World, child : proc::Child) -> Unit {
+  proc::child_close_stdin(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+}
+
+fn ur_kill(pid : Int) -> Unit {
+  let _ = station_sys::proc_kill(pid, station_sys::SIG_KILL, false)
+  // (not `rs_lives`: macOS refuses one on its way out there, for a moment before it says that it is over)
+  rs_wait("it is over", fn() -> Bool { host_upkeep::process_over(pid) })
+}
+
+test "a process that is over and that its parent never reaps is waited for no longer, and its group once all of it is over" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() == "win32" { return }
+  let (child, pids) = ur_start(w, UR_PARENT_PY)
+  let (leader, member) = (pids[0], pids[1])
+  let wrong : Array[String] = []
+  if wait_pid_exited(leader, 0L).is_ok() || wait_pid_exited(leader, 0L, group=true).is_ok() || !alive(leader, false) || !alive(leader, true) { wrong.push("over while both run") }
+  ur_kill(leader)
+  if station_sys::proc_kill(leader, station_sys::SIG_PROBE, false) != 0 { wrong.push("it was reaped: nothing is tested") }
+  if wait_runner_exited(leader, 0L).is_err() { wrong.push("a runner that is over is waited for") }
+  if alive(leader, false) || colab_holder_alive(leader) { wrong.push("one that is over is alive") }
+  if wait_pid_exited(leader, 0L, group=true).is_ok() || !alive(leader, true) { wrong.push("its group is over while one of it runs") }
+  ur_kill(member)
+  if station_sys::proc_kill_is_esrch(station_sys::proc_kill(leader, station_sys::SIG_PROBE, true)) { wrong.push("the group was reaped: nothing is tested") }
+  if wait_pid_exited(leader, 0L, group=true).is_err() { wrong.push("a group that is over is waited for") }
+  if alive(leader, true) { wrong.push("a group that is over is alive") }
+  ur_end(w, child)
+  debug_assert(wrong == [], wrong.join("; "))
+}
+
+test "what a runner that is over and not reaped left is cleared for the next of its id" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() == "win32" { return }
+  let data = rl_temp_dir("unreaped")
+  let runners = station_drivers::runners_dir(data, "/")
+  debug_assert(station_sys::mkdir_p(runners), "mkdir runners")
+  let (child, pids) = ur_start(w, UR_PARENT_PY)
+  let info = runners + "/claude-unreaped.json"
+  let doc = base_codec::json_obj([
+    ("id", base_codec::json_str("claude-unreaped")), ("runner", base_codec::json_int(pids[0])),
+    ("pid", base_codec::json_int(pids[1])), ("pgid", base_codec::json_int(pids[0])),
+    ("startedAt", base_codec::json_int64(host_shim::wall_ms())), ("socket", base_codec::json_str(runners + "/claude-unreaped.sock")),
+  ])
+  debug_assert(station_sys::write_file_mode(info, base_codec::json_stringify(doc).to_bytes(), 384, false), "write it")
+  ur_kill(pids[0])
+  ur_kill(pids[1])
+  let ended = end_left_runner_hard(runners, "claude-unreaped")
+  let left = rs_there(info)
+  ur_end(w, child)
+  rl_rm_tree(data)
+  debug_assert(ended.is_ok() && !left, "kept: " + (match ended { Err(why) => why; Ok(_) => "its file" }))
+}
+
+test "a machine that a process over and not reaped was starting is let go" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() == "win32" { return }
+  let data = rl_temp_dir("unreaped-colab")
+  let state = data + "/colab/state.json"
+  debug_assert(station_sys::mkdir_p(data + "/colab"), "mkdir pool")
+  let (child, pids) = ur_start(w, UR_PARENT_PY)
+  let vm = fn(holder : Int) -> base_codec::Json { base_codec::json_obj([("state", base_codec::json_str("starting")), ("holder", base_codec::json_int(holder))]) }
+  let doc = base_codec::json_obj([("vms", base_codec::json_obj([("over", vm(pids[0])), ("runs", vm(pids[1]))]))])
+  debug_assert(station_sys::write_file_mode(state, base_codec::json_stringify(doc).to_bytes(), 384, false), "write it")
+  ur_kill(pids[0])
+  let reaped = host_upkeep::reap_colab(w, host_runtime::CancelToken::new(), data, base_codec::json_obj([]), "/usr/bin/true", "-")
+  let left = match station_sys::read_file_strict(state) { Ok(b) => b.to_string(); Err(_) => panic("read it") }
+  ur_end(w, child)
+  rl_rm_tree(data)
+  debug_assert(reaped.is_ok() && !left.contains("\"over\"") && left.contains("\"runs\""), "left: " + left)
+}
+
+test "a process whose first thread alone has ended is not over" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() != "linux" { return }
+  let (child, pids) = ur_start(w, UR_THREADS_PY)
+  let over = host_upkeep::process_over(pids[0])
+  ur_end(w, child)
+  debug_assert(!over, "its other thread runs")
+}
+
+// Starts one after another that is over at once and leads a group of its own, says its pid, and reaps it at the next line.
+let UR_REAPER_PY : String = "import os, sys\nwhile True:\n  pid = os.fork()\n  if pid == 0: os.setpgid(0, 0); os._exit(0)\n  print(pid, flush=True)\n  if not sys.stdin.readline(): break\n  os.waitpid(pid, 0)\n"
+
+test "a process that is over is over all the while its parent reaps it, and so is its group" (w : World) {
+  station_sys::set_world(w)
+  if station_sys::os_name() == "win32" { return }
+  let child = match proc::child_spawn(w, ["python3", "-c", UR_REAPER_PY], proc::spawn_options()) { Ok(c) => c; Err(e) => panic(e.to_string()) }
+  let wrong = [0, 0]
+  for round in 0..<100 {
+    let pid = match proc::child_read_stdout_timeout(w, child, 64, 10000) { Ok(Data(b)) => b.to_string().trim().to_int().unwrap_or(0); _ => 0 }
+    debug_assert(pid > 1, "it said no pid")
+    let group = round % 2 == 0
+    // (itself first: until it leads its group there is none, as if that were over)
+    rs_wait("it is over", fn() -> Bool { host_upkeep::process_over(pid) && host_upkeep::process_over(pid, group~) })
+    let _ = proc::child_write_stdin_str(w, child, "\n")
+    let mut there = true
+    while there {
+      there = !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, false))
+      if !host_upkeep::process_over(pid, group~) { wrong[round % 2] += 1 }
+    }
+  }
+  ur_end(w, child)
+  debug_assert(wrong == [0, 0], "said to run: its group " + wrong[0].to_string() + " times, itself " + wrong[1].to_string())
+}

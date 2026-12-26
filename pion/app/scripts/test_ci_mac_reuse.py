@@ -214,7 +214,7 @@ class MacReuse(unittest.TestCase):
 
     def test_paths(self):
         self.assertTrue(mac.compatible([]))
-        self.assertTrue(mac.compatible(["README.md", "station/src/example.ts", "web/src/page.ts"]))
+        self.assertTrue(mac.compatible(["README.md", "station/assets/example.mjs", "web/src/page.ts"]))
         self.assertTrue(mac.compatible(["pion/ui/packages/widgets/src/foo_test.pion"]))
         self.assertTrue(mac.compatible(["unknown-build-file", "server/a", "pion/station-main/a",
                                         "pion/launcher/a", "test/a", "scripts/plan.sh",

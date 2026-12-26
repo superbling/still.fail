@@ -329,8 +329,8 @@ export class SqlMeter {
     return out;
   }
 
-  /// The `most` fingerprints of the most steps among the statements that ended at or after `sinceMs`, each with its
-  /// calls, steps and µs summed (a thousand quick reads of one statement show as one).
+  /// The `most` fingerprints of the longest total time (`us`) among the statements that ended at or after `sinceMs`,
+  /// each with its calls, steps and µs summed (a thousand quick reads of one statement show as one).
   turn(sinceMs: number, most = 3): SqlTurnTop {
     const by = new Map<string, { fp: string; text: string; calls: number; steps: number; us: number }>();
     let seen = 0;
@@ -345,7 +345,7 @@ export class SqlMeter {
       e.us += this.#us[k]!;
     }
     const lost = this.#seen > RECENT_MOST && seen === RECENT_MOST;
-    const list = [...by.values()].sort((a, b) => b.steps - a.steps || (a.fp < b.fp ? -1 : a.fp > b.fp ? 1 : 0));
+    const list = [...by.values()].sort((a, b) => b.us - a.us || b.steps - a.steps || (a.fp < b.fp ? -1 : a.fp > b.fp ? 1 : 0));
     return { top: list.slice(0, most), lost };
   }
 }

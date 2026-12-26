@@ -1,0 +1,72 @@
+// End-to-end `core_runtime` regression test for cooperative `chat.publishPreview`:
+// - Large chat (`max > 256`) returns asynchronously and finishes across multiple `wake_upkeep` rounds with a full `Ok`
+//   response and no secret leak.
+// - Ordinary messages queued while it runs (`app_waits()`) interrupt `wake_upkeep` and are answered before completion.
+
+import "base_codec"
+import "sqlite_shell"
+
+fn ppr_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("publish_preview_runtime: " + msg)
+  }
+}
+
+test "runtime: large chat.publishPreview yields across wake_upkeep turns and lets app messages run first" {
+  let base = Harness::new()
+  let sqlite = sqlite_shell::SqliteShell::new(base.rt)
+  let h = Harness::{ ..base, sh: sqlite.sh }
+  let db = mg_open(sqlite, sl_account("u-pub"))
+  let sess = signed_in_db(h, db, false)
+  let station = IT_WS1 + "/" + IT_ST1
+  sess.station_online.set(station, true)
+  set_current_session(Some(sess))
+  mg_exec(db, "INSERT OR REPLACE INTO thread(station,id,listed,last,unread,json) VALUES ('" + station + "',42,1,320,0,'{\"title\":\"Big Preview\"}')")
+  for n in 1..=320 {
+    let is_agent = n % 2 == 0
+    let text = if is_agent { "## Reply " + n.to_string() + "\\n\\n**done** token=abc12345" } else { "Question " + n.to_string() + " sk-ant-aaaaaaaaaaaaaaaaaaaa" }
+    let author_kind = if is_agent { "agent" } else { "person" }
+    let author = if is_agent { "k1" } else { "a@x.com" }
+    let at = (1767605400000L + n.to_int64() * 1000L).to_string()
+    let row = "{\"n\":" + n.to_string() + ",\"kind\":\"message\",\"authorKind\":\"" + author_kind + "\",\"author\":\"" + author + "\",\"text\":\"" + text + "\",\"at\":" + at + "}"
+    mg_exec(db, "INSERT INTO entry(station,thread,n,json) VALUES ('" + station + "',42," + n.to_string() + ",'" + row + "')")
+  }
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  let _ = unsafe { pion_core_runtime_on_wake() }
+  unsafe { pion_rt_test_emitted_clear() }
+  // Large chat (`max = 320 > 256`) queues without emitting synchronously.
+  send(h, sess, "{\"id\":501,\"call\":\"chat.publishPreview\",\"params\":{\"station\":\"" + station + "\",\"thread\":42}}")
+  let immediate = emitted_text()
+  ppr_must(!immediate.contains("\"id\":501"), "large publishPreview must not complete synchronously on send: " + immediate)
+  ppr_must(sess.core.publish_preview.pending() == 1, "large publishPreview queued")
+  // Simulate an ordinary app message arriving while `publishPreview` is queued: `wake_upkeep` must yield immediately.
+  unsafe { pion_rt_test_set_queued(1L, 0L) }
+  let due_yield = unsafe { pion_core_runtime_on_wake() }
+  ppr_must(due_yield == 0L, "wake returns 0L when app_waits()")
+  ppr_must(sess.core.publish_preview.pending() == 1, "publishPreview yielded while app_waits()")
+  // Ordinary app call runs and responds before `publishPreview` finishes.
+  unsafe { pion_rt_test_set_queued(0L, 0L) }
+  send(h, sess, "{\"id\":502,\"call\":\"history.tool\",\"params\":{\"name\":\"Bash\",\"call\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}")
+  let tool_out = emitted_text()
+  ppr_must(tool_out.contains("\"id\":502,\"ok\":"), "ordinary app call completed before publishPreview: " + tool_out)
+  ppr_must(sess.core.publish_preview.pending() == 1, "publishPreview still pending right after ordinary call")
+  // Drive `wake_upkeep` turns until `publishPreview` completes across multiple slices (deterministic fake slice clock).
+  let tick = [0L]
+  sess.core.set_spent_clock_us(Some(fn() -> Int64 { tick[0] += 13000L; tick[0] }))
+  let mut turns = 0
+  let mut done = false
+  while turns < 5000 && !done {
+    let _ = unsafe { pion_core_runtime_on_wake() }
+    turns += 1
+    if emitted_text().contains("\"id\":501,\"ok\":") {
+      done = true
+    }
+  }
+  ppr_must(done && turns > 1, "publishPreview must finish across multiple wake_upkeep turns, got " + turns.to_string())
+  let out = emitted_text()
+  ppr_must(out.contains("\"upto\":320,") && !out.contains("sk-ant-a") && out.contains("\"hidden\":320,"), "complete redacted preview emitted")
+  ppr_must(sess.core.publish_preview.pending() == 0, "queue drained after reply")
+  stop_runtime_session(sess)
+  set_current_session(None)
+  sqlite.dispose()
+}

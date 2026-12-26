@@ -1,9 +1,10 @@
-// monoid.link on a desktop: a window of its own, one at most, whichever way it is asked for, the app's own window left
-// as it is; closed with the account or the switch that opened it, and there again after a restart.
+// The rail opens monoid.link in the browser. Previous chats alone still have
+// a window, closed with the account or switch and never restored on startup.
 
 import "codec"
 import "collections"
 import "settings"
+import "sf"
 import "sfbase"
 import "sffixture"
 import "signals"
@@ -24,7 +25,8 @@ struct MlwPlugin {
   stopped : signals::Ref[Int]
 }
 
-fn mlw_plugin() -> MlwPlugin {
+fn mlw_plugin(chats~ : Bool = true, hint~ : Bool = false) -> MlwPlugin {
+  let seen = signals::ref_new(false)
   let made = MlwPlugin::{ up: signals::ref_new(0), windows: [], accounts: [], stopped: signals::ref_new(0) }
   sfbase::monoid_link_set_hooks(sfbase::MonoidLinkHostHooks::{
     mount: fn(v, _src, frame) {
@@ -37,7 +39,12 @@ fn mlw_plugin() -> MlwPlugin {
     shutdown: fn() { made.stopped.v += 1 },
     system_wake: fn() { () },
     active_runtimes: fn() { 1 },
-    link_waits: fn() { () },
+    previous: fn() { if chats { Some("sub-lin") } else { None } },
+    first_visit: fn() {
+      if !hint || seen.v { return false }
+      seen.v = true
+      true
+    },
     reports_allowed: fn(_) { () },
     window_made: fn(_wid) { () },
     window_keys_middle: fn() { 36.0 },
@@ -66,7 +73,15 @@ fn mlw_window(t : ui::Tester, at : String) -> Int {
   all[0].0
 }
 
-test "monoid.link: its place in the rail opens one window, then brings that to the front, and the app stays where it was" {
+fn mlw_previous(t : ui::Tester) -> Unit {
+  t.in_window(0, fn() {
+    guard sfbase::monoid_link_previous() is Some(run) else { panic("no previous chats") }
+    run()
+  })
+  t.run_for(ui::move_most_ms)
+}
+
+test "monoid.link: previous chats open one window, then bring it to the front, and the app stays where it was" {
   for platform in [0, 3, 5] {
     new_run()
     let made = mlw_plugin()
@@ -76,7 +91,7 @@ test "monoid.link: its place in the rail opens one window, then brings that to t
     let at = "platform \{platform}"
     let (page, depth) = (sfbase::app.nav.top(), sfbase::app.nav.depth())
     let before = cw_words(t, 0)
-    board_rail_press(t, "monoid.link")
+    mlw_previous(t)
     let wid = mlw_window(t, at)
     mlw_must(made.up.v == 1 && made.windows == [wid], at + ": the page is in its window")
     mlw_must(cw_finds(t, wid, "the plugin's page"), at + ": and shows there")
@@ -84,7 +99,7 @@ test "monoid.link: its place in the rail opens one window, then brings that to t
     mlw_must(sfbase::app.nav.top() == page && sfbase::app.nav.depth() == depth && cw_words(t, 0) == before, at + ": the app's page is as it was")
     for n in t.all(.Button, label="monoid.link") { mlw_must(n.selected != Some(true), at + ": its place is not the one in view") }
     let fronted = t.window_ids_fronted().length()
-    board_rail_press(t, "monoid.link")
+    mlw_previous(t)
     mlw_must(mlw_window(t, at + ", again") == wid && made.windows.length() == 1, at + ": pressed again opens no second")
     mlw_must(t.window_ids_fronted().length() == fronted + 1 && t.window_ids_fronted()[fronted] == wid, at + ": it comes to the front")
     // its own close, then once more
@@ -92,34 +107,11 @@ test "monoid.link: its place in the rail opens one window, then brings that to t
     t.run_for(ui::move_most_ms)
     mlw_must(t.windows_beside().is_empty() && made.up.v == 0, at + ": closed")
     mlw_must(sfbase::monoid_link_feature.untracked() && made.stopped.v == 0, at + ": the plugin goes on")
-    board_rail_press(t, "monoid.link")
+    mlw_previous(t)
     mlw_window(t, at + ", once more") |> ignore
     mlw_must(made.up.v == 1, at + ": and is there again")
     mlw_done(t)
   }
-}
-
-test "monoid.link: a chat's link opens its window, or brings it to the front, and is given once" {
-  new_run()
-  let made = mlw_plugin()
-  let src = mlw_src([], true)
-  let t = wsw_tester(src, 60.0)
-  sfbase::monoid_link_feature.set(true)
-  t.run_for(ui::move_most_ms)
-  let page = sfbase::app.nav.top()
-  t.in_window(0, fn() { mlw_must(sfbase::monoid_link_opens(src, mlw_link), "taken") })
-  t.run_for(ui::move_most_ms)
-  let wid = mlw_window(t, "a link")
-  mlw_must(sfbase::monoid_link_waiting_take() == Some(mlw_link) && sfbase::monoid_link_waiting_take() is None, "given once")
-  let fronted = t.window_ids_fronted().length()
-  t.in_window(0, fn() { sfbase::monoid_link_opens(src, mlw_link) |> ignore })
-  t.run_for(ui::move_most_ms)
-  mlw_must(mlw_window(t, "a second link") == wid && made.windows.length() == 1, "no second window")
-  let now = t.window_ids_fronted()
-  mlw_must(now.length() == fronted + 1 && now[fronted] == wid, "its window comes to the front, never the app's")
-  mlw_must(sfbase::monoid_link_waiting_take() == Some(mlw_link), "the second is given too")
-  mlw_must(sfbase::app.nav.top() == page, "the app's page is as it was")
-  mlw_done(t)
 }
 
 test "monoid.link: ⌘W and Ctrl+W close its window and no other" {
@@ -131,7 +123,7 @@ test "monoid.link: ⌘W and Ctrl+W close its window and no other" {
     t.run_for(ui::move_most_ms)
     let chat = sfbase::Page::Service("ws1/st1", "job")
     mlw_must(sfbase::open_window(chat), "another window")
-    board_rail_press(t, "monoid.link")
+    mlw_previous(t)
     let wid = collections::opt_unwrap(sfbase::window_showing(.Place("monoid-link")))
     t.in_window(wid, fn() { mlw_must(t.key_named(if platform == 0 { "cmd+w" } else { "ctrl+w" }), "a key") })
     t.run_for(ui::move_most_ms)
@@ -162,7 +154,7 @@ test "monoid.link: its window closes at once with the switch, the account and si
     sfbase::monoid_link_feature.set(true)
     t.run_for(ui::move_most_ms)
     mlw_must(board_rail_rect(t, "monoid.link") is Some(_), how + ": its place")
-    board_rail_press(t, "monoid.link")
+    mlw_previous(t)
     mlw_window(t, how) |> ignore
     mlw_must(made.up.v == 1, how + ": open")
     t.in_window(0, fn() {
@@ -182,37 +174,62 @@ test "monoid.link: its window closes at once with the switch, the account and si
     }
     if how == "another" {
       t.run_for(ui::move_most_ms)
-      board_rail_press(t, "monoid.link")
-      mlw_must(made.up.v == 1, how + ": it opens for who is there now")
+      mlw_previous(t)
+      mlw_must(made.up.v == 1, how + ": explicitly opened again")
     }
     sfbase::account_principal_sig.set(was)
     mlw_done(t)
   }
 }
 
-test "monoid.link: its window is there again after a restart, unless it was closed or the switch is off" {
-  new_run()
-  let made = mlw_plugin()
-  let calls : Array[(String, String)] = []
-  let t = wsw_tester(mlw_src(calls, true), 60.0)
-  sfbase::monoid_link_feature.set(true)
-  t.run_for(ui::move_most_ms)
-  board_rail_press(t, "monoid.link")
-  let saved = lone_last(calls)
-  mlw_must(settings::items(Some(saved), "loneWindows").length() == 1 && !saved.stringify().contains("made-up"), "kept: " + saved.stringify())
-  t.close_window_beside(mlw_window(t, "kept"))
-  t.run_for(ui::move_most_ms)
-  mlw_must(lone_last(calls) == lone_prefs([]), "closed, none kept")
-  mlw_done(t)
+test "monoid.link: opening the site never mounts previous chats, and only their first visit offers to see them" {
+  for chats in [false, true] {
+    new_run()
+    let made = mlw_plugin(chats=chats, hint=true)
+    let calls : Array[(String, String)] = []
+    let t = wsw_tester(mlw_src(calls, true), 60.0)
+    sfbase::monoid_link_feature.set(true)
+    t.run_for(ui::move_most_ms)
+    let page = sfbase::app.nav.top()
+    let home = "https://monoid.link"
+    let message = sf::t("web-pages.experimental.monoidLink.moved")
+    let action = sf::t("web-pages.experimental.monoidLink.showPrevious")
+    board_rail_press(t, "monoid.link")
+    mlw_must(t.opened() == [home] && made.windows.is_empty() && t.windows_beside().is_empty(), "one press, just the browser")
+    mlw_must((t.find(message) is Some(_)) == chats && (t.find(action) is Some(_)) == chats, "hint only for previous chats")
+    mlw_must((sfbase::monoid_link_previous() is Some(_)) == chats, "only an account with chats has the menu item")
+    sfbase::link_opened_with(mlw_link)
+    t.run_for(ui::move_most_ms)
+    mlw_must(t.opened() == [home, home + "/join#made-up-key"] && made.windows.is_empty(), "a link always opens in the browser")
+    mlw_must(!t.logs().join("").contains("made-up-key"), "fragment not logged")
+    for call in calls { mlw_must(!call.1.contains("made-up-key"), "fragment not sent to the core or prefs") }
+    mlw_must(sfbase::app.nav.top() == page, "the app is unchanged")
+    if chats {
+      t.click(.Button, label=action)
+      t.run_for(ui::move_most_ms)
+      t.close_window_beside(mlw_window(t, "by the hint"))
+      t.run_for(ui::move_most_ms)
+    }
+    board_rail_press(t, "monoid.link")
+    mlw_must(t.opened() == [home, home + "/join#made-up-key", home] && t.find(message) is None && t.windows_beside().is_empty(), "no second hint or window")
+    mlw_done(t)
+  }
+}
+
+test "monoid.link: the previous chats window is neither saved nor restored from old prefs" {
+  let saved = lone_prefs([lone_entry(.Place("monoid-link"))])
   for on in [true, false] {
     new_run()
     let made = mlw_plugin()
-    let next = wsw_tester(mlw_src([], on, saved=saved), 60.0)
-    next.run_for(ui::move_most_ms)
-    mlw_must(next.windows_beside().length() == (if on { 1 } else { 0 }) && made.up.v == (if on { 1 } else { 0 }), "after a restart, the switch \{on}: \{next.windows_beside().length()}")
-    mlw_done(next)
+    let t = wsw_tester(mlw_src([], on, saved=saved), 60.0)
+    t.run_for(ui::move_most_ms)
+    mlw_must(t.windows_beside().is_empty() && made.windows.is_empty() && t.opened().is_empty(), "nothing opens on restart")
+    if on {
+      mlw_previous(t)
+      mlw_must(sfbase::lone_windows_now().unwrap_or([]).is_empty(), "not saved")
+    }
+    mlw_done(t)
   }
-  mlw_must(made.up.v == 0, "none left")
 }
 
 test "monoid.link: a phone's is a page over the app, never a window" {
@@ -222,10 +239,34 @@ test "monoid.link: a phone's is a page over the app, never a window" {
     let src = mlw_src([], true)
     let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=390.0, h=844.0, platform=platform)
     sfbase::monoid_link_feature.set(true)
-    sfbase::monoid_link_opens(src, mlw_link) |> ignore
+    go_place_by(0.0, "monoid-link", [], 0, true)
+    mlw_must(t.opened() == ["https://monoid.link"] && made.windows.is_empty(), "a tap just opens the browser")
+    mlw_previous(t)
     t.run_for(ui::move_most_ms)
     mlw_must(t.windows_beside().is_empty() && made.windows == [0] && sfbase::app.nav.top() == .Place("monoid-link"), "platform \{platform}: a page")
-    sfbase::monoid_link_waiting_take() |> ignore
+    mlw_done(t)
+  }
+}
+
+test "monoid.link: the rail menu offers previous chats only on an account with a list" {
+  for chats in [false, true] {
+    new_run()
+    let made = mlw_plugin(chats=chats)
+    let calls : Array[(String, String)] = []
+    let t = wsw_tester(mlw_src(calls, true), 60.0)
+    sfbase::monoid_link_feature.set(true)
+    t.run_for(ui::move_most_ms)
+    let (x, y, w, h) = collections::opt_unwrap(board_rail_rect(t, "monoid.link"))
+    t.right_click(x + w / 2.0, y + h / 2.0)
+    t.run_for(ui::move_most_ms)
+    mlw_must(t.find(sf::t("web-main.rail.customize")) is Some(_), "the normal menu")
+    let action = t.find(sf::t("web-pages.experimental.monoidLink.previous"))
+    mlw_must((action is Some(_)) == chats && t.opened().is_empty() && made.windows.is_empty(), "only on an account with chats")
+    if action is Some((a, b)) {
+      t.tap(a, b)
+      t.run_for(ui::move_most_ms)
+      mlw_must(made.windows.length() == 1 && t.windows_beside().length() == 1 && t.opened().is_empty(), "an explicit press opens one window")
+    }
     mlw_done(t)
   }
 }

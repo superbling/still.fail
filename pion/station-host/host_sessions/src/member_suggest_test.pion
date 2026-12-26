@@ -1,5 +1,7 @@
 import "base_codec"
+import "host_runtime"
 import "sql_db"
+import "station_cloud"
 import "station_store"
 
 test "a chat goes to Garden as its people's and agents' words alone, in order and whole" {
@@ -14,14 +16,125 @@ test "a chat goes to Garden as its people's and agents' words alone, in order an
   if got != want { panic("payload: " + got.slice(0, 300)) }
 }
 
-test "reply suggestion opt-out is enforced on the station and fails open without a row or table" {
+test "a chat goes to a model only for who turned suggestions on having read what is sent" {
   let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
-  if suggest_disabled_for(db, "w1", "s1") { panic("missing table must fail open") }
+  if suggest_chosen_by(db, "w1", "s1") { panic("no table") }
   debug_assert(db.exec(station_store::REPLY_SUGGEST_PREFS_DDL).is_ok(), "ddl")
-  if suggest_disabled_for(db, "w1", "s1") { panic("missing row defaults to enabled") }
-  debug_assert(db.run("INSERT INTO reply_suggest_prefs (ws, sub, json) VALUES (?1, ?2, ?3)", [base_codec::json_str("w1"), base_codec::json_str("s1"), base_codec::json_str("{\"enabled\":false,\"rev\":1,\"at\":1}")]).is_ok(), "insert")
-  if !suggest_disabled_for(db, "w1", "s1") { panic("disabled row must short-circuit") }
-  if suggest_disabled_for(db, "w1", "s2") { panic("another member stays enabled") }
-  if suggest_disabled_for(db, "w1", "") { panic("empty sub stays enabled") }
+  if suggest_chosen_by(db, "w1", "s1") { panic("never asked") }
+  let keep = fn(sub : String, pref : String) -> Unit {
+    debug_assert(db.run("INSERT OR REPLACE INTO reply_suggest_prefs (ws, sub, json) VALUES (?1, ?2, ?3)", [base_codec::json_str("w1"), base_codec::json_str(sub), base_codec::json_str(pref)]).is_ok(), "insert")
+  }
+  keep("s1", "{\"enabled\":true,\"rev\":4,\"at\":1}")
+  if suggest_chosen_by(db, "w1", "s1") { panic("on from before anyone was told") }
+  keep("s1", "{\"enabled\":false,\"rev\":5,\"at\":1,\"told\":true}")
+  if suggest_chosen_by(db, "w1", "s1") { panic("read, and said no") }
+  keep("s1", "{\"enabled\":true,\"told\":true}")
+  if suggest_chosen_by(db, "w1", "s1") { panic("one that does not read") }
+  keep("s1", "{\"enabled\":true,\"rev\":6,\"at\":1,\"told\":true}")
+  if !suggest_chosen_by(db, "w1", "s1") { panic("read, and turned on") }
+  if suggest_chosen_by(db, "w1", "s2") || suggest_chosen_by(db, "w2", "s1") || suggest_chosen_by(db, "w1", "") { panic("another's choice is not theirs") }
+  db.close()
+}
+
+fn suggest_garden_of(slug : String) -> station_cloud::CloudGarden {
+  station_cloud::CloudGarden::{ origin: "https://garden.example.com", tenant_slug: slug, handle: "bot", token: "tok_1", files: false }
+}
+
+test "whether Garden offers suggestions is put beside the person's choice, naming whose word it is, and unsaid where it is not known" {
+  let own = "{\"replySuggest\":{\"enabled\":true,\"rev\":4,\"at\":1,\"told\":true}"
+  let garden = ",\"garden\":{\"origin\":\"https://garden.example.com\",\"tenant_slug\":\"acme\""
+  for case in [(Some(true), ",\"suggests\":true"), (Some(false), ",\"suggests\":false"), (None, "")] {
+    let got = suggest_offered_body(own + "}", suggest_garden_of("acme"), case.0)
+    if got != own + garden + case.1 + "}}" { panic(got) }
+  }
+}
+
+test "a workspace's members are told as it is connected to another Garden workspace, or let go of, and of nothing else" {
+  let state = fn(slug : String, token : String) -> Option[station_cloud::CloudState] {
+    let garden = if slug == "" { "" } else { ",\"garden\":{\"origin\":\"https://garden.example.com\",\"tenant_slug\":\"" + slug + "\",\"handle\":\"bot\",\"token\":\"" + token + "\"}" }
+    parse_cloud_state_opt("{\"origin\":\"https://cloud.example.com\",\"workspace\":\"w1\"" + garden + "}")
+  }
+  let g = GardenTell::new(state("", ""))
+  g.moved(state("acme", "tok_1"))
+  if g.pending != ["w1"] { panic("connected: " + g.pending.join(",")) }
+  let opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let box = match opened { Ok(b) => b; Err(e) => panic(e) }
+  if !box.try_send(Request::PublishOverview) { panic("fill") }
+  g.flush(None)
+  if g.pending != ["w1"] { panic("lost with none to tell") }
+  g.flush(Some(box))
+  if g.pending != ["w1"] { panic("lost with the mailbox full") }
+  let _ = box.try_recv()
+  g.flush(Some(box))
+  if g.pending.length() != 0 || !(box.try_recv() is Ok(Some(Request::GardenMoved("w1")))) { panic("told") }
+  g.moved(state("acme", "tok_2"))
+  if g.pending.length() != 0 { panic("a new token is no other Garden") }
+  g.moved(state("other", "tok_3"))
+  if g.pending != ["w1"] { panic("another tenant") }
+  g.pending = []
+  g.moved(state("", ""))
+  if g.pending != ["w1"] { panic("let go of") }
+}
+
+test "Garden's word is asked for once at a time, stands a minute, is news only as it changes, and is never another Garden's" {
+  let o = SuggestOffers::new()
+  let holds = fn(got : (Option[Bool], Bool), on : Option[Bool], ask : Bool, what : String) -> Unit { if got.0 != on || got.1 != ask { panic(what) } }
+  holds(o.read("w1", "a", 0L), None, true, "the first read asks")
+  for i in 1..<4 { holds(o.read("w1", "a", i.to_int64() * SUGGEST_OFFER_STANDS_MS), None, false, "asked already") }
+  holds(o.read("w2", "a", 0L), None, true, "another workspace asks for itself")
+  if o.said("w1", "a", None, 10L) { panic("no word is no news") }
+  holds(o.read("w1", "a", 11L), None, true, "asked again, never having said")
+  if !o.said("w1", "a", Some(false), 20L) { panic("its first word is news") }
+  holds(o.read("w1", "a", 20L + SUGGEST_OFFER_STANDS_MS - 1L), Some(false), false, "it stands")
+  holds(o.read("w1", "a", 20L + SUGGEST_OFFER_STANDS_MS), Some(false), true, "a minute later: said as it was, and asked again")
+  if o.said("w1", "a", Some(false), 90000L) { panic("the same word is no news") }
+  holds(o.read("w1", "a", 90001L), Some(false), false, "it stands from then")
+  holds(o.read("w1", "a", 90000L + SUGGEST_OFFER_STANDS_MS), Some(false), true, "asked")
+  if o.said("w1", "a", None, 200000L) { panic("no word is no news") }
+  holds(o.read("w1", "a", 200001L), Some(false), true, "what it said before stands, and it is asked again")
+  if !o.said("w1", "a", Some(true), 200002L) { panic("turned on is news") }
+  // (another Garden connected while the first was asked: the late word is dropped, and is not the new one's)
+  holds(o.read("w1", "a", 200002L + SUGGEST_OFFER_STANDS_MS), Some(true), true, "asked")
+  holds(o.read("w1", "b", 300000L), None, true, "another Garden: nothing known, asked for itself")
+  if o.said("w1", "a", Some(true), 300001L) { panic("a word of the one let go of") }
+  holds(o.read("w1", "b", 300002L), None, false, "still asked, still not known")
+  if !o.said("w1", "b", Some(false), 300003L) { panic("its own word") }
+}
+
+test "a Garden that never answers holds up no one's choice: every device is answered at once, and Garden asked once for them all" (w : World) {
+  station_sys::set_world(w)
+  let (db, dir, _) = ask_file_store("suggest-offers")
+  let (remoting, owner, plane, engine) = ask_remoting(w, dir, db, base_codec::json_obj([]))
+  let connect = fn(slug : String) -> Unit {
+    let text = "{\"origin\":\"https://cloud.example.com\",\"station\":\"station-a\",\"workspace\":\"w1\",\"garden\":{\"origin\":\"https://garden.example.com\",\"tenant_slug\":\"" + slug + "\",\"handle\":\"bot\",\"token\":\"tok_1\"}}"
+    if !station_sys::write_file_mode(dir + "/mesh/cloud.json", text.to_bytes(), 384) { panic("cloud.json") }
+  }
+  connect("acme")
+  // (no worker takes what this pool is given: Garden asked, and never answering)
+  let garden = WaitPool::new(4, 8)
+  remoting.suggests = Some(garden)
+  let route = fn(verb : String, body : String) -> String {
+    let ask = host_mesh::MemberAsk::new(viewer_of("w1", true, "member"), verb, "/reply-suggest", "{}", body, 1L, plane)
+    match remoting.settings_route(w, owner, garden, ask, "/reply-suggest") {
+      SettingsAnswered(r) if r.status == 200 => r.body
+      _ => panic(verb + " is not answered at once")
+    }
+  }
+  // (connected, whether it offers them not known: said as such)
+  let and = fn(own : String, slug : String) -> String { suggest_offered_body(own, suggest_garden_of(slug), None) }
+  let on = "{\"replySuggest\":{\"enabled\":true,\"rev\":4,\"at\":1,\"told\":true}}"
+  let _ = route("PUT", on)
+  for _ in 0..<20 { if route("GET", "") != and(on, "acme") { panic("their own choice, nothing said of Garden") } }
+  if garden.held.load() != 1 { panic("asked " + garden.held.load().to_string() + " times") }
+  let off = "{\"replySuggest\":{\"enabled\":false,\"rev\":5,\"at\":2,\"told\":true}}"
+  if route("PUT", off) != off || route("GET", "") != and(off, "acme") { panic("turned off meanwhile") }
+  if suggest_chosen_by(db, "w1", "alice") { panic("off stands") }
+  // (another Garden connected before the first said anything)
+  connect("other")
+  if route("GET", "") != and(off, "other") || garden.held.load() != 2 { panic("the other is asked for itself") }
+  let _ = remoting.offers.said("w1", garden_mark(suggest_garden_of("acme")), Some(true), 0L)
+  if route("GET", "") != and(off, "other") { panic("the first one's word is not the other's") }
+  remoting.close()
+  engine.close()
   db.close()
 }

@@ -1,0 +1,84 @@
+// Failing-first regression tests for surfacing unhashable/malformed entry refusals from keep_entries and keep_lock.
+import "form"
+import "lock"
+import "station_rules_bridge"
+
+fn lk_bad_expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "keep_entries surfaces refusals for malformed entries in Took.off on both fast and settle paths" {
+  let gen = make_genesis_entry("ws_bad_entry")
+  let gen_h = hash_of_entry(gen)
+  let was = Kept::{ entries: [gen], aside: [] }
+  let chain_fn = fn(all : Array[form::Json]) -> Result[lock::Chain, lock::LockError] {
+    station_rules_bridge::lock_chain(all, gen_h, now=None)
+  }
+
+  // Fast return path (accepted is empty): two malformed entries must both surface as refused.
+  match keep_entries(was, [form::Json::Null, form::Json::Str("not-an-object")], chain_fn) {
+    Ok(took) => {
+      lk_bad_expect(took.taken == 0 && !took.changed, "malformed entries must not change log")
+      lk_bad_expect(
+        took.off.length() == 2,
+        "expected 2 refused OffChain records, got " + took.off.length().to_string(),
+      )
+      lk_bad_expect(
+        took.off[0].why == "refused" && took.off[0].refusal == Some("an entry is an object") && !took.off[0].kept,
+        "first malformed entry refusal lost",
+      )
+      lk_bad_expect(
+        took.off[1].why == "refused" && took.off[1].refusal == Some("an entry is an object") && !took.off[1].kept,
+        "second malformed entry refusal lost",
+      )
+    }
+    Err(e) => panic("keep_entries fast path failed unexpectedly: " + e)
+  }
+
+  // Settle path (valid entry + malformed entry): valid entry is taken and malformed entry refusal stays in Took.off.
+  let e1 = make_station_entry("ws_bad_entry", 1.0, gen_h, 1700000010.0, test_station2_pub, "st2")
+  match keep_entries(was, [e1, form::Json::Null], chain_fn) {
+    Ok(took) => {
+      lk_bad_expect(took.taken == 1 && took.moved && took.changed, "valid entry must still advance chain")
+      lk_bad_expect(
+        took.off.length() == 1,
+        "expected 1 refused OffChain record alongside valid entry, got " + took.off.length().to_string(),
+      )
+      lk_bad_expect(
+        took.off[0].why == "refused" && took.off[0].refusal == Some("an entry is an object") && !took.off[0].kept,
+        "malformed entry refusal lost on settle path",
+      )
+    }
+    Err(e) => panic("keep_entries settle path failed unexpectedly: " + e)
+  }
+}
+
+test "CloudStore::keep_lock fork path reports malformed entry refusal instead of FORK_MSG" {
+  let mem = MemCloudFs::new()
+  let fs = mem.as_fs()
+  let _ = write_state("/d", sample_cloud_state("ws_bad_lock"), fs)
+  let store = CloudStore::open("/d", fs)
+  let gen = make_genesis_entry("ws_bad_lock")
+  match store.take_lock([gen], Some(1700000050.0)) {
+    Ok(n) => lk_bad_expect(n == 1, "expected genesis pinned")
+    Err(e) => panic("take_lock genesis failed: " + e)
+  }
+
+  match store.keep_lock([form::Json::Null], Some(1700000050.0), fork=true) {
+    Ok(res) => {
+      lk_bad_expect(res.taken == 0, "malformed entry must not be taken")
+      lk_bad_expect(res.off.length() == 1, "keep_lock must return malformed entry in off")
+      lk_bad_expect(
+        res.off[0].why == "refused" && res.off[0].refusal == Some("an entry is an object"),
+        "keep_lock off must carry entry_text refusal",
+      )
+      lk_bad_expect(
+        res.refusal == Some("an entry is an object"),
+        "keep_lock must report entry_text refusal instead of FORK_MSG",
+      )
+    }
+    Err(e) => panic("keep_lock fork path returned Err unexpectedly: " + e)
+  }
+}

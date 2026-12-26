@@ -385,3 +385,45 @@ test "config.json's scheduling never says a count describe makes itself: each is
   let said = base_codec::json_stringify(inbox.host_scheduling_in("w1"))
   hsc_must(said == "{\"taskCpuSlots\":4,\"busyCpuSlots\":1,\"freeCpuSlots\":3,\"queuedTasks\":2,\"accountSummary\":[],\"activeSessions\":3,\"activeInWorkspace\":2,\"activeByRequesterHash\":{\"k\":2}}","counted once: " + said)
 }
+
+test "a superseded scheduling policy put answer never cancels the newer policy's retry or marks it refused" (w : World) {
+  station_sys::set_world(w)
+  let ids = [hss_hex_id(77),hss_hex_id(78)]
+  let peers = hsc_peers(ids)
+  let a = hp_make_plane(ids[0],HSC_WS,peers,MemFs::{files:Map::new()},"/hub-sched-superseded","resident",false,true)
+  a.hub.announced = [HSC_WS]
+  a.hub_peer_welcome(4000L)
+  let _ = hp_drain_outbox(a)
+
+  let h1 = "11" + hss_hex_id(11).slice(2,64)
+  let h2 = "22" + hss_hex_id(12).slice(2,64)
+  let h3 = "33" + hss_hex_id(13).slice(2,64)
+
+  // Epoch 1 is put, then superseded by epoch 2 before epoch 1 is answered.
+  a.hub_sched_set(HSC_WS,1L,h1,hsc_record(1L,h1,"enforce"),4001L)
+  let put1 = hsc_puts(hp_drain_outbox(a))
+  hsc_must(put1.length() == 1,"epoch 1 put sent")
+  a.hub_sched_set(HSC_WS,2L,h2,hsc_record(2L,h2,"enforce"),4002L)
+  let put2 = hsc_puts(hp_drain_outbox(a))
+  hsc_must(put2.length() == 1,"epoch 2 put sent")
+
+  // Epoch 2 fails transiently and arms its retry; stale epoch 1 succeeding must not disarm epoch 2's retry.
+  hsc_put_err(a,put2[0],"busy",4003L)
+  a.hub_peer_frame(base_codec::json_obj([("type",base_codec::json_str("state.put.ok")),("id",base_codec::json_str(hub_text(put1[0],"id"))),("seq",base_codec::json_int64(1L))]),4004L,4004L)
+  a.hub_sched_tick(5000L,5000L)
+  a.hub_sched_tick(5000L + HUB_SCHED_RETRY_MS,5000L)
+  let retried2 = hsc_puts(hp_drain_outbox(a))
+  hsc_must(retried2.length() == 1 && hub_number(base_codec::json_get(retried2[0],"value").unwrap_or(base_codec::json_null()),"epoch") == 2L,"epoch 2 retry survived stale epoch 1 ok")
+
+  // Epoch 3 supersedes the retried epoch 2 put; stale epoch 2 permanent refusal must not mark epoch 3 refused.
+  a.hub_sched_set(HSC_WS,3L,h3,hsc_record(3L,h3,"enforce"),6000L)
+  let put3 = hsc_puts(hp_drain_outbox(a))
+  hsc_must(put3.length() == 1,"epoch 3 put sent")
+  hsc_put_err(a,retried2[0],"invalid",6001L)
+  hsc_must(!a.hub.sched.kept[HSC_WS].refused,"stale epoch 2 refusal must not mark epoch 3 refused")
+  hsc_put_err(a,put3[0],"busy",6002L)
+  a.hub_sched_tick(7000L,7000L)
+  a.hub_sched_tick(7000L + HUB_SCHED_RETRY_MS,7000L)
+  let retried3 = hsc_puts(hp_drain_outbox(a))
+  hsc_must(retried3.length() == 1 && hub_number(base_codec::json_get(retried3[0],"value").unwrap_or(base_codec::json_null()),"epoch") == 3L,"epoch 3 still retries after stale epoch 2 refusal")
+}

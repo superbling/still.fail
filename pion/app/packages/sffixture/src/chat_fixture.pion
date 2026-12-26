@@ -337,18 +337,25 @@ pub fn fixture_chat_topic(f : Fixture, name : String, params : collections::Orde
     } else if f.mode == "chat-long" {
       Some(kept_chat("long", fn() { long_chat(3000) }))
     } else if session == "s-c1" {
-      let base = kept_chat("rich/\{f.older}/\{f.mode}/\{f.step}/\{fix_away_cause.v}", fn() {
+      // The same stopped turn stays on screen when the bell or its row dismisses it.
+      let failure = match f.mode {
+        "chat-turn-failed" => "ws1/st1/c1@8"
+        "chat-turn-failed-repeated" => if f.step >= 2 { "ws1/st1/c1@19" } else { "ws1/st1/c1@18" }
+        _ => ""
+      }
+      let dismissed = failure != "" && f_inbox_dismissed(f).contains(sfbase::failure_dismiss_key(failure))
+      let base = kept_chat("rich/\{f.older}/\{f.mode}/\{f.step}/\{fix_away_cause.v}/\{dismissed}", fn() {
         let v = if outline_mode(f.mode) {
           outline_chat(f.mode, around=f.older > 0)
         } else if f.mode == "chat-overload" {
           with_overload_notice(rich_chat(f.older), f.step > 0)
         } else if f.mode == "chat-turn-failed" {
-          with_failed_turn(rich_chat(f.older), f.step > 0)
+          with_failed_turn(rich_chat(f.older), f.step > 0, failure=failure, dismissed=dismissed)
         } else if f.mode == "chat-turn-network-wait" {
           with_failed_turn(rich_chat(f.older), f.step > 0, waits=true)
         } else if f.mode == "chat-turn-failed-repeated" {
           // (重试 pressed: its agent at it (1), then failing again alike (2: one more folded))
-          with_failed_turn(rich_chat(f.older), f.step == 1, repeated=if f.step >= 2 { 12 } else { 11 })
+          with_failed_turn(rich_chat(f.older), f.step == 1, repeated=if f.step >= 2 { 12 } else { 11 }, failure=failure, dismissed=dismissed)
         } else if f.mode == "chat-turn-limit" {
           with_limit_turn(rich_chat(f.older), f.step > 0)
         } else if f.mode == "chat-turn-quota" {
@@ -1014,6 +1021,10 @@ fn fix_ui_config_into(w : collections::OrderedMap[String, codec::Json], mode : S
   }
   if !c.is_empty() {
     w.set("ui_config", codec::Json::Object(c))
+  }
+  if mode.starts_with("home-garden-ask") && settings::text(Some(codec::Json::Object(w)), "id") == "ws1" {
+    w.set("role", codec::Json::String(if mode == "home-garden-ask-member" { "member" } else { "owner" }))
+    w.set("garden", settings::fixture_garden(mode))
   }
   match settings::fixture_ws_features(settings::text(Some(codec::Json::Object(w)), "id")) {
     Some(on) => w.set("features", on)
@@ -2873,8 +2884,10 @@ fn with_run_change(v : codec::Json) -> codec::Json {
 ///|
 /// Where the agent a notice is of stands, as the core says it (NoticeStanding): `state`, when that is over on the
 /// made-up core's clock (`at`; none: not known) and what comes then (`goes`).
-fn notice_standing(state : String, at? : Double, goes? : String) -> codec::Json {
+fn notice_standing(state : String, at? : Double, goes? : String, failure~ : String = "", dismissed~ : Bool = false) -> codec::Json {
   let o : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("session", codec::Json::String("s-c1")), ("state", codec::Json::String(state))])
+  if failure != "" { o.set("failure", settings::str(failure)) }
+  if dismissed { o.set("dismissed", codec::Json::True) }
   match at {
     Some(at) => o.set("at", codec::Json::Number(at, Option::None))
     None => ()
@@ -2961,7 +2974,7 @@ fn with_overload_notice(v : codec::Json, canceled : Bool) -> codec::Json {
 /// 重试 till it is pressed (`retried`: its agent goes on, the notice a fact gone by). `repeated`
 /// ("chat-turn-failed-repeated"): so many of them one after another, folded by the core into one (views.ts
 /// foldNotices: ×11, the last's seq and failure in words).
-fn with_failed_turn(v : codec::Json, retried : Bool, repeated? : Int, waits? : Bool) -> codec::Json {
+fn with_failed_turn(v : codec::Json, retried : Bool, repeated? : Int, waits? : Bool, failure~ : String = "", dismissed~ : Bool = false) -> codec::Json {
   let repeated = match repeated { Some(x) => x, None => 0 }
   // ("chat-turn-network-wait": the station tries it again by itself, its notice offering 停止重试 till pressed)
   let waits = match waits { Some(x) => x, None => false }
@@ -2981,6 +2994,8 @@ fn with_failed_turn(v : codec::Json, retried : Bool, repeated? : Int, waits? : B
       if repeated > 1 {
         notice.set("count", codec::Json::Number(repeated.to_double(), Option::None))
         notice.set("lastSeq", codec::Json::Number((7 + repeated).to_double(), Option::None))
+      }
+      if !waits {
         notice.set("detail", codec::Json::String("API Error: Connection error (request req_011CVa\{repeated}: read ECONNRESET)"))
       }
       if !retried {
@@ -2989,7 +3004,7 @@ fn with_failed_turn(v : codec::Json, retried : Bool, repeated? : Int, waits? : B
           notice.set("standing", notice_standing("retry", at=30000.0, goes=if en { "Retries by itself soon" } else { "稍后自动重试" }))
           notice.set("retrySession", codec::Json::String("s-c1"))
         } else {
-          notice.set("standing", notice_standing("stopped"))
+          notice.set("standing", notice_standing("stopped", failure=failure, dismissed=dismissed))
           notice.set("againSession", codec::Json::String("s-c1"))
         }
       }

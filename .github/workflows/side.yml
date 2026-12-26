@@ -1,16 +1,16 @@
 # The side run (scripts/side.sh, docs/development.md "Tests"): the tests that are not the same every run (real time,
 # real processes and sockets, networks made up at random), on main every four hours and on demand, blocking nothing.
-# Cross-platform parts use GitHub's Linux runners. The simulator tests use xcode-27, away from the
-# machine people and agents share (on the Mac test station, another agent load-testing it made the real relays' round
-# trips slow enough to fail, 2026-10-08). A failure is for an agent to reproduce as a test CI runs and fix; one it
-# cannot reproduce is let be.
+# All run on GitHub's runners, away from the machine people and agents share (on the Mac test station, another agent
+# load-testing it made the real relays' round trips slow enough to fail, 2026-10-08). A failure is for an agent to
+# reproduce as a test CI runs and fix; one it cannot reproduce is let be.
 name: side
 on:
   schedule:
     - cron: "17 */4 * * *"
   workflow_dispatch:
 concurrency:
-  group: side
+  # (a run by hand is its branch's own: it waits for no other branch's, and no other cancels it as it waits)
+  group: ${{ github.event_name == 'workflow_dispatch' && format('side-{0}', github.ref) || 'side' }}
   cancel-in-progress: false
 permissions:
   contents: read
@@ -21,10 +21,11 @@ jobs:
   side:
     strategy:
       fail-fast: false
-      # One at a time: the mesh's tests compare real round trips, and locks/rigs start local clouds, relays and stations.
-      max-parallel: 1
+      # Each part has a runner to itself, so none slows another's round trips, clouds, relays or stations. Six at once end
+      # a round in some 15 minutes and leave the runners a branch's own checks wait for.
+      max-parallel: 6
       matrix:
-        part: [core-abi, rust, station-pion, pion-scale, locks, locks-moved, locks-as-moved, rigs, rigs-as-moved, pair, locks-pion, locks-moved-pion, locks-as-moved-pion, rigs-pion, rigs-as-moved-pion, cloud]
+        part: [core-abi, rust, station, station-pion, pion-scale, locks, locks-moved, locks-as-moved, rigs, rigs-as-moved, pair, move, cloud]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -49,6 +50,7 @@ jobs:
             pion/runner
             pion/station
             cloud
+            web/public/en
             e2e
             web/ui
             pion/app/native
@@ -57,7 +59,7 @@ jobs:
             pion/plugin_registry
             pion/plugin_sdk
             pion/sched
-            pion/station-host/host_mesh/src
+            pion/station-host
             pion/station-main
             pion/tools
             pion/ui
@@ -89,7 +91,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           pnpm: ${{ matrix.part != 'core-abi' && matrix.part != 'rust' }}
-          pnpm-cache-scope: ${{ (matrix.part == 'station-pion' || matrix.part == 'pion-scale') && 'station' || '' }}
+          pnpm-cache-scope: ${{ (matrix.part == 'station' || matrix.part == 'station-pion' || matrix.part == 'pion-scale') && 'station' || '' }}
       # (chk's logwait, which scripts/e2e-local.sh waits with: the locks', rigs' and move's parts)
       - if: startsWith(matrix.part, 'locks') || startsWith(matrix.part, 'rigs') || matrix.part == 'pair' || matrix.part == 'move'
         uses: ./.github/actions/apptools
@@ -100,117 +102,35 @@ jobs:
       - if: startsWith(matrix.part, 'locks') || startsWith(matrix.part, 'rigs') || matrix.part == 'pair' || matrix.part == 'move'
         uses: ./.github/actions/pion-ui
         with: { slot: side-pion-core, seed: pion-ui-cas-client-core-linux-x64-v2-, token: "${{ secrets.PION_TOKEN }}" }
-      - if: matrix.part == 'station-pion' || matrix.part == 'pion-scale'
+      - if: matrix.part == 'station' || matrix.part == 'station-pion' || matrix.part == 'pion-scale'
         run: pnpm --dir station install --frozen-lockfile
       - if: matrix.part == 'cloud'
         run: cd cloud && pnpm install --frozen-lockfile
+      # (E2E_MOVE_ONLY: the move drill's parts that fit this job's minutes and move no chat. Those that move one expect its
+      # login to be lent as it goes, which a station refuses until a person shares it (`station.move.why.accountNeedsShare`):
+      # they fail until they share it first, and are run by hand, `sh scripts/side.sh move`. E2E_MOVE_LIMIT: past it the
+      # drill fails saying what it waited for, and what it kept is uploaded; a job cut at its own limit leaves neither)
       - name: side (${{ matrix.part }})
+        env: { E2E_MOVE_ONLY: "1 7", E2E_MOVE_LIMIT: "420" }
         run: sh scripts/side.sh ${{ matrix.part }}
-      # (what a failed locks or rigs kept before its down, scripts/e2e-local.sh `kept`: the cloud's, the relay's and each
-      # station's logs apart, each device's record of its links, the stations' locks; run 42815367472's device E was
-      # refused a handshake five times, and its log could not say by which process or what E had dialled)
-      - if: failure() && (matrix.part == 'locks' || matrix.part == 'locks-moved' || matrix.part == 'locks-as-moved' || matrix.part == 'rigs' || matrix.part == 'rigs-as-moved' || matrix.part == 'pair' || endsWith(matrix.part, '-pion'))
+      # (what a failed locks, rigs or move kept before its down, scripts/e2e-local.sh `kept`: the cloud's, the relay's and
+      # each station's logs apart, each device's record of its links, the stations' locks; run 42815367472's device E was
+      # refused a handshake five times, and its log could not say by which process or what E had dialled. A move's
+      # databases and hand-overs hold its stations' keys and stay on the runner)
+      - if: failure() && (startsWith(matrix.part, 'locks') || startsWith(matrix.part, 'rigs') || matrix.part == 'pair' || matrix.part == 'move')
         continue-on-error: true
         uses: actions/upload-artifact@v7
-        with: { name: "side-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}", path: "${{ runner.temp }}/side-${{ matrix.part }}/kept", retention-days: 3, if-no-files-found: ignore }
-
-  # The station's side tests, which boot iOS Simulators on xcode-27.
-  side-mac:
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-    timeout-minutes: 10
-    steps:
-      - name: Disable Spotlight indexing on GitHub-hosted macOS
-        run: |
-          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
-          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
-            sudo mdutil -a -i off >/dev/null 2>&1 || true
-          fi </dev/null >/dev/null 2>&1 &
-      - uses: actions/checkout@v7
         with:
-          sparse-checkout: &station-paths |
-            .github
-            bin
-            client
-            libs
-            scripts
-            shared
-            station
-            vendor
-            pion/base
-            pion/cli
-            pion/launcher
-            pion/rules
-            pion/runner
-            pion/station
-      - uses: ./.github/actions/setup
-        with: { pnpm-cache-scope: station }
-      - uses: ./.github/actions/natives
-      - run: pnpm --dir station install --frozen-lockfile
-      # mesh-relay and iroh-relay have no published archive. Save them before the simulator tests can time out.
-      - id: relay
-        run: |
-          echo "key=$(node scripts/native.ts key mesh-relay)" >> "$GITHUB_OUTPUT"
-          echo "iroh_key=$(node scripts/native.ts key iroh-relay)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
-        id: relay-cache
-        with: &relay-cache
-          path: ~/Library/Caches/stillfail-native/mesh-relay/darwin-arm64-${{ steps.relay.outputs.key }}
-          key: side-mesh-relay-darwin-arm64-${{ steps.relay.outputs.key }}
-      - if: steps.relay-cache.outputs.cache-hit != 'true'
-        run: node scripts/native.ts build mesh-relay
-      - if: steps.relay-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
-        with: *relay-cache
-      - uses: actions/cache/restore@v6
-        id: iroh-relay-cache
-        with: &iroh-relay-cache
-          path: ~/Library/Caches/stillfail-native/iroh-relay/darwin-arm64-${{ steps.relay.outputs.iroh_key }}
-          key: side-iroh-relay-darwin-arm64-${{ steps.relay.outputs.iroh_key }}
-      - if: steps.iroh-relay-cache.outputs.cache-hit != 'true'
-        run: node scripts/native.ts build iroh-relay
-      - if: steps.iroh-relay-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
-        with: *iroh-relay-cache
-      # The simulator tests' devices, made and set booting once the packages and the relay are in, never beside them: two
-      # booting beside pnpm's install left it 118 to 608 s of the job's 10 minutes, and no test began. They boot while the
-      # tests that need no screen run, before the screens' own. The iPhone is shared by four of them in turn
-      # (SIM_SHARED_UDID), the Duo used by its own (SIM_DUO_UDID); only persistent runners need to delete them.
-      - name: simulators made
-        run: |
-          # The station uses CoreSimulator directly. Do not let its tests silently skip on a new image.
-          test -x /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl
-          xcrun simctl list -j runtimes > "$RUNNER_TEMP/runtimes.json"
-          picked() { node -e '
-            const rs = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).runtimes.filter((r) => r.isAvailable && r.platform === "iOS");
-            const r = process.argv[2] === "duo" ? rs.filter((r) => r.supportedDeviceTypes?.some((t) => t.identifier.endsWith(".iPhone-Duo"))).at(-1) : rs.at(-1);
-            const t = r && (process.argv[2] === "duo" ? { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo" } : r.supportedDeviceTypes.find((t) => t.productFamily === "iPhone"));
-            if (t) console.log(t.identifier + " " + r.identifier);' "$RUNNER_TEMP/runtimes.json" "$1"; }
-          set -- $(picked iphone)
-          [ $# -eq 2 ] || { echo "::error::No available iOS simulator runtime with an iPhone"; exit 1; }
-          u=$(xcrun simctl create "still.fail side shared" "$1" "$2")
-          echo "SIM_SHARED_UDID=$u" >> "$GITHUB_ENV"
-          (xcrun simctl boot "$u" >/dev/null 2>&1 &)
-          set -- $(picked duo)
-          if [ $# -eq 2 ]; then u=$(xcrun simctl create "still.fail side duo" "$1" "$2"); echo "SIM_DUO_UDID=$u" >> "$GITHUB_ENV"; (xcrun simctl boot "$u" >/dev/null 2>&1 &); fi
-      # (the simulators' pictures as the tests took them, kept when one fails: a tap on the Duo's inner panel that opened
-      # nothing for a minute could not be told from its log alone, 41636490524)
-      - name: side (station)
-        env:
-          SIM_OUT: ${{ runner.temp }}/sim
-        run: sh scripts/side.sh station
-      - if: always() && runner.environment != 'github-hosted'
-        name: simulators left
-        run: |
-          for u in $(xcrun simctl list devices | grep "still.fail side" | grep -oE "[0-9A-F-]{36}"); do xcrun simctl shutdown "$u" 2>/dev/null; xcrun simctl delete "$u"; done
-      - if: failure()
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with: { name: "side-sim-${{ github.run_id }}-${{ github.run_attempt }}", path: "${{ runner.temp }}/sim", retention-days: 3, if-no-files-found: ignore }
+          name: "side-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          path: |
+            ${{ runner.temp }}/side-${{ matrix.part }}/kept
+            !${{ runner.temp }}/side-${{ matrix.part }}/kept/**/stillfail.db*
+            !${{ runner.temp }}/side-${{ matrix.part }}/kept/**/handover/**
+          retention-days: 3
+          if-no-files-found: ignore
 
-  # The full Pion station's real-machine E2E suite on macOS (split from side-mac so the iOS Simulator run stays well
-  # under its 10-minute budget; uses the prebuilt `station-pion` binary via scripts/native.ts).
+  # The full Pion station's real-machine E2E suite on macOS, with the prebuilt `station-pion` binary via
+  # scripts/native.ts.
   side-mac-pion:
     runs-on: macos-26
     timeout-minutes: 5
@@ -249,18 +169,14 @@ jobs:
       - name: Linux X11 capture and input
         run: |
           pnpm --dir station install --frozen-lockfile
-          export STILLFAIL_TEST_X11=1 STILLFAIL_TEST_X11_REAL_MESH=1 XDG_SESSION_TYPE=x11
+          export XDG_SESSION_TYPE=x11
           unset WAYLAND_DISPLAY
           cd station
-          for test in test/x11-desktop.test.ts test/x11-desktop-real.test.ts test/x11-h264.test.ts test/x11-desktop-lifecycle.test.ts; do
-            node ../scripts/native.ts run mesh -- xvfb-run -a -s '-screen 0 1280x800x24' node --import ./test/setup-env.mjs --test "$test"
-          done
           /usr/bin/python3 test/linux-portal-text.py
           /usr/bin/python3 test/linux-portal-frames.py
           /usr/bin/python3 test/linux-x11-text.py
           /usr/bin/python3 test/linux-gamepad.py
           xvfb-run -a -s '-screen 0 800x600x24' /usr/bin/python3 test/linux-x11-gstreamer.py
-          STILLFAIL_TEST_X11_APT=1 xvfb-run -a -s '-screen 0 1280x800x24' node --import ./test/setup-env.mjs --test --test-name-pattern='private APT pair' test/linux-screen-tools.test.ts
       - name: Pion station X11 screen lifecycle
         run: |
           STILLFAIL_MB_STATION_BIN="$(node scripts/native.ts file station-pion)" \

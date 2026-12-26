@@ -1,8 +1,8 @@
 import "codec"
 import "collections"
+import "core_bus"
 import "hostapi"
 import "paint"
-import "settings"
 import "sf"
 import "sfbase"
 import "signals"
@@ -64,20 +64,11 @@ fn stage_in_panel(bar_at_foot~ : Bool, round? : Option[FixedArray[paint::CornerO
 ///|
 /// How far the page came, along the address's foot while its resources come (the accent), all of it red once one of
 /// them failed; none once all came.
-fn load_part(load : Option[codec::Json]) -> Option[(Double, ui::Color)] {
-  if !(load is Some(codec::Json::Object(_))) {
-    return Option::None
-  }
-  if settings::number(load, "failed") > 0.0 {
-    Some((1.0, .Danger))
-  } else {
-    let k = settings::number(load, "percent") / 100.0
-    if k >= 1.0 {
-      Option::None
-    } else {
-      Some((sf::dmax(0.0, k), .Accent))
-    }
-  }
+fn load_part(load : Option[core_bus::TypedPreviewLoadView]) -> Option[(Double, ui::Color)] {
+  guard load is Some(l) else { return Option::None }
+  if l.failed > 0 { return Some((1.0, .Danger)) }
+  let k = l.percent.to_double() / 100.0
+  if k >= 1.0 { Option::None } else { Some((sf::dmax(0.0, k), .Accent)) }
 }
 
 ///|
@@ -543,7 +534,7 @@ fn custom_turn_node(parent : view::View, p : sfbase::ServicePage, key : String) 
 /// what it says bound to what the core says of it now.
 fn load_list(v : view::View, src : sfbase::Source, station : String, port : Int) -> Unit {
   let load = fn() {
-    src.topic("previewLoad", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("port", codec::Json::Number(port.to_double(), Option::None))]; collections::ordered_map_from_array(pairs) })).get().value
+    sfbase::preview_load_of(src.topic("previewLoad", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("port", codec::Json::Number(port.to_double(), Option::None))]; collections::ordered_map_from_array(pairs) })).get().value)
   }
   // (its words on the panel's words' line wherever it is drawn)
   v.box(fn(o) {
@@ -551,15 +542,15 @@ fn load_list(v : view::View, src : sfbase::Source, station : String, port : Int)
     sf::sized_words_node(o, fn() { sfbase::svc("android-chat.load.note") }, fn() { sf::theme().t.caption }, fn() { sf::theme().p.muted }, loc="src/sfpages/service.pion@stillfail") |> ignore
     o.box(fn(l) {
       l.padding(.Is((0.0, 12.0, 0.0, 0.0)), loc="src/sfpages/service.pion@stillfail") |> ignore
-      l.show(fn() { settings::number(load(), "total") <= 0.0 }, fn(w) {
+      l.show(fn() { match load() { Some(x) => x.total <= 0; Option::None => true } }, fn(w) {
         sf::sized_words_node(w, fn() { sfbase::svc("android-chat.load.waiting") }, fn() { sf::theme().t.meta }, fn() { sf::theme().p.muted }, loc="src/sfpages/service.pion@stillfail")
         |> ignore
       }, loc="src/sfpages/service.pion@stillfail")
       // (the old view's capped box's: no taller than its most, what it holds scrolling in it)
       sf::capped_node(l, fn() { sf::dmin(load_list_most, load_list_share * l.window_h()) }, fn(b) {
-        b.each(fn() { settings::items(load(), "resources") }, fn(r) { settings::number(Some(r), "id").to_int() }, fn(row, r) {
+        b.each(fn() { match load() { Some(x) => x.resources.to_array(); Option::None => [] } }, fn(r) { r.id }, fn(row, r) {
           // (in a box of no padding of its own: a row that comes or goes closes its way to none of it)
-          row.box(fn(b) { load_row(b, fn() { Some(r.get()) }) }, loc="src/sfpages/service.pion@stillfail") |> ignore
+          row.box(fn(b) { load_row(b, fn() { r.get() }) }, loc="src/sfpages/service.pion@stillfail") |> ignore
         }, loc="src/sfpages/service.pion@stillfail")
       }, loc="src/sfpages/service.pion@stillfail")
       |> ignore
@@ -572,23 +563,16 @@ fn load_list(v : view::View, src : sfbase::Source, station : String, port : Int)
 ///|
 /// A resource's row in node `b`, `rr` what the core says of it now: its path, what came of it (正在读取 till it ended,
 /// then its status or 失败) and how long it took on its line, why it failed under it; red where it failed.
-fn load_row(b : view::View, rr : () -> Option[codec::Json]) -> Unit {
-  let error = fn() { settings::text(rr(), "error") }
-  let ink = fn() {
-    let t = sf::theme()
-    if error() != "" || settings::number(rr(), "status") >= 400.0 {
-      t.p.red
-    } else {
-      t.p.muted
-    }
-  }
-  let ended = fn() { settings::field(rr(), "ended") is Some(codec::Json::Number(_, _)) }
+fn load_row(b : view::View, rr : () -> core_bus::TypedPreviewResource) -> Unit {
+  let error = fn() { rr().error.unwrap_or("") }
+  let ink = fn() { if error() != "" || rr().status.unwrap_or(0) >= 400 { sf::theme().p.red } else { sf::theme().p.muted } }
+  let ended = fn() { rr().ended.is_some() }
   let caption = fn() { sf::theme().t.caption }
   b.padding(.Is((0.0, 6.0, 0.0, 6.0)), loc="src/sfpages/service.pion@stillfail") |> ignore
   b.box(fn(line) {
     line.row(.Is(true), loc="src/sfpages/service.pion@stillfail").gap(.Is(10.0), loc="src/sfpages/service.pion@stillfail").lines_up(.Is(Some(.Middle)), loc="src/sfpages/service.pion@stillfail") |> ignore
     // (its path on its one line, cut short where the line leaves it less: the old one's max_lines=1)
-    sf::sized_words_node(line, fn() { settings::text(rr(), "path") }, fn() { sf::theme().t.meta }, ink, cut=true, loc="src/sfpages/service.pion@stillfail")
+    sf::sized_words_node(line, fn() { rr().path }, fn() { sf::theme().t.meta }, ink, cut=true, loc="src/sfpages/service.pion@stillfail")
     .grow(.Is(1.0), loc="src/sfpages/service.pion@stillfail")
     .basis(.Is(Some(0.0)), loc="src/sfpages/service.pion@stillfail")
     |> ignore
@@ -598,13 +582,14 @@ fn load_row(b : view::View, rr : () -> Option[codec::Json]) -> Unit {
       } else if error() != "" {
         sfbase::svc("android-chat.load.failed")
       } else {
-        settings::number(rr(), "status").to_int().to_string()
+        rr().status.unwrap_or(0).to_string()
       }
     }, caption, ink, wrap=false, loc="src/sfpages/service.pion@stillfail")
     |> ignore
     line.show(ended, fn(m) {
       sf::sized_words_node(m, fn() {
-        let ms = sf::dmax(0.0, settings::number(rr(), "ended") - settings::number(rr(), "since")).to_int64()
+        let r = rr()
+        let ms = match r.ended { Some(e) if e > r.since => e - r.since; _ => 0L }
         "\{ms} ms"
       }, caption, ink, wrap=false, loc="src/sfpages/service.pion@stillfail")
       |> ignore
@@ -622,12 +607,12 @@ fn load_row(b : view::View, rr : () -> Option[codec::Json]) -> Unit {
 // moved to 00_init_order.pion: load_list_share
 
 ///|
-fn load_label(v : Option[codec::Json]) -> String {
-  let n = fn(k : String) { settings::number(v, k).to_int().to_string() }
-  if settings::number(v, "failed") > 0.0 {
-    sfbase::svc("android-chat.load.label.failed", args=[("percent", n("percent")), ("finished", n("finished")), ("total", n("total")), ("failed", n("failed"))])
+fn load_label(v : Option[core_bus::TypedPreviewLoadView]) -> String {
+  let l = v.unwrap_or(core_bus::TypedPreviewLoadView::{ percent: 0, total: 0, finished: 0, failed: 0, resources: core_bus::Rows::of([]) })
+  if l.failed > 0 {
+    sfbase::svc("android-chat.load.label.failed", args=[("percent", l.percent.to_string()), ("finished", l.finished.to_string()), ("total", l.total.to_string()), ("failed", l.failed.to_string())])
   } else {
-    sfbase::svc("android-chat.load.label", args=[("percent", n("percent")), ("finished", n("finished")), ("total", n("total"))])
+    sfbase::svc("android-chat.load.label", args=[("percent", l.percent.to_string()), ("finished", l.finished.to_string()), ("total", l.total.to_string())])
   }
 }
 
@@ -655,7 +640,7 @@ fn load_label(v : Option[codec::Json]) -> String {
 /// sheet with touch short of Large.
 fn service_load_panel(src : sfbase::Source, station : String, port : Int, from : sf::Anchor) -> Unit {
   let words = fn() {
-    load_label(src.topic("previewLoad", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("port", codec::Json::Number(port.to_double(), Option::None))]; collections::ordered_map_from_array(pairs) })).get().value)
+    load_label(sfbase::preview_load_of(src.topic("previewLoad", ({ let pairs : Array[(String, codec::Json)] = [("station", codec::Json::String(station)), ("port", codec::Json::Number(port.to_double(), Option::None))]; collections::ordered_map_from_array(pairs) })).get().value))
   }
   sf::panel_nodes(words(), fn(v, _) { load_list(v, src, station, port) }, from=from, live=fn() { (words(), "", "") })
 }

@@ -3,9 +3,11 @@
 // external user writes in.
 
 import "base_codec"
+import "host_connects"
 import "host_mesh"
 import "host_plugins"
 import "host_runtime"
+import "host_upkeep"
 import "host_vault"
 import "sql_db"
 import "station_jobs"
@@ -196,6 +198,142 @@ test "plugin identity: a uid is a member's only while the plugin may claim, the 
   pcx_ck(member() == "", "not an address: nobody")
   let _ = station_store::open_plugin_identities(ws, [], [])
   db.close()
+}
+
+test "workspace channel: a full subscription queues with a live world, existing messages need no config" (w : World) {
+  station_sys::set_world(w)
+  let (tmp, data) = pid_start("cap")
+  tmp.close()
+  let store = match station_store::Store::open(data + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(data)
+  let ws = "ws_cap"
+  let ev = plugin_inbound_event(host_plugins::ConnectMessage::{ plugin: PID, ws, author: "plugin:" + PID + ":a", channel: "room", text: "hi", ts: "1" }, trusted=true)
+  let cfg = "{\"profiles\":[{\"id\":\"cc\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"access\":{\"kind\":\"subscription\"},\"model\":\"sonnet\",\"maxConcurrentSessions\":1},{\"id\":\"idle\",\"runtime\":\"claude\",\"home\":\"homes/idle\",\"access\":{\"kind\":\"subscription\"},\"model\":\"other\"}],\"pluginBinds\":{\"ws_cap\":{\"plugin:acme.claims\":{\"runtime\":\"claude\",\"profiles\":[\"cc\",\"idle\"],\"model\":\"sonnet\"}}}}"
+  pcx_ck(station_sys::write_file_atomic(data + "/config.json", cfg.to_bytes()), "config")
+  let _ = station_store::open_plugin_identities(ws, [], PID_MEMBERS, trusted=[PID])
+  owner.active.set("busy", nac_fake_running("cc", "busy", 1L))
+  let unbound = acp_fixture_json(cfg.replace("\"profiles\":[\"cc\",\"idle\"],", ""))
+  pcx_ck(workspace_channel_run(Some(w), db, owner, unbound, Some(ws), ev, 1L).0 is Some(r) && r.profile == "cc", "an idle account without sonnet is not a fallback")
+  pcx_ck(handle_connect_inbound(Some(w), db, owner, ev), "new chat accepted at capacity")
+  pcx_ck(pcx_text(db, "SELECT profile AS v FROM sessions") == "cc" && pcx_text(db, "SELECT profiles AS v FROM sessions").contains("idle"), "keep both bound accounts for recovery")
+  let key = pcx_text(db, "SELECT key AS v FROM sessions")
+  pcx_ck(key != "" && nac_run_deliver(w, db, owner, 2000L).length() == 0 && owner.failover.cap_queue.is_queued(key), "waits on the account queue")
+  pcx_ck(nac_run_deliver(w, db, owner, 3000L).length() == 0 && owner.failover.cap_queue.is_queued(key), "a retry cannot spill onto the idle account")
+  let th = pcx_count(db, "SELECT about_thread AS n FROM turns WHERE session_key='" + key + "'")
+  let n = pcx_count(db, "SELECT about_n AS n FROM turns WHERE session_key='" + key + "'")
+  let words = host_upkeep::config_lang(w, data)
+  let post = fn() { station_said_post(db, owner.poster(), ss_sayer(), ws, th, n, key, words=Some(words)) }
+  let job = match post() { Some(j) => j; None => panic("queue notice missing") }
+  pcx_ck(job.text == mark_station_notice(words.tr("station.connect.pluginQueued", [])) && job.card_raw.is_none(), "only the generic queue notice leaves: " + job.text)
+  pcx_ck(station_sys::write_file_atomic(data + "/config.json", cfg.replace("\"other\"", "\"sonnet\"").to_bytes()), "idle now serves sonnet")
+  pcx_ck(nac_run_deliver(w, db, owner, 4000L).length() == 1 && pcx_text(db, "SELECT profile AS v FROM sessions") == "idle", "retry uses the recovered account")
+  pcx_ck(station_sys::write_file_atomic(data + "/config.json", "{".to_bytes()), "unreadable bind")
+  pcx_ck(handle_connect_inbound(Some(w), db, owner, host_connects::ConnectInboundEvent::{ ..ev, message_ts: "2" }), "an existing conversation does not read the bind")
+  let _ = station_store::open_plugin_identities(ws, [], [])
+  pcx_ck(post().is_none(), "revoked channel cannot receive even a generic notice")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "workspace channel: the same plugin channel in two workspaces has two independent conversations" (w : World) {
+  station_sys::set_world(w)
+  let (db, data) = pid_start("two")
+  let run = InboundRun::{ runtime: "agy", model: Some("gemini-helium"), profile: "g", pinned: true, profiles: base_codec::json_null(), effort: base_codec::json_null() }
+  for ws in ["ws_one", "ws_two"] {
+    let _ = station_store::open_plugin_identities(ws, [], PID_MEMBERS, trusted=[PID])
+    for ts in ["1", "2"] {
+      let ev = plugin_inbound_event(host_plugins::ConnectMessage::{ plugin: PID, ws, author: "plugin:" + PID + ":a", channel: "shared", text: ws, ts }, trusted=true)
+      pcx_ck(handle_connect_inbound_in_db(db, data, Some("ws_one"), 11L, ev, picked=Some(run)) is Ok(true), "take " + ws + ts)
+    }
+    pcx_ck(pcx_count(db, "SELECT COUNT(*) AS n FROM deliveries d JOIN sessions s ON s.key=d.session WHERE s.ws='" + ws + "'") == 2L, "both messages in " + ws)
+    let _ = station_store::open_plugin_identities(ws, [], [])
+  }
+  pcx_ck(pcx_count(db, "SELECT COUNT(*) AS n FROM sessions") == 2L && pcx_count(db, "SELECT COUNT(DISTINCT thread) AS n FROM deliveries") == 2L, "separate sessions and threads")
+  // Simulate a thread opened by the version that did not scope the key.
+  let old = "plugin:" + PID + ":shared:@workspace"
+  let current = pcx_text(db, "SELECT key AS v FROM sessions WHERE ws='ws_one'")
+  pcx_ck(current != old, "new keys include the workspace")
+  for col in ["sessions SET key", "thread_sessions SET session", "deliveries SET session"] {
+    let name = if col.starts_with("sessions ") { "key" } else { "session" }
+    pcx_ck(db.run("UPDATE " + col + "=?1 WHERE " + name + "=?2", [base_codec::json_str(old), base_codec::json_str(current)]).is_ok(), "legacy fixture")
+  }
+  let _ = station_store::open_plugin_identities("ws_one", [], PID_MEMBERS, trusted=[PID])
+  let ev = plugin_inbound_event(host_plugins::ConnectMessage::{ plugin: PID, ws: "ws_one", author: "plugin:" + PID + ":b", channel: "shared", text: "later", ts: "3" }, trusted=true)
+  pcx_ck(handle_connect_inbound_in_db(db, data, Some("ws_one"), 12L, ev) is Ok(true) && pcx_count(db, "SELECT COUNT(*) AS n FROM deliveries WHERE session='" + old + "'") == 3L, "reuse the unscoped thread without a new model pick")
+  let _ = station_store::open_plugin_identities("ws_one", [], [])
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "workspace channel: enforced scheduling keeps the capacity diagnostic" (w : World) {
+  station_sys::set_world(w)
+  let (db, dir, owner) = cas_station("workspace-full", cas_capped("acct-east", "egress-east"))
+  cas_enforce(db, 2L)
+  cas_turn(owner, "busy", "acct-east")
+  let ev = plugin_inbound_event(host_plugins::ConnectMessage::{ plugin: PID, ws: "w1", author: "plugin:" + PID + ":a", channel: "room", text: "hi", ts: "1" }, trusted=true)
+  let cfg = acp_fixture_json("{\"profiles\":[" + cas_capped("acct-east", "egress-east") + "],\"pluginBinds\":{\"w1\":{\"plugin:acme.claims\":{\"runtime\":\"claude\"}}}}")
+  let (_, why) = workspace_channel_run(Some(w), db, owner, cfg, Some("w1"), ev, 1800000000000L)
+  pcx_ck(why.starts_with(CONNECT_FULL), "the policy reports capacity: " + why)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "workspace channel: one context per channel, station model choice, separate history and live revocation" (w : World) {
+  station_sys::set_world(w)
+  let ws = "ws_channels"
+  let (tmp, data) = pid_start("channels")
+  tmp.close()
+  let store = match station_store::Store::open(data + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(data)
+  let (outside, _) = pid_says(db, data, ws, "alice", "old")
+  let event = fn(uid : String, ts : String, channel : String) {
+    plugin_inbound_event(host_plugins::ConnectMessage::{ plugin: PID, ws, author: "plugin:" + PID + ":" + uid, channel, text: "hi", ts }, trusted=true)
+  }
+  let first = event("alice", "a", "room-1")
+  pcx_ck(first.explicit_runtime == "" && first.bind_runtime == "", "no hard-coded runtime")
+  let cfg = fn(model : String) {
+    let bind = if model == "" { "" } else { ",\"pluginBinds\":{\"ws_channels\":{\"plugin:acme.claims\":{\"runtime\":\"agy\",\"profile\":\"google\",\"model\":\"" + model + "\"}}}" }
+    match base_codec::json_parse("{\"profiles\":[{\"id\":\"google\",\"runtime\":\"agy\",\"home\":\"homes/google\",\"access\":{\"kind\":\"subscription\"},\"model\":\"gemini-helium\",\"models\":[\"gemini-helium\",\"other\"]}]" + bind + "}") { Ok(j) => j; Err(e) => panic(e) }
+  }
+  let take = fn(ev : host_connects::ConnectInboundEvent, model : String) {
+    let (run, refused) = workspace_channel_run(Some(w), db, owner, cfg(model), Some(ws), ev, 11L)
+    pcx_ck(refused == "", "picked: " + refused)
+    handle_connect_inbound_in_db(db, data, Some(ws), 11L, ev, picked=run, refused=refused)
+  }
+  pcx_ck(take(first, "gemini-helium") is Err(_), "not approved")
+  let _ = station_store::open_plugin_identities(ws, [], PID_MEMBERS, trusted=[PID])
+  let missing = match base_codec::json_parse(base_codec::json_stringify(cfg("gemini-helium")).replace("\"profile\":\"google\"", "\"profile\":\"gone\"")) { Ok(j) => j; Err(e) => panic(e) }
+  pcx_ck(workspace_channel_run(Some(w), db, owner, missing, Some(ws), first, 10L).0.is_none(), "no silent account replacement")
+  let malformed = acp_fixture_json(base_codec::json_stringify(cfg("gemini-helium")).replace("\"profile\":\"google\"", "\"profiles\":\"google\""))
+  pcx_ck(workspace_channel_run(Some(w), db, owner, malformed, Some(ws), first, 10L).1.contains("profiles must be a list"), "malformed bind never falls back")
+  let acp = acp_fixture_json("{\"profiles\":[{\"id\":\"acp-a\",\"runtime\":\"acp\",\"home\":\"homes/acp-a\",\"access\":{\"kind\":\"env\"},\"acp\":{\"command\":\"fixture\"}}],\"pluginBinds\":{\"ws_channels\":{\"plugin:acme.claims\":{\"runtime\":\"acp\",\"profiles\":[\"acp-a\"]}}}}")
+  let (chosen, why) = workspace_channel_run(Some(w), db, owner, acp, Some(ws), first, 10L)
+  pcx_ck(chosen is Some(r) && r.pinned && r.profile == "acp-a" && why == "", "one ACP account")
+  let single = base_codec::json_stringify(acp).replace("\"profiles\":[\"acp-a\"]", "\"profile\":\"acp-a\"")
+  for suffix in ["", ",\"profiles\":null"] {
+    let bind = acp_fixture_json(single.replace("\"profile\":\"acp-a\"", "\"profile\":\"acp-a\"" + suffix))
+    pcx_ck(workspace_channel_run(Some(w), db, owner, bind, Some(ws), first, 10L).0 is Some(r) && r.profile == "acp-a", "omitted and null profiles agree")
+  }
+  pcx_ck(station_sys::mkdir_p(data + "/share") && station_sys::write_file_atomic(data + "/share/pool.json", "{\"profile_mode\":\"console_only\"}".to_bytes()), "console policy")
+  pcx_ck(workspace_channel_run(Some(w), db, owner, acp, Some(ws), first, 10L).0.is_none(), "a local ACP profile is refused before creation")
+  pcx_ck(station_sys::write_file_atomic(data + "/share/pool.json", "{}".to_bytes()), "reset policy")
+  pcx_ck(take(first, "gemini-helium") is Ok(true), "first sender")
+  pcx_ck(take(event("bob", "b", "room-1"), "other") is Ok(true), "second sender")
+  let key = pcx_text(db, "SELECT key AS v FROM sessions WHERE profile='google'")
+  pcx_ck(key != "" && key != outside && !is_external_plugin_session(db, key) && pid_isolated(db, ws, outside), "only the new thread is trusted")
+  pcx_ck(pcx_count(db, "SELECT COUNT(*) AS n FROM deliveries WHERE session='" + key + "'") == 2L, "both delivered to one context")
+  pcx_ck(pcx_text(db, "SELECT runtime || '/' || model AS v FROM sessions WHERE key='" + key + "'") == "agy/gemini-helium", "existing chat keeps its model")
+  pcx_ck(take(event("bob", "c", "room-2"), "other") is Ok(true) && pcx_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE model='other'") == 1L, "changed default for new chats")
+  pcx_ck(take(event("bob", "d", "room-3"), "") is Ok(true) && pcx_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE runtime='agy'") == 3L, "normal choice without a bind")
+  owner.active.set(key, r2_make_run("google", "turn", []))
+  let jobs = station_jobs::JobManager::new(data, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let _ = station_store::open_plugin_identities(ws, [], [])
+  pcx_ck(pid_reverted(db, key) && take(event("bob", "e", "room-1"), "other") is Err(_), "revoked even on a queued event")
+  pcx_ck(end_reverted_claims_at(db, owner, jobs, 13L, fn(_k) { Ok(()) }).length() == 0 && host_runtime::cancelled(owner.active[key].stop), "turn stopped")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
 }
 
 test "claimed identity: as it goes, the turn, the process, the wait and every job of her chat end, and nothing of another's" (w : World) {

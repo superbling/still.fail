@@ -186,6 +186,11 @@ typedef struct ca_listening {
 
 static pthread_mutex_t ca_lock = PTHREAD_MUTEX_INITIALIZER;
 static ca_listening *ca_listens;
+#ifdef PION_CORE_APP_CALLS_TEST
+static void (*ca_test_on_enqueued)(int lid);
+static void (*ca_test_on_waiter)(int lid);
+static void (*ca_test_on_ended)(int lid);
+#endif
 
 static ca_listening *ca_find(int lid) {
   for (ca_listening *l = ca_listens; l; l = l->next)
@@ -208,6 +213,9 @@ static void ca_listen_took(void *ctx, const char *json, size_t len, const uint8_
   pthread_mutex_lock(&ca_lock);
   if (!json) {
     l->ended = 1;
+#ifdef PION_CORE_APP_CALLS_TEST
+    int ended_lid = l->lid;
+#endif
     ca_waiter *w = l->waiting;
     l->waiting = l->waiting_tail = NULL;
     for (ca_request *r = l->requests, *n; r; r = n) n = r->next, free(r->json), free(r->body), free(r);
@@ -218,6 +226,9 @@ static void ca_listen_took(void *ctx, const char *json, size_t len, const uint8_
     for (ca_waiter *n; w; w = n) n = w->next, cs_answer(w->gen, w->id, "{\"end\":true}", NULL, NULL, 0, 0), free(w);
     // (ended before its open returned: the open still writes its id, and frees it)
     if (!opening) free(l);
+#ifdef PION_CORE_APP_CALLS_TEST
+    if (ca_test_on_ended) ca_test_on_ended(ended_lid);
+#endif
     return;
   }
   char *j = (char *)malloc(len + 1);
@@ -241,10 +252,16 @@ static void ca_listen_took(void *ctx, const char *json, size_t len, const uint8_
   if (!r->body) abort();
   if (blen) memcpy(r->body, body, blen);
   r->blen = blen;
+#ifdef PION_CORE_APP_CALLS_TEST
+  int req_lid = l->lid;
+#endif
   if (l->requests_tail) l->requests_tail->next = r;
   else l->requests = r;
   l->requests_tail = r;
   pthread_mutex_unlock(&ca_lock);
+#ifdef PION_CORE_APP_CALLS_TEST
+  if (ca_test_on_enqueued) ca_test_on_enqueued(req_lid);
+#endif
 }
 
 void pion_core_listen_open(int64_t id, const char *host, int64_t host_len, int32_t port) {
@@ -316,6 +333,9 @@ void pion_core_listen_next(int64_t id, int32_t lid) {
   else l->waiting = w;
   l->waiting_tail = w;
   pthread_mutex_unlock(&ca_lock);
+#ifdef PION_CORE_APP_CALLS_TEST
+  if (ca_test_on_waiter) ca_test_on_waiter(lid);
+#endif
 }
 
 void pion_core_listen_respond(int64_t id, int32_t lid, int64_t request, int32_t status, const char *heads, int64_t heads_len,

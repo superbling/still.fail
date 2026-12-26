@@ -103,10 +103,10 @@ test "wave2 memory-follow: FOLLOW_MOST over flag and real OS inotify/kqueue even
         r2,
         wmap,
         imap,
-        fn(path : String) -> Int { hu_memory_watch(path.as_cstr()) },
+        fn(path : String) -> Int { unsafe { hu_memory_watch(path.as_cstr()) } },
         fn(_fd : Int, _rel : String) -> Bool { true },
         fn(_fd : Int) -> Unit { () },
-        fn(fd : Int) -> Unit { hu_memory_unwatch(fd) },
+        fn(fd : Int) -> Unit { unsafe { hu_memory_unwatch(fd) } },
       )
     }
     let init = do_refollow()
@@ -115,29 +115,29 @@ test "wave2 memory-follow: FOLLOW_MOST over flag and real OS inotify/kqueue even
 
     let fd_a = match wmap.get("skills/a") { Some(f) => f; None => panic("missing fd for skills/a") }
     let fd_skills = match wmap.get("skills") { Some(f) => f; None => panic("missing fd for skills") }
-    debug_assert(hu_memory_clear(fd_a) == 0, "no spurious event before write")
+    debug_assert(unsafe { hu_memory_clear(fd_a) } == 0, "no spurious event before write")
 
     // Write file in skills/a -> real kernel watch fd reports > 0 event bytes/entries, then drains to 0.
     debug_assert(station_sys::write_file_atomic(r2 + "/skills/a/SKILL.md", "# a\n".to_bytes()), "write SKILL.md")
-    debug_assert(hu_memory_clear(fd_a) > 0, "real OS watch delivered event on file write in skills/a")
-    debug_assert(hu_memory_clear(fd_a) == 0, "watch fd drained cleanly")
+    debug_assert(unsafe { hu_memory_clear(fd_a) } > 0, "real OS watch delivered event on file write in skills/a")
+    debug_assert(unsafe { hu_memory_clear(fd_a) } == 0, "watch fd drained cleanly")
 
     // Create nested directory skills/c/refs -> parent skills/ watch fires, refollow adds skills/c and skills/c/refs.
     debug_assert(station_sys::mkdir_p(r2 + "/skills/c/refs"), "mkdir skills/c/refs")
-    debug_assert(hu_memory_clear(fd_skills) > 0, "real OS watch delivered event on dir create in skills/")
+    debug_assert(unsafe { hu_memory_clear(fd_skills) } > 0, "real OS watch delivered event on dir create in skills/")
     let rf2 = do_refollow()
     debug_assert(rf2.ok && wmap.contains("skills/c") && wmap.contains("skills/c/refs"), "refollow adds new nested dirs")
     let fd_c = match wmap.get("skills/c/refs") { Some(f) => f; None => panic("missing fd for skills/c/refs") }
     debug_assert(station_sys::write_file_atomic(r2 + "/skills/c/refs/x.md", "hi\n".to_bytes()), "write x.md")
-    debug_assert(hu_memory_clear(fd_c) > 0, "real OS watch delivered event in newly refollowed skills/c/refs")
+    debug_assert(unsafe { hu_memory_clear(fd_c) } > 0, "real OS watch delivered event in newly refollowed skills/c/refs")
 
     // Remove skills/c -> parent skills/ watch fires, refollow drops both watches cleanly.
     let _ = remove_tree_under_root(p2, r2 + "/skills/c")
-    debug_assert(hu_memory_clear(fd_skills) > 0, "real OS watch delivered event on dir delete in skills/")
+    debug_assert(unsafe { hu_memory_clear(fd_skills) } > 0, "real OS watch delivered event on dir delete in skills/")
     let rf3 = do_refollow()
     debug_assert(rf3.ok && !wmap.contains("skills/c") && !wmap.contains("skills/c/refs"), "removed dirs unwatched")
 
-    for rel in wmap.keys() { match wmap.get(rel) { Some(fd) => hu_memory_unwatch(fd); None => () } }
+    for rel in wmap.keys() { match wmap.get(rel) { Some(fd) => unsafe { hu_memory_unwatch(fd) }; None => () } }
     let _ = remove_tree_under_root(p2, r2)
   }
 }
@@ -330,7 +330,7 @@ test "memory-dirs-bounded parity: live directory takes precedence while old arch
   db_u.close()
 
   // 5. Production call-site cache reuse via resolve_session_by_proc_cwd on real /proc/<pid>/cwd (Linux).
-  let pid = getpid()
+  let pid = unsafe { getpid() }
   match station_sys::readlink("/proc/" + pid.to_string() + "/cwd") {
     Some(my_cwd) if my_cwd != "" => {
       let (parent, data_dir) = cp3_tmp_dir("mem-dirs-proc-cwd")
@@ -357,4 +357,20 @@ test "memory-dirs-bounded parity: live directory takes precedence while old arch
     }
     _ => ()
   }
+}
+
+test "an archived directory's first answer stays, whichever thread gives it" (w : World) {
+  let cache = ArchivedDirCache::new()
+  assert(cache.keep_first("/one", Some("first")) == Some("first"), "nothing kept: its own answer")
+  assert(cache.keep_first("/one", Some("later")) == Some("first"), "a later answer gives way to the one kept")
+  assert(cache.get("/one") == Some(Some("first")), "and is not written over it")
+  // (that no session was found is an answer too)
+  assert(cache.keep_first("/none", None).is_none() && cache.keep_first("/none", Some("later")).is_none(), "none stays none")
+  let given : Channel[Option[String]] = Channel::new(8)
+  scope(w, fn(s : Scope) {
+    for i in 0..<8 { spawn(s, fn() { let _ = given.send(cache.keep_first("/raced", Some("by " + i.to_string()))) }) }
+  })
+  let kept = cache.get("/raced").unwrap_or(None)
+  assert(kept.is_some(), "one was kept")
+  for _i in 0..<8 { assert(given.try_recv() is Ok(Some(k)) && k == kept, "every thread was given the one kept") }
 }

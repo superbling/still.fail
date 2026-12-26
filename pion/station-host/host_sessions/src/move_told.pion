@@ -30,7 +30,7 @@ fn MoveHandle::peer_back(self : MoveHandle, data : String, plane : host_mesh::Pl
   let step = if told == "" { base_codec::json_null() } else { self.get(step_at(req.peer,told)) }
   if field(step,"state") == "running" { req.answer(Ok(host_mesh::PeerAnswer::of(under(told),None))); return }
   if field(step,"state") == "ended" {
-    if field(step,"error") != "" { req.answer(Err(field(step,"error"))) } else { req.answer(Ok(host_mesh::PeerAnswer::of(back_answer(field(step,"note")),None))) }
+    if field(step,"error") != "" { req.answer(Err(field(step,"error"))) } else { req.answer(Ok(host_mesh::PeerAnswer::of(back_answer(field(step,"note"),resumed=strs_of(prop(step,"resumed"))),None))) }
     return
   }
   if !self.take(req.workspace) { req.answer(Err(move_words(lang,"station.move.why.anotherRunning",[]))); return }
@@ -45,23 +45,28 @@ fn MoveHandle::peer_back(self : MoveHandle, data : String, plane : host_mesh::Pl
 }
 
 // What a `move.back` that went is answered with: `note`, what the people of the station asking should know of it (its
-// transcripts not all taken there); none is not said, and a station from before does not read it.
-fn back_answer(note : String) -> base_codec::Json {
+// transcripts not all taken there); `resumed`, chat keys already released on the requester by `move.arrived`.
+fn back_answer(note : String, resumed~ : Array[String] = []) -> base_codec::Json {
   let out : Array[(String,base_codec::Json)] = [("ok",base_codec::json_bool(true))]
   if note != "" { out.push(("note",base_codec::json_str(note))) }
+  if resumed.length() > 0 { out.push(("resumed",station_common::json_str_arr(resumed))) }
   base_codec::json_obj(out)
 }
 
 // The end of another station's `move.back` (`r`): answered, or, a told step, kept (the last ENDED_MOST) and told.
-fn MoveHandle::back_ended(self : MoveHandle, w : World, lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, req : host_mesh::PeerRequest, told : String, r : Result[Unit,String], note : String) -> Unit {
+fn MoveHandle::back_ended(self : MoveHandle, w : World, lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, req : host_mesh::PeerRequest, told : String, r : Result[Unit,String], note : String, resumed~ : Array[String] = []) -> Unit {
   if told == "" {
-    match r { Ok(_) => req.answer(Ok(host_mesh::PeerAnswer::of(back_answer(note),None))); Err(e) => req.answer(Err(e)) }
+    match r { Ok(_) => req.answer(Ok(host_mesh::PeerAnswer::of(back_answer(note,resumed=resumed),None))); Err(e) => req.answer(Err(e)) }
     return
   }
   let ended : Array[(String,base_codec::Json)] = [("state",base_codec::json_str("ended"))]
   let tell : Array[(String,base_codec::Json)] = [("method",base_codec::json_str("move.told")),("workspace",base_codec::json_str(req.workspace)),("told",base_codec::json_str(told)),("ended",base_codec::json_bool(true))]
   match r {
-    Ok(_) => { if note != "" { ended.push(("note",base_codec::json_str(note))) }; tell.push(("result",back_answer(note))) }
+    Ok(_) => {
+      if note != "" { ended.push(("note",base_codec::json_str(note))) }
+      if resumed.length() > 0 { ended.push(("resumed",station_common::json_str_arr(resumed))) }
+      tell.push(("result",back_answer(note,resumed=resumed)))
+    }
     Err(e) => { ended.push(("error",base_codec::json_str(e))); tell.push(("error",base_codec::json_str(e))) }
   }
   let at = step_at(req.peer,told)
@@ -103,7 +108,7 @@ fn MoveHandle::heard_told(self : MoveHandle, req : host_mesh::PeerRequest) -> Un
 // for TOLD_SILENT_MS (`step_waited`). `file` asks it instead where the request goes with a file's bytes, sent whole again
 // with each ask.
 fn MoveHandle::ask_step(self : MoveHandle, lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, ws : String, peer : String, request : base_codec::Json, told : String, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new(), file~ : Option[(host_mesh::PlaneInbox, host_runtime::CancelToken) -> Result[base_codec::Json,(String, Bool)]] = None, silent_ms~ : Int64 = TOLD_SILENT_MS) -> Result[base_codec::Json,String] {
-  let ch : Channel[String] = Channel::new(16)
+  let ch : host_runtime::WaitChan[String] = host_runtime::WaitChan::new(16)
   let at = step_at(peer,told)
   self.waiting.with_lock(fn(m) {
     m.set(at,ch)
@@ -152,18 +157,23 @@ fn MoveHandle::pending_now(self : MoveHandle, w : World, data : String, plane : 
     m.clear()
     all
   })
-  let (_,home) = here_of(plane)
+  let (here,home) = here_of(plane)
+  let mut should_settle = false
   for kv in all {
     if self.shutting_down() { return }
     let (k,v) = kv
-    if k.starts_with("home:") { self.lent_back(w,data,plane,home,k.slice(5,k.length()),[]) }
-    else if k == "directory" { self.refresh_directory(w,data,plane,box,allow_readd_removed=v == "api") }
-    else if k.starts_with("heard:") { let _ = self.exchange_directory(w,data,plane,box,k.slice(6,k.length()),PROBE_MS) }
-    else if k == "rosters" { self.rosters_changed(w,data,plane,box) }
+    if k.starts_with("home:") { self.lent_back(w,data,plane,home,k.slice(5,k.length()),[]); should_settle = true }
+    else if k == "directory" { self.refresh_directory(w,data,plane,box,allow_readd_removed=v == "api"); should_settle = true }
+    else if k.starts_with("heard:") { let _ = self.exchange_directory(w,data,plane,box,k.slice(6,k.length()),PROBE_MS); should_settle = true }
+    else if k == "rosters" { self.rosters_changed(w,data,plane,box); should_settle = true }
+    else if k == "settle" { should_settle = true }
     else if k.starts_with("unused:") {
       let at = k.index_of("\n")
       if at > 7 { self.lent_looked(w,data,plane,v,k.slice(7,at),k.slice(at + 1,k.length())) }
     }
+  }
+  if should_settle && !self.shutting_down() && here != "" {
+    settle_arrived(data,home,box,here=here)
   }
 }
 
@@ -254,7 +264,7 @@ fn MoveHandle::peer_tool_with(
 fn MoveHandle::peer_tool(self : MoveHandle, w : World, s : Scope, data : String, lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], req : host_mesh::PeerRequest) -> Unit {
   let mb = Some(box)
   match self.peer_tool_ask(req) {
-    Some(a) => spawn(s, fn() -> Unit { host_mesh::owner_thread("move_peer_tool", fn() -> Unit {
+    Some(a) => spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "move_peer_tool", fn(s : Scope) -> Unit {
       let r = self.tool_in(w,lang,data,plane,"",a.ws,a.args_raw,true,box=mb,by=a.caller_by)
       a.finish(r,fn(peer : String, ws : String, told : String, r : Result[String,String]) -> Unit { self.tool_ended(w,lang,plane,peer,ws,told,r) })
     }) })

@@ -1,0 +1,241 @@
+// Regression tests for FB-277: deleted unmapped source profiles must not leave dangling
+// `needs: ["accounts ..."]` on chat plan items or block standard-station handovers, while
+// deleted mapped profiles (`accounts-mapped.json`) and live configured profiles keep their needs.
+
+import "base_codec"
+import "host_shim"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn mdap_tmp_dir(tag : String) -> String {
+  let d = station_sys::tmpdir() + "/sf-mdap-" + tag + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(d), "mkdir " + d)
+  d
+}
+
+fn mdap_cleanup(dir : String) -> Unit {
+  let _ = unsafe { upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000) }
+}
+
+fn mdap_seed_db(_dir : String) -> sql_db::Db {
+  mpb_create_base_db()
+}
+
+fn mdap_module_items(snap : MoveSnapshot, mid : String) -> Array[base_codec::Json] {
+  for m in snap.modules {
+    if m.id == mid { return m.items }
+  }
+  []
+}
+
+fn mdap_find_item(items : Array[base_codec::Json], id : String) -> Option[base_codec::Json] {
+  for it in items {
+    if jstr(it, "id") == id { return Some(it) }
+  }
+  None
+}
+
+test "move-plan: deleted unmapped profile emits no dangling account need and hands over cleanly to standard target" (w : World) {
+  station_sys::set_world(w)
+  let dir = mdap_tmp_dir("deleted-unmapped")
+  let ws_dir = dir + "/sessions/chat/c1/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws_dir")
+  debug_assert(station_sys::mkdir_p(dir + "/move"), "mkdir move")
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"profiles\":[]}".to_bytes()), "write config.json")
+  debug_assert(
+    station_sys::write_file_atomic(
+      dir + "/move/accounts-known.json",
+      "{\"deleted-own\":{\"own\":\"deleted-own@st-src\",\"name\":\"Deleted Own\"}}".to_bytes(),
+    ),
+    "write accounts-known.json",
+  )
+
+  let db = mdap_seed_db(dir)
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES" +
+      "('chat:c-known','chat','thread','claude','deleted-own','" + ws_dir + "','t1',1,1,'ws1','Known Deleted')," +
+      "('chat:c-unknown','chat','thread','claude','deleted-never','" + ws_dir + "','t2',1,1,'ws1','Unknown Deleted');",
+    ).is_ok(),
+    "seed sessions",
+  )
+
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([]))])
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let empty_lent = LentLog::{ path: "", bases: Map::new(), items: Map::new(), intents: Map::new(), before: "" }
+  let snap = match build_snapshot_core(
+    dir,
+    db,
+    lang,
+    "st-src",
+    "ws1",
+    "st-dst",
+    "ws1",
+    base_codec::json_null(),
+    base_codec::json_null(),
+    fn(s : String) -> String { s },
+    cfg,
+    [],
+    empty_lent,
+    Map::new(),
+    [],
+    Map::new(),
+    "",
+  ) {
+    Ok(s) => s
+    Err(e) => panic("build_snapshot_core: " + e)
+  }
+
+  let acct_items = mdap_module_items(snap, "accounts")
+  debug_assert(acct_items.length() == 0, "modules.accounts must be empty when profiles=[] and mapped is empty, got " + acct_items.length().to_string())
+
+  let chat_list = mdap_module_items(snap, "chats")
+  for cid in ["chat:c-known", "chat:c-unknown"] {
+    match mdap_find_item(chat_list, cid) {
+      Some(c) => {
+        let needs_s = base_codec::json_stringify(jget(c, "needs"))
+        debug_assert(needs_s == "[]", cid + " must not have dangling account needs, got " + needs_s)
+      }
+      None => panic("missing chat item " + cid)
+    }
+  }
+
+  // Standard target move path: lend_for_chat, chat_need_there, and handover.begin all succeed cleanly.
+  let std_peer_ask = fn(_req : base_codec::Json) -> Result[base_codec::Json, String] {
+    Ok(base_codec::json_obj([("here", base_codec::json_obj([])), ("hosts", base_codec::json_obj([])), ("machines", base_codec::json_obj([]))]))
+  }
+  let lend_res = match lend_for_chat(
+    w,
+    dir,
+    db,
+    "st-src",
+    "ws1",
+    "ws1",
+    "st-dst",
+    "chat:c-known",
+    std_peer_ask,
+    fn(_pid : String) -> Result[LentShare, String] { Err("must not lend deleted profile") },
+    fn(_l : LentShare) -> Bool { true },
+    lang=Some(lang),
+  ) {
+    Ok(l) => l
+    Err(e) => panic("lend_for_chat failed for deleted profile: " + e)
+  }
+  debug_assert(lend_res.names.length() == 0 && !lend_res.deferred, "lend_for_chat returns empty non-deferred lend")
+
+  let need_res = match chat_need_there(w, dir, db, "st-src", "ws1", "ws1", "chat:c-known", std_peer_ask, lang=Some(lang)) {
+    Ok(v) => v
+    Err(e) => panic("chat_need_there failed for deleted profile: " + e)
+  }
+  debug_assert(need_res.is_none(), "chat_need_there must return None for deleted profile on standard target")
+
+  let out_accts = match accounts_of_full(dir, "st-src", db, ["chat:c-known"], ws="ws1", to="st-dst") {
+    Ok(v) => v
+    Err(e) => panic("accounts_of_full: " + e)
+  }
+  debug_assert(out_accts.nowhere.contains("deleted-own"), "deleted unmapped profile must be marked nowhere")
+  let begin_req = base_codec::json_obj([
+    ("accounts", out_accts.accounts),
+    ("nowhere", station_common::json_str_arr(out_accts.nowhere)),
+    ("machines", out_accts.machines),
+    ("accountRuntimes", out_accts.account_runtimes),
+    ("activeAccounts", station_common::json_str_arr(out_accts.active_accounts)),
+    ("sessionRuntimes", station_common::json_str_arr(out_accts.session_runtimes)),
+  ])
+  let target_profiles = [base_codec::json_obj([("id", base_codec::json_str("dst-claude")), ("runtime", base_codec::json_str("claude"))])]
+  let resolved = match resolve_handover_begin_accounts(lang, "st-dst", "ws1", "ws1", target_profiles, begin_req, false, fn() -> Map[String, Bool] { Map::new() }) {
+    Ok(r) => r
+    Err(e) => panic("resolve_handover_begin_accounts: " + e)
+  }
+  debug_assert(resolved.missing.length() == 0, "standard target must not reject nowhere deleted profile as missing")
+
+  db.close()
+  mdap_cleanup(dir)
+}
+
+test "move-plan: deleted mapped profile stays in accounts as there and chat keeps matching need; live profile keeps need" (w : World) {
+  station_sys::set_world(w)
+  let dir = mdap_tmp_dir("mapped-and-live")
+  let ws_dir = dir + "/sessions/chat/c1/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws_dir")
+
+  let db = mdap_seed_db(dir)
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES" +
+      "('chat:c-mapped','chat','thread','claude','moved-prof','" + ws_dir + "','t1',1,1,'ws1','Mapped Deleted')," +
+      "('chat:c-live','chat','thread','claude','live-prof','" + ws_dir + "','t2',1,1,'ws1','Live Profile');",
+    ).is_ok(),
+    "seed sessions",
+  )
+
+  let profiles = [
+    base_codec::json_obj([
+      ("id", base_codec::json_str("live-prof")),
+      ("runtime", base_codec::json_str("claude")),
+      ("home", base_codec::json_str("homes/live-prof")),
+    ]),
+  ]
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr(profiles))])
+  let mapped : Map[String, String] = Map::new()
+  mapped.set("moved-prof", "moved-prof-2")
+  let lang = Words::{ lang: station_ops::lang_of(Some("en")), product: station_ops::stillfail_product() }
+  let empty_lent = LentLog::{ path: "", bases: Map::new(), items: Map::new(), intents: Map::new(), before: "" }
+  let snap = match build_snapshot_core(
+    dir,
+    db,
+    lang,
+    "st-src",
+    "ws1",
+    "st-dst",
+    "ws1",
+    base_codec::json_null(),
+    base_codec::json_null(),
+    fn(s : String) -> String { s },
+    cfg,
+    [],
+    empty_lent,
+    mapped,
+    [],
+    Map::new(),
+    "",
+  ) {
+    Ok(s) => s
+    Err(e) => panic("build_snapshot_core: " + e)
+  }
+
+  let acct_items = mdap_module_items(snap, "accounts")
+  match mdap_find_item(acct_items, "own:moved-prof@st-src") {
+    Some(a) => debug_assert(jstr(a, "state") == "there", "mapped deleted profile must appear as state=there")
+    None => panic("missing mapped deleted profile own:moved-prof@st-src in accounts")
+  }
+  match mdap_find_item(acct_items, "own:live-prof@st-src") {
+    Some(a) => {
+      debug_assert(jstr(a, "state") == "here", "live profile must appear as state=here")
+      let ws_s = base_codec::json_stringify(jget(a, "wouldStop"))
+      debug_assert(ws_s == "[\"chats chat:c-live\"]", "live profile wouldStop must include chat:c-live, got " + ws_s)
+    }
+    None => panic("missing live profile own:live-prof@st-src in accounts")
+  }
+
+  let chat_list = mdap_module_items(snap, "chats")
+  match mdap_find_item(chat_list, "chat:c-mapped") {
+    Some(c) => {
+      let needs_s = base_codec::json_stringify(jget(c, "needs"))
+      debug_assert(needs_s == "[\"accounts own:moved-prof@st-src\"]", "chat:c-mapped must keep need for mapped profile, got " + needs_s)
+    }
+    None => panic("missing chat:c-mapped")
+  }
+  match mdap_find_item(chat_list, "chat:c-live") {
+    Some(c) => {
+      let needs_s = base_codec::json_stringify(jget(c, "needs"))
+      debug_assert(needs_s == "[\"accounts own:live-prof@st-src\"]", "chat:c-live must keep need for live profile, got " + needs_s)
+    }
+    None => panic("missing chat:c-live")
+  }
+
+  db.close()
+  mdap_cleanup(dir)
+}

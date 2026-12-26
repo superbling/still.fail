@@ -4,9 +4,10 @@
 //
 // The new table fills beside the old, whose triggers copy writes made meanwhile by whichever version of the app.
 // Pending buffered letters (`letter_pending`) flush before any step reads state or swaps names. Then one short
-// transaction drops the copy triggers and `letter_n` and swaps the names, and the old rows drain a batch a step.
-// If a downgraded app recreates `letter_n` on an already-rowid `letter` table, opening enqueues `letter.layout` to
-// drop that redundant index in one step.
+// constant-time transaction drops the copy triggers and swaps the names while leaving `letter_n` attached to
+// `letter_was`; draining `letter_was` removes `letter_n`'s entries a batch a step and dropping the empty `letter_was`
+// drops the empty index with it. If a downgraded app recreates `letter_n` on an already-rowid `letter` table, opening
+// enqueues `letter.layout` to drop that redundant index when the app is hidden and idle.
 import "sql"
 
 pub let LETTER_COLUMNS : String = "(station TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (station, thread, n))"
@@ -20,8 +21,10 @@ let LETTER_LAYOUT_START : String = "CREATE TABLE letter_next " + LETTER_COLUMNS 
 "INSERT INTO meta (key, value) VALUES ('letter_copy', '[\"\",-1,-1]') ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE meta.value IS NOT excluded.value;"
 
 // Every trigger naming either table goes before renaming so SQLite never rewrites trigger text.
+// `letter_n` moves with `letter` onto `letter_was` so swapping stays O(1) instead of walking and freeing the index
+// inside one uninterruptible OP_Destroy; SQLite treats a downgraded app's `CREATE INDEX IF NOT EXISTS letter_n` on the
+// new `letter` table as a no-op while `letter_was` still holds that index name.
 let LETTER_LAYOUT_SWAP : String = "DROP TRIGGER letter_copy_put; DROP TRIGGER letter_copy_set; DROP TRIGGER letter_copy_drop;" +
-"DROP INDEX IF EXISTS letter_n;" +
 "ALTER TABLE letter RENAME TO letter_was; ALTER TABLE letter_next RENAME TO letter;" +
 "DELETE FROM meta WHERE key = 'letter_copy';"
 
@@ -63,14 +66,30 @@ fn letter_layout_copy(db : sql::Sql, n : Int) -> sql::SqlResult[Bool] {
   match db.run_typed(stmt, params=last) { sql::SqlResult::Err(e) => sql::SqlResult::Err(e); sql::SqlResult::Ok(_) => sql::SqlResult::Ok(true) }
 }
 
-/// The old rows let go of, a batch a step, so dropping `letter_was` never reads every old page at once.
-/// If a downgraded app recreated `letter_n` during the drain, keep `letter.layout` scheduled for one more step to drop it.
-fn letter_layout_drain(db : sql::Sql, n : Int, has_letter_n : Bool) -> sql::SqlResult[Bool] {
+/// The old rows let go of, a batch a step, so dropping `letter_was` (and any `letter_n` riding on it) never reads every
+/// old page at once. Keep `letter.layout` scheduled for one more step only if `letter_n` exists on `letter` itself.
+fn letter_layout_drain(db : sql::Sql, n : Int, has_letter_n_on_letter : Bool) -> sql::SqlResult[Bool] {
   match db.run_typed("DELETE FROM letter_was WHERE (station, thread, n) IN (SELECT station, thread, n FROM letter_was WHERE station >= '' LIMIT ?)", params=[sql::SqlParam::Int(n)]) {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(gone) => if gone > 0 { return sql::SqlResult::Ok(true) }
   }
-  match db.exec("DROP TABLE letter_was") { sql::SqlResult::Err(e) => sql::SqlResult::Err(e); sql::SqlResult::Ok(_) => sql::SqlResult::Ok(has_letter_n) }
+  match db.exec("DROP TABLE letter_was") { sql::SqlResult::Err(e) => sql::SqlResult::Err(e); sql::SqlResult::Ok(_) => sql::SqlResult::Ok(has_letter_n_on_letter) }
+}
+
+fn letter_layout_state(db : sql::Sql) -> sql::SqlResult[(Bool, String, String, Bool)] {
+  match row_typed(db, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'letter_was'), (SELECT value FROM meta WHERE key = 'letter_copy'), (SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'letter'), EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'letter_n' AND tbl_name = 'letter')", [], fn(r : sql::SqlRow) -> (Bool, String, String, Bool) { (r.col_int(0) == 1, r.col_text(1), r.col_text(2), r.col_int(3) == 1) }) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(v) => sql::SqlResult::Ok(v.unwrap_or((false, "", "", false)))
+  }
+}
+
+/// Whether `letter.layout` only needs to drop a redundant `letter_n` recreated on an already-rowid `letter` table
+/// after a downgrade (returns `false` on query error so `maint_letter_layout` reports it).
+pub fn letter_layout_only_index_drop(db : sql::Sql) -> Bool {
+  match letter_layout_state(db) {
+    sql::SqlResult::Ok(at) => !at.0 && at.1 == "" && !at.2.contains("WITHOUT ROWID") && at.3
+    sql::SqlResult::Err(_) => false
+  }
 }
 
 pub fn maint_letter_layout(db : sql::Sql, b : Option[sql::Budget], n : Int) -> MaintStepped {
@@ -86,12 +105,25 @@ pub fn maint_letter_layout(db : sql::Sql, b : Option[sql::Budget], n : Int) -> M
       return MaintStepped::More(true)
     }
   }
-  let at = match row_typed(db, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'letter_was'), (SELECT value FROM meta WHERE key = 'letter_copy'), (SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'letter'), EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'letter_n')", [], fn(r : sql::SqlRow) -> (Bool, String, String, Bool) { (r.col_int(0) == 1, r.col_text(1), r.col_text(2), r.col_int(3) == 1) }) {
+  let at = match letter_layout_state(db) {
     sql::SqlResult::Err(e) => return maint_failed(e)
-    sql::SqlResult::Ok(v) => v.unwrap_or((false, "", "", false))
+    sql::SqlResult::Ok(v) => v
   }
-  // Swapping table names is constant-time and cannot be cut by a budget.
-  let budget = if !at.0 && at.1 == "[null]" { None } else { b }
+  // Swapping table names without dropping `letter_n` is constant-time and cannot be cut by a budget.
+  // A downgrade-recreated `letter_n` on an already-rowid `letter` runs inside one uninterruptible OP_Destroy: keep a
+  // give-way budget without a ms cap on native hosts (`give_way == true`) so a >50 ms drop finishes once instead of
+  // rolling back repeatedly, while `cc_maint.pion` defers it until the app is hidden and idle.
+  let only_index_drop = !at.0 && at.1 == "" && !at.2.contains("WITHOUT ROWID") && at.3
+  let budget = if !at.0 && at.1 == "[null]" {
+    None
+  } else if only_index_drop {
+    match b {
+      Some(bg) if bg.give_way => Some(sql::budget(give_way=true))
+      _ => b
+    }
+  } else {
+    b
+  }
   let w = maint_within(db, budget, fn(d : sql::Sql) -> sql::SqlResult[Bool] {
     if at.0 { return letter_layout_drain(d, n, at.3) }
     if at.1 == "[null]" { return letter_layout_swap(d) }

@@ -1,0 +1,297 @@
+// Transparent large-string staging/restoration and entry resolution helpers for `runtime_driver.pion`.
+
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "wasm_vm"
+
+let BLOB_PREFIX : String = "$monoid_blob:"
+
+/// Scans a JSON line lexically and replaces every JSON string **value** (never object keys) whose raw encoded length
+/// exceeds `threshold` bytes with `"<blob_prefix><seq>$"` (where `blob_prefix` is `"$monoid_blob:<nonce>:"`), up to
+/// `max_slots` replacements. Decodes only the replaced values via `proto::parse_json` (handling escapes and UTF-16
+/// surrogate pairs). Returns `(line, {})` on invalid JSON or when nothing exceeds `threshold`.
+fn stage_large_json_strings(
+  line : String,
+  threshold : Int,
+  blob_prefix : String,
+  next_seq : Array[Int64],
+  max_slots : Int,
+) -> (String, Map[String, String]) {
+  let staged : Map[String, String] = Map::new()
+  let n = line.length()
+  if max_slots <= 0 || n <= threshold {
+    return (line, staged)
+  }
+  let stack : Array[Int] = [] // 1 = object, 2 = array
+  let sb = StringBuilder::new()
+  let mut emit_from = 0
+  let mut i = 0
+  let mut in_str = false
+  let mut escape = false
+  let mut str_start = -1
+  let mut is_value = false
+  let mut last_non_ws = 0
+  while i < n {
+    let b = line.code_unit_at(i) & 0xFF
+    if in_str {
+      if escape {
+        escape = false
+      } else if b == 92 {
+        escape = true
+      } else if b == 34 {
+        in_str = false
+        if is_value && staged.length() < max_slots && (i - str_start - 1) > threshold {
+          let quoted = line.slice(str_start, i + 1)
+          match proto::parse_json(quoted) {
+            Ok(proto::Json::Str(decoded)) => {
+              let seq = next_seq[0]
+              next_seq[0] = seq + 1L
+              let token = blob_prefix + seq.to_string() + "$"
+              sb.write_string(line.slice(emit_from, str_start))
+              sb.write_byte(34 as Byte)
+              sb.write_string(token)
+              sb.write_byte(34 as Byte)
+              staged.set(token, decoded)
+              emit_from = i + 1
+            }
+            _ => return (line, Map::new())
+          }
+        }
+        last_non_ws = 34
+        is_value = false
+      }
+    } else if b == 34 {
+      in_str = true
+      str_start = i
+      let top = if stack.length() > 0 { stack[stack.length() - 1] } else { 0 }
+      is_value = last_non_ws == 58 || top == 0 || top == 2
+    } else if b == 123 {
+      stack.push(1)
+      last_non_ws = 123
+    } else if b == 91 {
+      stack.push(2)
+      last_non_ws = 91
+    } else if b == 125 || b == 93 {
+      if stack.length() > 0 {
+        let _ = stack.pop()
+      }
+      last_non_ws = b
+    } else if b > 32 {
+      last_non_ws = b
+    }
+    i = i + 1
+  }
+  if staged.length() == 0 {
+    return (line, staged)
+  }
+  sb.write_string(line.slice(emit_from, n))
+  (sb.to_string(), staged)
+}
+
+fn expand_blob_str(
+  s : String,
+  slots : Map[String, String],
+  blob_prefix : String,
+  budget_left : Array[Int],
+  changed : Array[Bool],
+) -> Result[String, (String, String)] {
+  match slots.get(s) {
+    Some(body) => {
+      if body.length() > budget_left[0] {
+        return Err(("runtime_event_too_large", "restored runtime event exceeded 4 MiB"))
+      }
+      budget_left[0] = budget_left[0] - body.length()
+      changed[0] = true
+      return Ok(body)
+    }
+    None => ()
+  }
+  if !s.contains(blob_prefix) {
+    if s.length() > budget_left[0] {
+      return Err(("runtime_event_too_large", "restored runtime event exceeded 4 MiB"))
+    }
+    budget_left[0] = budget_left[0] - s.length()
+    return Ok(s)
+  }
+  let n = s.length()
+  let plen = blob_prefix.length()
+  let sb = StringBuilder::new()
+  let mut pos = 0
+  while pos < n {
+    let rel = s.slice(pos, n).index_of(blob_prefix)
+    if rel < 0 {
+      let tail_len = n - pos
+      if tail_len > budget_left[0] {
+        return Err(("runtime_event_too_large", "restored runtime event exceeded 4 MiB"))
+      }
+      budget_left[0] = budget_left[0] - tail_len
+      sb.write_string(s.slice(pos, n))
+      break
+    }
+    let at = pos + rel
+    if rel > 0 {
+      if rel > budget_left[0] {
+        return Err(("runtime_event_too_large", "restored runtime event exceeded 4 MiB"))
+      }
+      budget_left[0] = budget_left[0] - rel
+      sb.write_string(s.slice(pos, at))
+    }
+    let dstart = at + plen
+    let mut end = dstart
+    while end < n {
+      let b = s.code_unit_at(end) & 0xFF
+      if b >= 48 && b <= 57 {
+        end = end + 1
+      } else {
+        break
+      }
+    }
+    if end == dstart || end >= n || (s.code_unit_at(end) & 0xFF) != 36 {
+      return Err(("unresolved_blob_placeholder", "runtime event carried an unresolved blob placeholder"))
+    }
+    let tok = s.slice(at, end + 1)
+    match slots.get(tok) {
+      Some(body) => {
+        if body.length() > budget_left[0] {
+          return Err(("runtime_event_too_large", "restored runtime event exceeded 4 MiB"))
+        }
+        budget_left[0] = budget_left[0] - body.length()
+        sb.write_string(body)
+        changed[0] = true
+      }
+      None => return Err(("unresolved_blob_placeholder", "runtime event carried an unresolved blob placeholder"))
+    }
+    pos = end + 1
+  }
+  Ok(sb.to_string())
+}
+
+fn expand_blob_json(
+  v : proto::Json,
+  slots : Map[String, String],
+  blob_prefix : String,
+  budget_left : Array[Int],
+  changed : Array[Bool],
+  root_obj : Bool,
+) -> Result[proto::Json, (String, String)] {
+  match v {
+    proto::Json::Str(s) => Ok(proto::Json::Str(expand_blob_str(s, slots, blob_prefix, budget_left, changed)?))
+    proto::Json::Arr(xs) => {
+      let out : Array[proto::Json] = Array::with_capacity(xs.length())
+      for x in xs {
+        out.push(expand_blob_json(x, slots, blob_prefix, budget_left, changed, false)?)
+      }
+      Ok(proto::Json::Arr(out))
+    }
+    proto::Json::Obj(fs) => {
+      let out : Array[(String, proto::Json)] = Array::with_capacity(fs.length())
+      for f in fs {
+        if f.0.contains(blob_prefix) {
+          return Err(("unresolved_blob_placeholder", "runtime event key carried an unresolved blob placeholder"))
+        }
+        if root_obj && f.0 == "type" {
+          out.push(f)
+        } else {
+          out.push((f.0, expand_blob_json(f.1, slots, blob_prefix, budget_left, changed, false)?))
+        }
+      }
+      Ok(proto::Json::Obj(out))
+    }
+    other => Ok(other)
+  }
+}
+
+/// Pre-validates `ev`, forbids blob placeholders in `ev["type"]`, rejects any unresolved `blob_prefix` placeholder
+/// (even when `slots` is empty), restores staged placeholders across non-`type` strings within `max_bytes`, and
+/// re-validates restored events.
+fn restore_event_blobs(
+  ev : proto::Json,
+  slots : Map[String, String],
+  blob_prefix : String,
+  max_bytes : Int,
+) -> Result[proto::Json, (String, String)] {
+  match proto::check_runtime_event(ev) {
+    Ok(_) => ()
+    Err(pe) => return Err((pe.code, pe.message))
+  }
+  match proto::jstr(ev, "type") {
+    Some(t) =>
+    if t.contains(BLOB_PREFIX) || t.contains(blob_prefix) || slots.get(t).is_some() {
+      return Err(("runtime_event", "blob placeholder is forbidden in event type"))
+    }
+    None => return Err(("runtime_event", "a runtime event must have a string `type`"))
+  }
+  let budget_left = [max_bytes]
+  let changed = [false]
+  let restored = expand_blob_json(ev, slots, blob_prefix, budget_left, changed, true)?
+  if !changed[0] {
+    return Ok(ev)
+  }
+  match proto::check_runtime_event_restored(restored) {
+    Ok(_) => Ok(restored)
+    Err(pe) => Err((pe.code, pe.message))
+  }
+}
+
+fn runtime_split_err(e : String) -> (String, String) {
+  let k = e.index_of(": ")
+  if k > 0 {
+    (e.slice(0, k), e.slice(k + 2, e.length()))
+  } else {
+    ("plugin_failed", e)
+  }
+}
+
+fn runtime_sandbox_cfg(m : proto::Manifest, fuel : Int64) -> wasm_vm::WasmConfig {
+  let base = wasm_vm::WasmConfig::sandbox_16mib()
+  wasm_vm::WasmConfig::{
+    ..base,
+    max_pages: least(m.limits.max_memory_pages, 256L),
+    initial_fuel: fuel,
+  }
+}
+
+fn runtime_refusal_code(rk : Reckoning, entry : reg::InstalledPlugin) -> (String, String) {
+  match rk.head_ok {
+    Ok(_) => ()
+    Err(why) => return ("unapproved", why)
+  }
+  if !entry.enabled {
+    return ("disabled", entry.id + " is disabled for the workspace")
+  }
+  match reg::quarantine_of(rk.local, entry.id) {
+    Some(q) => return ("quarantined", entry.id + " is quarantined on this station: " + q.reason)
+    None => ()
+  }
+  match reg::entry_state(rk.ws, entry, rk.policy) {
+    reg::EntryState::Ready => ("", "")
+    reg::EntryState::NeedsReapproval(why) => ("unapproved", why)
+    reg::EntryState::Invalid(why) => ("invalid", why)
+  }
+}
+
+fn resolve_runtime_entry(rk : Reckoning, plugin_id : String) -> Result[(reg::InstalledPlugin, proto::Manifest), (String, String)] {
+  let mut found : Option[reg::InstalledPlugin] = None
+  for e in rk.registry.entries {
+    if e.id == plugin_id {
+      found = Some(e)
+      break
+    }
+  }
+  let entry = match found {
+    Some(e) => e
+    None => return Err(("not_found", "runtime plugin `" + plugin_id + "` is not installed"))
+  }
+  match provider_of(entry, "runtime") {
+    Some(m) => Ok((entry, m))
+    None =>
+    match effective_of(entry) {
+      Some(eff) if eff.contributes.provider == Some("runtime") => {
+        let code = proto::api_compat_code(proto::check_point_api(eff, "provider.runtime", station_alpha_enabled()))
+        let why = api_refusal(eff, "provider.runtime")
+        Err((if code != "" { code } else { "api_unsupported_point" }, why))
+      }
+      _ => Err(("unauthorized", "plugin `" + plugin_id + "` is not granted provider.runtime"))
+    }
+  }
+}

@@ -652,6 +652,21 @@ static int spawn_reaper_thread(void *(*fn)(void *), void *arg) {
 #endif
 
 // ===========================================================================
+// A thread's CPU priority against what the station starts (macOS)
+// ===========================================================================
+
+int32_t sts_thread_keep_priority(void) {
+#ifdef __APPLE__
+    // Fixed, in place of the timeshare every thread starts as.
+    thread_extended_policy_data_t fixed = {.timeshare = 0};
+    return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed,
+                             THREAD_EXTENDED_POLICY_COUNT) == KERN_SUCCESS;
+#else
+    return 1;
+#endif
+}
+
+// ===========================================================================
 // OS / Arch info
 // ===========================================================================
 

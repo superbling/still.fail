@@ -65,10 +65,10 @@ fn tc_say(db : sql_db::Db, key : String, tid : Int64, n : Int, text : String) ->
 
 // One `deliver_pending_with` pass: the prompts of the turns it starts, and the commands it asks of the actor with their
 // (thread, n), in the order asked.
-fn tc_ask(db : sql_db::Db, owner : TurnOwner, key : String, at : Int64) -> (Array[String], Array[(String, Int64, Int64)]) {
+fn tc_ask(w : World, db : sql_db::Db, owner : TurnOwner, key : String, at : Int64) -> (Array[String], Array[(String, Int64, Int64)]) {
   let prompts : Array[String] = []
   let asked : Array[(String, Int64, Int64)] = []
-  let _ = deliver_pending_with(
+  let _ = deliver_pending_with_bare(w,
     db,
     owner,
     Some([key]),
@@ -99,8 +99,8 @@ fn tc_do(db : sql_db::Db, key : String, asked : Array[(String, Int64, Int64)], a
 
 // One pass and, `hand`, the actor doing what it asked (else its mailbox took none of it): the prompts, and the
 // commands done (`hand`) or asked.
-fn tc_pass(db : sql_db::Db, owner : TurnOwner, key : String, at : Int64, hand~ : Bool = true) -> (Array[String], Array[(String, Int64)]) {
-  let (prompts, asked) = tc_ask(db, owner, key, at)
+fn tc_pass(w : World, db : sql_db::Db, owner : TurnOwner, key : String, at : Int64, hand~ : Bool = true) -> (Array[String], Array[(String, Int64)]) {
+  let (prompts, asked) = tc_ask(w, db, owner, key, at)
   if hand { return (prompts, tc_do(db, key, asked, at)) }
   let named : Array[(String, Int64)] = []
   for a in asked { named.push((a.0, a.2)) }
@@ -118,24 +118,24 @@ test "a thread's -stop between two messages: the first's turn, then the stop, th
   station_sys::set_world(w)
   let (tmp, db, key, tid) = tc_chat(["say A"])
   let owner = tar_owner(tmp)
-  let (p1, c1) = tc_pass(db, owner, key, 2000L)
+  let (p1, c1) = tc_pass(w, db, owner, key, 2000L)
   tc_must(p1.length() == 1 && p1[0].contains("say A") && c1.length() == 0, "A's turn: " + p1.join(" | "))
   // (A's turn took it in; then the stop and B came)
   tc_must(db.run("UPDATE deliveries SET delivered_at=2001 WHERE session=?1 AND n=1", [base_codec::json_str(key)]).is_ok(), "A taken")
   tc_say(db, key, tid, 2, "-stop")
   tc_say(db, key, tid, 3, "say B")
   // The stop: taken as delivered and handed on to be done; no turn started or steered, B not with it.
-  let (p2, c2) = tc_pass(db, owner, key, 3000L)
+  let (p2, c2) = tc_pass(w, db, owner, key, 3000L)
   tc_must(p2.length() == 0, "no turn for a command: " + p2.join(" | "))
   tc_must(c2.length() == 1 && c2[0].0 == "stop" && c2[0].1 == 2L, "the stop, alone")
   tc_must(tc_delivered(db, key, 2) && !tc_delivered(db, key, 3), "the stop delivered, B waiting")
   // Another pass (another process giving it again): the stop is not done twice.
-  let (_, c3) = tc_pass(db, owner, key, 3500L)
+  let (_, c3) = tc_pass(w, db, owner, key, 3500L)
   tc_must(c3.length() == 0, "done once")
   // The stop lets go of what waited as it came, never B, which came after it.
   tc_must(drop_pending(db, key, 4000L, upto=thread_command_bound(db, tid, 2L)) is Ok(false), "nothing before it waited")
   tc_must(!tc_delivered(db, key, 3), "B untouched")
-  let (p4, c4) = tc_pass(db, owner, key, 5000L)
+  let (p4, c4) = tc_pass(w, db, owner, key, 5000L)
   tc_must(c4.length() == 0 && p4.length() == 1 && p4[0].contains("say B") && !p4[0].contains("-stop"), "B's own turn: " + p4.join(" | "))
   db.close()
 }
@@ -145,17 +145,17 @@ test "a thread's -stop after a message not given yet is done at once, the messag
   // (A waiting, however its session holds it back: a turn not to be steered, a hold; the stop is read before it)
   let (tmp, db, key, tid) = tc_chat(["say A", "-stop", "say B"])
   let owner = tar_owner(tmp)
-  let (p1, c1) = tc_pass(db, owner, key, 2000L)
+  let (p1, c1) = tc_pass(w, db, owner, key, 2000L)
   tc_must(p1.length() == 0, "no turn for A: " + p1.join(" | "))
   tc_must(c1.length() == 1 && c1[0].0 == "stop" && c1[0].1 == 2L, "the stop at once")
   tc_must(drop_pending(db, key, 2500L, upto=thread_command_bound(db, tid, 2L)) is Ok(true), "A let go")
   tc_must(tc_delivered(db, key, 1) && tc_delivered(db, key, 2) && !tc_delivered(db, key, 3), "A and the stop let go, B waiting")
-  let (p2, _) = tc_pass(db, owner, key, 3000L)
+  let (p2, _) = tc_pass(w, db, owner, key, 3000L)
   tc_must(p2.length() == 1 && p2[0].contains("say B") && !p2[0].contains("say A"), "B's own turn: " + p2.join(" | "))
   db.close()
   let (tmp2, db2, key2, _) = tc_chat(["say A", "-compact"])
   let owner2 = tar_owner(tmp2)
-  let (p3, c3) = tc_pass(db2, owner2, key2, 2000L)
+  let (p3, c3) = tc_pass(w, db2, owner2, key2, 2000L)
   tc_must(p3.length() == 1 && p3[0].contains("say A") && !p3[0].contains("-compact") && c3.length() == 0, "A first, the compact after it")
   db2.close()
 }
@@ -164,9 +164,9 @@ test "a thread command not handed on to be done is given back to wait, and taken
   station_sys::set_world(w)
   let (tmp, db, key, _) = tc_chat(["-stop"])
   let owner = tar_owner(tmp)
-  let (_, c1) = tc_pass(db, owner, key, 2000L, hand=false)
+  let (_, c1) = tc_pass(w, db, owner, key, 2000L, hand=false)
   tc_must(c1.length() == 1 && !tc_delivered(db, key, 1), "not handed: waiting again")
-  let (_, c2) = tc_pass(db, owner, key, 3000L)
+  let (_, c2) = tc_pass(w, db, owner, key, 3000L)
   tc_must(c2.length() == 1 && tc_delivered(db, key, 1), "taken the next round")
   db.close()
 }
@@ -176,10 +176,10 @@ test "a session gone from the thread or archived hears no thread command" (w : W
   let (tmp, db, key, tid) = tc_chat(["-stop"])
   let owner = tar_owner(tmp)
   tc_must(db.run("UPDATE thread_sessions SET left_at=1500 WHERE session=?1 AND thread=?2", [base_codec::json_str(key), sql_db::int64_to_json(tid)]).is_ok(), "left")
-  let (_, c1) = tc_pass(db, owner, key, 2000L)
+  let (_, c1) = tc_pass(w, db, owner, key, 2000L)
   tc_must(c1.length() == 0 && !tc_delivered(db, key, 1), "left: none")
   tc_must(db.run("UPDATE thread_sessions SET left_at=NULL WHERE session=?1", [base_codec::json_str(key)]).is_ok() && db.run("UPDATE sessions SET archived_at=1600, archived_by='manual' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "archived by hand")
-  let (_, c2) = tc_pass(db, owner, key, 2500L)
+  let (_, c2) = tc_pass(w, db, owner, key, 2500L)
   tc_must(c2.length() == 0 && !tc_delivered(db, key, 1), "archived: none")
   db.close()
 }
@@ -197,10 +197,10 @@ test "a thread's -compact alone starts no turn and is done once" (w : World) {
   station_sys::set_world(w)
   let (tmp, db, key, _) = tc_chat(["<@U1> -compact"])
   let owner = tar_owner(tmp)
-  let (p1, c1) = tc_pass(db, owner, key, 2000L)
+  let (p1, c1) = tc_pass(w, db, owner, key, 2000L)
   tc_must(p1.length() == 0 && c1.length() == 1 && c1[0].0 == "compact", "compact, no turn")
   tc_must(tc_delivered(db, key, 1), "delivered")
-  let (p2, c2) = tc_pass(db, owner, key, 2500L)
+  let (p2, c2) = tc_pass(w, db, owner, key, 2500L)
   tc_must(p2.length() == 0 && c2.length() == 0, "nothing again")
   db.close()
 }
@@ -215,15 +215,15 @@ test "a thread's -clear or -stop with nothing under way marks its session active
       _ => -1L
     }
   }
-  let (_, c1) = tc_pass(db, owner, key, 2000L)
+  let (_, c1) = tc_pass(w, db, owner, key, 2000L)
   tc_must(c1.length() == 1 && active() == 2000L, "-clear: active at 2000, not " + active().to_string())
   tc_say(db, key, tid, 2, "-stop")
   // (asked, but not taken by the actor: neither marked nor done)
-  let (_, c2) = tc_pass(db, owner, key, 3000L, hand=false)
+  let (_, c2) = tc_pass(w, db, owner, key, 3000L, hand=false)
   tc_must(c2.length() == 1 && active() == 2000L, "-stop not done: active at 2000, not " + active().to_string())
-  let (_, c3) = tc_pass(db, owner, key, 4000L)
+  let (_, c3) = tc_pass(w, db, owner, key, 4000L)
   tc_must(c3.length() == 1 && active() == 4000L, "taken the next round: " + active().to_string())
-  let (_, c4) = tc_pass(db, owner, key, 5000L)
+  let (_, c4) = tc_pass(w, db, owner, key, 5000L)
   tc_must(c4.length() == 0 && active() == 4000L, "nothing taken, nothing marked: " + active().to_string())
   db.close()
 }
@@ -233,16 +233,16 @@ test "a thread command asked of the actor waits undelivered until done, and is d
   let (tmp, db, key, _) = tc_chat(["-stop"])
   let owner = tar_owner(tmp)
   // A round asks it; the process could end here: the stop still waits to be delivered, for the next.
-  let (_, asked) = tc_ask(db, owner, key, 2000L)
+  let (_, asked) = tc_ask(w, db, owner, key, 2000L)
   tc_must(asked.length() == 1 && asked[0].0 == "stop" && asked[0].2 == 1L, "the stop asked")
   tc_must(!tc_delivered(db, key, 1), "not delivered until done")
   // Another round before the actor got to it asks again.
-  let (_, again) = tc_ask(db, owner, key, 2100L)
+  let (_, again) = tc_ask(w, db, owner, key, 2100L)
   tc_must(again.length() == 1, "asked again while it waits")
   // The actor, in its order: taken, then done; the same ask again does nothing.
   tc_must(tc_do(db, key, asked, 2200L).length() == 1 && tc_delivered(db, key, 1), "taken and done")
   tc_must(tc_do(db, key, again, 2300L).length() == 0, "done once")
-  let (_, after) = tc_ask(db, owner, key, 2400L)
+  let (_, after) = tc_ask(w, db, owner, key, 2400L)
   tc_must(after.length() == 0, "not asked once done")
   db.close()
 }
@@ -251,13 +251,13 @@ test "a thread command the actor cannot take is neither done nor followed by ano
   station_sys::set_world(w)
   let (tmp, db, key, _) = tc_chat(["-stop"])
   let owner = tar_owner(tmp)
-  let (_, asked) = tc_ask(db, owner, key, 2000L)
+  let (_, asked) = tc_ask(w, db, owner, key, 2000L)
   tc_must(asked.length() == 1, "asked")
   let (_, thread, n) = asked[0]
   let acts : Array[Int] = []
   let rounds : Array[Array[(String, Int64, Int64)]] = []
   let handle = fn(at : Int64) -> Unit {
-    thread_command_asked(db, key, thread, n, at, fn() -> Unit { acts.push(1) }, fn() -> Unit { rounds.push(tc_ask(db, owner, key, at).1) })
+    thread_command_asked_bare(w, db, key, thread, n, at, fn() -> Unit { acts.push(1) }, fn() -> Unit { rounds.push(tc_ask(w, db, owner, key, at).1) })
   }
   // The store not written (held by another process): not taken, not done, no round that would ask it again.
   tc_must(db.run("CREATE TEMP TRIGGER tc_hold BEFORE UPDATE ON deliveries BEGIN SELECT RAISE(ABORT, 'held'); END", []).is_ok(), "hold")
@@ -354,7 +354,7 @@ test "a thread's held -clear before -stop on a non-steerable turn posts busy onc
   let queue : Array[(String, Int64, Int64)] = []
   let prompts : Array[String] = []
   let ask_into = fn(at : Int64) -> Unit {
-    let (ps, asked) = tc_ask(db, owner, key, at)
+    let (ps, asked) = tc_ask(w, db, owner, key, at)
     for p in ps { prompts.push(p) }
     for a in asked { queue.push(a) }
   }
@@ -366,7 +366,7 @@ test "a thread's held -clear before -stop on a non-steerable turn posts busy onc
     let (cmd_name, thread, n) = queue[q]
     q = q + 1
     let at = 2000L + (q * 100).to_int64()
-    thread_command_asked(
+    thread_command_asked_bare(w,
       db,
       key,
       thread,

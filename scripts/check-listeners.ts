@@ -1,4 +1,4 @@
-// No way into a station from outside (the root AGENTS.md): every socket the station, its native parts and the cloud
+// No way into a station from outside (the root AGENTS.md): every socket the station's native parts and the cloud
 // listen on is this machine's own, and no tunnel is named there. Each call that opens a listening socket is read with
 // its arguments, never matched by a word somewhere on its line. TypeScript and JavaScript are read by TypeScript's
 // parser: an argument is what it is written as, or what the nearest const or function of its name says, scope by scope
@@ -30,7 +30,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { BindingName, CallExpression, Expression, NewExpression, Node, ObjectLiteralExpression } from "typescript";
 
-export const ROOTS = ["station/src", "station/native", "cloud/src"];
+export const ROOTS = ["station/native", "cloud/src"];
 
 export type Hit = { file: string; line: number; why: string };
 

@@ -48,7 +48,7 @@ import { NO_ENTERPRISE, type DirectoryEnterprise } from "./enterprise";
 import { initSchema, migrateFreePlan, migrateStationCapFloor, migrateStationMembers } from "./directory/schema";
 import { DirectorySockets } from "./directory/sockets";
 import { DirectoryStations } from "./directory/stations";
-import { fail, FAMILIES, UNCOUNTED, sockets, type AddedMail, type Delivery, type DirectoryLoad, type OutboxKind, type PushDevice, type PushRegistration, type Row } from "./directory/types";
+import { fail, FAMILIES, UNCOUNTED, sockets, type AddedMail, type Delivery, type DirectoryLoad, type OutboxKind, type PushDevice, type PushOrder, type PushRegistration, type Row } from "./directory/types";
 import { DirectoryWorkspaces } from "./directory/workspaces";
 
 export {
@@ -426,7 +426,7 @@ export class CoreDirectory extends DurableObject<Env> {
     return this.#members.invitationsFor(email);
   }
 
-  acceptById(sub: string, email: string, id: string): WorkspaceView {
+  acceptById(sub: string, email: string, id: string): Promise<WorkspaceView> {
     return this.#members.acceptById(sub, email, id);
   }
 
@@ -664,12 +664,16 @@ export class CoreDirectory extends DurableObject<Env> {
     dropActivity(this.#db, token);
   }
 
-  registerPush(sub: string, sid: string, device: PushDevice, lang: Lang = "zh", shows: Shows | null = null, product: string | null = null): void {
-    this.#stations.registerPush(sub, sid, device, lang, shows, product);
+  registerPush(sub: string, sid: string, device: PushDevice, lang: Lang = "zh", shows: Shows | null = null, product: string | null = null, order: PushOrder | null = null): void {
+    this.#stations.registerPush(sub, sid, device, lang, shows, product, order);
   }
 
-  unregisterPush(sub: string, device: { endpoint: string } | { token: string }): void {
-    this.#stations.unregisterPush(sub, device);
+  pushLanguage(sub: string, sid: string, kind: PushDevice["kind"], address: string, change?: { id: string; ticket: string; from: string; lang: Lang }) {
+    return this.#stations.pushLanguage(sub, sid, kind, address, change);
+  }
+
+  unregisterPush(sub: string, device: { endpoint: string } | { token: string }, order: PushOrder | null = null): void {
+    this.#stations.unregisterPush(sub, device, order);
   }
 
   pushApps(took: { id: string; token: string; app: string; kind?: "fcm" | "apns"; sandbox?: boolean }[]): void {
@@ -946,8 +950,8 @@ export class CoreDirectory extends DurableObject<Env> {
     return this.#compute.takeGrant(sub, workspace, state);
   }
 
-  l4esConnect(sub: string, workspace: string, granted: Parameters<DirectoryCompute["connect"]>[2]) {
-    return this.#compute.connect(sub, workspace, granted);
+  l4esConnect(sub: string, workspace: string, granted: Parameters<DirectoryCompute["connect"]>[2], options?: { structured?: boolean }) {
+    return this.#compute.connect(sub, workspace, granted, options);
   }
 
   l4esRetired(limit: number) {
@@ -980,6 +984,10 @@ export class CoreDirectory extends DurableObject<Env> {
 
   gardenConnect(sub: string, workspace: string, granted: Parameters<DirectoryGarden["connect"]>[2]) {
     return this.#garden.connect(sub, workspace, granted);
+  }
+
+  gardenFiles(sub: string, workspace: string, files: unknown) {
+    return this.#garden.setFiles(sub, workspace, files);
   }
 
   gardenDisconnect(sub: string, workspace: string) {

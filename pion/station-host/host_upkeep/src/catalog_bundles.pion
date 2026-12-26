@@ -96,7 +96,16 @@ fn catalog_pack_range(sink : station_replica::ReplicaSink, path : String, size :
 }
 
 fn Catalog::open_pack(self : Catalog, locator : String, eviction : Bool = false) -> Result[CatalogPack,String] {
-  if !eviction { match self.opened.get(locator) { Some(pack) => return Ok(pack); None => () } }
+  if !eviction {
+    match self.opened.get(locator) {
+      Some(pack) => {
+        self.opened_tick += 1L
+        self.opened_used.set(locator,self.opened_tick)
+        return Ok(pack)
+      }
+      None => ()
+    }
+  }
   let fields = locator.split(" ")
   if fields.length() != 4 || !station_replica::is_hash(fields[0]) || !station_replica::is_hash(fields[1]) { return Err(catalog_bad) }
   let path = self.base+"/objects/bundle/"+fields[0]+".enc"
@@ -111,8 +120,34 @@ fn Catalog::open_pack(self : Catalog, locator : String, eviction : Bool = false)
   let dir = station_replica::open_bundle(self.key,self.ctx("bundles/v1"),descriptor,range)?
   let pack = CatalogPack::{ path:path, dir:dir, range:range }
   if eviction { return Ok(pack) }
-  if self.opened.length() >= self.opened_limit { self.opened.clear() }
+  if self.opened_limit <= 0 { return Ok(pack) }
+  if self.opened.length() >= self.opened_limit {
+    if self.snapshot || self.opened_limit >= CATALOG_WARM_OPENED_LIMIT {
+      if self.opened_limit < CATALOG_WARM_OPENED_MAX {
+        self.ensure_warm_opened_capacity(1)
+      }
+      if self.opened.length() >= self.opened_limit {
+        if self.opened_seeded && self.opened_replay_slot != "" && self.opened.contains(self.opened_replay_slot) {
+          let _ = self.opened.remove(self.opened_replay_slot)
+          let _ = self.opened_used.remove(self.opened_replay_slot)
+        } else {
+          self.evict_warm_opened_lru(1)
+        }
+        if self.opened.length() >= self.opened_limit {
+          return Ok(pack)
+        }
+        if self.opened_seeded {
+          self.opened_replay_slot = locator
+        }
+      }
+    } else {
+      self.opened.clear()
+      self.opened_used.clear()
+    }
+  }
+  self.opened_tick += 1L
   self.opened.set(locator,pack)
+  self.opened_used.set(locator,self.opened_tick)
   Ok(pack)
 }
 
@@ -229,6 +264,9 @@ fn Catalog::mark_pack(self : Catalog, locator : String, at : Int64) -> Result[Un
 
 fn Catalog::compact_bundles(self : Catalog, now : Int64, force : Bool) -> Result[Unit,String] {
   let dirty = self.entries("d:")?
+  if (self.snapshot || self.opened_limit >= CATALOG_WARM_OPENED_LIMIT) && dirty.length() > 0 {
+    self.ensure_warm_opened_capacity(dirty.length())
+  }
   for pair in dirty {
     let fields = pair.1.split(" ")
     if fields.length() != 6 { return Err(catalog_bad) }
@@ -362,6 +400,9 @@ fn Catalog::flush_bundles(self : Catalog, at : Int64,
           }
           if id.starts_with("b:") { packs.set(value,true) } else { self.retire(value)? }
         }
+      }
+      if (self.snapshot || self.opened_limit >= CATALOG_WARM_OPENED_LIMIT) && packs.length() > 0 {
+        self.ensure_warm_opened_capacity(packs.length())
       }
       for locator in packs.keys() { self.mark_pack(locator,at)? }
       // `a:` refs were removed above, so releasing remaining unreferenced `c:`/`b:s:` (and writing `d:` or

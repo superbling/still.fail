@@ -36,7 +36,7 @@ pub fn DedupWorker::new() -> DedupWorker {
 
 fn dedup_reply(id : Int64, j : base_codec::Json) -> Unit {
   let data = base_codec::json_stringify(j)
-  sth_dd_reply(id, data.as_cstr(), data.length())
+  unsafe { sth_dd_reply(id, data.as_cstr(), data.length()) }
 }
 
 fn dedup_key(j : base_codec::Json) -> String {
@@ -68,16 +68,16 @@ pub fn DedupWorker::transport(self : DedupWorker, live : sessions_core::HostTran
     let key = dedup_key(args)
     if op == "fs.dedup_cancel" {
       let all = sessions_core::field_of(args, "all") is Bool(true)
-      let n = sth_dd_cancel(key.as_cstr(), key.length(), if all { 1 } else { 0 })
+      let n = unsafe { sth_dd_cancel(key.as_cstr(), key.length(), if all { 1 } else { 0 }) }
       dedup_reply(id, base_codec::json_obj([("cancelled", if all { base_codec::json_int(n) } else { sessions_core::jbool(n > 0) })]))
       return
     }
-    let token = sth_dd_register(key.as_cstr(), key.length())
+    let token = unsafe { sth_dd_register(key.as_cstr(), key.length()) }
     if self.slots.try_recv() is Ok(Some(_)) {
       if self.jobs.send(DedupJob::{ id: id, token: token, json: json, key: key }) { return }
       let _ = self.slots.send(0)
     }
-    sth_dd_finish(token)
+    unsafe { sth_dd_finish(token) }
     dedup_reply(id, dedup_report().error("dedup worker busy").json())
   } }
 }
@@ -93,14 +93,14 @@ fn run_dedup(jobs : Channel[DedupJob], slots : Channel[Int]) -> Unit {
   while true {
     let job = match jobs.recv() { Some(j) => j; None => return }
     let report = cache.round(dedup_args(job.json), job.key, job.token)
-    sth_dd_finish(job.token)
+    unsafe { sth_dd_finish(job.token) }
     let _ = slots.send(0)
     dedup_reply(job.id, report.json())
   }
 }
 
 pub fn DedupWorker::stop(self : DedupWorker) -> Unit {
-  let _ = sth_dd_cancel("".as_cstr(), 0, 1)
+  let _ = unsafe { sth_dd_cancel("".as_cstr(), 0, 1) }
   self.jobs.close()
 }
 
@@ -223,26 +223,26 @@ fn DedupCache::roots(self : DedupCache, j : base_codec::Json, token : Int64, r :
   let mut transient = ""
   let mut unsupported = false
   for i in 0..<paths.length() {
-    if sth_dd_stopped(token) != 0 { r.cancelled = true; r.phase = "cancelled"; return [] }
+    if (unsafe { sth_dd_stopped(token) }) != 0 { r.cancelled = true; r.phase = "cancelled"; return [] }
     let path = paths[i]
     if i > 0 && paths[i-1] == path { continue }
-    let fd = sth_dd_root(path.as_cstr(), bytes_data_ptr(meta))
+    let fd = unsafe { sth_dd_root(path.as_cstr(), bytes_data_ptr(meta)) }
     if fd < 0 {
-      let err = ptr_read_i64(bytes_data_ptr(meta), 0L)
+      let err = unsafe { ptr_read_i64(bytes_data_ptr(meta), 0L) }
       if err > 0L && transient == "" { transient = "probe root failed: errno=" + err.to_string() }
       continue
     }
-    let dev = ptr_read_i64(bytes_data_ptr(meta), 0L)
-    let block = ptr_read_i64(bytes_data_ptr(meta), 8L)
+    let dev = unsafe { ptr_read_i64(bytes_data_ptr(meta), 0L) }
+    let block = unsafe { ptr_read_i64(bytes_data_ptr(meta), 8L) }
     let status = match self.volumes.get(dev) {
       Some(ok) => if ok { 1 } else { 0 }
       None => {
-        let result = sth_dd_probe(fd, block)
+        let result = unsafe { sth_dd_probe(fd, block) }
         if result >= 0 { self.volumes[dev] = result == 1 }
         result
       }
     }
-    sth_dd_close(fd)
+    unsafe { sth_dd_close(fd) }
     if status == 1 { roots.push(DedupRoot::{ path: path, dev: dev, block: block }) }
     else if status == 0 { unsupported = true }
     else if transient == "" { transient = "probe failed: errno=" + (0-status).to_string() }
@@ -256,15 +256,15 @@ fn DedupCache::roots(self : DedupCache, j : base_codec::Json, token : Int64, r :
 
 fn DedupCache::round(self : DedupCache, j : base_codec::Json, key : String, token : Int64) -> DedupReport {
   let r = dedup_report()
-  if sth_dd_stopped(token) != 0 { r.cancelled = true; r.phase = "cancelled"; return r }
-  match sth_dd_platform() {
+  if (unsafe { sth_dd_stopped(token) }) != 0 { r.cancelled = true; r.phase = "cancelled"; return r }
+  match (unsafe { sth_dd_platform() }) {
     1 => return r.unsupported_fs("apfs-inplace-unsupported")
     2 => return r.unsupported_fs("unsupported-platform")
     _ => ()
   }
   let roots = self.roots(j, token, r)
   if roots.length() == 0 { return r }
-  r.before = sth_dd_free(roots[0].path.as_cstr())
+  r.before = unsafe { sth_dd_free(roots[0].path.as_cstr()) }
   let limits = dedup_limits(j, token)
   self.tick = self.tick + 1L
   let session = match self.sessions.get(key) {
@@ -286,6 +286,6 @@ fn DedupCache::round(self : DedupCache, j : base_codec::Json, key : String, toke
     }
     self.sessions[key] = session
   }
-  r.after = sth_dd_free(roots[0].path.as_cstr())
+  r.after = unsafe { sth_dd_free(roots[0].path.as_cstr()) }
   r
 }

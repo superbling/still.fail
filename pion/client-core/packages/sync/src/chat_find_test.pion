@@ -592,3 +592,58 @@ test "shareIn: a chat no one named is listed as a new chat, never with a blank t
   let named = share_in_row("ws/st1", "Maple", "c-1", Some(1), doc(" Plan "), "en")
   cf_must(present::cj_string(named, "title") == Some("Plan"), "named, as its list shows it: " + base_codec::json_stringify(named))
 }
+
+test "chat_find_mark_one skips rewriting already-dirty rows with unchanged last_active" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "acct-find-mark-guard")
+  let st = CF_WS + "/maple"
+  let cid = "c-guard"
+  for stmt in [
+    "CREATE TABLE cf_hits (kind TEXT NOT NULL)",
+    "CREATE TRIGGER cf_hits_upd AFTER UPDATE ON chat_find BEGIN INSERT INTO cf_hits VALUES ('u'); END",
+    "CREATE TRIGGER cf_hits_ins AFTER INSERT ON chat_find BEGIN INSERT INTO cf_hits VALUES ('i'); END",
+  ] {
+    match core.db.exec(stmt) {
+      sql::SqlResult::Ok(_) => ()
+      sql::SqlResult::Err(e) => panic("chat_find_test: setup: " + e.message)
+    }
+  }
+  let take_hits = fn() -> String {
+    let rows = match core.db.all("SELECT kind FROM cf_hits ORDER BY rowid", []) {
+      sql::SqlResult::Ok(r) => r
+      sql::SqlResult::Err(e) => panic("chat_find_test: hits: " + e.message)
+    }
+    let out : Array[String] = []
+    for row in rows { out.push(match row[0] { base_codec::Json::Str(v) => v; _ => "?" }) }
+    let _ = core.db.exec("DELETE FROM cf_hits")
+    out.join(",")
+  }
+  let row_state = fn() -> String {
+    let rows = match core.db.all("SELECT key, last_active FROM chat_find WHERE station = ? AND id = ?", [base_codec::json_str(st), base_codec::json_str(cid)]) {
+      sql::SqlResult::Ok(r) => r
+      sql::SqlResult::Err(e) => panic("chat_find_test: state: " + e.message)
+    }
+    cf_must(rows.length() == 1, "one row")
+    let k = match rows[0][0] { base_codec::Json::Str(v) => v; _ => "?" }
+    let la = base_codec::json_stringify(rows[0][1])
+    k + "@" + la
+  }
+  let mark = fn(la : Int64) -> Unit {
+    match store::chat_find_mark_one(sql::Burst::in_step(core.db), st, cid, la) {
+      sql::SqlResult::Ok(_) => ()
+      sql::SqlResult::Err(e) => panic("chat_find_test: mark: " + e.message)
+    }
+  }
+  mark(1000L)
+  cf_must(take_hits() == "i" && row_state() == "@1000", "missing row inserts")
+  mark(1000L)
+  cf_must(take_hits() == "" && row_state() == "@1000", "already dirty with same last_active skips write")
+  mark(2000L)
+  cf_must(take_hits() == "u" && row_state() == "@2000", "already dirty with new last_active updates")
+  let _ = core.db.run("UPDATE chat_find SET key = 'zh:3' WHERE station = ? AND id = ?", params=[base_codec::json_str(st), base_codec::json_str(cid)])
+  let _ = take_hits()
+  mark(2000L)
+  cf_must(take_hits() == "u" && row_state() == "@2000", "populated key with same last_active still marks dirty")
+  core.stop()
+}

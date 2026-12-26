@@ -1,0 +1,78 @@
+// A dismissal is also mirrored into device prefs. Undo travels only in the viewer's inbox.
+import "base_codec"
+import "effect"
+import "present"
+
+fn mfu_check(view : base_codec::Json, key : String, summary : Bool) -> Unit {
+  let mark = imt_mark(view, OPS_WS)
+  let count = if key == "" { "0" } else { "1" }
+  imt_must(ch_s(mark, "alert") == count && ch_s(mark, "badge") == count && ch_s(view, "badge") == count, "wrong counts: " + b6a_json(view))
+  let items = imt_items(view, OPS_WS)
+  if summary || key == "" {
+    imt_must(items.length() == 0, "unexpected items: " + b6a_json(mark))
+  } else {
+    imt_must(items.length() == 1 && ch_s(items[0], "failure") == key, "expected only " + key + ": " + b6a_json(mark))
+  }
+}
+
+test "workspaceMarks: undo restores a mirrored failure live and after reopening the account" {
+  let rt = effect::Runtime::new()
+  let (core, shell) = pcs_open(rt, 1)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  mis_put(core, DL_ST, [mis_fail("c8", 8, 5000L), mis_fail("c9", 9, 5000L)])
+  let key = DL_ST + "/c8@5000"
+  let other = DL_ST + "/c9@5000"
+  imt_ok(core, 1, "prefs.set", "{\"experimental\":{\"inbox\":true},\"failsGone\":{\"" + OPS_WS + "\":[\"" + other + "\"]}}")
+  let full = ch_topic(core, 2, "{\"topic\":\"workspaceMarks\"}")
+  let summary = ch_topic(core, 3, "{\"topic\":\"workspaceMarks\",\"summary\":true}")
+  mfu_check(full, key, false)
+  mfu_check(summary, key, true)
+  let _ = ops_frames(core)
+  let dismiss = "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + key + "\""
+  imt_ok(core, 4, "inbox.dismiss", dismiss + "}")
+  let gone = ops_frames(core)
+  let hidden = b6a_follow(full, gone, 2)
+  let empty = b6a_follow(summary, gone, 3)
+  mfu_check(hidden, "", false)
+  mfu_check(empty, "", true)
+  imt_ok(core, 5, "inbox.dismiss", dismiss + ",\"undo\":true}")
+  let restored = ops_frames(core)
+  mfu_check(b6a_follow(hidden, restored, 2), key, false)
+  mfu_check(b6a_follow(empty, restored, 3), key, true)
+  mfu_check(mis_view(core, true, dense=true), key, true)
+  dns_ok(core.db.flush_soon())
+  core.stop()
+  core.db.close()
+  let again = dk_open(rt, shell, FileStation::new())
+  again.set_viewer("lin@example.com", sub="u-alice")
+  mfu_check(mis_view(again, true), key, true)
+  mfu_check(mis_view(again, false), key, false)
+  let mirror = ch_at(dns_ok(again.current_prefs_doc()), ["failsGone", OPS_WS])
+  imt_must(base_codec::json_eq(mirror, present::ch_str_arr([other, key])), "changed device mirror: " + b6a_json(mirror))
+  shell.dispose()
+}
+
+test "workspaceMarks: canonical undo wins over a bare dismissal only for its viewer" {
+  let (core, shell) = pcs_open(effect::Runtime::new(), 1)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  mis_put(core, DL_ST, [mis_fail("c8", 8, 5000L), mis_fail("c9", 9, 5000L)])
+  let a = DL_ST + "/c8@5000"
+  let b = DL_ST + "/c9@5000"
+  core.membership.revoked.set(CH_WS_B, true)
+  imt_ok(core, 1, "prefs.set", "{\"failsGone\":{\"" + OPS_WS + "\":[\"" + a + "\",\"" + b + "\"],\"" + CH_WS_B + "\":[\"" + CH_WS_B + "/st1/c8@5000\"]}}")
+  dns_ok(core.db.flush_soon())
+  mis_state(core, [(a, false), ("fail:" + a, true), (b, true), ("fail:" + b, false)], [])
+  mfu_check(mis_view(core, false), a, false)
+  let _ = mis_same(core, "canonical undo")
+  let warm = shell.ran.length()
+  mfu_check(mis_view(core, true), a, true)
+  mfu_check(mis_view(core, false), a, false)
+  imt_must(shell.ran.length() == warm, "warm marks queried SQLite")
+  imt_must(!core.inbox_memo.shown.contains(CH_WS_B), "read inbox of a revoked workspace")
+  core.membership.account_sub = "u-bob"
+  mfu_check(mis_view(core, false), "", false)
+  core.membership.account_sub = "u-alice"
+  mis_state(core, [(b, true)], [])
+  mfu_check(mis_view(core, false), b, false)
+  shell.dispose()
+}

@@ -89,15 +89,6 @@ git -C "$work" config core.sparseCheckoutCone false
 /station/pnpm-lock.yaml
 /station/pnpm-workspace.yaml
 /station/tsconfig.json
-/station/src/*.ts
-/station/src/agents/runtime.ts
-/station/src/api/**
-/station/src/mesh/serve.ts
-/station/src/mesh/ws-records-routes.ts
-/station/src/move/routes.ts
-/station/src/ops/**
-/station/src/projects/organize.ts
-/station/src/read/runtime-view.ts
 /station/test/fixtures/vault-vectors.json
 /station/test/support/ops/**
 /web/*

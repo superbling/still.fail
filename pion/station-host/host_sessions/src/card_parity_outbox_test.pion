@@ -343,12 +343,12 @@ test "parity(card-outbox): CardOutcomeWorker asks sqlite_master once per schema 
   let restate_prepared = fn(_i : station_store::CardOutcome, _p : station_store::CardEditPrepared) -> Result[station_store::RestateResult, sql_db::SqlError] {
     Ok(station_store::RestateResult::AlreadyDone)
   }
-  let start_scan_fn = fn(_k : String, _i : station_store::CardOutcome) -> Bool { false }
+  let start_scan_fn = fn(_ : Option[Scope], _k : String, _i : station_store::CardOutcome) -> Bool { false }
 
   // 1. Absent steady-state: 5 idle ticks scan sqlite_master only once.
   let mut now = 1000L
   for _ in 0..<5 {
-    let delay = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+    let delay = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
     debug_assert(delay == CARD_OUTBOX_IDLE_MS, "absent idle delay")
     now = now + CARD_OUTBOX_IDLE_MS
   }
@@ -357,10 +357,10 @@ test "parity(card-outbox): CardOutcomeWorker asks sqlite_master once per schema 
   // 2. External connection installs outbox: detected on next tick, then cached across idle ticks.
   // Starting at cursor `"0"` with an empty queue clears `again` and sleeps IDLE_MS (no double scan).
   let _ = co_ok(station_store::install_card_outbox(ext), "ext install")
-  let d_first_present = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+  let d_first_present = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d_first_present == CARD_OUTBOX_IDLE_MS, "first empty tick at head sleeps IDLE_MS without double scan")
   for _ in 0..<4 {
-    let delay = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+    let delay = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
     debug_assert(delay == CARD_OUTBOX_IDLE_MS, "present empty idle delay")
     now = now + CARD_OUTBOX_IDLE_MS
   }
@@ -369,11 +369,11 @@ test "parity(card-outbox): CardOutcomeWorker asks sqlite_master once per schema 
 
   // 3. Row-only version bump (no DDL) is still detected.
   let _ = co_ok(ext.exec("UPDATE card_outbox_meta SET version=9 WHERE id=1"), "bump v9")
-  let d_err = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+  let d_err = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d_err == CARD_OUTBOX_RETRY_MS, "unsupported version retries")
   now = now + CARD_OUTBOX_RETRY_MS
   let _ = co_ok(ext.exec("UPDATE card_outbox_meta SET version=1 WHERE id=1"), "restore v1")
-  let d_ok = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+  let d_ok = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d_ok == CARD_OUTBOX_IDLE_MS, "restored v1 idle")
   now = now + CARD_OUTBOX_IDLE_MS
   debug_assert(master_queries == 2, "version re-check must not rescan sqlite_master")
@@ -387,7 +387,7 @@ test "parity(card-outbox): CardOutcomeWorker asks sqlite_master once per schema 
         base_codec::Json::Num(d, repr) => during = sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64())
         _ => ()
       }
-      let d_tx = worker.tick(t, now, restate_fn, restate_prepared, start_scan_fn)
+      let d_tx = worker.tick(t, now, restate_fn, restate_prepared, None, start_scan_fn)
       debug_assert(d_tx == CARD_OUTBOX_IDLE_MS, "tx drop sees absent")
       Err(sql_db::sql_error(1, "rollback drop"))
     },
@@ -405,12 +405,12 @@ test "parity(card-outbox): CardOutcomeWorker asks sqlite_master once per schema 
   }
   let _ = co_ok(station_store::save_with_card_outcome(ext, 7L, "card", "a", "adb", true, "{\"status\":\"granted\"}", fn(_t) { Ok(()) }), "enqueue ext")
   now = now + CARD_OUTBOX_IDLE_MS
-  let d_item = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+  let d_item = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d_item == 0L && restated == 1, "rolled-back drop did not poison cache; item restated")
 
   // 5. Partial table drop detected on schema bump.
   let _ = co_ok(ext.exec("DROP TABLE card_outbox_head"), "drop head")
-  let d_missing = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+  let d_missing = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d_missing == CARD_OUTBOX_RETRY_MS, "missing table retries")
 
   // 6. Dropping card_outbox_meta returns cleanly to cached absence.
@@ -418,7 +418,7 @@ test "parity(card-outbox): CardOutcomeWorker asks sqlite_master once per schema 
   now = now + CARD_OUTBOX_RETRY_MS
   let before_absent = master_queries
   for _ in 0..<3 {
-    let delay = worker.tick(db, now, restate_fn, restate_prepared, start_scan_fn)
+    let delay = worker.tick(db, now, restate_fn, restate_prepared, None, start_scan_fn)
     debug_assert(delay == CARD_OUTBOX_IDLE_MS, "post-drop absent idle")
     now = now + CARD_OUTBOX_IDLE_MS
   }
@@ -456,28 +456,28 @@ test "parity(card-outbox): empty wake scans once, non-zero cursor wraps on again
   let restate_prepared = fn(_i : station_store::CardOutcome, _p : station_store::CardEditPrepared) -> Result[station_store::RestateResult, sql_db::SqlError] {
     Ok(station_store::RestateResult::AlreadyDone)
   }
-  let start_scan_fn = fn(_k : String, _i : station_store::CardOutcome) -> Bool { false }
+  let start_scan_fn = fn(_ : Option[Scope], _k : String, _i : station_store::CardOutcome) -> Bool { false }
 
-  let d1 = worker.tick(db, 1000L, restate_fn, restate_prepared, start_scan_fn)
+  let d1 = worker.tick(db, 1000L, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d1 == CARD_OUTBOX_IDLE_MS, "empty wake at head sleeps IDLE_MS, got " + d1.to_string())
   debug_assert(head_queries == 1 && meta_queries == 1 && worker.installed_ok, "first tick checks meta once and heads once")
 
   worker.wake(2000L)
-  let d2 = worker.tick(db, 2000L, restate_fn, restate_prepared, start_scan_fn)
+  let d2 = worker.tick(db, 2000L, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d2 == CARD_OUTBOX_IDLE_MS, "second empty wake sleeps IDLE_MS, got " + d2.to_string())
   debug_assert(head_queries == 2, "second empty wake scans heads once, got " + head_queries.to_string())
   debug_assert(meta_queries == 1, "cached installed_ok skips card_outbox_meta version query, got " + meta_queries.to_string())
 
   worker.cursor = "5"
   worker.wake(3000L)
-  let d3 = worker.tick(db, 3000L, restate_fn, restate_prepared, start_scan_fn)
+  let d3 = worker.tick(db, 3000L, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d3 == 0L && worker.cursor == "0", "non-zero cursor with again wraps to head immediately")
-  let d4 = worker.tick(db, 3000L, restate_fn, restate_prepared, start_scan_fn)
+  let d4 = worker.tick(db, 3000L, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d4 == CARD_OUTBOX_IDLE_MS && head_queries == 4 && meta_queries == 1, "wrapped empty scan sleeps IDLE_MS without re-checking meta")
 
   let _ = co_ok(db.exec("DROP TABLE card_outbox_head"), "drop head")
   worker.wake(4000L)
-  let d5 = worker.tick(db, 4000L, restate_fn, restate_prepared, start_scan_fn)
+  let d5 = worker.tick(db, 4000L, restate_fn, restate_prepared, None, start_scan_fn)
   debug_assert(d5 == CARD_OUTBOX_RETRY_MS && !worker.installed_ok, "error resets installed_ok and retries")
 
   db.set_query_observer(None)

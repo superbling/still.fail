@@ -13,6 +13,7 @@
 // cc -Wall -Wextra -Werror -I<pion/client-core/packages/core_abi/native> core_app_calls_test.c <invar>/packages/host/native/linux_listen.c -lpthread
 // (add -fsanitize=address,undefined or -fsanitize=thread)
 #define PION_CORE_IN_PION_APP 1
+#define PION_CORE_APP_CALLS_TEST 1
 #include "core_secure_posix.c"
 
 #include <arpa/inet.h>
@@ -94,10 +95,59 @@ static int take(answer_t *a) {
   }
 }
 
-// Whether nothing is queued for a short while (a call still waiting, as it should).
-static int quiet(void) {
-  struct timespec t = {0, 150 * 1000 * 1000};
-  nanosleep(&t, NULL);
+typedef struct {
+  pthread_mutex_t lock;
+  pthread_cond_t more;
+  int count;
+} ev_t;
+
+static ev_t ev_enqueued = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
+static ev_t ev_waiter = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
+static ev_t ev_ended = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
+static ev_t ev_dropped = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
+
+static void ev_bump(ev_t *ev) {
+  pthread_mutex_lock(&ev->lock);
+  ev->count++;
+  pthread_cond_broadcast(&ev->more);
+  pthread_mutex_unlock(&ev->lock);
+}
+
+static int ev_count(ev_t *ev) {
+  pthread_mutex_lock(&ev->lock);
+  int n = ev->count;
+  pthread_mutex_unlock(&ev->lock);
+  return n;
+}
+
+static int ev_wait(ev_t *ev, int want) {
+  struct timespec deadline;
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += 5;
+  pthread_mutex_lock(&ev->lock);
+  int r = 0;
+  while (ev->count < want && r == 0) r = pthread_cond_timedwait(&ev->more, &ev->lock, &deadline);
+  int ok = ev->count >= want;
+  pthread_mutex_unlock(&ev->lock);
+  return ok;
+}
+
+static void on_enqueued(int lid) {
+  (void)lid;
+  ev_bump(&ev_enqueued);
+}
+static void on_waiter(int lid) {
+  (void)lid;
+  ev_bump(&ev_waiter);
+}
+static void on_ended(int lid) {
+  (void)lid;
+  ev_bump(&ev_ended);
+}
+static void on_dropped(void) { ev_bump(&ev_dropped); }
+
+// Whether nothing is queued right now (a call still waiting, as it should).
+static int none_queued(void) {
   int64_t n = 0;
   void *f = pion_core_secure_take(&n);
   if (!f) return 1;
@@ -206,13 +256,14 @@ static void listen_calls(void) {
   CHECK(take(&a) && a.id == 23 && a.kind == 2 && strstr(a.text, "in use"), "the port taken refused: %s", a.text);
 
   // two requests before any listen.next: kept, taken in order
+  int enq_before = ev_count(&ev_enqueued);
   int c1 = dial(port);
   say(c1, "GET /cb?state=one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  CHECK(ev_wait(&ev_enqueued, enq_before + 1), "first request queued");
   int c2 = dial(port);
-  struct timespec t = {0, 100 * 1000 * 1000};
-  nanosleep(&t, NULL);
   say(c2, "POST /cb HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 7\r\n\r\nstate=2");
-  CHECK(quiet(), "nothing said before a listen.next asks");
+  CHECK(ev_wait(&ev_enqueued, enq_before + 2), "second request queued");
+  CHECK(none_queued(), "nothing said before a listen.next asks");
   pion_core_listen_next(24, lid);
   CHECK(take(&a) && a.id == 24 && a.kind == 1 && strstr(a.text, "\"path\":\"/cb?state=one\"") && strstr(a.text, "\"method\":\"GET\""), "the first request: %s", a.text);
   int first = number_of(a.text, "request");
@@ -231,16 +282,19 @@ static void listen_calls(void) {
   CHECK(strstr(got, "404"), "404 heard: %s", got);
 
   // a listen.next waiting, woken by the next request
+  int w_before = ev_count(&ev_waiter);
   pion_core_listen_next(28, lid);
-  CHECK(quiet(), "listen.next waits");
+  CHECK(ev_count(&ev_waiter) == w_before + 1 && none_queued(), "listen.next waits");
   int c3 = dial(port);
   say(c3, "GET /later HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
   CHECK(take(&a) && a.id == 28 && a.kind == 1 && strstr(a.text, "/later"), "the waiting listen.next woken: %s", a.text);
   close(c3);
 
   // a listen.next waiting woken {"end":true} by listen.close; then at once
+  w_before = ev_count(&ev_waiter);
+  int ended_before = ev_count(&ev_ended);
   pion_core_listen_next(29, lid);
-  CHECK(quiet(), "listen.next waits again");
+  CHECK(ev_count(&ev_waiter) == w_before + 1 && none_queued(), "listen.next waits again");
   pion_core_listen_close(30, lid);
   int saw_end = 0, saw_close = 0;
   for (int i = 0; i < 2; i++) {
@@ -249,6 +303,7 @@ static void listen_calls(void) {
     if (a.id == 30 && !strcmp(a.text, "{}")) saw_close = 1;
   }
   CHECK(saw_end && saw_close, "close woke the waiting listen.next (%d) and was answered (%d)", saw_end, saw_close);
+  CHECK(ev_wait(&ev_ended, ended_before + 1), "listener closed");
   pion_core_listen_next(31, lid);
   CHECK(take(&a) && a.id == 31 && !strcmp(a.text, "{\"end\":true}"), "listen.next of one closed: %s", a.text);
 
@@ -259,10 +314,13 @@ static void listen_calls(void) {
   pion_core_listen_open(33, "::1", 3, 0);
   int have_v6 = take(&a) && a.id == 33 && a.kind == 0;
   int l3 = have_v6 ? number_of(a.text, "id") : -1;
+  w_before = ev_count(&ev_waiter);
+  ended_before = ev_count(&ev_ended);
   pion_core_listen_next(34, l2);
-  CHECK(quiet(), "waits");
+  CHECK(ev_count(&ev_waiter) == w_before + 1 && none_queued(), "waits");
   pion_core_listen_close_all();
   CHECK(take(&a) && a.id == 34 && !strcmp(a.text, "{\"end\":true}"), "close_all ended it: %s", a.text);
+  CHECK(ev_wait(&ev_ended, ended_before + (l3 > 0 ? 2 : 1)), "close_all finished ending listeners");
   pion_core_listen_next(35, l2);
   CHECK(take(&a) && a.id == 35 && !strcmp(a.text, "{\"end\":true}"), "ended");
   if (l3 > 0) {
@@ -279,13 +337,16 @@ static void listen_calls(void) {
       if (take(&a) && a.id == 100 + i && a.kind == 0) lids[opened++] = number_of(a.text, "id");
     }
     CHECK(opened == MANY, "%d listeners opened", opened);
+    w_before = ev_count(&ev_waiter);
+    ended_before = ev_count(&ev_ended);
     for (int i = 0; i < opened; i++) pion_core_listen_next(200 + i, lids[i]);
-    CHECK(quiet(), "all wait");
+    CHECK(ev_count(&ev_waiter) == w_before + opened && none_queued(), "all wait");
     pion_core_listen_close_all();
     int ends = 0;
     for (int i = 0; i < opened && take(&a); i++)
       if (a.id >= 200 && a.id < 200 + MANY && !strcmp(a.text, "{\"end\":true}")) ends++;
     CHECK(ends == opened, "close_all ended every one of %d: %d", opened, ends);
+    CHECK(ev_wait(&ev_ended, ended_before + opened), "close_all finished ending all listeners");
     pion_core_listen_next(300, lids[opened - 1]);
     CHECK(take(&a) && a.id == 300 && !strcmp(a.text, "{\"end\":true}"), "the last one ended too");
   }
@@ -294,13 +355,23 @@ static void listen_calls(void) {
   pion_core_listen_open(37, "127.0.0.1", 9, 0);
   CHECK(take(&a) && a.id == 37 && a.kind == 0, "a third listener");
   int l4 = number_of(a.text, "id");
+  w_before = ev_count(&ev_waiter);
+  ended_before = ev_count(&ev_ended);
+  int dropped_before = ev_count(&ev_dropped);
   pion_core_listen_next(38, l4);
+  CHECK(ev_count(&ev_waiter) == w_before + 1 && none_queued(), "stale-gen call waits");
   pion_core_secure_close();
   pion_core_listen_close_all();
-  CHECK(quiet(), "nothing answered of a generation before");
+  CHECK(ev_wait(&ev_ended, ended_before + 1), "third listener closed");
+  CHECK(ev_wait(&ev_dropped, dropped_before + 1), "stale-generation answer dropped");
+  CHECK(none_queued(), "nothing answered of a generation before");
 }
 
 int main(void) {
+  ca_test_on_enqueued = on_enqueued;
+  ca_test_on_waiter = on_waiter;
+  ca_test_on_ended = on_ended;
+  cs_test_on_dropped = on_dropped;
   kept_read();
   picked();
   listen_calls();

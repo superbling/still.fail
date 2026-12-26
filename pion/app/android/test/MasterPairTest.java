@@ -24,7 +24,8 @@ public final class MasterPairTest {
 
     private static KeyPair rsaPair() throws Exception {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
-        gen.initialize(2048);
+        // 1024-bit fixture keys keep CI fast (OAEP-SHA256 fits 32-byte AES keys); production generateMasterKeyPair uses 2048.
+        gen.initialize(1024);
         return gen.generateKeyPair();
     }
 

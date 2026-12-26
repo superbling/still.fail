@@ -16,7 +16,7 @@ The repository's side of its WebAssembly interpreter: the VM itself is `AFK-surf
 ## Fixtures
 
 - `tests/spec/*.bin` come only from `tests/gen/wast2bundle.py` over the upstream commits in `tests/spec/SOURCES.md`; never edit them by hand.
-- `bench/bench.wasm` is the build of its plugin source through binaryen `version_125`'s `wasm-opt` (`PION_WASM_OPT`, the command in the source's head); CI fails when they differ, so a bump of `pion/station/TOOLCHAIN` rebuilds it in the same change.
+- `bench/bench.wasm` is the build of its plugin source through binaryen `version_134.a`'s `wasm-opt` (`PION_WASM_OPT`, the command in the source's head); CI fails when they differ, so a bump of `pion/station/TOOLCHAIN` rebuilds it in the same change.
 - Performance claims come from `bench/compare.py` (interleaved runs, every checksum equal to `wasmi`'s) on an idle machine, never from a loaded one.
 
 ## Verify

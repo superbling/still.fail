@@ -43,6 +43,8 @@ test("the routes are the wrangler files' on the cloud's own hosts: the API's pat
   assert.equal(to("https://cloud.example/releases/station.json"), "api");
   assert.equal(to("https://cloud.example/"), "web");
   for (const at of ["i", "i/en", "ps", "ps/en"]) assert.equal(to(`https://cloud.example/${at}`), "api");
+  for (const at of ["privacy", "en/privacy", "privacy?a=1"]) assert.equal(to(`https://cloud.example/${at}`), "api");
+  assert.equal(to("https://cloud.example/terms"), "web");
   assert.equal(to("https://cloud.example/w/1/s/2"), "web");
   assert.equal(to("https://cloud.example/invite"), "web");
   assert.equal(to("https://admin.cloud.example/v1/admin/users"), "api");

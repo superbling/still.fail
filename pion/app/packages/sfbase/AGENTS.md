@@ -70,3 +70,9 @@
   `add_people_after_carried`): nobody joins, and no link is made, until its person said whether it goes, in a step
   of its own that asks nothing else; the cloud holds them to it for one that came meanwhile (`stations_changed`). One a person took out of a
   workspace never joins it by itself again, however late the asking: the cloud keeps which (`stations_taken_out`).
+- What can be done on a machine (a new terminal, a new browser tab, an end, a disconnect) is offered by what its station
+  said, in this run or last (`cap_said`, `new_tab_offered`), never by `open` or `control` alone: the core says these, the
+  person's role, of a station that refused them or said nothing too. What is listed there, and a new terminal, opens at
+  once, the core asking the station before it shows any of it, and never waits for another of its lists to be told. A
+  write is asked for only on its answer in this run (`is_confirmed_known`), and one that cannot go says why as it is
+  pressed (`station_wait_said`), never nothing.

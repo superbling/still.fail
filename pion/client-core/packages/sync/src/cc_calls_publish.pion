@@ -4,8 +4,13 @@
 // messages listed as the chat's page draws them (`views.ts` `listed`: `project_chat` of the entries given, nothing of
 // the page's own in them) and its people's pictures as the workspace has them (`previewShown`). Asked only of a
 // station the account may read now, while its workspace's permissions are not being confirmed again.
+//
+// Large chats (`max > PUBLISH_SYNC_MAX`) or requests that exceed a single turn slice run cooperatively via
+// `PublishPreviewQueue` + `publish_preview_turn` (driven by `core_runtime`'s `wake_upkeep`), mirroring `cache.usage`'s
+// `CacheUsageGoing` + `reply_later` pattern so foreground `core.held` stays bounded.
 
 import "base_codec"
+import "core_bus"
 import "i18n"
 import "present"
 import "protocol"
@@ -13,52 +18,576 @@ import "sql"
 import "store"
 import "views"
 
-/// `chat.publishPreview {station, thread, turn?}`.
-fn ClientCore::publish_preview(self : ClientCore, params : base_codec::Json) -> Result[base_codec::Json, protocol::CoreError] {
-  let p = read_params(self.lang, params, [
+/// Chats up to this highest sequence number run through `store::log_range` and may complete synchronously on entry
+/// when they fit inside `PUBLISH_SLICE_US`.
+let PUBLISH_SYNC_MAX : Int = 256
+/// SQLite rows fetched per `log_entry_page_after` page on large chats (Stage 0).
+let PUBLISH_READ_PAGE : Int = 128
+/// JSON rows parsed per cooperative step during Stage 0 (`ReadEntries`).
+let PUBLISH_PARSE_BATCH : Int = 32
+/// `TypedChatMessage` items converted to JSON per cooperative step during Stage 3 (`MessagesJson`).
+let PUBLISH_JSON_BATCH : Int = 32
+/// Cold exact Markdown AST parses per cooperative step during Stage 4 (`ExactMd`: provisional texts or cache misses).
+let PUBLISH_MD_BATCH : Int = 16
+/// Cooperative step yield budget (12 ms); tail cleanup and off-bus reply encoding run outside this budget.
+let PUBLISH_SLICE_US : Int64 = 12000L
+
+struct PublishPreviewReq {
+  id : Int64
+  epoch : Int64
+  auth_gen : Int
+  station : String
+  thread : Int
+  turn : Option[Double]
+  max_n : Int
+  use_range : Bool
+}
+
+struct PublishPreviewGoing {
+  req : PublishPreviewReq
+  mut stage : Int
+  // Stage 0: ReadEntries
+  mut after_n : Int
+  mut read_started : Bool
+  mut page_done : Bool
+  mut pending_rows : Array[(Int, String)]
+  mut parse_idx : Int
+  held : Array[base_codec::Json]
+  // Stage 1: HeldPreview
+  mut held_stepper : Option[present::HeldPreviewStepper]
+  mut answer : Option[base_codec::Json]
+  mut members : Array[base_codec::Json]
+  mut clock : present::PresentClock
+  mut origin : String
+  mut lang : String
+  // Stage 2: ProjectChat
+  mut project_stepper : Option[views::PublishProjectStepper]
+  mut drawn_view : Option[core_bus::TypedChatView]
+  // Stage 3: MessagesJson
+  mut msg_json_idx : Int
+  mut list : Array[base_codec::Json]
+  // Stage 4: ExactMd
+  mut provisional_texts : Map[String, Bool]
+  drawn_md : Map[String, base_codec::Json]
+  exact_md : Map[String, base_codec::Json]
+  missing_md_texts : Array[String]
+  mut exact_md_idx : Int
+  // Stage 5: PreviewShown
+  mut shown_stepper : Option[present::PreviewShownStepper]
+}
+
+fn PublishPreviewGoing::new(req : PublishPreviewReq, clock : present::PresentClock, origin : String, lang : String) -> PublishPreviewGoing {
+  PublishPreviewGoing::{
+    req,
+    stage: 0,
+    after_n: -1,
+    read_started: false,
+    page_done: req.max_n < 0,
+    pending_rows: [],
+    parse_idx: 0,
+    held: [],
+    held_stepper: None,
+    answer: None,
+    members: [],
+    clock,
+    origin,
+    lang,
+    project_stepper: None,
+    drawn_view: None,
+    msg_json_idx: 0,
+    list: [],
+    provisional_texts: Map::new(),
+    drawn_md: Map::new(),
+    exact_md: Map::new(),
+    missing_md_texts: [],
+    exact_md_idx: 0,
+    shown_stepper: None,
+  }
+}
+
+pub struct PublishPreviewQueue {
+  reqs : Array[PublishPreviewReq]
+  mut going : Option[PublishPreviewGoing]
+}
+
+pub fn PublishPreviewQueue::new() -> PublishPreviewQueue {
+  PublishPreviewQueue::{ reqs: [], going: None }
+}
+
+pub fn PublishPreviewQueue::clear(self : PublishPreviewQueue) -> Unit {
+  self.reqs.clear()
+  self.going = None
+}
+
+pub fn PublishPreviewQueue::pending(self : PublishPreviewQueue) -> Int {
+  self.reqs.length()
+}
+
+fn parse_publish_preview_params(lang : String, params : base_codec::Json) -> Result[(String, Int, Option[Double]), protocol::CoreError] {
+  let p = read_params(lang, params, [
     param("station", ParamKind::Str, ParamMode::Req),
     param("thread", ParamKind::U64, ParamMode::Req),
     param("turn", ParamKind::U64, ParamMode::Opt),
   ])?
   let st = st_str(p, "station").unwrap_or("")
   let th = match p.get("thread") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+  let turn = match p.get("turn") { Some(base_codec::Json::Num(n, _)) => Some(n); _ => None }
+  Ok((st, th, turn))
+}
+
+fn ClientCore::publish_preview_check_access(self : ClientCore, st : String) -> Option[protocol::CoreError] {
   if !self.can_read_station(st) {
-    return Err(self.gate_err())
+    return Some(self.gate_err())
   }
   if self.station_confirm_pending(st) {
-    return Err(ClientCore::pending_confirm_err())
+    return Some(ClientCore::pending_confirm_err())
   }
-  let held : Array[base_codec::Json] = []
+  None
+}
+
+fn ClientCore::publish_preview_step_once(
+  self : ClientCore,
+  going : PublishPreviewGoing,
+  yield_now : () -> Bool,
+) -> Result[Option[base_codec::Json], protocol::CoreError] {
+  let st = going.req.station
+  let th = going.req.thread
+  if going.stage == 0 {
+    if going.parse_idx >= going.pending_rows.length() {
+      if going.page_done {
+        let thread = match store::get_thread(self.db, st, th) {
+          sql::SqlResult::Ok(Some(t)) => match base_codec::json_parse(t.json) { base_codec::JsonParseResult::Ok(v) => v; _ => base_codec::json_obj([]) }
+          _ => base_codec::json_obj([])
+        }
+        let mark = i18n::tr(going.lang, "station.publish.hidden")
+        let title = views::chat_title_of(thread, going.lang)
+        going.held_stepper = Some(present::HeldPreviewStepper::new(going.held, title, mark, turn=going.req.turn))
+        going.pending_rows = []
+        going.parse_idx = 0
+        going.stage = 1
+        return Ok(None)
+      }
+      if going.req.use_range {
+        if going.read_started {
+          going.page_done = true
+          return Ok(None)
+        }
+        going.read_started = true
+        match store::log_range(self.db, "entry", st, th, 0, going.req.max_n) {
+          sql::SqlResult::Ok(rows) => {
+            going.pending_rows = rows
+            going.parse_idx = 0
+            going.page_done = true
+          }
+          sql::SqlResult::Err(e) => return Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
+        }
+      } else {
+        match store::log_entry_page_after(self.db, st, th, going.after_n, going.req.max_n, PUBLISH_READ_PAGE) {
+          sql::SqlResult::Ok(rows) => {
+            if rows.length() > 0 {
+              going.after_n = rows[rows.length() - 1].0
+            }
+            going.page_done = rows.length() < PUBLISH_READ_PAGE || going.after_n >= going.req.max_n
+            going.pending_rows = rows
+            going.parse_idx = 0
+          }
+          sql::SqlResult::Err(e) => return Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
+        }
+      }
+      if going.pending_rows.length() == 0 {
+        return Ok(None)
+      }
+    }
+    let mut did = 0
+    while going.parse_idx < going.pending_rows.length() {
+      let r = going.pending_rows[going.parse_idx]
+      going.parse_idx += 1
+      did += 1
+      match base_codec::json_parse(r.1) {
+        base_codec::JsonParseResult::Ok(v) => going.held.push(v)
+        base_codec::JsonParseResult::Err(_) => ()
+      }
+      if going.parse_idx < going.pending_rows.length() && (did >= PUBLISH_PARSE_BATCH || yield_now()) {
+        return Ok(None)
+      }
+    }
+    return Ok(None)
+  }
+  if going.stage == 1 {
+    let stepper = match going.held_stepper {
+      Some(s) => s
+      None => return Err(protocol::CoreError::{ code: "internal", message: "missing held preview stepper" })
+    }
+    match stepper.step(yield_now) {
+      None => return Ok(None)
+      Some(answer) => {
+        going.held_stepper = None
+        going.answer = Some(answer)
+        going.held.clear()
+        going.members = match self.lock_workspace_view(present::choose_scope_of(st)) {
+          Some(v) => match base_codec::json_get(v, "members") { Some(base_codec::Json::Arr(ms)) => ms; _ => [] }
+          None => []
+        }
+        let entries = present::preview_list_entries(answer)
+        let given : Array[(Int, base_codec::Json)] = []
+        for e in entries {
+          match base_codec::json_get(e, "n") {
+            Some(base_codec::Json::Num(n, _)) => given.push((n.to_int(), e))
+            _ => ()
+          }
+        }
+        let meta = match store::get_chat_by_thread(self.db, st, th) {
+          sql::SqlResult::Ok(Some(rec)) => match base_codec::json_parse(rec.json) { base_codec::JsonParseResult::Ok(v) => Some(v); _ => None }
+          _ => None
+        }
+        let host = self.own_topic_host()
+        let part = self.chat_overview(st)
+        let profile = self.chat_profile_reader(st, part)
+        match views::PublishProjectStepper::new(
+          self.db,
+          self.md_store_for(st),
+          st,
+          th,
+          host.viewer_email,
+          host.now_ms,
+          utc_offset_min=host.utc_offset_min,
+          lang=host.lang,
+          chat_meta=meta,
+          notices=Some(self.notice_context(st, part, profile)),
+          reads=self.chat_reads(st, host, part, profile),
+          given=Some(given),
+          md_batch=views::PROJECT_CHAT_MD_BATCH,
+        ) {
+          sql::SqlResult::Ok(ps) => {
+            going.project_stepper = Some(ps)
+            going.stage = 2
+            return Ok(None)
+          }
+          sql::SqlResult::Err(e) => return Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
+        }
+      }
+    }
+  }
+  if going.stage == 2 {
+    let ps = match going.project_stepper {
+      Some(s) => s
+      None => return Err(protocol::CoreError::{ code: "internal", message: "missing project stepper" })
+    }
+    match ps.step(yield_now) {
+      sql::SqlResult::Err(e) => return Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
+      sql::SqlResult::Ok(None) => return Ok(None)
+      sql::SqlResult::Ok(Some(j)) => {
+        going.provisional_texts = ps.provisional_texts()
+        going.project_stepper = None
+        going.drawn_view = Some(self.with_vault_cards(present::chat_drawn(j), st))
+        going.msg_json_idx = 0
+        going.stage = 3
+        return Ok(None)
+      }
+    }
+  }
+  if going.stage == 3 {
+    let view = match going.drawn_view {
+      Some(v) => v
+      None => return Err(protocol::CoreError::{ code: "internal", message: "missing drawn view" })
+    }
+    let total = view.messages.items.length()
+    if going.msg_json_idx < total {
+      let chunk = present::typed_chat_messages_json_range(view, going.msg_json_idx, PUBLISH_JSON_BATCH)
+      for item in chunk {
+        going.list.push(item)
+      }
+      going.msg_json_idx += chunk.length()
+      if going.msg_json_idx < total {
+        return Ok(None)
+      }
+    }
+    going.drawn_view = None
+    for m in going.list {
+      if present::cj_string(m, "authorKind") != Some("agent") { continue }
+      if present::cj_string(m, "text") is Some(t) && t.length() > 0 && !going.provisional_texts.contains(t) {
+        if base_codec::json_get(m, "md") is Some(md) && md is base_codec::Json::Arr(_) {
+          going.drawn_md.set(t, md)
+        }
+      }
+    }
+    let answer = match going.answer {
+      Some(a) => a
+      None => return Err(protocol::CoreError::{ code: "internal", message: "missing preview answer" })
+    }
+    let seen : Map[String, Bool] = Map::new()
+    match base_codec::json_get(answer, "entries") {
+      Some(base_codec::Json::Arr(es)) => {
+        for e in es {
+          if present::cj_string(e, "authorKind") != Some("agent") { continue }
+          if present::cj_string(e, "text") is Some(t) && t.length() > 0 {
+            if (going.provisional_texts.contains(t) || !going.drawn_md.contains(t)) && !seen.contains(t) {
+              seen.set(t, true)
+              going.missing_md_texts.push(t)
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    going.exact_md_idx = 0
+    going.stage = 4
+    return Ok(None)
+  }
+  if going.stage == 4 {
+    if going.exact_md_idx < going.missing_md_texts.length() {
+      let trees = self.md_store_for(st).trees()
+      let origin = going.origin
+      let mut did = 0
+      while going.exact_md_idx < going.missing_md_texts.length() {
+        let text = going.missing_md_texts[going.exact_md_idx]
+        going.exact_md_idx += 1
+        did += 1
+        let tree = match trees.peek(text) { Some(t) => t; None => views::parse_md_ast(text) }
+        going.exact_md.set(text, views::md_for_origin(tree, origin))
+        if going.exact_md_idx < going.missing_md_texts.length() && (did >= PUBLISH_MD_BATCH || yield_now()) {
+          return Ok(None)
+        }
+      }
+      return Ok(None)
+    }
+    going.missing_md_texts.clear()
+    let answer = match going.answer {
+      Some(a) => a
+      None => return Err(protocol::CoreError::{ code: "internal", message: "missing preview answer" })
+    }
+    let prov_texts = going.provisional_texts
+    let drawn_md = going.drawn_md
+    let exact_md = going.exact_md
+    let origin = going.origin
+    let trees = self.md_store_for(st).trees()
+    let md_of = fn(text : String) -> base_codec::Json {
+      if text.length() == 0 { return base_codec::json_arr([]) }
+      if !prov_texts.contains(text) && drawn_md.get(text) is Some(md) { return md }
+      if exact_md.get(text) is Some(md) { return md }
+      let tree = match trees.peek(text) { Some(t) => t; None => views::parse_md_ast(text) }
+      views::md_for_origin(tree, origin)
+    }
+    going.shown_stepper = Some(present::PreviewShownStepper::new(answer, going.clock, going.members, going.list, origin=origin, md_of=Some(md_of)))
+    going.answer = None
+    going.members = []
+    going.list = []
+    going.stage = 5
+    return Ok(None)
+  }
+  let shown = match going.shown_stepper {
+    Some(s) => s
+    None => return Err(protocol::CoreError::{ code: "internal", message: "missing preview shown stepper" })
+  }
+  match shown.step(yield_now) {
+    None => {
+      if shown.entries_done() && (going.drawn_md.length() > 0 || going.exact_md.length() > 0 || going.provisional_texts.length() > 0) {
+        going.drawn_md.clear()
+        going.exact_md.clear()
+        going.provisional_texts.clear()
+      }
+      Ok(None)
+    }
+    Some(res) => {
+      going.shown_stepper = None
+      going.drawn_md.clear()
+      going.exact_md.clear()
+      going.provisional_texts.clear()
+      Ok(Some(res))
+    }
+  }
+}
+
+/// Synchronous oracle used by existing tests and benchmarks (`publish_preview_perf_test.pion`).
+/// Runs the exact same stepped state machine with `yield_now = fn() { false }`.
+fn ClientCore::publish_preview(self : ClientCore, params : base_codec::Json) -> Result[base_codec::Json, protocol::CoreError] {
+  let (st, th, turn) = parse_publish_preview_params(self.lang, params)?
+  if self.publish_preview_check_access(st) is Some(e) {
+    return Err(e)
+  }
   let max = match store::log_max_n(self.db, "entry", st, th) {
     sql::SqlResult::Ok(max) => max
     sql::SqlResult::Err(e) => return Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
   }
-  let rows = if max < 0 { [] } else {
-    match store::log_range(self.db, "entry", st, th, 0, max) {
-      sql::SqlResult::Ok(rows) => rows
-      sql::SqlResult::Err(e) => return Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
+  let req = PublishPreviewReq::{
+    id: 0L,
+    epoch: self.account_epoch,
+    auth_gen: self.auth.workspace_auth_gen(present::choose_scope_of(st)),
+    station: st,
+    thread: th,
+    turn,
+    max_n: max,
+    use_range: true,
+  }
+  let going = PublishPreviewGoing::new(req, self.station_clock(), self.cloud_origin, self.lang)
+  let never = fn() -> Bool { false }
+  while true {
+    match self.publish_preview_step_once(going, never) {
+      Err(e) => return Err(e)
+      Ok(Some(res)) => return Ok(res)
+      Ok(None) => ()
     }
   }
-  for r in rows {
-    match base_codec::json_parse(r.1) {
-      base_codec::JsonParseResult::Ok(v) => held.push(v)
-      base_codec::JsonParseResult::Err(_) => ()
+  Err(protocol::CoreError::{ code: "internal", message: "unreachable" })
+}
+
+/// Entrypoint for RPC `chat.publishPreview {station, thread, turn?}`: small chats (`max <= PUBLISH_SYNC_MAX`) with an
+/// empty queue take the synchronous fast path (matching `runtime_steps_test.pion` SQL) inside a `PUBLISH_SLICE_US`
+/// budget; anything larger or spilling past the slice is queued for `publish_preview_turn` via `wake_upkeep`.
+fn ClientCore::call_publish_preview(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let (st, th, turn) = match parse_publish_preview_params(self.lang, params) {
+    Ok(v) => v
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  if self.publish_preview_check_access(st) is Some(e) {
+    return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let max = match store::log_max_n(self.db, "entry", st, th) {
+    sql::SqlResult::Ok(max) => max
+    sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+  }
+  let use_range = max <= PUBLISH_SYNC_MAX
+  let req = PublishPreviewReq::{
+    id,
+    epoch: self.account_epoch,
+    auth_gen: self.auth.workspace_auth_gen(present::choose_scope_of(st)),
+    station: st,
+    thread: th,
+    turn,
+    max_n: max,
+    use_range,
+  }
+  if self.publish_preview.reqs.length() == 0 && use_range {
+    let going = PublishPreviewGoing::new(req, self.station_clock(), self.cloud_origin, self.lang)
+    let start_us = self.spent_now_us()
+    let spent = fn() -> Bool { self.spent_now_us() - start_us >= PUBLISH_SLICE_US }
+    while true {
+      match self.publish_preview_step_once(going, spent) {
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+        Ok(Some(res)) => return Some(protocol::CoreEvent::Ok(id, res, None))
+        Ok(None) => if spent() {
+          self.publish_preview.reqs.push(req)
+          self.publish_preview.going = Some(going)
+          return None
+        }
+      }
     }
   }
-  let thread = match store::get_thread(self.db, st, th) {
-    sql::SqlResult::Ok(Some(t)) => match base_codec::json_parse(t.json) { base_codec::JsonParseResult::Ok(v) => v; _ => base_codec::json_obj([]) }
-    _ => base_codec::json_obj([])
+  self.publish_preview.reqs.push(req)
+  None
+}
+
+/// Abort queued or in-flight `chat.publishPreview` requests invalidated by `cache.clear` (`Some(st), Some(th)`)
+/// or `cache.clearAll` (`None, None`) so a mid-read clear cannot return a truncated `Ok` preview.
+fn ClientCore::abort_publish_preview_for(self : ClientCore, station : Option[String], thread : Option[Int]) -> Unit {
+  if self.publish_preview.reqs.length() == 0 {
+    self.publish_preview.going = None
+    return
   }
-  let mark = i18n::tr(self.lang, "station.publish.hidden")
-  let turn = match p.get("turn") { Some(base_codec::Json::Num(n, _)) => Some(n); _ => None }
-  let answer = present::held_preview_of(held, views::chat_title_of(thread, self.lang), mark, turn=turn)
-  let members = match self.lock_workspace_view(present::choose_scope_of(st)) {
-    Some(v) => match base_codec::json_get(v, "members") { Some(base_codec::Json::Arr(ms)) => ms; _ => [] }
-    None => []
+  let active_id = match self.publish_preview.going {
+    Some(g) => Some(g.req.id)
+    None => None
   }
-  let list = self.publish_listed(st, th, present::preview_list_entries(answer))
-  let md_of = self.publish_markdown(st, th, list)
-  Ok(present::preview_shown(answer, self.station_clock(), members, list, origin=self.cloud_origin, md_of=Some(md_of)))
+  let mut active_dropped = false
+  let kept : Array[PublishPreviewReq] = []
+  for req in self.publish_preview.reqs {
+    let matched = match (station, thread) {
+      (None, _) => true
+      (Some(st), Some(th)) => req.station == st && req.thread == th
+      (Some(st), None) => req.station == st
+    }
+    if matched {
+      if active_id == Some(req.id) { active_dropped = true }
+      self.reply_later(protocol::CoreEvent::Err(req.id, protocol::CoreError::{
+        code: "cache_cleared",
+        message: i18n::tr(self.lang, "core-misc.call.publish_preview_cleared"),
+      }))
+    } else {
+      kept.push(req)
+    }
+  }
+  self.publish_preview.reqs.clear()
+  for req in kept {
+    self.publish_preview.reqs.push(req)
+  }
+  if active_dropped || kept.length() == 0 {
+    self.publish_preview.going = None
+  }
+}
+
+/// Drive the queued `chat.publishPreview` requests cooperatively (one bounded slice per call, always advancing at least
+/// one atomic step even when `yield_now()` stays `true`). Returns `true` when work was done or replies were emitted.
+pub fn ClientCore::publish_preview_turn(self : ClientCore, yield_now~ : () -> Bool = fn() -> Bool { false }) -> Bool {
+  if self.publish_preview.reqs.length() == 0 {
+    self.publish_preview.going = None
+    return false
+  }
+  let mut told = false
+  let kept : Array[PublishPreviewReq] = []
+  let active_id = match self.publish_preview.going {
+    Some(g) => Some(g.req.id)
+    None => None
+  }
+  let mut active_dropped = false
+  for req in self.publish_preview.reqs {
+    if req.epoch != self.account_epoch || req.auth_gen != self.auth.workspace_auth_gen(present::choose_scope_of(req.station)) {
+      told = true
+      if active_id == Some(req.id) { active_dropped = true }
+      self.reply_later(protocol::CoreEvent::Err(req.id, protocol::CoreError::{ code: "auth_stale", message: i18n::tr(self.lang, "core-misc.auth.stale") }))
+    } else if self.publish_preview_check_access(req.station) is Some(e) {
+      told = true
+      if active_id == Some(req.id) { active_dropped = true }
+      self.reply_later(protocol::CoreEvent::Err(req.id, e))
+    } else {
+      kept.push(req)
+    }
+  }
+  self.publish_preview.reqs.clear()
+  if active_dropped {
+    self.publish_preview.going = None
+  }
+  if kept.length() == 0 {
+    self.publish_preview.going = None
+    return told
+  }
+  for req in kept {
+    self.publish_preview.reqs.push(req)
+  }
+  let head = self.publish_preview.reqs[0]
+  let going = match self.publish_preview.going {
+    Some(g) if g.req.id == head.id && g.req.epoch == head.epoch && g.req.auth_gen == head.auth_gen => g
+    _ => {
+      let g = PublishPreviewGoing::new(head, self.station_clock(), self.cloud_origin, self.lang)
+      self.publish_preview.going = Some(g)
+      g
+    }
+  }
+  let start_us = self.spent_now_us()
+  let spent = fn() -> Bool {
+    yield_now() || self.spent_now_us() - start_us >= PUBLISH_SLICE_US
+  }
+  while true {
+    match self.publish_preview_step_once(going, spent) {
+      Err(e) => {
+        let _ = self.publish_preview.reqs.remove(0)
+        self.publish_preview.going = None
+        self.reply_later(protocol::CoreEvent::Err(head.id, e))
+        return true
+      }
+      Ok(Some(res)) => {
+        let _ = self.publish_preview.reqs.remove(0)
+        self.publish_preview.going = None
+        self.reply_later(protocol::CoreEvent::Ok(head.id, res, None))
+        return true
+      }
+      Ok(None) => {
+        if spent() {
+          return true
+        }
+      }
+    }
+  }
+  true
 }
 
 // The list outlives tree cache eviction. A queued refresh means it may contain
@@ -115,10 +644,7 @@ fn ClientCore::publish_listed(self : ClientCore, st : String, th : Int, entries 
     given=Some(given),
   ) {
     sql::SqlResult::Ok(j) =>
-    match base_codec::json_get(present::typed_to_json(self.with_vault_cards(present::chat_drawn(j), st)), "messages") {
-      Some(base_codec::Json::Arr(ms)) => ms
-      _ => []
-    }
+    present::typed_chat_messages_json_range(self.with_vault_cards(present::chat_drawn(j), st), 0, j.messages.items.length())
     sql::SqlResult::Err(_) => []
   }
 }

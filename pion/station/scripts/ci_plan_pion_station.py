@@ -8,13 +8,8 @@ Given newline-separated (or `--nul`) changed repo-relative paths on stdin, emits
   run_pion_base_unit     pion/base unit tests
   run_pion_unit          run_pion_station_unit || run_pion_base_unit
   run_build_linux        build-linux (C shims, stillfail-pion-linux-x64, readops harness, dedup contracts)
-  gate_data_2_workers_sqlite  gate-data-2-workers-sqlite (W7-A front + data-2 mb-reader-* + read-tail, then
-                         footprint/memory/packed/builders/usage/contracts)
-  gate_data_1_replica    gate-data-1-replica (W7 data-1 + locator + search + replica)
-  gate_w8_sessions_1     gate-w8-sessions-1 (hub/handover/actor W8 sessions)
-  gate_w7_w8_sessions    gate-w7-w8-sessions (served-programs, agent drivers, jobs/remote/live)
-  need_gate_natives      gate_w8_sessions_1 || gate_w7_w8_sessions
-  any_gate               any of the 4 gate_* jobs enabled
+  gate_reader_parity     gate-reader-parity (pion/station-host/tests/e2e suites of stillfail-pion alone)
+  any_gate               any gate_* job enabled
 
 Modes:
   --all    Enable every key (workflow_dispatch, or git diff fallback).
@@ -23,10 +18,9 @@ Modes:
 
 Which gates a JS/TS file outside `station/` feeds is derived from the repository,
 never from hand-written path prefixes (which drift when shared files move): the
-static relative import closure of every gate test routes to that test's gates, and
-the closure of every `station/src` file (the station processes gate tests spawn,
-not always import) routes to all gates. Changed paths nothing reaches and no rule
-names (docs, other apps) do not widen the plan.
+static relative import closure of every gate test routes to that test's gates.
+Changed paths nothing reaches and no rule names (docs, other apps) do not widen
+the plan.
 """
 from __future__ import annotations
 
@@ -49,10 +43,7 @@ from pathlib import Path
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 GATE_JOB_TO_KEY = {
-    "gate-data-2-workers-sqlite": "gate_data_2_workers_sqlite",
-    "gate-data-1-replica": "gate_data_1_replica",
-    "gate-w8-sessions-1": "gate_w8_sessions_1",
-    "gate-w7-w8-sessions": "gate_w7_w8_sessions",
+    "gate-reader-parity": "gate_reader_parity",
 }
 
 ALL_GATE_KEYS = tuple(GATE_JOB_TO_KEY.values())
@@ -62,11 +53,7 @@ ALL_OUTPUT_KEYS = (
     "run_pion_base_unit",
     "run_pion_unit",
     "run_build_linux",
-    "gate_data_2_workers_sqlite",
-    "gate_data_1_replica",
-    "gate_w8_sessions_1",
-    "gate_w7_w8_sessions",
-    "need_gate_natives",
+    "gate_reader_parity",
     "any_gate",
 )
 
@@ -92,10 +79,7 @@ CACHE_WARM_PATHS = frozenset({
 })
 PR_REUSE_JOB_KEYS = (
     ("run_build_linux", "build-linux"),
-    ("gate_data_2_workers_sqlite", "gate-data-2-workers-sqlite"),
-    ("gate_data_1_replica", "gate-data-1-replica"),
-    ("gate_w8_sessions_1", "gate-w8-sessions-1"),
-    ("gate_w7_w8_sessions", "gate-w7-w8-sessions"),
+    ("gate_reader_parity", "gate-reader-parity"),
 )
 
 BUILD_AND_GATES_EXACT = frozenset({
@@ -110,7 +94,7 @@ BUILD_AND_GATES_PREFIXES = (
     "client/shell/",
 )
 
-# Wasm and vendored assets gate tests and the station load by path (`readFileSync`,
+# Wasm and vendored assets gate tests load by path (`readFileSync`,
 # `WebAssembly.compile`), not by an import statement the closure sees.
 NON_IMPORT_ASSET_PREFIXES = (
     "vendor/",
@@ -205,7 +189,7 @@ def _is_pion_station_doc(p: str) -> bool:
 
 
 def parse_workflow_gate_tests(workflow_text: str) -> dict[str, set[str]]:
-    """Parse `.github/workflows/pion-station.yml` for `station/test/*.test.ts` per gate job."""
+    """Parse `.github/workflows/pion-station.yml` for the test files each gate job runs."""
     mapping: dict[str, set[str]] = {}
     current_key: str | None = None
     in_jobs = False
@@ -237,7 +221,6 @@ def _enable_all_gates(out: dict[str, bool]) -> None:
 
 def _finalize(out: dict[str, bool]) -> dict[str, bool]:
     out["run_pion_unit"] = out["run_pion_station_unit"] or out["run_pion_base_unit"]
-    out["need_gate_natives"] = out["gate_w8_sessions_1"] or out["gate_w7_w8_sessions"]
     out["any_gate"] = any(out[k] for k in ALL_GATE_KEYS)
     return out
 
@@ -341,10 +324,9 @@ def build_gate_import_map(
     gate_tests: dict[str, set[str]],
     repo_root: Path,
 ) -> dict[str, set[str]] | None:
-    """Map each repo path to the gates whose tests (or spawned station) load it; None means fail open."""
+    """Map each repo path to the gates whose tests load it; None means fail open."""
     repo_root = repo_root.resolve()
-    station_src = repo_root / "station" / "src"
-    if not repo_root.is_dir() or not station_src.is_dir():
+    if not repo_root.is_dir():
         return None
     graph = _ImportGraph(repo_root)
     deps: dict[str, set[str]] = {}
@@ -353,17 +335,6 @@ def build_gate_import_map(
             return None
         for dep in graph.closure([test_path]):
             deps.setdefault(dep, set()).update(gates)
-    station_entries: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(station_src):
-        dirnames[:] = [d for d in dirnames if d != "node_modules"]
-        for name in filenames:
-            if os.path.splitext(name)[1] in SOURCE_SUFFIXES:
-                rel = _repo_rel(os.path.join(dirpath, name), graph.root)
-                if rel is not None:
-                    station_entries.append(rel)
-    for dep in graph.closure(station_entries):
-        if not dep.startswith("station/"):
-            deps.setdefault(dep, set()).update(ALL_GATE_KEYS)
     return deps
 
 
@@ -555,7 +526,7 @@ def plan(
             continue
 
         if p in gate_deps and not p.startswith(IMPORT_MAP_EXEMPT_PREFIXES):
-            # Loaded by these gates' tests or by the station they spawn; later rules may widen.
+            # Loaded by these gates' tests; later rules may widen.
             for k in gate_deps[p]:
                 out[k] = True
             matched_any_known = True
@@ -584,9 +555,8 @@ def plan(
             matched_any_known = True
             continue
 
-        if p.startswith(("station/native/", "pion/runner/", "pion/launcher/")):
-            out["gate_w8_sessions_1"] = True
-            out["gate_w7_w8_sessions"] = True
+        if p.startswith("station/native/"):
+            # Native parts no gate test runs: the gates take the prebuilt pion-reader alone.
             matched_any_known = True
             continue
 
@@ -609,7 +579,7 @@ def plan(
             continue
 
         if p.startswith("station/"):
-            # Any station source, test helper, or unlisted station file: run all 4 gates using
+            # Any station test helper or unlisted station file: run every gate using
             # prebuilt pion-reader (skipping pionc unit tests and build-linux).
             _enable_all_gates(out)
             matched_any_known = True

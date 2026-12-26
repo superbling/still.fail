@@ -1,0 +1,219 @@
+// Multi-slot deferred `device/choice` hydration (`login_sessions.pion` `try_hydrate_device_choice`).
+
+import "base_codec"
+
+fn dch_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("device_choice_hydrate_slots_test: " + msg)
+  }
+}
+
+fn dch_doc_text(sess : RuntimeSession) -> String {
+  match sess.core.device_choice_doc() {
+    Some(doc) => base_codec::json_stringify(doc)
+    None => ""
+  }
+}
+
+fn dch_pending_choice_gets(h : Harness) -> Int {
+  let mut gets = 0
+  for c in h.held {
+    if !c.taken && c.op == "storage.get" && opt_str_param(c.args, "key") == Some("device/choice") {
+      gets += 1
+    }
+  }
+  gets
+}
+
+test "device/choice hydrate slots: hydrating from primary updates sibling slots and replays sibling pendingMe" {
+  let h = Harness::new()
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let dev = sl_session(h, p, [p, c])
+  dev.core.set_device_choice_unread()
+  let sibling = sl_open(h, dev, c.sub)
+  dch_must(!dev.core.device_choice_read() && !sibling.core.device_choice_read(), "both slots start with device/choice unread")
+  dch_must(
+    dev.core.membership.role_of(SL_WC).is_none() && sibling.core.membership.role_of(SL_WC).is_none(),
+    "neither slot has a role in SL_WC before hydration",
+  )
+  try_hydrate_device_choice(dev)
+  let _ = h.rt.run_ready()
+  let choice = "{\"last\":\"kept\",\"pendingMe\":{\"" + c.sub + "\":" + sl_me(c, [SL_WC]) + "},\"pendingMeSessions\":{\"" + c.sub + "\":\"" + c.session + "\"}}"
+  reply_storage(h, "device/choice", Some(choice.to_bytes()))
+  dch_must(dev.core.device_choice_read() && sibling.core.device_choice_read(), "both primary and sibling slots become hydrated")
+  dch_must(
+    sibling.core.membership.role_of(SL_WC) == Some("owner") && dev.core.membership.role_of(SL_WC).is_none(),
+    "sibling slot replays pendingMe from hydrated device/choice while primary stays None",
+  )
+  let _ = dev.core.keep_device_choice("localSpace", base_codec::json_bool(true))
+  dch_must(
+    dch_doc_text(sibling).contains("\"localSpace\":true"),
+    "subsequent device/choice writes propagate to hydrated sibling: " + dch_doc_text(sibling),
+  )
+  stop_runtime_session(dev)
+  set_current_session(None)
+}
+
+test "device/choice hydrate slots: hydrating from secondary slot also hydrates primary and merges dirty writes from both" {
+  let h = Harness::new()
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let dev = sl_session(h, p, [p, c])
+  dev.core.set_device_choice_unread()
+  let sibling = sl_open(h, dev, c.sub)
+  let _ = dev.core.keep_device_choice("devDirty", base_codec::json_bool(true))
+  let _ = sibling.core.keep_device_choice("sibDirty", base_codec::json_bool(true))
+  try_hydrate_device_choice(sibling)
+  let _ = h.rt.run_ready()
+  reply_storage(h, "device/choice", Some("{\"last\":\"kept\"}".to_bytes()))
+  dch_must(dev.core.device_choice_read() && sibling.core.device_choice_read(), "secondary hydration marks primary and sibling read")
+  let dev_doc = dch_doc_text(dev)
+  let sib_doc = dch_doc_text(sibling)
+  dch_must(
+    dev_doc.contains("\"last\":\"kept\"") && dev_doc.contains("\"devDirty\":true") && dev_doc.contains("\"sibDirty\":true"),
+    "primary holds merged device/choice from disk and both slots: " + dev_doc,
+  )
+  dch_must(
+    sib_doc.contains("\"last\":\"kept\"") && sib_doc.contains("\"devDirty\":true") && sib_doc.contains("\"sibDirty\":true"),
+    "sibling holds merged device/choice from disk and both slots: " + sib_doc,
+  )
+  stop_runtime_session(dev)
+  set_current_session(None)
+}
+
+test "device/choice hydrate slots: concurrent hydration across slots issues a single storage.get" {
+  let h = Harness::new()
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let dev = sl_session(h, p, [p, c])
+  dev.core.set_device_choice_unread()
+  let sibling = sl_open(h, dev, c.sub)
+  try_hydrate_device_choice(dev)
+  try_hydrate_device_choice(sibling)
+  let _ = h.rt.run_ready()
+  let gets = dch_pending_choice_gets(h)
+  dch_must(gets == 1, "expected 1 device/choice storage.get across slots, got " + gets.to_string())
+  reply_storage(h, "device/choice", None)
+  dch_must(dev.core.device_choice_read() && sibling.core.device_choice_read(), "absent device/choice hydrates both slots")
+  stop_runtime_session(dev)
+  set_current_session(None)
+}
+
+test "device/choice hydrate slots: primary signout during in-flight read still hydrates promoted primary and remaining slots without duplicate or re-entrant reads" {
+  let h = Harness::new()
+  let a = sl_account("a")
+  let b = sl_account("b")
+  let c = sl_account("c")
+  let dev = sl_session(h, a, [a, b, c])
+  dev.core.set_device_choice_unread()
+  let bs = sl_open(h, dev, b.sub)
+  let cs = sl_open(h, dev, c.sub)
+  dch_must(!dev.core.device_choice_read() && !bs.core.device_choice_read() && !cs.core.device_choice_read(), "all three slots start unread")
+  dch_must(bs.core.membership.role_of(SL_WC).is_none(), "b has no role in SL_WC before hydration")
+  try_hydrate_device_choice(dev)
+  let _ = h.rt.run_ready()
+  let orig = match h.take_storage_get("device/choice") {
+    Some(call) => call
+    None => panic("expected pending device/choice storage.get")
+  }
+  dch_must(dch_pending_choice_gets(h) == 0, "expected exactly 1 device/choice storage.get before sign-out")
+  let _ = bs.core.keep_device_choice("bDirty", base_codec::json_bool(true))
+  let _ = cs.core.keep_device_choice("cDirty", base_codec::json_bool(true))
+  // Sign out primary A while A's device/choice read is pending; B becomes the live primary.
+  send(h, dev, "{\"id\":41,\"call\":\"auth.signOut\",\"params\":{\"account\":\"" + a.sub + "\"}}")
+  h.reply(so_logout(h), 204, "")
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(bs)
+  dch_must(dev.stopped && is_primary_slot(bs) && !bs.stopped && !cs.stopped, "a retired and b promoted to primary")
+  // Neither signout's routing refresh nor explicit calls on B/C may fire a duplicate read while orig is in flight.
+  try_hydrate_device_choice(bs)
+  try_hydrate_device_choice(cs)
+  let _ = h.rt.run_ready()
+  dch_must(
+    dch_pending_choice_gets(h) == 0,
+    "expected no duplicate device/choice storage.get while original read is in flight, got " + dch_pending_choice_gets(h).to_string(),
+  )
+  // Guard against re-entrant try_hydrate_device_choice while merging dirty writes before cs is read.
+  let reentrant_checked : Array[Bool] = [false]
+  bs.core.set_on_device_choice_saved(fn(doc : base_codec::Json) -> Result[Unit, String] {
+    reentrant_checked[0] = true
+    try_hydrate_device_choice(bs)
+    for other in all_slots(bs) {
+      if !physical_equal(other.core, bs.core) {
+        other.core.adopt_device_choice(doc)
+      }
+    }
+    write_device_choice(bs.sh, bs.device_writes, doc)
+  })
+  let choice = "{\"last\":\"kept\",\"pendingMe\":{\"" + b.sub + "\":" + sl_me(b, [SL_WC]) + "},\"pendingMeSessions\":{\"" + b.sub + "\":\"" + b.session + "\"}}"
+  h.sh.answer(orig.id, base_codec::json_obj([]), bytes=Some(choice.to_bytes()))
+  let _ = h.rt.run_ready()
+  let _ = drain_and_emit(bs)
+  dch_must(reentrant_checked[0], "b's dirty write triggered write-back during hydration")
+  dch_must(
+    dch_pending_choice_gets(h) == 0,
+    "expected no re-entrant device/choice storage.get while merging, got " + dch_pending_choice_gets(h).to_string(),
+  )
+  dch_must(bs.core.device_choice_read() && cs.core.device_choice_read(), "answering original GET hydrates promoted primary b and sibling c")
+  let b_doc = dch_doc_text(bs)
+  let c_doc = dch_doc_text(cs)
+  dch_must(
+    b_doc.contains("\"last\":\"kept\"") && b_doc.contains("\"bDirty\":true") && b_doc.contains("\"cDirty\":true"),
+    "b holds merged device/choice from disk, b, and c: " + b_doc,
+  )
+  dch_must(
+    c_doc.contains("\"last\":\"kept\"") && c_doc.contains("\"bDirty\":true") && c_doc.contains("\"cDirty\":true"),
+    "c holds merged device/choice from disk, b, and c: " + c_doc,
+  )
+  dch_must(bs.core.membership.role_of(SL_WC) == Some("owner"), "promoted primary b replays pendingMe from hydrated device/choice")
+  // Confirm choice_hydrating was cleared after write-back so a later unread retry can start cleanly.
+  bs.core.set_device_choice_unread()
+  try_hydrate_device_choice(bs)
+  let _ = h.rt.run_ready()
+  dch_must(
+    dch_pending_choice_gets(h) == 1,
+    "expected fresh device/choice storage.get after prior hydration cleared flag, got " + dch_pending_choice_gets(h).to_string(),
+  )
+  reply_storage(h, "device/choice", None)
+  dch_must(bs.core.device_choice_read(), "subsequent hydration succeeds")
+  stop_runtime_session(bs)
+  set_current_session(None)
+}
+
+test "device/choice hydrate slots: offline pendingMe replay wakes queued waiting subscriptions for secondary slot" {
+  let h = Harness::new()
+  let p = sl_account("personal")
+  let c = sl_account("company")
+  let dev = sl_session(h, p, [p, c])
+  dev.core.set_device_choice_unread()
+  let sibling = sl_open(h, dev, c.sub)
+  dch_must(!dev.core.device_choice_read() && !sibling.core.device_choice_read(), "both slots start unread")
+  dch_must(
+    dev.core.membership.role_of(SL_WC).is_none() && sibling.core.membership.role_of(SL_WC).is_none(),
+    "neither slot owns SL_WC before hydration",
+  )
+  unsafe { pion_rt_test_emitted_clear() }
+  // Request a subscription for sibling's workspace before hydration finishes; it must queue in waiting.
+  send(h, dev, "{\"id\":81,\"subscribe\":{\"topic\":\"workspace\",\"workspace\":\"" + SL_WC + "\"}}")
+  dch_must(
+    emitted("\"id\":81,\"waiting\":true") == 1 && emitted("\"id\":81,\"value\"") == 0 && emitted("\"id\":81,\"error\"") == 0,
+    "subscription waits while device/choice is unread: " + emitted_text(),
+  )
+  dch_must(dev.slots.waiting.length() == 1 && sl_held_by(dev, 81) == "?", "subscription queued in waiting before hydration")
+  // Complete hydration offline by replaying sibling's pendingMe from device/choice (no network /v1/me).
+  let choice = "{\"last\":\"kept\",\"pendingMe\":{\"" + c.sub + "\":" + sl_me(c, [SL_WC]) + "},\"pendingMeSessions\":{\"" + c.sub + "\":\"" + c.session + "\"}}"
+  reply_storage(h, "device/choice", Some(choice.to_bytes()))
+  let _ = drain_and_emit(dev)
+  dch_must(
+    sibling.core.membership.role_of(SL_WC) == Some("owner") && dev.core.membership.role_of(SL_WC).is_none(),
+    "hydration replays pendingMe on sibling while primary stays None",
+  )
+  dch_must(dev.slots.waiting.length() == 0, "waiting queue drains after hydration replay")
+  dch_must(
+    sl_held_by(dev, 81) == c.sub && sl_value(81).contains(SL_WC) && emitted("\"id\":81,\"error\"") == 0,
+    "queued subscription is picked up by secondary slot offline: " + sl_held_by(dev, 81) + " " + emitted_text(),
+  )
+  stop_runtime_session(dev)
+  set_current_session(None)
+}

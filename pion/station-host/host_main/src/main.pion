@@ -197,15 +197,15 @@ fn run_main(w : World) -> Int {
     return 0
   }
   if args.length() >= 2 && args[1] == "--internal-replica-restore" {
-    let _ = host_local_mode()
+    let _ = unsafe { host_local_mode() }
     return run_internal_replica_restore(w, args)
   }
   if args.length() >= 2 && args[1] == "--internal-replica-export" {
-    let _ = host_local_mode()
+    let _ = unsafe { host_local_mode() }
     return run_internal_replica_export(args)
   }
   if args.length() >= 2 && args[1] == "--internal-replica-chat" {
-    let _ = host_local_mode()
+    let _ = unsafe { host_local_mode() }
     return builders_replica::run_replica_chat(args)
   }
   if reader_args.length() >= 2 && reader_args[1] == "--builder" { return run_builder(w, reader_args) }
@@ -228,7 +228,7 @@ fn run_main(w : World) -> Int {
       if env_get(w, "STILLFAIL_PION_SESSIONS_HOST") == Some("0") {
         return error(w, "STILLFAIL_PION_SESSIONS_HOST=0 is no longer supported; in-process sessions host is required")
       }
-      let _ = host_local_mode()
+      let _ = unsafe { host_local_mode() }
       let env = collect_full_env()
       let data = station_ops::data_dir(cli_args, env.get("STILLFAIL_DATA"), station_sys::env_homedir_of(station_sys::os_name(), env.get("HOME"), env.get("USERPROFILE")), sep="/")
       let dir = data + "/run"
@@ -320,11 +320,11 @@ fn run(w : World, log : Scope, args : Array[String], data : String, dir : String
     mcp = decimal_fd(fds[0])
     api = decimal_fd(fds[1])
     control = decimal_fd(fds[2])
-    if mcp == api || mcp == control || api == control || control < 3 || host_is_loop_listener(mcp) == 0 || host_is_loop_listener(api) == 0 { return Err("invalid launcher descriptors") }
+    if mcp == api || mcp == control || api == control || control < 3 || (unsafe { host_is_loop_listener(mcp) }) == 0 || (unsafe { host_is_loop_listener(api) }) == 0 { return Err("invalid launcher descriptors") }
   } else {
     match (pipe, ctrl_opt) {
       (Some(name), _) => {
-        control = host_launcher_pipe(name.as_cstr())
+        control = unsafe { host_launcher_pipe(name.as_cstr()) }
         if control < 0 { return Err("cannot open launcher pipe " + name) }
       }
       (None, Some(v)) => {
@@ -354,11 +354,11 @@ fn run(w : World, log : Scope, args : Array[String], data : String, dir : String
   // Under a launcher its signals are the launcher's, told on the channel: none ends this process, and nothing is
   // watched for them. On its own, SIGTERM and ^C stop it.
   let managed = control >= 0
-  let signals = if managed { -1 } else { host_signal_fd() }
-  let let_be = !managed || host_ignore_managed_signals() == 0
+  let signals = if managed { -1 } else { unsafe { host_signal_fd() } }
+  let let_be = !managed || unsafe { host_ignore_managed_signals() } == 0
   // From here on no thread waits for the log to be written: not this one, which pings the launcher.
   host_upkeep::start_log_writer(log)
-  let watch = AtomicInt::new(host_watch_dir(dir.as_cstr()))
+  let watch = AtomicInt::new(unsafe { host_watch_dir(dir.as_cstr()) })
   let channel = Launcher::{fd:control, carries:args.contains("--launcher-carries"), heartbeats:args.contains("--launcher-heartbeat"), sleep_capable:args.contains("--launcher-sleep"), sleep_exit:AtomicInt::new(0), ready:false, pending:"", carried:Mutex::new(default_carried()), handover:AtomicInt::new(0), handed_over:AtomicInt::new(0), took_over:AtomicInt::new(0), vault_finished:AtomicInt::new(0), ports_id:-1L, mcp_id:-1L, shown_mcp:shown_mcp, shown_admin:shown_admin, passwords:None, vault:None, take_in:TakeIn::new(), cmft:host_sessions::CmftCarry::new(), updates:None}
   let ver = version(w,args)
   let close_listeners = fn() -> Unit {
@@ -372,7 +372,7 @@ fn run(w : World, log : Scope, args : Array[String], data : String, dir : String
         // Start LogExportHandle AFTER host_signal_fd() so its worker thread inherits the blocked SIGTERM/SIGINT mask.
         let mut served : Result[Unit, String] = Ok(())
         let hold = RunHold::new(dir, fd)
-        let pid = getpid().to_int64()
+        let pid = unsafe { getpid() }.to_int64()
         let close = fn(fd : Int) -> Unit { tcp_close(w,fd) }
         let role = if should_run_rig(w, args, data) { "rig" } else { "station" }
         // A PASSIVE checkpoint can block in fsync. Join it only after all other owners have stopped.
@@ -401,7 +401,7 @@ fn run(w : World, log : Scope, args : Array[String], data : String, dir : String
                 host_upkeep::set_station_log(Some(log_export))
                 say_what_was_left(log_export, data, clock_now_ms(w))
                 let path = dir + "/status.sock"
-                let status = host_status_listener(path.as_cstr())
+                let status = unsafe { host_status_listener(path.as_cstr()) }
                 hold.status = status
                 hold.status_id = if status >= 0 { file_id(path) } else { -1L }
                 // None had (a full disk refusing its file): the station runs on without its local status, as Node's
@@ -409,19 +409,19 @@ fn run(w : World, log : Scope, args : Array[String], data : String, dir : String
                 if status < 0 { host_upkeep::station_log_warn(w, "status", "the local status's socket is not had", [("path", base_codec::json_str(path))]) }
                 let app_dir = opt(args,"--app").unwrap_or(".")
                 let reader = export_program(w,reader_of(w,app_dir),args[0])
-                with_loose(w, fn() -> Array[String] { host_mesh::loose_threads().still_running() }, fn(loose : LooseParts) -> Unit {
+                with_loose(w, host_mesh::loose_threads(), fn(loose : Scope, loose_told : LooseTold) -> LooseExit {
                   served = if role == "rig" {
-                    serve_rig(w, loose, data, dir, ver, mcp, api, status, channel, signals, watch, assets=app_dir + "/station", app=app_dir)
+                    serve_rig(w, loose, loose_told, data, dir, ver, mcp, api, status, channel, signals, watch, assets=app_dir + "/station", app=app_dir)
                   } else {
                     if station_sys::os_name() != "win32" {
                       let mcp_path = dir + "/mcp.sock"
-                      hold.mcp_unix = host_status_listener(mcp_path.as_cstr())
+                      hold.mcp_unix = unsafe { host_status_listener(mcp_path.as_cstr()) }
                       if hold.mcp_unix >= 0 { hold.mcp_unix_id = file_id(mcp_path) }
                       let al_path = dir + "/account-lease.sock"
-                      hold.account_lease_unix = host_status_listener(al_path.as_cstr())
+                      hold.account_lease_unix = unsafe { host_status_listener(al_path.as_cstr()) }
                       if hold.account_lease_unix >= 0 { hold.account_lease_unix_id = file_id(al_path) }
                     }
-                    serve_station(w,loose,data,dir,ver,mcp,api,status,channel,signals,watch,reader,app_dir+"/station",app_dir,wal_ckpt_start,wal_ckpt_stop,mcp_unix=hold.mcp_unix,account_lease_unix=hold.account_lease_unix)
+                    serve_station(w,loose,loose_told,data,dir,ver,mcp,api,status,channel,signals,watch,reader,app_dir+"/station",app_dir,wal_ckpt_start,wal_ckpt_stop,mcp_unix=hold.mcp_unix,account_lease_unix=hold.account_lease_unix)
                   }
                   // Also release a worker that never received session_ready.
                   host_runtime::cancel(wal_ckpt_stop)
@@ -437,14 +437,16 @@ fn run(w : World, log : Scope, args : Array[String], data : String, dir : String
                   if wal_ckpt_in_flight.load() != 0 {
                     host_upkeep::station_log_info(w, "station", "wal checkpoint still running at exit; bounding exit wait", [])
                   }
-                  host_upkeep::station_log_info(w, "station", "stopping", [("exitCode", base_codec::json_int(match served { Ok(_) => channel.sleep_exit.load(); Err(_) => 1 }))])
-                }, fn(still : Array[String], elapsed : Int64) -> Unit {
-                  // (a part left still running: the lock stays this process's until it is dead)
-                  say_loose_left(w, still, elapsed)
-                  host_runtime::end_children()
-                  let_go_doors(hold, pid, channel, close)
-                  close_listeners()
-                  end_run(w, data, ver, served, match served { Ok(_) => channel.sleep_exit.load(); Err(_) => 1 })
+                  let exit_code = match served { Ok(_) => channel.sleep_exit.load(); Err(_) => 1 }
+                  host_upkeep::station_log_info(w, "station", "stopping", [("exitCode", base_codec::json_int(exit_code))])
+                  LooseExit::{
+                    data: data, ver: ver, served: served, exit_code: exit_code,
+                    dir: hold.dir, lock_fd: hold.lock, status_fd: hold.status, status_id: hold.status_id,
+                    mcp_unix_fd: hold.mcp_unix, mcp_unix_id: hold.mcp_unix_id,
+                    account_lease_unix_fd: hold.account_lease_unix, account_lease_unix_id: hold.account_lease_unix_id,
+                    pid: pid, control_fd: channel.fd, ports_id: channel.ports_id, mcp_id: channel.mcp_id,
+                    mcp_fd: mcp, api_fd: api, signals_fd: signals, watch: watch,
+                  }
                 })
                 // run/ let go first (run_stop.pion): the next station starts while the last logs go. The flush is capped at
                 // 1.5 s so SIGTERM still exits well under 5 s if cloud HTTP hangs.
@@ -494,20 +496,21 @@ fn decimal_fd(s : String) -> Int {
   if n < 3 { -1 } else { n }
 }
 
-fn serve_station(w : World, loose : LooseParts, data : String, dir : String, ver : String, mcp : Int, api : Int, status : Int, control : Launcher, signals : Int, watch : AtomicInt, reader : String, assets : String, app : String, wal_ckpt_start : Channel[Bool], wal_ckpt_stop : host_runtime::CancelToken, mcp_unix : Int = -1, account_lease_unix : Int = -1) -> Result[Unit, String] {
+fn serve_station(w : World, loose : Scope, loose_told : LooseTold, data : String, dir : String, ver : String, mcp : Int, api : Int, status : Int, control : Launcher, signals : Int, watch : AtomicInt, reader : String, assets : String, app : String, wal_ckpt_start : Channel[Bool], wal_ckpt_stop : host_runtime::CancelToken, mcp_unix : Int = -1, account_lease_unix : Int = -1) -> Result[Unit, String] {
   let history = dir + "/admin-events.json"
-  if host_move_admin_history((dir + "/events.json").as_cstr(),history.as_cstr()) < 0 { return Err("cannot move admin event history") }
+  if (unsafe { host_move_admin_history((dir + "/events.json").as_cstr(),history.as_cstr()) }) < 0 { return Err("cannot move admin event history") }
   let fresh_schema = open_schema_for_launcher(w, data + "/stillfail.db", control)?
   let result : Channel[Result[Unit,String]] = Channel::new(1)
   let id = public_id(seed(w,data + "/mesh")?)?
   let token = host_runtime::CancelToken::new()
-  with_actors(w,data,app,assets,id,token,control.handover,fn(actors : Actors) -> Unit {
-    let _ = result.send(serve_doors(w,loose,data,dir,ver,mcp,api,status,control,signals,watch,reader,assets,app,actors,token,wal_ckpt_start,wal_ckpt_stop,mcp_unix=mcp_unix,account_lease_unix=account_lease_unix,fresh_schema=fresh_schema))
-  },previous_gone=!control.expecting_carried(),vault_settled=!(control.carries && control.took_over.load() == 1))?
+  let run = fn(loose : Scope, actors : Actors) -> Unit {
+    let _ = result.send(serve_doors(w,loose,loose_told,data,dir,ver,mcp,api,status,control,signals,watch,reader,assets,app,actors,token,wal_ckpt_start,wal_ckpt_stop,mcp_unix=mcp_unix,account_lease_unix=account_lease_unix,fresh_schema=fresh_schema))
+  }
+  with_actors_in(w,loose,data,app,assets,id,token,control.handover,run,previous_gone=!control.expecting_carried(),vault_settled=!(control.carries && control.took_over.load() == 1))?
   result.recv().unwrap_or(Err("station actors stopped"))
 }
 
-fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver : String, mcp : Int, api : Int, status : Int, control : Launcher, signals : Int, watch : AtomicInt, reader : String, assets : String, app : String, actors : Actors, token : host_runtime::CancelToken, wal_ckpt_start : Channel[Bool], wal_ckpt_stop : host_runtime::CancelToken, mcp_unix : Int = -1, account_lease_unix : Int = -1, fresh_schema : Bool = false) -> Result[Unit, String] {
+fn serve_doors(w : World, loose : Scope, loose_told : LooseTold, data : String, dir : String, ver : String, mcp : Int, api : Int, status : Int, control : Launcher, signals : Int, watch : AtomicInt, reader : String, assets : String, app : String, actors : Actors, token : host_runtime::CancelToken, wal_ckpt_start : Channel[Bool], wal_ckpt_stop : host_runtime::CancelToken, mcp_unix : Int = -1, account_lease_unix : Int = -1, fresh_schema : Bool = false) -> Result[Unit, String] {
   sql_db::set_brief_refused(false)
   control.starting(w, "actors")
   let key = station_cloud::StationKey::from_seed(seed(w,data+"/mesh")?)?
@@ -557,7 +560,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
   let session_ready : Channel[Bool] = Channel::new(1)
   let session_ready_tok = host_runtime::CancelToken::new()
   let startup_db_stop = sql_db::stop_word()
-  let startup_db_stop_id = sql_db::stop_word_id(startup_db_stop)
+  let startup_db_stop_id = unsafe { sql_db::stop_word_id(startup_db_stop) }
   let local_admin = env_get(w,"STILLFAIL_LOCAL_ADMIN") == Some("1")
   let parts = env_get(w,"STILLFAIL_PARTS_DOOR") == Some("1")
   let exporter = ExporterHandle::new(true)
@@ -592,7 +595,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
   let main_spawner_cap = 16
   let main_slot_admin = 0
   let main_slot_mcp = 1
-  watched_scope(w, shutdown_started, tracker, fn(owners : Scope) -> Unit {
+  watched_scope(w, loose, shutdown_started, tracker, fn(owners : Scope, loose : Scope) -> Unit {
     let main_spawner = host_runtime::LazySpawner::new(main_spawner_cap)
     start_stuck_part(w, owners, loose)
     admin_pool.start(w, owners, data, sessions, upkeep, drive_state, ui_ctx, token, spawner=Some((main_spawner, main_slot_admin)))
@@ -628,20 +631,20 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
     spawn(owners, fn() -> Unit { tracker.enter("host_load"); host_sessions::run_host_load(w,data,plane,token,workload=Some(workload),serving=Some(serving)); tracker.leave("host_load") })
     // (where its traffic leaves, followed from the start as Host.follow follows it: api/egress.ts)
     // (never in an isolated recording, whose machine is made up: host.ts `egress` none)
-    if env_get(w, "STILLFAIL_TEST_HOST") != Some("1") { spawn(loose.parts, fn() -> Unit { leavable.enter("follow_egress"); host_upkeep::follow_egress(w,token); leavable.leave("follow_egress") }) }
+    if env_get(w, "STILLFAIL_TEST_HOST") != Some("1") { spawn(loose, fn() -> Unit { leavable.enter("follow_egress"); host_upkeep::follow_egress(w,token); leavable.leave("follow_egress") }) }
     let share = host_upkeep::ShareHandle::start(w,owners,data,plane)
     // (the watches of the skills it shares and copies: edits to them followed)
-    spawn(loose.parts, fn() -> Unit { leavable.enter("follow_shared_skills"); host_connects::follow_shared_skills(w,token,share); leavable.leave("follow_shared_skills") })
+    spawn(loose, fn() -> Unit { leavable.enter("follow_shared_skills"); host_connects::follow_shared_skills(w,token,share); leavable.leave("follow_shared_skills") })
     // (the workspaces' mesh directory, mesh/scope-sync.ts: relay records and announcements kept level with each peer)
     let mesh_dir = host_mesh::MeshDirHandle::start(w,owners,data,host_mesh::seed_hex(key.seed),plane)
     // (the copies' asks of the export, run by the export's actor once it runs: replica.pion)
     let exports : host_runtime::BoundedChan[host_upkeep::ExportAsk] = host_runtime::BoundedChan::new(16)
     host_upkeep::refresh_delete_routes(w, data, origin=station_id, startup=true)
-    let copies = host_upkeep::CopiesHandle::start(w,loose.parts,data,plane,exports,seed_hex=host_mesh::seed_hex(key.seed))
+    let copies = host_upkeep::CopiesHandle::start(w,loose,data,plane,exports,seed_hex=host_mesh::seed_hex(key.seed))
     // (a lost station's copy brought here: the station started again to take it back, copies_restore.pion)
     let restarts = copies.restarts
     // (the copies' `replica.level` spans, recorded on the sessions actor's one `Traces`: offered, never waited for)
-    spawn(loose.parts, fn() -> Unit {
+    spawn(loose, fn() -> Unit {
       leavable.enter("copies_traces")
       while true {
         match copies.next_trace() {
@@ -651,12 +654,12 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       }
       leavable.leave("copies_traces")
     })
-    spawn(loose.parts, fn() -> Unit {
+    spawn(loose, fn() -> Unit {
       leavable.enter("copies_changes")
       host_sessions::forward_copies_changes(copies, sessions)
       leavable.leave("copies_changes")
     })
-    spawn(loose.parts, fn() -> Unit {
+    spawn(loose, fn() -> Unit {
       leavable.enter("copies_restarts")
       while true {
         match restarts.recv() {
@@ -671,7 +674,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       leavable.leave("copies_restarts")
     })
     // (other stations' reads of the drive with its grants, and the copies into it: drive/module.ts)
-    let drives = host_connects::DriveService::start(w,owners,loose.parts,drive_state,plane)
+    let drives = host_connects::DriveService::start(w,owners,loose,drive_state,plane)
     let resources = host_upkeep::ProcessWatchHandle::start(w,owners,data,token)
     wire_process_watch_backfills(owners, resources)
     // Off-actor client process-ownership gate for peer device forwards (`forward_plane.pion`).
@@ -744,7 +747,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       }
       tracker.leave("resources_pressure")
     })
-    let garden_chat = host_upkeep::GardenChatSync::start(w,loose.parts,data,token,memory=Some(upkeep.memory))
+    let garden_chat = host_upkeep::GardenChatSync::start(w,loose,data,token,memory=Some(upkeep.memory))
     let managed_mcp = host_upkeep::ManagedMcp::start(w,owners,data,Some(plane),spawner=Some((main_spawner,main_slot_mcp)))
     let disp_ui_ctx = UiAskCtx::{
       data: ui_ctx.data,
@@ -775,12 +778,12 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
                 io_held: disp_ui_ctx.io_held,
                 next_proxy_id: disp_ui_ctx.next_proxy_id,
               }
-              spawn(owners, fn() -> Unit { host_mesh::owner_thread("admin_pool", fn() -> Unit {
+              spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "admin_pool", fn(owners : Scope) -> Unit {
                 let local_ctx = move w_ctx
                 admin_pool.run_worker(w, owners, data, sessions, upkeep, drive_state, local_ctx, token, true, admin_pool.idle_ms())
               }) })
             } else if slot == main_slot_mcp {
-              spawn(owners, fn() -> Unit { host_mesh::owner_thread("managed_mcp_refresh", fn() -> Unit { managed_mcp.run_lazy_refresh_worker(w, idx) }) })
+              spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "managed_mcp_refresh", fn(owners : Scope) -> Unit { managed_mcp.run_lazy_refresh_worker(w, idx) }) })
             }
           }
         }
@@ -788,9 +791,9 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       tracker.leave("lazy_spawner")
     })
     // (the agents' memory kept level with the workspaces' other stations: share/memory.ts, its worker `reader`'s)
-    let memory = host_upkeep::MemoryHandle::start(w,loose.parts,data,reader,plane)
+    let memory = host_upkeep::MemoryHandle::start(w,loose,data,reader,plane)
     // (the workspaces' installed plugins kept level with their other full stations: host_plugins, `plugin.*`)
-    let plugins = host_plugins::PluginsHandle::start(w,owners,loose.parts,data,plane)
+    let plugins = host_plugins::PluginsHandle::start(w,owners,loose,data,plane)
     let plugin_tools = plugins.tools
     // (an agent's plugin asks settled off the sessions actor: their cards closed on devices, their agents woken)
     spawn(owners, fn() -> Unit {
@@ -816,10 +819,14 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       }
       tracker.leave("memory_projects")
     })
-    let moves = host_sessions::MoveHandle::start(w,owners,loose.parts,data,plane,sessions,share=Some(share),leaving=shutdown_started)
+    let moves = host_sessions::MoveHandle::start(w,owners,loose,data,plane,sessions,share=Some(share),leaving=shutdown_started)
     // (the station's and its runtimes' updates, their changes told to the overview's readers)
     let updates = host_upkeep::UpdatesDoor::new()
-    let release_said = start_updates(w,owners,loose.parts,data,app,updates,plane,token,moves.logins)
+    match host_upkeep::settle_auto_update(w, data, env_get(w, "STILLFAIL_HUB_MODE").unwrap_or("")) {
+      Ok(_) => ()
+      Err(e) => host_upkeep::station_log_warn(w, "updates", "whether the station updates itself was not settled", [("error", base_codec::json_str(e))])
+    }
+    let release_said = start_updates(w,owners,loose,data,app,updates,plane,token,moves.logins)
     control.updates = Some(updates)
     spawn(owners, fn() -> Unit { tracker.enter("updates_changes"); while updates.next_change() { if sessions.try_send(host_sessions::Request::PublishOverview) { host_sessions::wake() } }; tracker.leave("updates_changes") })
     let runtime_logins = moves.logins
@@ -851,7 +858,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
     // (chats shared with other workspaces and from them: xshare.pion)
     let xshare = host_sessions::XshareHandle::start(w,owners,data,plane,sessions)
     // (the repositories, settings, jobs and sizes a move carries, as the station taking them answers)
-    let move_items = host_sessions::MoveItems::start(w,owners,loose.parts,data,plane,sessions)
+    let move_items = host_sessions::MoveItems::start(w,owners,loose,data,plane,sessions)
     let rig_bridge_ch = spawn_rig_host_bridge(w,owners,data,ver,plane,devices)
     let sess_devices = devices.clone()
     let sess_connects = connects.clone()
@@ -869,6 +876,10 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
     let status_procs = host_sessions::StatusProcesses::new()
     spawn(owners, fn() -> Unit {
       tracker.enter("sessions")
+      // (each message and answer goes through this thread: station_sys nice.pion)
+      if !station_sys::keep_thread_priority() {
+        host_upkeep::station_log_warn(w, "sessions", "the sessions thread shares the CPU with the agents' builds")
+      }
       match host_sessions::run(w,data,assets,agents_port,admin_events,session_events,sessions,session_ready,session_stop,plane=Some(plane),upkeep=Some(upkeep),vault=Some(vault_door),passwords=Some(passwords),devices=Some(move sess_devices),connects=Some(move sess_connects),share=Some(share),moves=Some(moves),copies=Some(copies),on_rig_yield=Some(token),shutdown_started=Some(shutdown_started),mcp=Some(managed_mcp),memory=Some(memory),app=app,xshare=Some(xshare),ops=host_sessions::MemberOps::new(resources,updates,workload=Some(workload),elevation=elevation),control_fd=launcher_control_fd,status_events=Some(status_events),status_procs=Some(status_procs),plugins=Some(plugin_tools),launcher_handed_over=Some(launcher_handed_over),version=ver,store_changes=Some(store_changes),handover_flag=Some(launcher_handover),shutdown_began_us=Some(shutdown_began_us),mcp_lane=Some(mcp_lane),garden_chat=Some(garden_chat),cmft_carry=Some(frame_tokens),ready_tok=Some(session_ready_tok),startup_db_stop=Some(startup_db_stop_id)) {
         Err(e) => { host_upkeep::station_log_error(w, "sessions", "sessions actor failed", [("error", base_codec::json_str(e))]); failed.store(1); host_runtime::cancel(token) }
         Ok(_) => ()
@@ -897,7 +908,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
           _ => false
         }
       }
-      spawn(loose.parts, fn() -> Unit {
+      spawn(loose, fn() -> Unit {
         leavable.enter("usage_maintenance")
         if !counts_ready {
           host_sessions::run_session_counts_worker(w, data + "/stillfail.db", token)
@@ -908,20 +919,20 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
         }, fresh_schema=fresh_schema)
         leavable.leave("usage_maintenance")
       })
-      let bg = host_sessions::ReadIndexBuilder::start_with_gate(w, loose.parts, data + "/stillfail.db", token, false)
+      let bg = host_sessions::ReadIndexBuilder::start_with_gate(w, loose, data + "/stillfail.db", token, false)
       read_indexes_bg = Some(bg)
       if !fresh_schema {
-        spawn(loose.parts, fn() -> Unit { leavable.enter("remote_runs_backfill"); host_sessions::run_remote_runs_backfill(w, data + "/stillfail.db", token); leavable.leave("remote_runs_backfill") })
+        spawn(loose, fn() -> Unit { leavable.enter("remote_runs_backfill"); host_sessions::run_remote_runs_backfill(w, data + "/stillfail.db", token); leavable.leave("remote_runs_backfill") })
       }
       // The second worker can take a fresh deletion while the first waits for S3.
       for n in 0..<2 {
         let name = "cloud_deletes:" + n.to_string()
-        spawn(loose.parts, fn() -> Unit { leavable.enter(name); host_upkeep::run_cloud_deletes(w, data, station_id, token); leavable.leave(name) })
+        spawn(loose, fn() -> Unit { leavable.enter(name); host_upkeep::run_cloud_deletes(w, data, station_id, token); leavable.leave(name) })
       }
       // (a conversation let go to its cloud archive or brought back: its changes told as the store's are, store
       // `cloudEvict`, `cloudChatBack`, `cloudTranscriptsBack`: the copies, xshare, the Comma keeper and its devices'
       // rows, its chats `quiet`, never `chat-changed`, whose read of its entries brought it straight back)
-      spawn(loose.parts, fn() -> Unit { leavable.enter("cloud_back"); host_upkeep::run_cloud_back(w, data, station_id, token, on_evicted=fn(rows : String) -> Unit { host_sessions::notify_store_changed(sessions, store_changes, rows) }, threads=Some(leavable), overview_changed=fn() -> Unit { copies.overview_changed() }); leavable.leave("cloud_back") })
+      spawn(loose, fn() -> Unit { leavable.enter("cloud_back"); host_upkeep::run_cloud_back(w, data, station_id, token, on_evicted=fn(rows : String) -> Unit { host_sessions::notify_store_changed(sessions, store_changes, rows) }, threads=Some(leavable), overview_changed=fn() -> Unit { copies.overview_changed() }); leavable.leave("cloud_back") })
       // (the managed MCP servers run once this station took over, and follow config.json from then on)
       managed_mcp.config_changed()
       spawn(owners, fn() -> Unit { tracker.enter("backup_config"); watch_backup_config(w, data, token, copies, mcp=Some(managed_mcp), sessions=Some(sessions)); tracker.leave("backup_config") })
@@ -939,15 +950,15 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       let presence_seed = host_runtime::shared_bytes(key.seed)
       let presence_id = key.id
       spawn(owners,fn() -> Unit { tracker.enter("presence"); host_mesh::run_presence(w,data,ver,host_native::cloud_files(w),station_cloud::StationKey::{seed:host_runtime::local_bytes(presence_seed),id:presence_id},plane,sleep_host=sleep_host,app=app); tracker.leave("presence") })
-      let _ = host_upkeep::start_monitor(fn(ready) {
-        spawn(owners, fn() -> Unit { host_mesh::owner_thread("forewarn", fn() -> Unit {
+      let _ = host_upkeep::start_monitor(owners, fn(owners, ready) {
+        spawn(owners, fn() -> Unit { host_mesh::owner_thread(owners, "forewarn", fn(owners : Scope) -> Unit {
           upkeep.run_forewarn_patrol(w, ready, data, fn() -> Bool { plane.has_relay_conflict() }, fn(warn : host_upkeep::ForewarnWarning) -> Unit {
             host_upkeep::station_log_warn(w, warn.at, warn.message, host_upkeep::forewarn_warning_fields(warn))
           }, stop=Some(token), end_live_orphan=Some(fn(runners_dir : String, id : String, started_at : Int64, now_ms : Int64) -> Bool { status_procs.end_live_orphan(runners_dir, id, started_at, now_ms) }), is_live_orphan=Some(fn(id : String, started_at : Int64, now_ms : Int64) -> Bool { status_procs.should_end_live_orphan(id, started_at, now_ms) }), is_owned=Some(fn(id : String) -> Bool { status_procs.is_owned_runner(id) }))
         }) })
       })
       let patrol = fn(s : Scope, worker : host_upkeep::PatrolWorker) -> Unit {
-        spawn(s, fn() -> Unit { host_mesh::owner_thread(worker.thread_name(), fn() -> Unit {
+        spawn(s, fn() -> Unit { host_mesh::owner_thread(s, worker.thread_name(), fn(s : Scope) -> Unit {
           (move worker).run(host_upkeep::Patrol::{
             sessions: Some(host_upkeep::PatrolSessions::{
               orphan_lease: host_sessions::orphan_room_lease(sessions),
@@ -995,12 +1006,13 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
               local_status_report(w, db, data, ver, status_procs, waiting_tracker)
             }
             let routes = host_http::Routes::new()
+            let host_refreshes : host_runtime::BoundedChan[(HostRefresh, Int64)] = host_runtime::BoundedChan::new(2)
             if i == 0 {
               host_sessions::register(routes,sessions,local_admin,share=Some(share),moves=Some(moves),data=data,xshare=Some(xshare),mcp_lane=Some(mcp_lane))
               host_mesh::register_peer_door(routes,plane)
               register_preview(w,routes,data,local_admin)
               if local_admin { register_backup_settings(w, routes, data, copies); register_mcp_servers(w, routes, data, managed_mcp, sessions) }
-              register_host_routes(w,s,token,routes,data,local_admin,parts,resources,plane)
+              register_host_routes(w,s,token,host_refreshes,routes,data,local_admin,parts,resources,plane)
               register_updates_check(routes,app,admin_pool,local_admin,updates)
               register_admin_parts(w,routes,data,assets,sessions,token,admin_pool,local_admin,parts,plane,share=Some(share))
               register_copilot_door(routes,data,share)
@@ -1031,6 +1043,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
             let drain_dl = if i == 0 { Some(agents_drain_deadlines) } else { None }
             let result = host_http::serve_routes(w,carry,door_tok,fd,door,box,report,ready,routes,shown=shown,drain_deadlines=drain_dl,on_left=log_agents_left(w,"tcp"),write_carry=write_volatile_run_file,on_idle=rest_status_db(db,door))
             match result { Err(e) => { host_upkeep::station_log_error(w, "http", "http door failed", [("error", base_codec::json_str(e))]); failed.store(1); host_runtime::cancel(token) }; Ok(_) => () }
+            host_refreshes.close()
             box.stop()
             if i == 0 { let _ = agents_done.send(true) }
 
@@ -1064,7 +1077,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
         if al_unix_box.is_some() && al_unix_ready.recv() != Some(true) { ok = false }
         if ok {
           control.starting(w, "doors")
-          host_upkeep::station_log_info(w, "station", "station up", [("pid", base_codec::json_int(getpid()))])
+          host_upkeep::station_log_info(w, "station", "station up", [("pid", base_codec::json_int(unsafe { getpid() }))])
           serving.store(1)
           if local_token != "" {
             if let Err(e) = write_local_door(dir, shown_port(tcp_local_port(w, api), control.shown_admin), local_token, own_id) { host_upkeep::station_log_warn(w, "station", "the app's local door is not told", [("error", base_codec::json_str(e))]) }
@@ -1118,7 +1131,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
         } else { host_runtime::cancel(agents_token); duplex_queue.close(); failed.store(1) }
         host_runtime::cancel(session_stop)
         host_sessions::wake()
-        sql_db::stop_word_say(startup_db_stop)
+        unsafe { sql_db::stop_word_say(startup_db_stop) }
         host_runtime::cancel(token)
         // Wake these workers before the doors join. The outer shutdown also covers a failed sessions startup.
         exports.close()
@@ -1136,7 +1149,7 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
       wal_ckpt_start.close()
       host_runtime::cancel(session_stop)
       host_sessions::wake()
-      sql_db::stop_word_say(startup_db_stop)
+      unsafe { sql_db::stop_word_say(startup_db_stop) }
       host_runtime::cancel(token)
     } else { failed.store(1); host_runtime::cancel(token) }
     plane.set_device_admit(None)
@@ -1168,10 +1181,10 @@ fn serve_doors(w : World, loose : LooseParts, data : String, dir : String, ver :
     host_sessions::stop_usage_maintenance()
     host_runtime::cancel(session_stop)
     host_sessions::wake()
-    sql_db::stop_word_say(startup_db_stop)
+    unsafe { sql_db::stop_word_say(startup_db_stop) }
     // (each of those a stop may leave was told above, or by `token`: the second they get begins here, loose.pion)
     leavable.mark_shutdown(if stop_at[0] > 0L { stop_at[0] } else { clock_monotonic_us() })
-    loose.told()
+    loose_told.told()
   })
   // (the sessions actor and every other part stopped and joined; then the whole stop from its beginning)
   host_upkeep::flush_catalog_lock_stats()

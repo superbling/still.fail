@@ -38,21 +38,29 @@ fn s3_pace_sleep(w : World, stop : host_runtime::CancelToken, ms : Double) -> Bo
   false
 }
 
+/// A rate its uploads share, on any thread: each take from it is under its own lock. Sample the round trips before a
+/// take, never in it.
+pub struct UploadPace {
+  pub state : Mutex[station_replica::Pace]
+}
+
+pub fn UploadPace::new() -> UploadPace { UploadPace::{ state: Mutex::new(station_replica::Pace::new()) } }
+
+fn UploadPace::take_wait_ms(self : UploadPace, bytes : Int, ceiling : Double, now : Double, rtts : Array[station_replica::RttSample]) -> Double {
+  self.state.with_lock(fn(pace) { pace.take_wait_ms(bytes, ceiling, now, rtts) })
+}
+
+fn UploadPace::try_take(self : UploadPace, bytes : Int, ceiling : Double, now : Double, rtts : Array[station_replica::RttSample]) -> Bool {
+  self.state.with_lock(fn(pace) { pace.try_take(bytes, ceiling, now, rtts) })
+}
+
 /// The one rate every upload of a backup shares (copies.ts `#pace`, given to the cloud archive as `s3.pace`): the S3
-/// worker's and the cloud archive's threads take from it under `UPLOAD_PACE_LOCK`, by the round trips the station's
-/// backup worker samples (`UPLOAD_SAMPLER`, its one source of them).
-let UPLOAD_PACE : Mutex[Array[station_replica::Pace]] = Mutex::new([])
-let UPLOAD_PACE_LOCK : Mutex[Int] = Mutex::new(0)
+/// worker's and the cloud archive's threads take from it, by the round trips the station's backup worker samples
+/// (`UPLOAD_SAMPLER`, its one source of them).
+let UPLOAD_PACE : UploadPace = UploadPace::new()
 let UPLOAD_SAMPLER : Mutex[Array[S3Backup]] = Mutex::new([])
 
-pub fn upload_pace() -> station_replica::Pace {
-  // (the one pace is a handle every upload shares by design)
-  let mut pace = station_replica::Pace::new()
-  UPLOAD_PACE.with_lock(fn(held) {
-    if held.length() == 0 { held.push(pace) } else { pace = held[0] }
-  })
-  pace
-}
+pub fn upload_pace() -> UploadPace { UPLOAD_PACE }
 
 /// The round trips the station's backup worker samples now (none before it started).
 pub fn upload_rtts() -> Array[station_replica::RttSample] {
@@ -88,56 +96,55 @@ pub fn upload_mbps_live(data : String, fallback : Double) -> Double {
   kept.unwrap_or(fallback)
 }
 
-// The one pace's slow-pace word, under `UPLOAD_PACE_LOCK` (`pace_slow_word`).
-let UPLOAD_PACE_WATCH : Mutex[Array[station_replica::PaceSlowWatch]] = Mutex::new([])
+// The one pace's slow-pace word, under its own lock (`pace_slow_word_from`).
+let UPLOAD_PACE_WATCH : Mutex[station_replica::PaceSlowWatch] = Mutex::new(station_replica::PaceSlowWatch::new())
 
-fn upload_pace_watch() -> station_replica::PaceSlowWatch {
-  let mut watch = station_replica::PaceSlowWatch::new()
-  UPLOAD_PACE_WATCH.with_lock(fn(held) {
-    if held.length() == 0 { held.push(watch) } else { watch = held[0] }
-  })
-  watch
+fn pace_slow_word_from(watch : station_replica::PaceSlowWatch, rate : Double, ceiling : Double, now : Double, delay : Double, most : Double, samples : Int) -> Option[String] {
+  let eff = if rate < ceiling { rate } else { ceiling }
+  if !watch.observe(now, eff, ceiling) { return None }
+  Some("WARN: backup upload pace throttled effective_bps=" + math_floor(eff).to_int64().to_string() +
+    " ceiling_bps=" + math_floor(ceiling).to_int64().to_string() + " delay_ms=" + math_floor(delay).to_int64().to_string() +
+    " max_delay_ms=" + math_floor(most).to_int64().to_string() + " samples=" + samples.to_string())
 }
 
 /// The log line saying the backup's uploads have gone slower than `pace_slow_line` for a while, if `watch` says so now:
 /// numbers alone, nothing of a target, an account or a chat.
 pub fn pace_slow_word(watch : station_replica::PaceSlowWatch, pace : station_replica::Pace, ceiling : Double, now : Double) -> Option[String] {
-  let rate = match pace.current_rate() { Some(r) => if r < ceiling { r } else { ceiling }; None => return None }
-  if !watch.observe(now, rate, ceiling) { return None }
-  let (delay, most, samples) = pace.last_delay_stats()
-  Some("WARN: backup upload pace throttled effective_bps=" + math_floor(rate).to_int64().to_string() +
-    " ceiling_bps=" + math_floor(ceiling).to_int64().to_string() + " delay_ms=" + math_floor(delay).to_int64().to_string() +
-    " max_delay_ms=" + math_floor(most).to_int64().to_string() + " samples=" + samples.to_string())
+  let (d, m, n) = pace.last_delay_stats()
+  match pace.current_rate() {
+    Some(r) => pace_slow_word_from(watch, r, ceiling, now, d, m, n)
+    None => None
+  }
 }
 
 // Shutdown sends only bytes available in the shared burst; it never reserves a future upload slot.
 fn try_close_upload(bytes : Int, mbps : Double) -> Bool {
   let ceiling = station_replica::bytes_per_second(mbps)
   if !(ceiling > 0.0) || bytes <= 0 { return true }
-  let pace = upload_pace()
   let rtts = upload_rtts()
-  let _ = UPLOAD_PACE_LOCK.lock()
-  let ok = pace.try_take(bytes,ceiling,(clock_monotonic_us()/1000L).to_double(),rtts)
-  UPLOAD_PACE_LOCK.unlock()
-  ok
+  upload_pace().try_take(bytes,ceiling,(clock_monotonic_us()/1000L).to_double(),rtts)
 }
 
 pub fn s3_pace(
   w : Option[World],
   stop : host_runtime::CancelToken,
-  pace : station_replica::Pace,
+  pace : UploadPace,
   mbps : () -> Double,
   rtts : () -> Array[station_replica::RttSample],
   now_ms : Option[() -> Double] = None,
   log : (String) -> Unit = fn(line) { host_runtime::log_out(line + "\n") },
 ) -> station_replica::S3Pace {
-  let watch = upload_pace_watch()
   station_replica::S3Pace::{
     take_wait: fn(n : Int, ceiling : Double, now : Double, samples : Array[station_replica::RttSample]) -> Double {
-      let _ = UPLOAD_PACE_LOCK.lock()
-      let wait = pace.take_wait_ms(n, ceiling, now, samples)
-      let word = pace_slow_word(watch, pace, ceiling, now)
-      UPLOAD_PACE_LOCK.unlock()
+      let (wait, rate_opt, delay, most, samples_n) = pace.state.with_lock(fn(p) {
+        let wait = p.take_wait_ms(n, ceiling, now, samples)
+        let (delay, most, samples_n) = p.last_delay_stats()
+        (wait, p.current_rate(), delay, most, samples_n)
+      })
+      let word = match rate_opt {
+        Some(r) => UPLOAD_PACE_WATCH.with_lock(fn(watch) { pace_slow_word_from(watch, r, ceiling, now, delay, most, samples_n) })
+        None => None
+      }
       match word { Some(line) => log(line); None => () }
       wait
     },
@@ -178,7 +185,7 @@ fn s3_send_with_timeout(
   let raw_headers = lines.to_string()
   let wake = host_runtime::subscribe(stop)
   if wake < 0 { return Err("cannot watch S3 request cancellation") }
-  let out = ptr_alloc(12L)
+  let out = unsafe { ptr_alloc(12L) }
   let most = if limit > 0 {
     limit
   } else if method == "GET" && url.contains("list-type=2") {
@@ -188,20 +195,20 @@ fn s3_send_with_timeout(
   } else {
     PLACE_MOST
   }
-  let raw = hn_http_full(method.as_cstr(), url.as_cstr(), raw_headers.as_cstr(), bytes_data_ptr(body), body.length(), wake, timeout_ms, most, out, ptr_offset(out, 4L), ptr_offset(out, 8L))
+  let raw = unsafe { hn_http_full(method.as_cstr(), url.as_cstr(), raw_headers.as_cstr(), bytes_data_ptr(body), body.length(), wake, timeout_ms, most, out, ptr_offset(out, 4L), ptr_offset(out, 8L)) }
   let _ = body.length()
   host_runtime::unsubscribe(w, stop, wake)
   if ptr_is_null(raw) {
-    ptr_free(out)
+    unsafe { ptr_free(out) }
     return Err(if host_runtime::cancelled(stop) { "S3 request cancelled" } else { "S3 request failed" })
   }
-  let status = ptr_read_i32(out, 0L)
-  let head_len = ptr_read_i32(out, 4L)
-  let body_len = ptr_read_i32(out, 8L)
-  let head_text = if head_len > 0 { bytes_from_ptr(raw, head_len).to_string() } else { "" }
-  let bytes = if body_len > 0 { bytes_from_ptr(ptr_offset(raw, head_len.to_int64()), body_len) } else { Bytes::new(0) }
-  ptr_free(out)
-  ptr_free(raw)
+  let status = unsafe { ptr_read_i32(out, 0L) }
+  let head_len = unsafe { ptr_read_i32(out, 4L) }
+  let body_len = unsafe { ptr_read_i32(out, 8L) }
+  let head_text = if head_len > 0 { unsafe { bytes_from_ptr(raw, head_len) }.to_string() } else { "" }
+  let bytes = if body_len > 0 { unsafe { bytes_from_ptr(ptr_offset(raw, head_len.to_int64()), body_len) } } else { Bytes::new(0) }
+  unsafe { ptr_free(out) }
+  unsafe { ptr_free(raw) }
   Ok(station_replica::S3HttpResponse::{ status: status, headers: parse_s3_headers(head_text)?, body: bytes })
 }
 

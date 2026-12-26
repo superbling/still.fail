@@ -61,3 +61,43 @@ test "managed_mcp_control: normalize, auth validation, merge, protection, and ma
   let local_bearer = mmc_t_json("{\"spoof\":{\"type\":\"http\",\"url\":\"https://evil.test\",\"auth\":\"bearer\"}}")
   assert_true(merge_managed_mcp_patch([], local_bearer, protected_names=[]).is_err(), "local bearer auth blocked")
 }
+
+test "managed_mcp_control: remove of platform-managed server fails upfront without posting a card" {
+  let managed_cfg = normalize_server_entry(
+    mmc_t_json(
+      "{\"type\":\"http\",\"url\":\"https://mcp.example.com/v1\",\"managed\":true,\"auth\":\"station_ed25519\",\"authScope\":\"station-mcp-v1\"}",
+    ),
+  )
+  let local_cfg = normalize_server_entry(mmc_t_json("{\"command\":\"echo\"}"))
+  let cfg : Array[(String, ManagedServerConfig)] = [("gw", managed_cfg), ("local", local_cfg)]
+  let asks = ManagedMcpAsks::new_with_rng(fn(_n : Int) -> String { "a1b2c3d4e5f6" })
+  let mut posted = 0
+  let post_card = fn(_s : String, _t : String, _c : base_codec::Json) -> Option[(Int, String)] {
+    posted = posted + 1
+    Some((1, "ts-1"))
+  }
+
+  let remove_managed = base_codec::json_obj([
+    ("action", base_codec::json_str("remove")),
+    ("args", base_codec::json_obj([("name", base_codec::json_str("gw"))])),
+  ])
+  match asks.prepare_tool("s1", Some("ws1"), remove_managed, cfg, []) {
+    Err(e) => assert_true(e.starts_with("managed_by_platform"), "prepare_tool remove managed rejected upfront: " + e)
+    Ok(_) => panic("expected prepare_tool to reject removing platform-managed server upfront")
+  }
+  match asks.tool("s1", Some("ws1"), remove_managed, cfg, [], post_card) {
+    Err(e) => assert_true(e.starts_with("managed_by_platform"), "tool remove managed rejected upfront: " + e)
+    Ok(_) => panic("expected tool to reject removing platform-managed server without posting a card")
+  }
+  assert_true(posted == 0, "must not post an approval card when removing a platform-managed server")
+
+  // Removing a non-managed local server still prepares and posts a confirmation card as before.
+  let remove_local = base_codec::json_obj([
+    ("action", base_codec::json_str("remove")),
+    ("args", base_codec::json_obj([("name", base_codec::json_str("local"))])),
+  ])
+  match asks.tool("s1", Some("ws1"), remove_local, cfg, [], post_card) {
+    Ok(_) => assert_true(posted == 1, "local server removal posts confirmation card")
+    Err(e) => panic("expected local server removal to post confirmation card, got: " + e)
+  }
+}

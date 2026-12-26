@@ -837,15 +837,16 @@ fn find_archived_message_attachments(
 }
 
 fn start_upload_tar_file_with_lock(
+  on : Option[Scope],
   owner : TurnOwner,
   lock_h : station_sys::FlockHandle,
   item : ArchivedAttachmentItem,
-  on_step : (Result[Unit, String]) -> Unit,
+  on_step : (Option[Scope], Result[Unit, String]) -> Unit,
 ) -> Unit {
   let archive = item.room + "/workspace.tar.zst"
   if station_sys::stat_raw(archive).is_none() || station_sys::lstat_raw(item.target).is_some() {
     let _ = lock_h.unlock()
-    on_step(Ok(()))
+    on_step(on, Ok(()))
     return
   }
   let id = owner.next_tar_id
@@ -854,15 +855,15 @@ fn start_upload_tar_file_with_lock(
   let out_path = item.room + "/workspace.tar.zst.reading-" + tag
   let wanted : Array[base_codec::Json] = [base_codec::json_str("uploads")]
   for seg in item.parts { wanted.push(base_codec::json_str(seg)) }
-  let on_done = fn(r : Result[String, String]) -> Unit {
+  let on_done = fn(on : Option[Scope], r : Result[String, String]) -> Unit {
     match r {
-      Ok(_) => on_step(Ok(()))
-      Err(e) => on_step(Err(e))
+      Ok(_) => on_step(on, Ok(()))
+      Err(e) => on_step(on, Err(e))
     }
   }
   owner.tar_waiters.set(id, TarInflight::{
     reply: Some(on_done),
-    on_shell_done: fn(d : host_shim::ShellDone, reply_opt : Option[(Result[String, String]) -> Unit]) -> Unit {
+    on_shell_done: fn(on : Option[Scope], d : host_shim::ShellDone, reply_opt : Option[(Option[Scope], Result[String, String]) -> Unit]) -> Unit {
       let mut moved = false
       match reply_opt {
         Some(cb) => {
@@ -881,7 +882,7 @@ fn start_upload_tar_file_with_lock(
           }
           if !moved { let _ = station_sys::unlink(out_path) }
           let _ = lock_h.unlock()
-          cb(Ok(""))
+          cb(on, Ok(""))
         }
         None => {
           let _ = station_sys::unlink(out_path)
@@ -906,36 +907,37 @@ fn restore_archived_attachments_async(
   owner : TurnOwner,
   items : Array[ArchivedAttachmentItem],
   idx : Int,
-  on_finish : (Result[Unit, String]) -> Unit,
+  on_finish : (Option[Scope], Result[Unit, String]) -> Unit,
 ) -> Unit {
   if idx >= items.length() {
-    on_finish(Ok(()))
+    on_finish(Some(s), Ok(()))
     return
   }
   let item = items[idx]
-  let on_step = fn(res : Result[Unit, String]) -> Unit {
-    match res {
-      Ok(_) => restore_archived_attachments_async(w, s, owner, items, idx + 1, on_finish)
-      Err(e) => on_finish(Err(e))
+  let on_step = fn(on : Option[Scope], res : Result[Unit, String]) -> Unit {
+    match (res, on) {
+      (Ok(_), Some(s)) => restore_archived_attachments_async(w, s, owner, items, idx + 1, on_finish)
+      (Ok(_), None) => on_finish(None, Err("station stopping"))
+      (Err(e), _) => on_finish(on, Err(e))
     }
   }
   let lock_path = item.room + "/archive.lock"
   match station_sys::flock_try_nofollow(lock_path, true) {
-    Acquired(fh) => { start_upload_tar_file_with_lock(owner, fh, item, on_step); return }
-    Error | Missing => { on_finish(Err("failed to lock archive")); return }
+    Acquired(fh) => { start_upload_tar_file_with_lock(Some(s), owner, fh, item, on_step); return }
+    Error | Missing => { on_finish(Some(s), Err("failed to lock archive")); return }
     Busy => ()
   }
   let req_id = owner.next_tar_id
   owner.next_tar_id = req_id + 1L
-  owner.tar_lock_waiters.set(req_id, fn(res : Result[station_sys::FlockHandle, String]) -> Unit {
+  owner.tar_lock_waiters.set(req_id, fn(on : Option[Scope], res : Result[station_sys::FlockHandle, String]) -> Unit {
     match res {
-      Ok(fh) => start_upload_tar_file_with_lock(owner, fh, item, on_step)
-      Err(e) => on_finish(Err(e))
+      Ok(fh) => start_upload_tar_file_with_lock(on, owner, fh, item, on_step)
+      Err(e) => on_finish(on, Err(e))
     }
   })
   let stop = owner.stop
   let box = owner.box
-  spawn(s, fn() -> Unit { host_upkeep::sessions_thread("upload_tar_lock", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "upload_tar_lock", fn(s : Scope) -> Unit {
     let deadline = clock_now_ms(w) + 30000L
     let mut result : Result[station_sys::FlockHandle, String] = Err("station stopping")
     while !host_runtime::cancelled(stop) {

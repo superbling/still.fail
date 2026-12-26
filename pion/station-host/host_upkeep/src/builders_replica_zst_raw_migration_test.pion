@@ -1,0 +1,547 @@
+// End-to-end tests for legacy double-compressed `.zst` chunk recovery (`builders_replica/src/chunk_cache.pion`):
+// 1. Lazy `chunk_from` -> `chunk_drifted` self-heals a legacy `.zst` row, clears `sealed_tr_runs` (verified loaded in
+//    memory first) and `full_transcripts_at`, keeps `(plain_hash, chunk_hash)` until repack + whole GC, and preserves
+//    `hash_changed` on truly modified `.zst` files.
+// 2. Startup migration `migrate_zst_raw_chunks` marks only legacy double-compressed `.zst` rows dirty once, keeps
+//    old `transcript_chunks` rows until whole GC drops them after repack, clears `sealed_tr_runs` and
+//    `full_transcripts_at`, restores lossless `sources` rematerialization, and stays idempotent across 4 restarts.
+// 3. When a legacy `.zst` row and an ordinary non-`.zst` row share the same chunk hash, lazy drift marks only `.zst`
+//    dirty, keeps `(plain_hash, chunk_hash)` and `comp_size`, falls through to remake the chunk from the non-`.zst`
+//    origin, and produces zero 0-byte manifest entries across a `more=true` budget-1 restart and drain.
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_native"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_sys"
+
+fn zrm_compress(client : builders_core::ShellClient, plain : Bytes) -> Bytes {
+  let args = base_codec::json_obj([("level", base_codec::json_int(3)), ("window", base_codec::json_int(20))])
+  match client.shell_call_wait("zstd.compress", args, Some(plain)) {
+    Ok((_, Some(b))) => b
+    Ok((_, None)) => panic("zstd.compress returned no bytes")
+    Err(e) => panic("zstd.compress failed: " + e.message)
+  }
+}
+
+fn zrm_exporter(
+  sub : String,
+  db_path : String,
+  now : () -> Double,
+  chunk_bytes : Int = 1024,
+  chunk_cache_bytes : Double = 1073741824.0,
+  transcript_pass_files : Int = 128,
+) -> builders_replica::Exporter {
+  let client = builders_core::ShellClient::new()
+  let exp = match builders_replica::Exporter::new(
+    client,
+    "/",
+    db_path,
+    sub + "/rep",
+    sub,
+    RW3_ORIGIN,
+    now,
+    chunk_bytes=chunk_bytes,
+    chunk_cache_bytes=chunk_cache_bytes,
+    transcript_pass_files=transcript_pass_files,
+    chunk_gc_grace_ms=0.0,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new failed: " + e)
+  }
+  exp.set_dir_stamp_age_sec(secs=3L)
+  rw7_ask_places(exp, rw3_places([(RW3_HOME, "Home")]))
+  exp
+}
+
+fn zrm_write_log(data : String, cid : String, ext : String, body : Bytes, mtime_sec : Double = 1699990000.0) -> String {
+  let dir = rw40_cli(data) + "/brain/" + cid + "/.system_generated/logs"
+  debug_assert(station_sys::mkdir_p(dir), "mkdir logs " + cid)
+  let path = dir + "/transcript." + ext
+  debug_assert(station_sys::write_file_mode(path, body), "write " + path)
+  debug_assert(builders_replica::c_utimes(path, mtime_sec) == 0, "utimes " + path)
+  path
+}
+
+fn zrm_plant_double_zst(
+  client : builders_core::ShellClient,
+  rep : String,
+  path : String,
+  chunk_bytes : Int,
+) -> (Array[String], Array[String]) {
+  let disk_raw = rw3_read_bytes(path)
+  debug_assert(disk_raw.length() >= 4, "zst bytes non-empty")
+  // Verify real zstd frame header (28 b5 2f fd).
+  debug_assert(
+    disk_raw[0].to_int() == 40 && disk_raw[1].to_int() == 181 && disk_raw[2].to_int() == 47 && disk_raw[3].to_int() == 253,
+    "fixture has real zstd header",
+  )
+  let st = rcc_attach(rep + "/export.db")
+  let plain_hashes : Array[String] = []
+  let double_hashes : Array[String] = []
+  let mut off = 0
+  while off < disk_raw.length() {
+    let end = if off + chunk_bytes < disk_raw.length() { off + chunk_bytes } else { disk_raw.length() }
+    let part = disk_raw.slice(off, end)
+    let ph = crypto::sha256_hex(part)
+    let doubled = zrm_compress(client, part)
+    let dh = crypto::sha256_hex(doubled)
+    debug_assert(dh != ph, "double-compressed hash differs from raw hash")
+    let _ = station_sys::unlink(rep + "/chunks/" + ph)
+    let _ = station_sys::unlink(rep + "/chunks/" + dh)
+    debug_assert(
+      st.run("DELETE FROM transcript_chunks WHERE plain_hash = ?1", [base_codec::json_str("raw:" + ph)]).is_ok(),
+      "delete raw row",
+    )
+    debug_assert(
+      st.run(
+        "INSERT OR REPLACE INTO transcript_chunks (plain_hash, chunk_hash, comp_size) VALUES (?1, ?2, ?3)",
+        [base_codec::json_str(ph), base_codec::json_str(dh), base_codec::json_int(doubled.length())],
+      ).is_ok(),
+      "insert legacy double row",
+    )
+    plain_hashes.push(ph)
+    double_hashes.push(dh)
+    off = end
+  }
+  let arr : Array[js_json::JValue] = []
+  for dh in double_hashes {
+    arr.push(brd_jstr_val(dh))
+  }
+  let cj = js_json::stringify(js_json::JValue::Arr(arr))
+  debug_assert(
+    st.run(
+      "UPDATE transcript_files SET chunks_json = ?1 WHERE path = ?2",
+      [base_codec::json_str(cj), base_codec::json_str(path)],
+    ).is_ok(),
+    "point transcript_files row to double hash",
+  )
+  st.close()
+  (plain_hashes, double_hashes)
+}
+
+fn zrm_meta_value(rep : String, key : String) -> String {
+  let st = rcc_attach(rep + "/export.db")
+  let v = match st.all("SELECT v FROM meta WHERE k = ?1", [base_codec::json_str(key)]) {
+    Ok(rows) => if rows.length() > 0 {
+      match rows[0].get("v") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+    } else {
+      ""
+    }
+    Err(e) => panic("read meta failed: " + e.message)
+  }
+  st.close()
+  v
+}
+
+fn zrm_set_meta(rep : String, key : String, value : String) -> Unit {
+  let st = rcc_attach(rep + "/export.db")
+  debug_assert(
+    st.run("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", [base_codec::json_str(key), base_codec::json_str(value)]).is_ok(),
+    "set meta " + key,
+  )
+  st.close()
+}
+
+fn zrm_del_meta(rep : String, key : String) -> Unit {
+  let st = rcc_attach(rep + "/export.db")
+  debug_assert(st.run("DELETE FROM meta WHERE k = ?1", [base_codec::json_str(key)]).is_ok(), "del meta " + key)
+  st.close()
+}
+
+fn zrm_row_mtime_ms(rep : String, path : String) -> Double {
+  let st = rcc_attach(rep + "/export.db")
+  let v = match st.all("SELECT mtime AS n FROM transcript_files WHERE path = ?1", [base_codec::json_str(path)]) {
+    Ok(rows) => if rows.length() > 0 {
+      match rows[0].get("n") {
+        Some(base_codec::Json::Num(n, _)) => n
+        _ => panic("mtime is not a number for " + path)
+      }
+    } else {
+      panic("missing transcript_files row for " + path)
+    }
+    Err(e) => panic("read mtime failed: " + e.message)
+  }
+  st.close()
+  v
+}
+
+fn zrm_same_strs(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn zrm_assert_head_tf_positive(head : js_json::JValue, label : String) -> Int {
+  match rw3_jget(head, "transcriptFiles") {
+    Some(js_json::JValue::Obj(entries)) => {
+      debug_assert(entries.length() > 0, label + ": transcriptFiles non-empty")
+      for entry in entries {
+        match entry.1 {
+          js_json::JValue::Num(sz) => debug_assert(sz > 0.0, label + ": chunk size > 0 for " + js_json::sanitize_str(entry.0))
+          _ => panic(label + ": chunk size not numeric for " + js_json::sanitize_str(entry.0))
+        }
+      }
+      entries.length()
+    }
+    _ => panic(label + ": missing transcriptFiles object")
+  }
+}
+
+test "zst raw migration: lazy chunk_from heals legacy double-compressed .zst row, clears sealed runs, heals hash_changed" (w : World) {
+  host_shim::set_world(w)
+  let (_parent, root) = rw3_tmp("zst-raw-lazy")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let sub = root + "/s"
+  debug_assert(station_sys::mkdir_p(sub), "mkdir s")
+  let db_path = sub + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let key = "chat:lazy"
+  let _ = rw3_insert_chat(db, sub, key, Some(RW3_HOME), 1)
+  rw40_agy_run(db, sub, key, "cid-rest", 1, false)
+  rw40_agy_run(db, sub, key, "cid-cur", 1, false)
+  rw40_set_current(db, key, "cid-cur")
+  let client = builders_core::ShellClient::new()
+  let zst_bytes = zrm_compress(client, rcc_noise(12, 1800).to_bytes())
+  let zst_path = zrm_write_log(sub, "cid-rest", "jsonl.zst", zst_bytes)
+  rw40_agy_run(db, sub, key, "cid-mod", 1, false)
+  let mod_bytes = zrm_compress(client, rcc_noise(14, 1800).to_bytes())
+  let mod_path = zrm_write_log(sub, "cid-mod", "jsonl.zst", mod_bytes)
+  db.close()
+
+  let rep = sub + "/rep"
+  let mut now = 1700000000000.0
+  let exp = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  let _ = rw7_drain_bounded(exp, rcc_told())
+  // Seal both idle runs (`cid-rest` and `cid-mod`).
+  let _ = rw40_look(exp, key)
+  debug_assert(exp.tr_runs_sealed() >= 1, "idle run sealed in memory")
+  match exp.sealed_tr_rows() {
+    Ok(n) => debug_assert(n >= 1, "idle run sealed in export.db, got " + n.to_string())
+    Err(e) => panic(e)
+  }
+  exp.close()
+
+  // Isolate lazy self-heal by marking migration already applied and keeping `full_transcripts_at` fresh.
+  let (plain_hs, double_hs) = zrm_plant_double_zst(client, rep, zst_path, 4096)
+  let (mod_plain_hs, mod_double_hs) = zrm_plant_double_zst(client, rep, mod_path, 4096)
+  debug_assert(plain_hs.length() == 1 && double_hs.length() == 1, "single chunk zst")
+  debug_assert(mod_plain_hs.length() == 1 && mod_double_hs.length() == 1, "single chunk mod zst")
+  zrm_set_meta(rep, "zst_raw_repack_v1", "1")
+  zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now)))
+
+  let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now + 1000.0 }, chunk_bytes=4096)
+  debug_assert(zrm_row_mtime_ms(rep, zst_path) >= 0.0, "migration bypassed when zst_raw_repack_v1=1")
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") >= 1, "sealed_tr_runs still present before chunk_from")
+  // Load `sealed_tr_runs` into `exp2` memory while `mod_path` still matches its sealed stats.
+  let _ = rw40_look(exp2, key)
+  debug_assert(exp2.tr_runs_sealed() >= 1, "sealed_tr_runs loaded into exp2 memory before drift")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") != "", "full_transcripts_at still fresh before drift")
+  // Overwrite `mod_path` on disk with same-length different bytes to verify genuine content change.
+  let replacement = rw3_str_repeat("x", mod_bytes.length()).to_bytes()
+  debug_assert(station_sys::write_file_mode(mod_path, replacement), "modify mod_path in place")
+
+  // Legacy double-compressed `.zst` must self-heal via `chunk_drifted`, keep `(plain_hash, chunk_hash)` until GC,
+  // leave unrelated `mod_path` untouched, and clear `sealed_tr_runs` (both DB and memory) and `full_transcripts_at`.
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [double_hs[0]]), double_hs[0]).is_none(), "drifted .zst gives none until repacked")
+  let (rd, ed) = rcc_ask_miss(exp2, double_hs[0])
+  debug_assert(rd == "zstd_drifted" && ed == ".zst", "legacy .zst reports zstd_drifted/.zst, got " + rd + "/" + ed)
+  debug_assert(zrm_row_mtime_ms(rep, zst_path) < 0.0, "drifted .zst marked dirty")
+  debug_assert(zrm_row_mtime_ms(rep, mod_path) >= 0.0, "chunk_drifted leaves unrelated modified .zst row untouched")
+  debug_assert(
+    rw7_count_rows(
+      rep + "/export.db",
+      "SELECT COUNT(*) AS n FROM transcript_chunks WHERE plain_hash = '" + plain_hs[0] + "' AND chunk_hash = '" + double_hs[0] + "' AND comp_size > 0",
+    ) == 1,
+    "drifted raw .zst chunk row kept with comp_size > 0 until repack and whole GC",
+  )
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "sealed_tr_runs cleared in export.db")
+  debug_assert(exp2.tr_runs_sealed() == 0, "sealed_tr_runs cleared in memory")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "full_transcripts_at cleared")
+
+  // Genuine modification on `.zst` must report `hash_changed/.zst`, mark its own row dirty for repack via
+  // `chunk_source_stale` (preventing permanent missing_chunk), and keep its `transcript_chunks` row until GC.
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [mod_double_hs[0]]), mod_double_hs[0]).is_none(), "modified .zst gives none")
+  let (rm, em) = rcc_ask_miss(exp2, mod_double_hs[0])
+  debug_assert(rm == "hash_changed" && em == ".zst", "modified .zst reports hash_changed/.zst, got " + rm + "/" + em)
+  debug_assert(zrm_row_mtime_ms(rep, mod_path) < 0.0, "modified .zst marked dirty for repack")
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + mod_double_hs[0] + "'") == 1,
+    "modified .zst chunk row kept",
+  )
+  exp2.close()
+
+  // Immediate restart with no `transcripts: true` must sweep, repack `zst_path` to raw storage, and GC the orphan row.
+  now = now + 2000.0
+  let exp3 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  let _ = rw7_drain_bounded(exp3, rw3_nothing_told())
+  let after = rw7_chunks_of_row(rep, zst_path)
+  debug_assert(zrm_same_strs(after, plain_hs), "repacked to raw chunk hash")
+  debug_assert(zrm_row_mtime_ms(rep, zst_path) >= 0.0, "mtime restored after repack")
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + double_hs[0] + "'") == 0,
+    "orphan old chunk row dropped by whole GC after repack",
+  )
+  let _ = station_sys::unlink(rep + "/chunks/" + plain_hs[0])
+  match rcc_source(rw7_ask_sources(exp3, [plain_hs[0]]), plain_hs[0]) {
+    Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == plain_hs[0], "raw chunk rematerializes byte-for-byte")
+    None => panic("repacked raw chunk not rematerialized")
+  }
+  exp3.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "zst raw migration: startup migration fixes legacy .zst rows once, preserves normal rows, idempotent across 4 restarts" (w : World) {
+  host_shim::set_world(w)
+  let (_parent, root) = rw3_tmp("zst-raw-startup")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let sub = root + "/s"
+  debug_assert(station_sys::mkdir_p(sub), "mkdir s")
+  let db_path = sub + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let key = "chat:startup"
+  let _ = rw3_insert_chat(db, sub, key, Some(RW3_HOME), 1)
+  rw40_agy_run(db, sub, key, "cid-z1", 1, false)
+  rw40_agy_run(db, sub, key, "cid-z2", 1, false)
+  rw40_agy_run(db, sub, key, "cid-ok", 1, false)
+  rw40_agy_run(db, sub, key, "cid-plain", 1, false)
+  rw40_agy_run(db, sub, key, "cid-cur", 1, false)
+  rw40_set_current(db, key, "cid-cur")
+  let client = builders_core::ShellClient::new()
+  let z1_path = zrm_write_log(sub, "cid-z1", "jsonl.zst", zrm_compress(client, rcc_noise(21, 900).to_bytes()))
+  let z2_path = zrm_write_log(sub, "cid-z2", "jsonl.zst", zrm_compress(client, rcc_noise(22, 6000).to_bytes()))
+  let ok_path = zrm_write_log(sub, "cid-ok", "jsonl.zst", zrm_compress(client, rcc_noise(23, 1200).to_bytes()))
+  let plain_path = zrm_write_log(sub, "cid-plain", "jsonl", rcc_noise(24, 1500).to_bytes())
+  db.close()
+
+  let rep = sub + "/rep"
+  let mut now = 1700000000000.0
+  let exp = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=1024)
+  let _ = rw7_drain_bounded(exp, rcc_told())
+  // Seal idle runs into `sealed_tr_runs`.
+  let _ = rw40_look(exp, key)
+  let sealed_before = match exp.sealed_tr_rows() {
+    Ok(n) => n
+    Err(e) => panic(e)
+  }
+  debug_assert(sealed_before >= 1, "idle runs sealed before migration")
+  exp.close()
+
+  let ok_chunks_before = rw7_chunks_of_row(rep, ok_path)
+  let plain_chunks_before = rw7_chunks_of_row(rep, plain_path)
+  let ok_mtime_before = zrm_row_mtime_ms(rep, ok_path)
+  let plain_mtime_before = zrm_row_mtime_ms(rep, plain_path)
+  let (z1_plain, z1_double) = zrm_plant_double_zst(client, rep, z1_path, 1024)
+  let (z2_plain, z2_double) = zrm_plant_double_zst(client, rep, z2_path, 1024)
+  debug_assert(z2_plain.length() >= 2, "z2 is multi-chunk: " + z2_plain.length().to_string())
+  // Simulate pre-migration DB state with a fresh `full_transcripts_at`.
+  zrm_del_meta(rep, "zst_raw_repack_v1")
+  zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now)))
+
+  // Reopen triggers one-time startup migration.
+  now = now + 1000.0
+  let exp_mig = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=1024)
+  debug_assert(zrm_meta_value(rep, "zst_raw_repack_v1") == "1", "migration flag persisted")
+  debug_assert(zrm_row_mtime_ms(rep, z1_path) < 0.0 && zrm_row_mtime_ms(rep, z2_path) < 0.0, "legacy .zst rows marked dirty")
+  debug_assert(zrm_row_mtime_ms(rep, ok_path) == ok_mtime_before, "normal raw .zst row untouched")
+  debug_assert(zrm_row_mtime_ms(rep, plain_path) == plain_mtime_before, "normal .jsonl row untouched")
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "sealed_tr_runs cleared by migration")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "full_transcripts_at cleared by migration")
+  // Old `transcript_chunks` rows remain until repack + whole GC.
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + z1_double[0] + "'") == 1,
+    "old transcript_chunks row kept before repack",
+  )
+
+  // First pass without `transcripts: true` repacks all legacy `.zst` rows to `raw:` and GC cleans old rows.
+  let _ = rw7_drain_bounded(exp_mig, rw3_nothing_told())
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, z1_path), z1_plain), "z1 switched to raw hashes")
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, z2_path), z2_plain), "z2 switched to raw hashes")
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, ok_path), ok_chunks_before), "ok .zst hashes preserved")
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, plain_path), plain_chunks_before), "plain .jsonl hashes preserved")
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + z1_double[0] + "'") == 0,
+    "orphan old z1 transcript_chunks row GCed",
+  )
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + z2_double[0] + "'") == 0,
+    "orphan old z2 transcript_chunks row GCed",
+  )
+  // Deleting all chunk files still allows lossless rematerialization of every chunk.
+  for name in brd_list_dir(rep + "/chunks") {
+    let _ = station_sys::unlink(rep + "/chunks/" + name)
+  }
+  let want_all : Array[String] = []
+  for h in z1_plain { want_all.push(h) }
+  for h in z2_plain { want_all.push(h) }
+  for h in ok_chunks_before { want_all.push(h) }
+  for h in plain_chunks_before { want_all.push(h) }
+  let srcs = rw7_ask_sources(exp_mig, want_all)
+  for h in want_all {
+    match rcc_source(srcs, h) {
+      Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == h, "rematerialized chunk matches " + h)
+      None => panic("chunk failed to rematerialize: " + h)
+    }
+  }
+
+  // Re-seal idle runs and verify 4 consecutive restarts are strictly idempotent.
+  let _ = rw40_look(exp_mig, key)
+  let sealed_after = match exp_mig.sealed_tr_rows() {
+    Ok(n) => n
+    Err(e) => panic(e)
+  }
+  debug_assert(sealed_after >= 1, "idle runs re-sealed after repack")
+  let fresh_ts = zrm_meta_value(rep, "full_transcripts_at")
+  debug_assert(fresh_ts != "", "full_transcripts_at set after sweep")
+  exp_mig.close()
+
+  for r in 0..<4 {
+    now = now + 1000.0
+    let again = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=1024)
+    debug_assert(zrm_meta_value(rep, "zst_raw_repack_v1") == "1", "flag stays 1 on restart " + r.to_string())
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_files WHERE mtime < 0") == 0, "no row re-dirtied on restart " + r.to_string())
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == sealed_after, "sealed_tr_runs preserved on restart " + r.to_string())
+    debug_assert(zrm_meta_value(rep, "full_transcripts_at") == fresh_ts, "full_transcripts_at preserved on restart " + r.to_string())
+    again.close()
+  }
+
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "zst raw migration: shared legacy chunk falls through to non-.zst origin and stays positive across budget-1 restart" (w : World) {
+  host_shim::set_world(w)
+  let (_parent, root) = rw3_tmp("zst-raw-shared")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let sub = root + "/s"
+  debug_assert(station_sys::mkdir_p(sub), "mkdir s")
+  let db_path = sub + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let key = "chat:shared"
+  let _ = rw3_insert_chat(db, sub, key, Some(RW3_HOME), 1)
+  rw40_agy_run(db, sub, key, "cid-a-zst", 1, false)
+  rw40_agy_run(db, sub, key, "cid-b-zst", 1, false)
+  rw40_agy_run(db, sub, key, "cid-z-plain", 1, false)
+  rw40_agy_run(db, sub, key, "cid-cur", 1, false)
+  rw40_set_current(db, key, "cid-cur")
+  let client = builders_core::ShellClient::new()
+  let shared_bytes = zrm_compress(client, rcc_noise(31, 1800).to_bytes())
+  let zst_path = zrm_write_log(sub, "cid-a-zst", "jsonl.zst", shared_bytes)
+  let zst_path2 = zrm_write_log(sub, "cid-b-zst", "jsonl.zst", zrm_compress(client, rcc_noise(32, 1800).to_bytes()))
+  let plain_path = zrm_write_log(sub, "cid-z-plain", "jsonl", shared_bytes)
+  debug_assert(zst_path < plain_path, "zst path sorts before non-.zst path so sources tries .zst first")
+  db.close()
+
+  let rep = sub + "/rep"
+  let mut now = 1700000000000.0
+  let exp = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  let _ = rw7_drain_bounded(exp, rcc_told())
+  let _ = rw40_look(exp, key)
+  debug_assert(exp.tr_runs_sealed() >= 1, "runs sealed before shared drift test")
+  exp.close()
+
+  let plain_mtime_before = zrm_row_mtime_ms(rep, plain_path)
+  let plain_chunks_before = rw7_chunks_of_row(rep, plain_path)
+  let (z1_plain, z1_double) = zrm_plant_double_zst(client, rep, zst_path, 4096)
+  let (z2_plain, z2_double) = zrm_plant_double_zst(client, rep, zst_path2, 4096)
+  debug_assert(z1_plain.length() == 1 && z1_double.length() == 1, "single shared chunk")
+  debug_assert(z2_plain.length() == 1 && z2_double.length() == 1, "single second legacy chunk")
+  let shared_h = z1_double[0]
+  debug_assert(zrm_same_strs(plain_chunks_before, [shared_h]), "non-.zst row shares legacy chunk hash")
+  debug_assert(!rw3_exists(rep + "/chunks/" + shared_h), "shared chunk absent from chunks/ before sources")
+  debug_assert(!rw3_exists(rep + "/chunks/" + z2_double[0]), "second legacy chunk absent from chunks/ before sources")
+  zrm_set_meta(rep, "zst_raw_repack_v1", "1")
+  zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now)))
+
+  now = now + 1000.0
+  let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  let _ = rw40_look(exp2, key)
+  debug_assert(exp2.tr_runs_sealed() >= 1, "sealed_tr_runs loaded into exp2 memory")
+
+  // Asking for `shared_h` hits `zst_path` first (dirtying only `.zst`), keeps `(plain_hash, shared_h)` and `comp_size`,
+  // then falls through to `plain_path` and successfully rebuilds `chunks/<shared_h>`.
+  match rcc_source(rw7_ask_sources(exp2, [shared_h]), shared_h) {
+    Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == shared_h, "rebuilt shared chunk matches hash")
+    None => panic("sources failed to fall through to non-.zst origin for shared chunk")
+  }
+  debug_assert(zrm_row_mtime_ms(rep, zst_path) < 0.0, ".zst row was tried first and marked dirty")
+  debug_assert(zrm_row_mtime_ms(rep, plain_path) == plain_mtime_before, "non-.zst row sharing chunk was not dirtied")
+  debug_assert(
+    rw7_count_rows(
+      rep + "/export.db",
+      "SELECT COUNT(*) AS n FROM transcript_chunks WHERE plain_hash = '" + z1_plain[0] + "' AND chunk_hash = '" + shared_h + "' AND comp_size > 0",
+    ) == 1,
+    "shared transcript_chunks row kept with comp_size > 0",
+  )
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "sealed_tr_runs cleared in DB")
+  debug_assert(exp2.tr_runs_sealed() == 0, "sealed_tr_runs cleared in memory")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "full_transcripts_at cleared")
+
+  // Also dirty the second legacy `.zst` row so a budget-1 pass stops at `more=true` mid-sweep.
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [z2_double[0]]), z2_double[0]).is_none(), "second legacy .zst gives none")
+  let (r2, e2) = rcc_ask_miss(exp2, z2_double[0])
+  debug_assert(r2 == "zstd_drifted" && e2 == ".zst", "second legacy .zst reports zstd_drifted/.zst, got " + r2 + "/" + e2)
+  debug_assert(zrm_row_mtime_ms(rep, zst_path2) < 0.0, "second legacy .zst marked dirty")
+  exp2.close()
+
+  // Simulate `more=true` interruption (budget 1), restart, and finish with empty `told`.
+  now = now + 1000.0
+  let exp_b1 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096, transcript_pass_files=1)
+  let p1 = rw7_ask_pass(exp_b1, rw3_nothing_told())
+  debug_assert(rw3_jbool(p1, "more"), "budget-1 pass returns more=true with two dirty .zst rows")
+  let _ = zrm_assert_head_tf_positive(rw7_head(p1, RW3_HOME), "mid-sweep head")
+  exp_b1.close()
+
+  now = now + 1000.0
+  let exp_b2 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096, transcript_pass_files=1)
+  let final_res = rw7_drain_bounded(exp_b2, rw3_nothing_told())
+  let _ = zrm_assert_head_tf_positive(rw7_head(final_res, RW3_HOME), "final head")
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, zst_path), z1_plain), "shared .zst repacked to raw hash")
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, zst_path2), z2_plain), "second .zst repacked to raw hash")
+  debug_assert(zrm_same_strs(rw7_chunks_of_row(rep, plain_path), [shared_h]), "non-.zst row still references shared_h")
+  debug_assert(
+    rw7_count_rows(
+      rep + "/export.db",
+      "SELECT COUNT(*) AS n FROM transcript_chunks WHERE plain_hash = '" + z1_plain[0] + "' AND chunk_hash = '" + shared_h + "' AND comp_size > 0",
+    ) == 1,
+    "shared transcript_chunks row retained while non-.zst row still references it",
+  )
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + z2_double[0] + "'") == 0,
+    "unshared orphan chunk row dropped after repack and whole GC",
+  )
+  for name in brd_list_dir(rep + "/chunks") {
+    let _ = station_sys::unlink(rep + "/chunks/" + name)
+  }
+  let check_hashes : Array[String] = [shared_h, z1_plain[0], z2_plain[0]]
+  let srcs = rw7_ask_sources(exp_b2, check_hashes)
+  for h in check_hashes {
+    match rcc_source(srcs, h) {
+      Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == h, "rematerialized after restart: " + h)
+      None => panic("chunk failed to rematerialize after restart: " + h)
+    }
+  }
+  exp_b2.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}

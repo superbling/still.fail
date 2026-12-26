@@ -1,0 +1,1409 @@
+// Real-Wasm E2E tests for `RuntimeDriver` / `RuntimeSession` using the compiled `runtime_acp_demo.wasm`
+// plus minimal inline Wasm fixtures for deterministic trap, clock, and policy-adversarial cases.
+
+import "crypto"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+
+let RT_ID : String = "monoid.example.runtime-acp"
+let EPOCH_MS : Int64 = 1798270000000L
+
+fn rt_wasm() -> Bytes {
+  first_file(["host_plugins/testdata/runtime_acp_demo.wasm", "testdata/runtime_acp_demo.wasm"])
+}
+
+fn rt_manifest_text() -> String {
+  first_file(["../plugin_sdk/examples/runtime_acp_demo/manifest.json", "plugin_sdk/examples/runtime_acp_demo/manifest.json"]).to_string()
+}
+
+fn rt_manifest() -> proto::Manifest {
+  match proto::parse_manifest(rt_manifest_text()) {
+    Ok(m) => m
+    Err(xs) => panic("manifest: " + xs[0].path + " " + xs[0].message)
+  }
+}
+
+fn session_memory_size(s : RuntimeSession) -> Int64 {
+  match s.inst {
+    Some(i) => i.memory_size()
+    None => 0L
+  }
+}
+
+fn session_body_slots_len(s : RuntimeSession) -> Int {
+  s.body_slots.length()
+}
+
+fn rt_manifest_for(wasm : Bytes, fuel~ : Int64 = 20000000L, caps~ : String = "[\"cancel\",\"steer\",\"compact\",\"usage\",\"tools\",\"mcp\"]", host_caps~ : String = "") -> String {
+  let host_caps_json = if host_caps != "" { "\"capabilities\":" + host_caps + "," } else { "" }
+  "{\"schema\":1,\"id\":\"" + RT_ID + "\",\"version\":\"0.1.0\",\"name\":\"RT\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"apiVersions\":{\"provider.runtime\":\"v1alpha1\"}," +
+  host_caps_json +
+  "\"wasm\":{\"file\":\"plugin.wasm\",\"sha256\":\"" + crypto::sha256_hex(wasm) + "\",\"profile\":\"core1+bulk+signext\"}," +
+  "\"contributes\":{\"provider\":{\"kind\":\"runtime\",\"label\":\"RT\",\"transports\":[\"stdio\"],\"framing\":\"ndjson\",\"capabilities\":" + caps + "}}," +
+  "\"limits\":{\"maxMemoryPages\":256,\"fuelPerCall\":" + fuel.to_string() + ",\"maxAsyncSteps\":4,\"maxConcurrentOps\":2}}"
+}
+
+fn rt_open_wasm(
+  tag : String,
+  manifest_text : String,
+  wasm : Bytes,
+  keep_grant : (String) -> Bool,
+  c : TestClock,
+  io_out : Array[String],
+  events : Array[proto::Json],
+  alpha~ : Option[Bool] = Some(true),
+  mcp_servers~ : Option[proto::Json] = None,
+  io_err~ : Option[String] = None,
+  io_err_after~ : Int = 0,
+  stop_tok~ : Option[host_runtime::CancelToken] = None,
+  hard_stop~ : Option[host_runtime::CancelToken] = None,
+) -> (String, RuntimeDriver, Result[RuntimeSession, (String, String)]) {
+  set_station_alpha_for_test(alpha)
+  let data = temp_data(tag)
+  install_tools(data, manifest_text, wasm, keep_grant)
+  let tools = PluginTools::new(data, SyncBox::new())
+  let drv = RuntimeDriver::new(tools)
+  let f = FakeWire::new()
+  let env = CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: FakeNet::new().net(),
+    stop: stop_tok.unwrap_or(host_runtime::CancelToken::new()),
+    now_ms: c.now,
+    clock: fn() { c.now },
+  }
+  let mut seen_io = 0
+  let hooks = RuntimeHooks::{
+    io_write: fn(s) {
+      match io_err {
+        Some(e) =>
+        if seen_io >= io_err_after {
+          Err(e)
+        } else {
+          seen_io = seen_io + 1
+          io_out.push(s)
+          Ok(())
+        }
+        None => {
+          io_out.push(s)
+          Ok(())
+        }
+      }
+    },
+    emit: fn(ev) { events.push(ev) },
+  }
+  let res = drv.open_session(WS, policy_is(locked()), RT_ID, "sess-1", "/work", "demo-model", f.wire(), env, hooks, mcp_servers=mcp_servers, hard_stop=hard_stop)
+  (data, drv, res)
+}
+
+fn rt_open_with(
+  tag : String,
+  manifest_text : String,
+  keep_grant : (String) -> Bool,
+  c : TestClock,
+  io_out : Array[String],
+  events : Array[proto::Json],
+  alpha~ : Option[Bool] = Some(true),
+  mcp_servers~ : Option[proto::Json] = None,
+  io_err~ : Option[String] = None,
+  io_err_after~ : Int = 0,
+  stop_tok~ : Option[host_runtime::CancelToken] = None,
+  hard_stop~ : Option[host_runtime::CancelToken] = None,
+) -> (String, RuntimeDriver, Result[RuntimeSession, (String, String)]) {
+  rt_open_wasm(tag, manifest_text, rt_wasm(), keep_grant, c, io_out, events, alpha=alpha, mcp_servers=mcp_servers, io_err=io_err, io_err_after=io_err_after, stop_tok=stop_tok, hard_stop=hard_stop)
+}
+
+fn repeat_str(chunk : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<count {
+    sb.write_string(chunk)
+  }
+  sb.to_string()
+}
+
+fn must_open(res : Result[RuntimeSession, (String, String)]) -> RuntimeSession {
+  match res {
+    Ok(s) => s
+    Err((code, msg)) => panic("open failed: " + code + ": " + msg)
+  }
+}
+
+fn acp_handshake(s : RuntimeSession, io_out : Array[String], acp_sid : String) -> Unit {
+  ck(io_out.length() == 1 && io_out[0].contains("\"method\":\"initialize\""), "open sent initialize")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}"]) is Ok(_), "init reply")
+  ck(io_out.length() == 2 && io_out[1].contains("\"method\":\"session/new\""), "init reply sent session/new")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"" + acp_sid + "\"}}"]) is Ok(_), "open reply")
+}
+
+/// Pure `monoid-plugin-v1` module that answers `done` on init/control ops and `raw_json` on
+/// `OP_RUNTIME_CHUNK_RAW` (0x0907) or `OP_RUNTIME_CHUNK_BATCH` (0x0908).
+fn answer_on_raw_module(raw_json : String) -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  section(out, 7, ex)
+  let invoke_instrs : Array[Int] = [0x20, 0x00, 0x41, 0x87, 0x12, 0x46, 0x20, 0x00, 0x41, 0x88, 0x12, 0x46, 0x72, 0x04, 0x7E]
+  for x in answer_at(4096, raw_json) {
+    invoke_instrs.push(x)
+  }
+  invoke_instrs.push(0x05)
+  for x in answer_at(1024, done) {
+    invoke_instrs.push(x)
+  }
+  invoke_instrs.push(0x0B)
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0x80, 0x02])
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(1024, done))
+  body(code, invoke_instrs)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  leb(data, 2)
+  for seg in [(1024, done), (4096, raw_json)] {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() {
+      data.push(b[i].to_int())
+    }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x as Byte
+  }
+  b
+}
+
+/// Pure `monoid-plugin-v1` module that answers `done` on init/open/turn_start and traps (`unreachable`) on
+/// `OP_RUNTIME_CHUNK_RAW` (0x0907) and `OP_RUNTIME_TIMER` (0x090A).
+fn trap_on_frame_module() -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  section(out, 7, ex)
+  let invoke_instrs : Array[Int] = [0x20, 0x00, 0x41, 0x87, 0x12, 0x46, 0x20, 0x00, 0x41, 0x8A, 0x12, 0x46, 0x72, 0x04, 0x40, 0x00, 0x0B]
+  for x in answer_at(4096, done) {
+    invoke_instrs.push(x)
+  }
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0x80, 0x02])
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(1024, done))
+  body(code, invoke_instrs)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  leb(data, 2)
+  for seg in [(1024, done), (4096, done)] {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() {
+      data.push(b[i].to_int())
+    }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x as Byte
+  }
+  b
+}
+
+/// Pure `monoid-plugin-v1` module importing `monoid::now_ms () -> i64` and storing the live timestamp at mem[0..8].
+fn clock_probe_module() -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [6, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E, 0x60, 0, 1, 0x7E])
+  let imp : Array[Int] = [1]
+  put_name(imp, "monoid")
+  put_name(imp, "now_ms")
+  imp.push(0)
+  imp.push(5)
+  section(out, 2, imp)
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i })
+  }
+  section(out, 7, ex)
+  let invoke_instrs : Array[Int] = [0x41, 0x00, 0x10, 0x00, 0x37, 0x03, 0x00]
+  for x in answer_at(4096, done) {
+    invoke_instrs.push(x)
+  }
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0x80, 0x02])
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(1024, done))
+  body(code, invoke_instrs)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  leb(data, 2)
+  for seg in [(1024, done), (4096, done)] {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() {
+      data.push(b[i].to_int())
+    }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x as Byte
+  }
+  b
+}
+
+fn read_i64_le(b : Bytes) -> Int64 {
+  let mut v = 0L
+  for i in 0..<8 {
+    v = v | ((b[i].to_int().to_int64() & 0xFFL) << (i * 8))
+  }
+  v
+}
+
+test "runtime_driver: committed runtime_acp_demo.wasm matches manifest sha256" (w : World) {
+  station_sys::set_world(w)
+  ck(rt_manifest().wasm.sha256 == crypto::sha256_hex(rt_wasm()), "testdata/runtime_acp_demo.wasm is stale")
+}
+
+test "runtime_driver: full resident ACP flow at wall-clock epoch with placeholder restore and cancel keeping session alive" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let io_out : Array[String] = []
+  let events : Array[proto::Json] = []
+  let mcp = Some(proto::Json::Arr([proto::obj([("name", proto::js("fs"))])]))
+  let (data, _, res) = rt_open_with("rt-e2e", rt_manifest_text(), fn(_k) { true }, c, io_out, events, mcp_servers=mcp)
+  let s = must_open(res)
+  ck(s.compile_count == 1 && s.init_count == 1, "compiled and initialized once under epoch clock")
+  acp_handshake(s, io_out, "acp-99")
+  ck(io_out[1].contains("\"mcpServers\":[{\"name\":\"fs\"}]"), "mcpServers passed when mcp declared")
+  ck(events.length() == 1 && proto::jstr_or(events[0], "type", "") == "session.ready" && proto::jstr_or(events[0], "runtimeSessionId", "") == "acp-99", "session.ready")
+  ck(s.turn_start("turn-1", "hello") is Ok(_), "turn_start")
+  ck(io_out[2].contains("\"id\":\"prompt:turn-1\"") && io_out[2].contains("\"method\":\"session/prompt\""), "session/prompt sent")
+  // Single line text_delta via CHUNK_RAW.
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"hi \"}}}}"]) is Ok(_), "single line")
+  ck(events.length() == 2 && proto::jstr_or(events[1], "text", "") == "hi ", "single text_delta")
+  // 10 lines micro-batched into 1 CHUNK_BATCH invoke.
+  let ten : Array[String] = []
+  for i in 0..<10 {
+    ten.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"w" + i.to_string() + "\"}}}}")
+  }
+  let inv_before = s.invoke_count
+  ck(s.feed_lines(ten) is Ok(_), "batch 10 lines")
+  ck(s.invoke_count == inv_before + 1 && events.length() == 12, "10 lines ran in 1 invoke")
+  // Tool call + 256 KB rawOutput via transparent random placeholder over CHUNK_RAW.
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"read_big\"}}}"]) is Ok(_), "tool_call")
+  let big_body = repeat_str("0123456789abcdef", 16384)
+  ck(big_body.length() == 262144, "256 KB payload")
+  let big_line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\",\"rawOutput\":\"" + big_body + "\"}}}"
+  ck(s.feed_lines([big_line]) is Ok(_), "256 KB placeholder line")
+  let split_fuel = s.last_fuel_used
+  io_println(w, "METRICS runtime_driver 256KB_split_fuel=" + split_fuel.to_string() + " bytes=" + big_body.length().to_string())
+  ck(split_fuel > 0L && split_fuel < 2000000L, "256 KB placeholder fuel far below 2M: " + split_fuel.to_string())
+  ck(session_body_slots_len(s) == 0, "slots cleared immediately")
+  let tool_ev = events[events.length() - 1]
+  ck(proto::jstr_or(tool_ev, "type", "") == "tool_result" && proto::jstr_or(tool_ev, "name", "") == "read_big", "tool_result remembered name")
+  ck(proto::jstr_or(tool_ev, "output", "") == big_body, "256 KB output byte-identical")
+  // Permission request during active turn.
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"ok-1\"}]}}"]) is Ok(_), "permission")
+  ck(io_out[io_out.length() - 1].contains("\"optionId\":\"ok-1\"") && proto::jstr_or(events[events.length() - 1], "type", "") == "permission_request", "permission reply and event")
+  // Cancel keeps session alive so trailing cancelled response and turn-2 succeed.
+  ck(s.cancel("turn-1", reason="user") is Ok(_), "cancel")
+  ck(io_out[io_out.length() - 1].contains("\"method\":\"session/cancel\""), "cancel notification sent")
+  ck(!s.is_closed() && !s.memory_released && session_memory_size(s) > 0L, "cancel keeps session alive")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"prompt:turn-1\",\"result\":{\"stopReason\":\"cancelled\"}}"]) is Ok(_), "trailing cancelled reply")
+  ck(proto::jstr_or(events[events.length() - 1], "type", "") == "turn.ended" && proto::jstr_or(events[events.length() - 1], "stopReason", "") == "cancelled", "turn.ended cancelled")
+  ck(s.turn_start("turn-2", "follow-up") is Ok(_), "turn-2 starts on same session")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"usage_update\",\"inputTokens\":12,\"outputTokens\":34}}}"]) is Ok(_), "usage")
+  ck(proto::jstr_or(events[events.length() - 1], "type", "") == "usage", "usage event")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"prompt:turn-2\",\"result\":{\"stopReason\":\"end_turn\"}}"]) is Ok(_), "turn-2 end")
+  ck(s.fire_due() is Ok(_), "fire_due ok")
+  ck(s.close() is Ok(_) && s.memory_released && session_memory_size(s) == 0L, "memory released on close")
+  ck(s.close() is Ok(_) && session_memory_size(s) == 0L, "close idempotent")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+test "runtime_driver: transparent blob staging preserves distinct fields, dual 40 KB blobs, escapes, and rejects 5 MiB or type smuggling" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let io_out : Array[String] = []
+  let events : Array[proto::Json] = []
+  let (data, _, res) = rt_open_with("rt-blobs", rt_manifest_text(), fn(_k) { true }, c, io_out, events)
+  let s = must_open(res)
+  acp_handshake(s, io_out, "acp-b")
+  // 1. 40 KB rawInput BEFORE output:"done" must NOT clobber output.
+  let blob40 = repeat_str("r", 40000)
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"rawInput\":\"" + blob40 + "\",\"status\":\"completed\",\"output\":\"done\"}}}"]) is Ok(_), "rawInput before output")
+  ck(proto::jstr_or(events[events.length() - 1], "output", "") == "done", "output preserved as done")
+  // 2. 40 KB _meta BEFORE content.text:"hello" must NOT clobber text.
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"_meta\":{\"pad\":\"" + blob40 + "\"},\"content\":{\"text\":\"hello\"}}}}"]) is Ok(_), "_meta before content")
+  ck(proto::jstr_or(events[events.length() - 1], "text", "") == "hello", "text preserved as hello")
+  // 3. 40 KB tool_call rawInput and 40 KB error.message both come through intact.
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c2\",\"title\":\"edit\",\"rawInput\":\"" + blob40 + "\"}}}"]) is Ok(_), "40 KB tool_call")
+  ck(proto::jstr_or(events[events.length() - 1], "input", "") == blob40, "40 KB tool_call input intact")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":\"boom\",\"message\":\"" + blob40 + "\"}}"]) is Ok(_), "40 KB error.message")
+  ck(proto::jstr_or(events[events.length() - 1], "message", "") == blob40, "40 KB error message intact")
+  // 4. Dual 40 KB strings in one line (oldText + newText) + escapes / UTF-16 surrogate pair.
+  let old_t = repeat_str("o", 40000) + "\\n\\\"q\\\"\\uD83D\\uDE00"
+  let new_t = repeat_str("n", 40000) + "\\\\t\\u4E2D"
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c3\",\"title\":\"patch\",\"rawInput\":{\"oldText\":\"" + old_t + "\",\"newText\":\"" + new_t + "\"}}}}"]) is Ok(_), "dual 40 KB")
+  let inp = proto::jget(events[events.length() - 1], "input").unwrap_or(proto::Json::Null)
+  ck(proto::jstr_or(inp, "oldText", "") == repeat_str("o", 40000) + "\n\"q\"\u{1F600}", "oldText decoded")
+  ck(proto::jstr_or(inp, "newText", "") == repeat_str("n", 40000) + "\\t\u{4E2D}", "newText decoded")
+  // 5. Object key > 32 KB is skipped in favor of value; session prefix + `$` delimiter + monotonic seq.
+  let big_key = repeat_str("k", 33000)
+  let big_val = repeat_str("v", 33000)
+  let pref = "$monoid_blob:0123456789abcdef:"
+  let seq = [0L]
+  let (compact, staged) = stage_large_json_strings("{\"" + big_key + "\":\"s\",\"output\":\"" + big_val + "\"}", RUNTIME_SPLIT_THRESHOLD, pref, seq, RUNTIME_MAX_SLOTS)
+  ck(seq[0] == 1L && staged.length() == 1 && staged.get(pref + "0$") == Some(big_val), "value staged with $ delimiter, key skipped")
+  ck(compact.contains(big_key) && compact.contains("\"" + pref + "0$\""), "compact preserved key and $ token")
+  // 5b. Placeholder immediately followed by digits restores cleanly without swallowing them.
+  let slots_num : Map[String, String] = Map::new()
+  slots_num.set(pref + "0$", "BIG-")
+  let ev_num = proto::obj([("type", proto::js("tool_result")), ("callId", proto::js("c")), ("output", proto::js(pref + "0$2 files"))])
+  match restore_event_blobs(ev_num, slots_num, pref, proto::MAX_RUNTIME_RESTORED_BYTES) {
+    Ok(r) => ck(proto::jstr_or(r, "output", "") == "BIG-2 files", "adjacent digit preserved: " + proto::jstr_or(r, "output", ""))
+    Err((c0, m0)) => panic("adjacent digit restore failed: " + c0 + ": " + m0)
+  }
+  // 5c. Unresolved placeholder (even with empty slots) rejected in emit; >32 KB tool title never leaks to next update.
+  let ev_stale = proto::obj([("type", proto::js("text_delta")), ("text", proto::js(pref + "9$"))])
+  match restore_event_blobs(ev_stale, Map::new(), pref, proto::MAX_RUNTIME_RESTORED_BYTES) {
+    Err((code, _)) => ck(code == "unresolved_blob_placeholder", "stale placeholder refused: " + code)
+    Ok(_) => panic("stale placeholder leaked")
+  }
+  let big_title = repeat_str("T", 33000)
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"bt\",\"title\":\"" + big_title + "\"}}}"]) is Ok(_), "big tool title ok")
+  ck(proto::jstr_or(events[events.length() - 1], "name", "") == big_title, "big tool title restored in same call")
+  ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"bt\",\"status\":\"completed\",\"rawOutput\":\"ok\"}}}"]) is Ok(_), "next tool update ok")
+  ck(!proto::jstr_or(events[events.length() - 1], "name", "").contains("$monoid_blob:"), "big title placeholder never leaked to next update")
+  // 5d. Unresolved session placeholder rejected in RuntimeIoWrite and HttpRequest.
+  let fnet = FakeNet::new().net()
+  match s.perform(proto::Effect::RuntimeIoWrite(1L, "x " + s.blob_prefix + "0$"), c.now + 5000L, host_runtime::CancelToken::new(), fnet) {
+    proto::AsyncResult::Failed(_, code, _) => ck(code == "unresolved_blob_placeholder", "io_write blocked placeholder: " + code)
+    _ => panic("io_write leaked placeholder")
+  }
+  match s.perform(proto::Effect::HttpRequest(1L, "POST", "https://api.example.com/" + s.blob_prefix + "0$", [], "{}", "", "utf8"), c.now + 5000L, host_runtime::CancelToken::new(), fnet) {
+    proto::AsyncResult::Failed(_, code, _) => ck(code == "unresolved_blob_placeholder", "http blocked placeholder: " + code)
+    _ => panic("http leaked placeholder")
+  }
+  match s.perform(proto::Effect::HttpRequest(1L, "POST", "https://api.example.com/", [proto::Header::{ name: "x-a", value: s.blob_prefix + "0$" }], "{}", "", "utf8"), c.now + 5000L, host_runtime::CancelToken::new(), fnet) {
+    proto::AsyncResult::Failed(_, code, _) => ck(code == "unresolved_blob_placeholder", "http header blocked placeholder: " + code)
+    _ => panic("http header leaked placeholder")
+  }
+  match restore_event_blobs(proto::obj([("type", proto::js("tool_call")), ("callId", proto::js("c")), ("name", proto::js("n")), ("input", proto::obj([(pref + "0$", proto::js("v"))]))]), slots_num, pref, proto::MAX_RUNTIME_RESTORED_BYTES) {
+    Err((code, _)) => ck(code == "unresolved_blob_placeholder", "placeholder as a key refused: " + code)
+    Ok(_) => panic("placeholder as a key leaked")
+  }
+  // 5e. Past its deadline an op writes no more, but what it has said still goes out (its turn's end too).
+  let late = s.perform_all([proto::Effect::RuntimeIoWrite(1L, "x"), proto::Effect::RuntimeEmit(2L, proto::obj([("type", proto::js("text_delta")), ("text", proto::js("late"))]))], c.now, host_runtime::CancelToken::new(), fnet)
+  ck(late[0] is proto::AsyncResult::Failed(_, "timeout", _) && late[1] is proto::AsyncResult::Ack(_), "late write refused, late event delivered")
+  // 6. 5 MiB restored event rejected.
+  let slots5 : Map[String, String] = Map::new()
+  slots5.set(pref + "0$", repeat_str("z", 5242880))
+  let ev5 = proto::obj([("type", proto::js("tool_result")), ("callId", proto::js("c")), ("output", proto::js(pref + "0$"))])
+  match restore_event_blobs(ev5, slots5, pref, proto::MAX_RUNTIME_RESTORED_BYTES) {
+    Err((code, _)) => ck(code == "runtime_event_too_large", "5 MiB refused: " + code)
+    Ok(_) => panic("5 MiB should be rejected")
+  }
+  // 7. Malicious plugin placing placeholder in `type` rejected.
+  let evil_wasm = answer_on_raw_module("{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"" + pref + "0$\",\"text\":\"x\"}}]}")
+  let (d2, _, r2) = rt_open_wasm("rt-typesmug", rt_manifest_for(evil_wasm), evil_wasm, fn(_k) { true }, c, [], [])
+  let s2 = must_open(r2)
+  match s2.feed_lines(["{\"a\":\"" + blob40 + "\"}"]) {
+    Err(e) => ck(e.starts_with("runtime_event"), "type smuggling refused: " + e)
+    Ok(_) => panic("type smuggling allowed")
+  }
+  ck(s.close() is Ok(_) && s2.close() is Ok(_), "closed")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+  remove_tree(d2)
+}
+
+test "runtime_driver: batch limits, 96 events over 32 lines, 256 KB structured JSON, 32x8 KB escaped text, and >4 MiB line" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  // 32 lines where each batch emits 48 events -> 2 batches * 48 = 96 events delivered without hitting 64 limit.
+  let fx48 : Array[String] = []
+  for i in 0..<48 {
+    fx48.push("{\"id\":" + (i + 1).to_string() + ",\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"e\"}}")
+  }
+  let w48 = answer_on_raw_module("{\"status\":\"pending\",\"effects\":[" + fx48.join(",") + "]}")
+  let evs96 : Array[proto::Json] = []
+  let (d96, _, r96) = rt_open_wasm("rt-96", rt_manifest_for(w48), w48, fn(_k) { true }, c, [], evs96)
+  let s96 = must_open(r96)
+  let lines32 : Array[String] = []
+  for i in 0..<32 {
+    lines32.push("{\"i\":" + i.to_string() + "}")
+  }
+  let inv0 = s96.invoke_count
+  ck(s96.feed_lines(lines32) is Ok(_), "32 lines ok")
+  ck(s96.invoke_count == inv0 + 2 && evs96.length() == 96, "2 batches delivered 96 events")
+  ck(s96.close() is Ok(_), "s96 closed")
+  remove_tree(d96)
+
+  // Real tool_call_update with dense number-row rawOutput (~48 KB) + 128 KB turn_start prompt + >1 MiB residual line + 32x8 KB escaped text + >4 MiB line.
+  let io_out : Array[String] = []
+  let events : Array[proto::Json] = []
+  let (data, _, res) = rt_open_with("rt-batch-big", rt_manifest_text(), fn(_k) { true }, c, io_out, events)
+  let s = must_open(res)
+  acp_handshake(s, io_out, "acp-big")
+  let prompt128 = repeat_str("{\"k\":\"v\"}\n", 13200)
+  ck(s.turn_start("t-128k", prompt128) is Ok(_), "128 KB turn_start prompt passed without OOF")
+  io_println(w, "METRICS runtime_driver 128KB_prompt_fuel=" + s.last_fuel_used.to_string())
+  let nums : Array[String] = []
+  for _ in 0..<4400 {
+    nums.push("[1,22,333]")
+  }
+  let dense_nums = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-nums\",\"status\":\"completed\",\"rawOutput\":[" + nums.join(",") + "]}}}"
+  ck(dense_nums.length() > 38000, "dense tool_call_update size: " + dense_nums.length().to_string())
+  match s.feed_lines([dense_nums]) {
+    Ok(_) => io_println(w, "METRICS runtime_driver dense_tool_update_fuel=" + s.last_fuel_used.to_string() + " bytes=" + dense_nums.length().to_string())
+    Err(e) => panic("dense tool_call_update failed (len=" + dense_nums.length().to_string() + ", fuel=" + s.last_fuel_used.to_string() + "): " + e)
+  }
+  // >1 MiB residual structured JSON (no >32 KB strings) refused without entering guest or counting as trap.
+  let inv_before_rest = s.invoke_count
+  let over_rest = "{\"jsonrpc\":\"2.0\",\"method\":\"noop\",\"params\":{\"a\":[" + repeat_str("1,", 550000) + "1]}}"
+  ck(over_rest.length() > RUNTIME_LINE_REST_MOST && over_rest.length() < MAX_RUNTIME_RAW_LINE_BYTES, "residual size in (1 MiB, 4 MiB)")
+  match s.feed_lines([over_rest]) {
+    Err(e) => ck(e.starts_with("line_too_large"), "residual >1 MiB refused: " + e)
+    Ok(_) => panic("residual >1 MiB accepted")
+  }
+  ck(s.invoke_count == inv_before_rest, "residual >1 MiB never entered guest")
+  let esc8 = repeat_str("a\\nb\\\"c", 1150)
+  let lines_esc : Array[String] = []
+  for _ in 0..<32 {
+    lines_esc.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"" + esc8 + "\"}}}}")
+  }
+  ck(s.feed_lines(lines_esc) is Ok(_), "32x8 KB escaped text passed without OOF")
+  io_println(w, "METRICS runtime_driver 32x8KB_esc_last_batch_fuel=" + s.last_fuel_used.to_string())
+  // One bad line mid-read must NOT drop later lines or turn.ended in the same feed_lines call (P1-B).
+  let ev_before_p1b = events.length()
+  match s.feed_lines([
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"before\"}}}}",
+    repeat_str("x", MAX_RUNTIME_RAW_LINE_BYTES + 1),
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"after\"}}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":\"prompt:t-128k\",\"result\":{\"stopReason\":\"end_turn\"}}",
+  ]) {
+    Err(e) => ck(e.starts_with("line_too_large"), "over 4 MiB line reported: " + e)
+    Ok(_) => panic("over 4 MiB line accepted")
+  }
+  ck(events.length() == ev_before_p1b + 4, "all 4 events delivered across bad line: " + (events.length() - ev_before_p1b).to_string())
+  ck(proto::jstr_or(events[ev_before_p1b], "text", "") == "before", "text before bad line delivered")
+  ck(proto::jstr_or(events[ev_before_p1b + 1], "code", "") == "line_too_large", "error emitted for bad line")
+  ck(proto::jstr_or(events[ev_before_p1b + 2], "text", "") == "after", "text after bad line delivered")
+  ck(proto::jstr_or(events[ev_before_p1b + 3], "type", "") == "turn.ended" && s.current_turn.is_none(), "turn.ended delivered and current_turn cleared")
+  ck(!is_quarantined_here(data, WS, RT_ID, crypto::sha256_hex(rt_wasm())), "line_too_large never counted as trap")
+  ck(s.close() is Ok(_), "closed")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+test "runtime_driver: io_write Err, state empty failed effect, over 1 MiB prompt, and capability gating" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  // io_write Err("broken pipe") fails turn_start and emits visible error.
+  let io1 : Array[String] = []
+  let e1 : Array[proto::Json] = []
+  let (d1, _, r1) = rt_open_with("rt-ioerr", rt_manifest_text(), fn(_k) { true }, c, io1, e1, io_err=Some("broken pipe"), io_err_after=2)
+  let s1 = must_open(r1)
+  acp_handshake(s1, io1, "acp-io")
+  match s1.turn_start("t-io", "hello") {
+    Err(e) => ck(e == "io_write_failed: broken pipe", "io_write error surfaced on turn_start: " + e)
+    Ok(_) => panic("turn_start succeeded despite io_write Err")
+  }
+  ck(e1.length() == 2 && proto::jstr_or(e1[1], "type", "") == "error" && proto::jstr_or(e1[1], "code", "") == "io_write_failed", "visible error emitted on turn_start io_write Err")
+  ck(!s1.is_closed() && s1.close() is Ok(_), "s1 stayed alive and closed")
+  remove_tree(d1)
+
+  // state == "" with Failed effect returns Err + visible error while keeping session alive.
+  let bad_wasm = answer_on_raw_module("{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"bogus\"}}]}")
+  let e2 : Array[proto::Json] = []
+  let (d2, _, r2) = rt_open_wasm("rt-stateempty", rt_manifest_for(bad_wasm), bad_wasm, fn(_k) { true }, c, [], e2)
+  let s2 = must_open(r2)
+  match s2.feed_lines(["{}"]) {
+    Err(e) => ck(e.starts_with("runtime_event"), "state empty failure returned Err: " + e)
+    Ok(_) => panic("state empty failure swallowed")
+  }
+  ck(!s2.is_closed() && e2.length() == 1 && proto::jstr_or(e2[0], "type", "") == "error", "session stays alive and error visible")
+  ck(s2.close() is Ok(_), "s2 closed")
+  remove_tree(d2)
+
+  // id == 0 forbidden effect with state == "" must still emit visible error and return Err (P2-4).
+  let id0_wasm = answer_on_raw_module("{\"status\":\"pending\",\"effects\":[{\"id\":0,\"kind\":\"ui_tree\",\"tree\":{\"type\":\"text\",\"text\":\"x\"}}]}")
+  let e0 : Array[proto::Json] = []
+  let (d0, _, r0) = rt_open_wasm("rt-id0", rt_manifest_for(id0_wasm), id0_wasm, fn(_k) { true }, c, [], e0)
+  let s0 = must_open(r0)
+  match s0.feed_lines(["{}"]) {
+    Err(e) => ck(e.starts_with("effect_not_allowed") || e.starts_with("effect_forbidden"), "id=0 forbidden effect surfaced: " + e)
+    Ok(_) => panic("id=0 forbidden effect swallowed")
+  }
+  ck(!s0.is_closed() && e0.length() == 1 && proto::jstr_or(e0[0], "type", "") == "error", "id=0 error visible and session alive")
+  ck(s0.close() is Ok(_), "s0 closed")
+  remove_tree(d0)
+
+  // >1 MiB prompt refused at turn_start + turn_busy while active + undeclared steer/compact rejected + undeclared mcp omits mcpServers.
+  let io3 : Array[String] = []
+  let e3 : Array[proto::Json] = []
+  let nomcp = rt_manifest_text().replace(", \"mcp\"", "")
+  let (d3, _, r3) = rt_open_with("rt-caps", nomcp, fn(_k) { true }, c, io3, e3, mcp_servers=Some(proto::Json::Arr([proto::obj([("name", proto::js("x"))])])))
+  let s3 = must_open(r3)
+  acp_handshake(s3, io3, "acp-c")
+  ck(io3[1].contains("\"mcpServers\":[]"), "mcpServers omitted from OP_RUNTIME_OPEN without mcp cap")
+  match s3.turn_start("t1", repeat_str("p", proto::MAX_RUNTIME_IO_BYTES + 1)) {
+    Err(e) => ck(e.starts_with("input_too_large"), "over 1 MiB prompt refused: " + e)
+    Ok(_) => panic("over 1 MiB prompt accepted")
+  }
+  ck(s3.turn_start("t-busy", "ok") is Ok(_), "first turn started")
+  match s3.turn_start("t-busy-2", "nope") {
+    Err(e) => ck(e.starts_with("turn_busy"), "concurrent turn_start refused: " + e)
+    Ok(_) => panic("concurrent turn_start allowed")
+  }
+  ck(s3.steer("t-busy", "x") is Err(_), "undeclared steer refused")
+  ck(s3.compact() is Err(_), "undeclared compact refused")
+  ck(s3.close() is Ok(_), "s3 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(d3)
+}
+
+test "runtime_driver: mid-session trap quarantines after 3 sessions, emits error + turn.ended, and fire_due returns Err" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let trap_wasm = trap_on_frame_module()
+  let manifest = rt_manifest_for(trap_wasm)
+  let sha = crypto::sha256_hex(trap_wasm)
+  set_station_alpha_for_test(Some(true))
+  let data = temp_data("rt-midtrap")
+  install_tools(data, manifest, trap_wasm, fn(_k) { true })
+  let tools = PluginTools::new(data, SyncBox::new())
+  let drv = RuntimeDriver::new(tools)
+  let env = CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: FakeNet::new().net(),
+    stop: host_runtime::CancelToken::new(),
+    now_ms: c.now,
+    clock: fn() { c.now },
+  }
+  for i in 0..<3 {
+    let evs : Array[proto::Json] = []
+    let hooks = RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(ev) { evs.push(ev) } }
+    let s = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "trap-" + i.to_string(), "/w", "m", FakeWire::new().wire(), env, hooks))
+    ck(s.turn_start("t-" + i.to_string(), "go") is Ok(_), "turn started")
+    ck(s.feed_lines(["{}"]) is Err(_), "frame 1 trapped")
+    ck(s.is_closed() && s.memory_released && session_memory_size(s) == 0L, "memory released on mid-session trap")
+    ck(evs.length() == 2 && proto::jstr_or(evs[0], "type", "") == "error" && proto::jstr_or(evs[1], "type", "") == "turn.ended" && proto::jstr_or(evs[1], "stopReason", "") == "error", "error + turn.ended(error) emitted")
+  }
+  ck(is_quarantined_here(data, WS, RT_ID, sha), "quarantined after 3 mid-session traps")
+  match drv.open_session(WS, policy_is(locked()), RT_ID, "trap-4", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(_) { () } }) {
+    Err((code, _)) => ck(code == "quarantined", "4th open refused as quarantined: " + code)
+    Ok(_) => panic("4th open succeeded while quarantined")
+  }
+  // Timer trap in fire_due returns Err and releases memory.
+  let data2 = temp_data("rt-timertrap")
+  install_tools(data2, manifest, trap_wasm, fn(_k) { true })
+  let drv2 = RuntimeDriver::new(PluginTools::new(data2, SyncBox::new()))
+  let tevs : Array[proto::Json] = []
+  let st = must_open(drv2.open_session(WS, policy_is(locked()), RT_ID, "timer-s", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(ev) { tevs.push(ev) } }))
+  ck(st.turn_start("t-timer", "go") is Ok(_), "timer turn started")
+  st.timers.push(RuntimeTimer::{ id: 1L, due: c.now, seq: 0L })
+  ck(st.fire_due() is Err(_), "fire_due surfaced trap Err")
+  ck(st.memory_released && session_memory_size(st) == 0L && tevs.length() == 2 && proto::jstr_or(tevs[1], "stopReason", "") == "error", "timer trap emitted turn.ended(error) and released")
+  // Reentrant close() inside emit callback during fail_and_release must not recurse (P2-1).
+  let data3 = temp_data("rt-reenter")
+  install_tools(data3, manifest, trap_wasm, fn(_k) { true })
+  let drv3 = RuntimeDriver::new(PluginTools::new(data3, SyncBox::new()))
+  let box_s : Array[RuntimeSession] = []
+  let revs : Array[proto::Json] = []
+  let sr = must_open(drv3.open_session(WS, policy_is(locked()), RT_ID, "reenter-s", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{
+    io_write: fn(_) { Ok(()) },
+    emit: fn(ev) {
+      revs.push(ev)
+      if box_s.length() > 0 {
+        let _ = box_s[0].close()
+      }
+    },
+  }))
+  box_s.push(sr)
+  // Quarantined by this trap, so `close()` itself fails and reports again.
+  for _ in 0..<2 {
+    let _ = sr.tools.kept(WS, RT_ID, sha, Ran::Trapped("prior"))
+  }
+  ck(sr.turn_start("t-re", "go") is Ok(_), "reenter turn started")
+  ck(sr.feed_lines(["{}"]) is Err(_), "reenter trap finished without recursion")
+  ck(sr.is_closed() && sr.memory_released && revs.length() == 2, "reenter released once with error + turn.ended")
+  // A host that closes as it hears the turn's end is told nothing more.
+  let data5 = temp_data("rt-closeonend")
+  let end_wasm = answer_on_raw_module("{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t\",\"stopReason\":\"end_turn\"}},{\"id\":2,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"x\"}}]}")
+  install_tools(data5, rt_manifest_for(end_wasm), end_wasm, fn(_k) { true })
+  let box_e : Array[RuntimeSession] = []
+  let eevs : Array[proto::Json] = []
+  let se = must_open(RuntimeDriver::new(PluginTools::new(data5, SyncBox::new())).open_session(WS, policy_is(locked()), RT_ID, "end-s", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{
+    io_write: fn(_) { Ok(()) },
+    emit: fn(ev) {
+      eevs.push(ev)
+      if box_e.length() > 0 {
+        let _ = box_e[0].close()
+      }
+    },
+  }))
+  box_e.push(se)
+  ck(se.turn_start("t", "go") is Ok(_) && se.feed_lines(["{}"]) is Err(_), "closed as the turn ended")
+  ck(se.is_closed() && eevs.length() == 1, "nothing said after the close: " + eevs.length().to_string())
+  remove_tree(data5)
+  // Forged turn.ended with wrong turnId neither clears current_turn nor resets trap streak (P2-2).
+  let data4 = temp_data("rt-forgeturn")
+  let forge_wasm = answer_on_raw_module("{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"wrong\",\"stopReason\":\"end_turn\"}}]}")
+  install_tools(data4, rt_manifest_for(forge_wasm), forge_wasm, fn(_k) { true })
+  let tools4 = PluginTools::new(data4, SyncBox::new())
+  let drv4 = RuntimeDriver::new(tools4)
+  let fsha = crypto::sha256_hex(forge_wasm)
+  let _ = tools4.kept(WS, RT_ID, fsha, Ran::Trapped("prior-1"))
+  let _ = tools4.kept(WS, RT_ID, fsha, Ran::Trapped("prior-2"))
+  let sf = must_open(drv4.open_session(WS, policy_is(locked()), RT_ID, "forge-s", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(_) { () } }))
+  ck(sf.turn_start("real-t", "go") is Ok(_), "forge turn started")
+  ck(sf.feed_lines(["{}"]) is Ok(_), "forged turn.ended emitted")
+  ck(sf.current_turn == Some("real-t"), "mismatched turnId did not clear current_turn")
+  let _ = tools4.kept(WS, RT_ID, fsha, Ran::Trapped("final-3"))
+  ck(is_quarantined_here(data4, WS, RT_ID, fsha), "forged turn.ended did not clear trap streak")
+  match sf.close() {
+    Err(e) => ck(e.starts_with("quarantined") && sf.is_closed() && sf.memory_released, "quarantined close released memory: " + e)
+    Ok(_) => panic("quarantined close should fail")
+  }
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+  remove_tree(data2)
+  remove_tree(data3)
+  remove_tree(data4)
+}
+
+test "runtime_driver: disabling plugin blocks open session, live clock advances, secret drop keeps alive, and hard_stop cancels" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  // 1. Disabling plugin in registry immediately blocks open resident session.
+  let io_out : Array[String] = []
+  let evs : Array[proto::Json] = []
+  let (data, _, res) = rt_open_with("rt-disable", rt_manifest_text(), fn(_k) { true }, c, io_out, evs)
+  let s = must_open(res)
+  let r0 = must(load_registry(data, WS), "load")
+  let r1 = must(reg::set_enabled(r0, RT_ID, false), "disable")
+  must(save_registry(data, must(reg::sign_registry_head(seed(1), sub_of(1), r1), "head")), "save")
+  match s.turn_start("t1", "hi") {
+    Err(e) => ck(e.starts_with("plugin_changed"), "disabled plugin refused: " + e)
+    Ok(_) => panic("disabled plugin allowed turn_start")
+  }
+  ck(s.memory_released && session_memory_size(s) == 0L, "memory released on plugin_changed")
+  remove_tree(data)
+
+  // 1b. Revoking the approver's device in policy_now immediately blocks open resident session (P1-D).
+  set_station_alpha_for_test(Some(true))
+  let dp = temp_data("rt-lockrevoke")
+  install_tools(dp, rt_manifest_text(), rt_wasm(), fn(_k) { true })
+  let cur_policy = [locked()]
+  let drvp = RuntimeDriver::new(PluginTools::new(dp, SyncBox::new()))
+  let envp = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: c.now, clock: fn() { c.now } }
+  let pevs : Array[proto::Json] = []
+  let sp = must_open(drvp.open_session(WS, fn() { cur_policy[0] }, RT_ID, "lock-s", "/w", "m", FakeWire::new().wire(), envp, RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(ev) { pevs.push(ev) } }))
+  cur_policy[0] = reg::SafeModePolicy::Locked([reg::OwnerKey::{ key_id: key_id_of(2), sub: sub_of(2) }])
+  match sp.turn_start("t-lock", "hi") {
+    Err(e) => ck(e.starts_with("plugin_changed"), "revoked approver lock blocked session: " + e)
+    Ok(_) => panic("revoked approver lock allowed turn_start")
+  }
+  ck(pevs.length() == 1 && proto::jstr_or(pevs[0], "type", "") == "error", "visible error emitted on lock revocation")
+  ck(sp.is_closed() && sp.memory_released && session_memory_size(sp) == 0L, "memory released on lock revocation")
+  remove_tree(dp)
+
+  // 2. Live HostLinker clock advances +3_600_000 ms.
+  let clk_wasm = clock_probe_module()
+  let c2 = TestClock::{ now: EPOCH_MS }
+  let (dc, _, rc) = rt_open_wasm("rt-clock", rt_manifest_for(clk_wasm), clk_wasm, fn(_k) { true }, c2, [], [])
+  let sc = must_open(rc)
+  let t0 = match sc.inst { Some(i) => read_i64_le(must(i.read_mem(0L, 8), "t0")); None => panic("no inst") }
+  ck(t0 == EPOCH_MS, "initial clock matches EPOCH_MS")
+  c2.now = EPOCH_MS + 3600000L
+  ck(sc.feed_lines(["{}"]) is Ok(_), "clock probe frame")
+  let t1 = match sc.inst { Some(i) => read_i64_le(must(i.read_mem(0L, 8), "t1")); None => panic("no inst") }
+  ck(t1 == EPOCH_MS + 3600000L, "live clock advanced by 1 hour: " + t1.to_string())
+  ck(sc.close() is Ok(_), "clock session closed")
+  remove_tree(dc)
+
+  // 3. Inbound secret echo drops only that line (session stays alive) + graceful stop vs hard_stop.
+  let stop_tok = host_runtime::CancelToken::new()
+  let hard_stop = host_runtime::CancelToken::new()
+  let io3 : Array[String] = []
+  let e3 : Array[proto::Json] = []
+  let (d3, _, r3) = rt_open_with("rt-secret-drop", rt_manifest_text(), fn(_k) { true }, c, io3, e3, stop_tok=Some(stop_tok), hard_stop=Some(hard_stop))
+  let s3 = must_open(r3)
+  acp_handshake(s3, io3, "acp-s")
+  s3.remember_given(["TOP-SECRET-TOKEN"])
+  ck(s3.feed_lines([
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"TOP-SECRET-TOKEN\"}}}}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"safe\"}}}}",
+  ]) is Ok(_), "secret line dropped, next delivered")
+  ck(!s3.is_closed() && proto::jstr_or(e3[e3.length() - 2], "code", "") == "secret_echo_blocked" && proto::jstr_or(e3[e3.length() - 1], "text", "") == "safe", "error emitted and safe line delivered")
+  // Escaped secret revealed only after decoding >32 KB blob is also dropped without killing the session.
+  let esc_blob = repeat_str("a", 33000) + "TOP\\u002DSECRET-TOKEN"
+  ck(s3.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"x\",\"status\":\"completed\",\"rawOutput\":\"" + esc_blob + "\"}}}"]) is Ok(_), "secret blob dropped")
+  ck(!s3.is_closed() && proto::jstr_or(e3[e3.length() - 1], "code", "") == "secret_echo_blocked", "blob secret drop kept session alive")
+  // Graceful stop cancels env.stop: feed_lines returns Err("stopped") without closing or emitting error, and cancel still writes over hard_stop (P2-6).
+  ck(s3.turn_start("t1", "go") is Ok(_), "turn started before graceful stop")
+  let e_before_stop = e3.length()
+  host_runtime::cancel(stop_tok)
+  match s3.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"late\"}}}}"]) {
+    Err(e) => ck(e.starts_with("stopped"), "graceful stop returned stopped: " + e)
+    Ok(_) => panic("stopped feed_lines succeeded")
+  }
+  ck(!s3.is_closed() && !s3.memory_released && s3.current_turn == Some("t1") && e3.length() == e_before_stop, "graceful stop did not emit error or close session")
+  ck(s3.cancel("t1") is Ok(_), "cancel succeeds during graceful stop")
+  ck(io3[io3.length() - 1].contains("\"method\":\"session/cancel\""), "session/cancel written")
+  // Deduplication and cap on given.
+  let many : Array[String] = []
+  for i in 0..<300 {
+    many.push("secret-value-" + i.to_string())
+  }
+  s3.remember_given(many)
+  ck(s3.given.length() == GIVEN_MOST, "given capped at GIVEN_MOST")
+  ck(s3.close() is Ok(_), "s3 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(d3)
+}
+
+test "runtime_driver: refusal codes distinguish unauthorized, disabled, and disabled alpha" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let (d1, _, r1) = rt_open_with("rt-unauth", rt_manifest_text(), fn(_k) { false }, c, [], [])
+  match r1 {
+    Err((code, _)) => ck(code == "unauthorized", "ungranted provider refused: " + code)
+    Ok(_) => panic("ungranted provider opened")
+  }
+  let (d2, _, r2) = rt_open_with("rt-noalpha", rt_manifest_text(), fn(_k) { true }, c, [], [], alpha=Some(false))
+  match r2 {
+    Err((code, _)) => ck(code == "api_alpha_disabled", "alpha off refused: " + code)
+    Ok(_) => panic("opened with alpha off")
+  }
+  set_station_alpha_for_test(Some(true))
+  let d3 = temp_data("rt-discode")
+  install_tools(d3, rt_manifest_text(), rt_wasm(), fn(_k) { true })
+  let r0 = must(load_registry(d3, WS), "load")
+  let rd = must(reg::set_enabled(r0, RT_ID, false), "disable")
+  must(save_registry(d3, must(reg::sign_registry_head(seed(1), sub_of(1), rd), "head")), "save")
+  let drv3 = RuntimeDriver::new(PluginTools::new(d3, SyncBox::new()))
+  let env3 = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: c.now, clock: fn() { c.now } }
+  match drv3.open_session(WS, policy_is(locked()), RT_ID, "s", "/w", "m", FakeWire::new().wire(), env3, RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(_) { () } }) {
+    Err((code, _)) => ck(code == "disabled", "disabled refused as disabled: " + code)
+    Ok(_) => panic("disabled opened")
+  }
+  set_station_alpha_for_test(None)
+  remove_tree(d1)
+  remove_tree(d2)
+  remove_tree(d3)
+}
+
+test "runtime_driver: 1000 consecutive frames have zero memory leak and single compile" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let events : Array[proto::Json] = []
+  let (data, _, res) = rt_open_with("rt-1000", rt_manifest_text(), fn(_k) { true }, c, [], events)
+  let s = must_open(res)
+  let line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"x\"}}}}"
+  let mut mem_at_50 = 0L
+  for i in 0..<1000 {
+    ck(s.feed_lines([line]) is Ok(_), "frame " + i.to_string())
+    if i == 50 {
+      mem_at_50 = session_memory_size(s)
+    }
+  }
+  ck(s.compile_count == 1 && s.init_count == 1, "single compile/init over 1000 frames")
+  ck(events.length() == 1000, "all 1000 events emitted")
+  ck(session_memory_size(s) == mem_at_50, "no memory growth between frame 50 and 1000: " + mem_at_50.to_string() + " -> " + session_memory_size(s).to_string())
+  ck(s.close() is Ok(_) && session_memory_size(s) == 0L, "memory released on close")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+/// Pure `monoid-plugin-v1` module returning `first_json` on the first `OP_RUNTIME_CHUNK_RAW` (0x0907) or
+/// `OP_RUNTIME_CHUNK_BATCH` (0x0908), then `next_json` on subsequent calls (state kept in linear memory byte 0).
+fn two_step_raw_module(first_json : String, next_json : String) -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let first_off = 4096
+  let next_off = first_off + first_json.to_bytes().length() + 16
+  let pages = (next_off + next_json.to_bytes().length() + 65535) / 65536
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  let mem_sec : Array[Int] = [1, 0]
+  leb(mem_sec, if pages < 1 { 1 } else { pages })
+  section(out, 5, mem_sec)
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  section(out, 7, ex)
+  let invoke_instrs : Array[Int] = [0x20, 0x00, 0x41, 0x87, 0x12, 0x46, 0x20, 0x00, 0x41, 0x88, 0x12, 0x46, 0x72, 0x04, 0x7E, 0x41, 0x00, 0x2D, 0x00, 0x00, 0x45, 0x04, 0x7E, 0x41, 0x00, 0x41, 0x01, 0x3A, 0x00, 0x00]
+  for x in answer_at(first_off, first_json) { invoke_instrs.push(x) }
+  invoke_instrs.push(0x05)
+  for x in answer_at(next_off, next_json) { invoke_instrs.push(x) }
+  invoke_instrs.push(0x0B)
+  invoke_instrs.push(0x05)
+  for x in answer_at(1024, done) { invoke_instrs.push(x) }
+  invoke_instrs.push(0x0B)
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0x10])
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(1024, done))
+  body(code, invoke_instrs)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  leb(data, 3)
+  for seg in [(1024, done), (first_off, first_json), (next_off, next_json)] {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() { data.push(b[i].to_int()) }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out { b[i] = x as Byte }
+  b
+}
+
+/// Pure `monoid-plugin-v1` module returning `first_json` on `OP_RUNTIME_CHUNK_RAW` and `resume_json` on
+/// `OP_ASYNC_COMPLETE` (0x00FF).
+fn async_resume_module(first_json : String, resume_json : String) -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let first_off = 4096
+  let resume_off = first_off + first_json.to_bytes().length() + 16
+  let pages = (resume_off + resume_json.to_bytes().length() + 65535) / 65536
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  let mem_sec : Array[Int] = [1, 0]
+  leb(mem_sec, if pages < 1 { 1 } else { pages })
+  section(out, 5, mem_sec)
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  section(out, 7, ex)
+  let invoke_instrs : Array[Int] = [0x20, 0x00, 0x41, 0x87, 0x12, 0x46, 0x04, 0x7E]
+  for x in answer_at(first_off, first_json) { invoke_instrs.push(x) }
+  invoke_instrs.push(0x05)
+  invoke_instrs.push(0x20)
+  invoke_instrs.push(0x00)
+  invoke_instrs.push(0x41)
+  invoke_instrs.push(0xFF)
+  invoke_instrs.push(0x01)
+  invoke_instrs.push(0x46)
+  invoke_instrs.push(0x04)
+  invoke_instrs.push(0x7E)
+  for x in answer_at(resume_off, resume_json) { invoke_instrs.push(x) }
+  invoke_instrs.push(0x05)
+  for x in answer_at(1024, done) { invoke_instrs.push(x) }
+  invoke_instrs.push(0x0B)
+  invoke_instrs.push(0x0B)
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0x80, 0x02])
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(1024, done))
+  body(code, invoke_instrs)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  leb(data, 3)
+  for seg in [(1024, done), (first_off, first_json), (resume_off, resume_json)] {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() { data.push(b[i].to_int()) }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out { b[i] = x as Byte }
+  b
+}
+
+test "runtime_driver: P2-5 single raw line allows up to 65536 JSON nodes and keeps session alive above cap" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let arr_20k = "[" + repeat_str("0,", 19999) + "0]"
+  let ok_20k = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"ok\",\"arr\":" + arr_20k + "}}],\"state\":\"\"}"
+  let w1 = two_step_raw_module(ok_20k, "{\"status\":\"done\"}")
+  let ev1 : Array[proto::Json] = []
+  let (d1, _, r1) = rt_open_wasm("rt-p2-5-ok", rt_manifest_for(w1), w1, fn(_k) { true }, c, [], ev1)
+  let s1 = must_open(r1)
+  match s1.feed_lines(["{}"]) {
+    Ok(_) => ()
+    Err(e) => panic("20k nodes rejected: " + e)
+  }
+  ck(!s1.is_closed() && ev1.length() == 1 && proto::jstr_or(ev1[0], "text", "") == "ok", "20k node event emitted")
+  ck(s1.close() is Ok(_), "s1 closed")
+
+  let arr_66k = "[" + repeat_str("0,", 65999) + "0]"
+  let bad_66k = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"huge\",\"arr\":" + arr_66k + "}}],\"state\":\"\"}"
+  let end_ev = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t1\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let w2 = two_step_raw_module(bad_66k, end_ev)
+  let ev2 : Array[proto::Json] = []
+  let (d2, _, r2) = rt_open_wasm("rt-p2-5-cap", rt_manifest_for(w2), w2, fn(_k) { true }, c, [], ev2)
+  let s2 = must_open(r2)
+  ck(s2.turn_start("t1", "go") is Ok(_), "turn started")
+  match s2.feed_lines(["{}"]) {
+    Err(e) => ck(e.starts_with("result_too_complex"), "expected result_too_complex: " + e)
+    Ok(_) => panic("66k node answer accepted")
+  }
+  ck(!s2.is_closed() && !s2.memory_released, "session stays alive after result_too_complex")
+  ck(ev2.length() == 1 && proto::jstr_or(ev2[0], "code", "") == "result_too_complex", "result_too_complex emitted")
+  ck(s2.feed_lines(["{}"]) is Ok(_), "subsequent turn.ended succeeded")
+  ck(ev2.length() == 2 && proto::jstr_or(ev2[1], "type", "") == "turn.ended" && s2.current_turn is None, "turn.ended delivered and cleared current_turn")
+  ck(s2.close() is Ok(_), "s2 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(d1)
+  remove_tree(d2)
+}
+
+test "runtime_driver: P2-7 timed-out HTTP still delivers AsyncResult::Failed to guest resume" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let first = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"http\",\"method\":\"GET\",\"url\":\"https://example.com/slow\",\"headers\":[],\"body\":\"\"}],\"state\":\"wait\"}"
+  let resume = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"timeout-resumed\"}}],\"state\":\"\"}"
+  let wasm = async_resume_module(first, resume)
+  let manifest = rt_manifest_for(wasm, host_caps="{\"http\":{\"outbound\":[\"https://example.com/*\"],\"allowPrivateIp\":false}}")
+  set_station_alpha_for_test(Some(true))
+  let data = temp_data("rt-p2-7")
+  install_tools(data, manifest, wasm, fn(_k) { true })
+  let net = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      c.now = c.now + RUNTIME_OP_MS + 100L
+      Err("timeout")
+    },
+  }
+  let env = CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net,
+    stop: host_runtime::CancelToken::new(),
+    now_ms: c.now,
+    clock: fn() { c.now },
+  }
+  let evs : Array[proto::Json] = []
+  let drv = RuntimeDriver::new(PluginTools::new(data, SyncBox::new()))
+  let s = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "s-timeout", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(_) { Ok(()) }, emit: fn(ev) { evs.push(ev) } }))
+  match s.feed_lines(["{}"]) {
+    Ok(_) => ()
+    Err(e) => panic("resume failed: " + e)
+  }
+  ck(!s.is_closed() && !s.memory_released, "session stayed alive after HTTP timeout resume")
+  ck(evs.length() == 1 && proto::jstr_or(evs[0], "text", "") == "timeout-resumed", "guest resume emitted recovered event")
+  ck(s.close() is Ok(_), "closed cleanly")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+test "runtime_driver: runtime_acp_demo restores blob field, prefers content, falls back from session/load, and cleans tool map" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let io_out : Array[String] = []
+  let evs : Array[proto::Json] = []
+  let (data, drv, res) = rt_open_with("rt-acp-fixes", rt_manifest_text(), fn(_k) { true }, c, io_out, evs)
+  let s = must_open(res)
+  acp_handshake(s, io_out, "acp-fix")
+  // #1a: non-string rawOutput carrying >32 KiB placeholder restores top-level field verbatim (no JSON-in-JSON escaping).
+  let big_stdout = repeat_str("x\"y", 12000)
+  let obj_raw = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-big\",\"status\":\"completed\",\"rawOutput\":{\"meta\":1,\"stdout\":\"" + big_stdout.replace("\"", "\\\"") + "\"}}}}"
+  ck(s.feed_lines([obj_raw]) is Ok(_), "non-string rawOutput with blob restored")
+  ck(proto::jstr_or(evs[evs.length() - 1], "output", "") == big_stdout, "stdout field restored verbatim without escaping wrapper")
+  // #1b: content text preferred over rawOutput object.
+  let both = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-both\",\"status\":\"completed\",\"content\":[{\"type\":\"text\",\"text\":\"from-content\"}],\"rawOutput\":{\"stdout\":\"ignored\"}}}}"
+  ck(s.feed_lines([both]) is Ok(_), "content preference frame")
+  ck(proto::jstr_or(evs[evs.length() - 1], "output", "") == "from-content", "content preferred over rawOutput")
+  // #3: STATE.tools entry removed on completion.
+  ck(s.feed_lines([
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-leak\",\"title\":\"read_file\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-leak\",\"status\":\"completed\",\"rawOutput\":\"ok\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-leak\",\"status\":\"completed\",\"rawOutput\":\"ok2\"}}}",
+  ]) is Ok(_), "tool lifecycle frames")
+  ck(proto::jstr_or(evs[evs.length() - 2], "name", "") == "read_file", "first completion kept tool name")
+  ck(proto::jstr_or(evs[evs.length() - 1], "name", "") == "", "second completion sees tool entry removed")
+  ck(s.close() is Ok(_), "s closed")
+
+  // #2a: session/load not-found falls back once to session/new and completes handshake.
+  let io2 : Array[String] = []
+  let ev2 : Array[proto::Json] = []
+  let env2 = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: c.now, clock: fn() { c.now } }
+  let s2 = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "sess-fb", "/work", "demo-model", FakeWire::new().wire(), env2, RuntimeHooks::{ io_write: fn(x) { io2.push(x); Ok(()) }, emit: fn(ev) { ev2.push(ev) } }, resume_id="missing-1"))
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"]) is Ok(_), "init with loadSession")
+  ck(io2[io2.length() - 1].contains("\"method\":\"session/load\""), "tried session/load first")
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"error\":{\"code\":-32002,\"message\":\"Session not found\"}}"]) is Ok(_), "load not-found triggers fallback")
+  ck(io2[io2.length() - 1].contains("\"method\":\"session/new\""), "fell back to session/new")
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"fresh-1\"}}"]) is Ok(_), "fresh open reply")
+  ck(ev2.length() == 1 && proto::jstr_or(ev2[0], "type", "") == "session.ready" && proto::jstr_or(ev2[0], "runtimeSessionId", "") == "fresh-1", "session.ready emitted with fresh-1")
+  ck(s2.turn_start("t1", "hi") is Ok(_) && s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"prompt:t1\",\"result\":{\"stopReason\":\"end_turn\"}}"]) is Ok(_), "turn completed after fallback")
+  ck(s2.close() is Ok(_), "s2 closed")
+
+  // #2b: refusal error on session/load does NOT fall back to session/new.
+  let io3 : Array[String] = []
+  let ev3 : Array[proto::Json] = []
+  let s3 = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "sess-ref", "/work", "demo-model", FakeWire::new().wire(), env2, RuntimeHooks::{ io_write: fn(x) { io3.push(x); Ok(()) }, emit: fn(ev) { ev3.push(ev) } }, resume_id="denied-1"))
+  ck(s3.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"]) is Ok(_), "init refusal case")
+  let before_len = io3.length()
+  ck(s3.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"error\":{\"code\":-32002,\"message\":\"permission denied\"}}"]) is Ok(_), "load refusal")
+  ck(io3.length() == before_len && ev3.length() == 1 && proto::jstr_or(ev3[0], "type", "") == "error", "refusal emitted error without falling back")
+  ck(s3.close() is Ok(_), "s3 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+fn rt_dense_points(id : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string((i % 10).to_string())
+  }
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"" + id + "\",\"title\":\"plot\",\"kind\":\"other\",\"status\":\"in_progress\",\"rawInput\":{\"points\":[" + sb.to_string() + "]}}}}"
+}
+
+test "runtime_driver: P1-8 batch chunk allows up to 65536 JSON nodes and keeps session alive above cap" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let io_out : Array[String] = []
+  let evs : Array[proto::Json] = []
+  let (d0, _, r0) = rt_open_with("rt-p1-8-demo", rt_manifest_text(), fn(_k) { true }, c, io_out, evs)
+  let s0 = must_open(r0)
+  acp_handshake(s0, io_out, "acp-1")
+  ck(s0.turn_start("t1", "go") is Ok(_), "turn_start")
+  ck(s0.feed_lines([rt_dense_points("a", 9000), rt_dense_points("b", 9000)]) is Ok(_), "batch of two 9000-number lines allowed")
+  ck(!s0.is_closed() && evs.length() == 3 && proto::jstr_or(evs[1], "type", "") == "tool_call" && proto::jstr_or(evs[2], "type", "") == "tool_call", "both tool_call events emitted from batch")
+  ck(s0.close() is Ok(_), "s0 closed")
+
+  let arr_66k = "[" + repeat_str("0,", 65999) + "0]"
+  let bad_66k = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"huge\",\"arr\":" + arr_66k + "}}],\"state\":\"\"}"
+  let end_ev = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t1\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let w2 = two_step_raw_module(bad_66k, end_ev)
+  let ev2 : Array[proto::Json] = []
+  let (d2, _, r2) = rt_open_wasm("rt-p1-8-cap", rt_manifest_for(w2), w2, fn(_k) { true }, c, [], ev2)
+  let s2 = must_open(r2)
+  ck(s2.turn_start("t1", "go") is Ok(_), "turn started")
+  match s2.feed_lines(["{\"a\":1}", "{\"a\":2}"]) {
+    Err(e) => ck(e.starts_with("result_too_complex"), "expected batch result_too_complex: " + e)
+    Ok(_) => panic("66k node batch answer accepted")
+  }
+  ck(!s2.is_closed() && !s2.memory_released, "session alive after batch result_too_complex")
+  ck(ev2.length() == 1 && proto::jstr_or(ev2[0], "code", "") == "result_too_complex", "batch result_too_complex emitted")
+  ck(s2.feed_lines(["{\"b\":1}", "{\"b\":2}"]) is Ok(_), "subsequent batch turn.ended succeeded")
+  ck(ev2.length() == 2 && proto::jstr_or(ev2[1], "type", "") == "turn.ended" && s2.current_turn is None, "turn.ended delivered after batch error")
+  ck(s2.close() is Ok(_), "s2 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(d0)
+  remove_tree(d2)
+}
+
+test "runtime_driver: P1-9 strict session/load fallback matches generic_resume_miss" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  set_station_alpha_for_test(Some(true))
+  let data = temp_data("rt-p1-9")
+  install_tools(data, rt_manifest_text(), rt_wasm(), fn(_k) { true })
+  let drv = RuntimeDriver::new(PluginTools::new(data, SyncBox::new()))
+  let env = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: c.now, clock: fn() { c.now } }
+
+  for no_fb in [
+    "{\"code\":-32603,\"message\":\"Internal error\"}",
+    "{\"code\":-32603,\"message\":\"connect ETIMEDOUT 10.0.0.1:443\"}",
+    "{\"code\":-32000,\"message\":\"Authentication required\"}",
+    "{\"code\":-32000,\"message\":\"Too many requests, retry in 20s\"}",
+    "{\"code\":-32602,\"message\":\"Session is already open in another process\"}",
+  ] {
+    let io_out : Array[String] = []
+    let evs : Array[proto::Json] = []
+    let s = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "s-no-fb", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(x) { io_out.push(x); Ok(()) }, emit: fn(ev) { evs.push(ev) } }, resume_id="old-1"))
+    ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"]) is Ok(_), "init")
+    let before = io_out.length()
+    ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"error\":" + no_fb + "}"]) is Ok(_), "error handled")
+    ck(io_out.length() == before && evs.length() == 1 && proto::jstr_or(evs[0], "type", "") == "error", "no fallback for: " + no_fb)
+    ck(s.close() is Ok(_), "closed")
+  }
+  for yes_fb in [
+    "{\"code\":-32601,\"message\":\"Method not found\"}",
+    "{\"code\":-32002,\"message\":\"Session expired\"}",
+  ] {
+    let io_out : Array[String] = []
+    let evs : Array[proto::Json] = []
+    let s = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "s-fb", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(x) { io_out.push(x); Ok(()) }, emit: fn(ev) { evs.push(ev) } }, resume_id="old-1"))
+    ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"]) is Ok(_), "init")
+    ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"error\":" + yes_fb + "}"]) is Ok(_), "fallback handled")
+    ck(io_out[io_out.length() - 1].contains("\"method\":\"session/new\""), "fell back for: " + yes_fb)
+    ck(s.close() is Ok(_), "closed")
+  }
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+test "runtime_driver: P2-7 nested and stderr blob rawOutput shapes preserved" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let big = repeat_str("0123456789abcdef", 4400)
+  let cases = [
+    ("nested", "\"rawOutput\":{\"result\":{\"text\":\"" + big + "\"}}", big),
+    ("array", "\"rawOutput\":[{\"type\":\"text\",\"text\":\"" + big + "\"}]", big),
+    ("stderr", "\"rawOutput\":{\"stdout\":\"ok\",\"stderr\":\"" + big + "\"}", big),
+    ("small", "\"rawOutput\":{\"result\":{\"text\":\"short\"}}", "{\"result\":{\"text\":\"short\"}}"),
+  ]
+  for tc in cases {
+    let io_out : Array[String] = []
+    let evs : Array[proto::Json] = []
+    let (data, _, res) = rt_open_with("rt-p2-7-" + tc.0, rt_manifest_text(), fn(_k) { true }, c, io_out, evs)
+    let s = must_open(res)
+    acp_handshake(s, io_out, "acp-1")
+    ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"x\"}}}"]) is Ok(_), "call")
+    ck(s.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"status\":\"completed\"," + tc.1 + "}}}"]) is Ok(_), "update " + tc.0)
+    ck(proto::jstr_or(evs[evs.length() - 1], "output", "") == tc.2, "shape mismatch: " + tc.0)
+    ck(s.close() is Ok(_), "closed")
+    remove_tree(data)
+  }
+  set_station_alpha_for_test(None)
+}
+
+test "runtime_driver: P2-10 turn.ended bypasses 64-event per-op rate limit" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let fx : Array[String] = []
+  for i in 0..<64 {
+    fx.push("{\"id\":" + (i + 1).to_string() + ",\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"x\"}}")
+  }
+  let step1 = "{\"status\":\"pending\",\"effects\":[" + fx.join(",") + "],\"state\":\"cont\"}"
+  let step2 = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"dropped\"}},{\"id\":2,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t1\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let wasm = async_resume_module(step1, step2)
+  let evs : Array[proto::Json] = []
+  let (data, _, res) = rt_open_wasm("rt-p2-10", rt_manifest_for(wasm), wasm, fn(_k) { true }, c, [], evs)
+  let s = must_open(res)
+  ck(s.turn_start("t1", "go") is Ok(_), "turn_start")
+  let _ = s.feed_lines(["{}"])
+  ck(evs.length() == 66, "64 text_delta + 1 turn.ended + 1 rate_limited error emitted, got " + evs.length().to_string())
+  ck(proto::jstr_or(evs[64], "type", "") == "turn.ended" && s.current_turn is None, "turn.ended bypassed cap and cleared current_turn")
+  ck(proto::jstr_or(evs[65], "type", "") == "error" && proto::jstr_or(evs[65], "code", "") == "rate_limited", "65th text_delta was rate limited")
+  ck(s.close() is Ok(_), "closed")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+test "runtime_driver: P2-14 protocolVersion check, allow_once preference, and tools map cleared on turn boundaries" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let io1 : Array[String] = []
+  let ev1 : Array[proto::Json] = []
+  let (data, drv, r1) = rt_open_with("rt-p2-14", rt_manifest_text(), fn(_k) { true }, c, io1, ev1)
+  let s1 = must_open(r1)
+  let before = io1.length()
+  ck(s1.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":2,\"agentCapabilities\":{}}}"]) is Ok(_), "bad protoVersion")
+  ck(io1.length() == before && ev1.length() == 1 && proto::jstr_or(ev1[0], "code", "") == "bad_protocol", "rejected protocolVersion != 1")
+  ck(s1.close() is Ok(_), "s1 closed")
+
+  let io2 : Array[String] = []
+  let ev2 : Array[proto::Json] = []
+  let env = CallEnv::{ secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) }, net: FakeNet::new().net(), stop: host_runtime::CancelToken::new(), now_ms: c.now, clock: fn() { c.now } }
+  let s2 = must_open(drv.open_session(WS, policy_is(locked()), RT_ID, "s-perm", "/w", "m", FakeWire::new().wire(), env, RuntimeHooks::{ io_write: fn(x) { io2.push(x); Ok(()) }, emit: fn(ev) { ev2.push(ev) } }))
+  acp_handshake(s2, io2, "acp-perm")
+  ck(s2.turn_start("t1", "go") is Ok(_), "t1 start")
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"always-1\"},{\"kind\":\"allow_once\",\"optionId\":\"once-1\"}]}}"]) is Ok(_), "perm")
+  ck(io2[io2.length() - 1].contains("\"optionId\":\"once-1\""), "preferred allow_once over allow_always")
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"leftover\",\"title\":\"bash\"}}}"]) is Ok(_), "dangling tool_call")
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"id\":\"prompt:t1\",\"result\":{\"stopReason\":\"end_turn\"}}"]) is Ok(_), "t1 end")
+  ck(s2.turn_start("t2", "next") is Ok(_), "t2 start")
+  ck(s2.feed_lines(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"leftover\",\"status\":\"completed\",\"rawOutput\":\"x\"}}}"]) is Ok(_), "late update")
+  ck(proto::jstr_or(ev2[ev2.length() - 1], "name", "") == "", "tools map cleared across turns")
+  ck(s2.close() is Ok(_), "s2 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+test "runtime_driver: P1-10 has_capability and fingerprint reflect manifest and policy" (w : World) {
+  station_sys::set_world(w)
+  set_station_alpha_for_test(Some(true))
+  let data = temp_data("rt-p1-10")
+  install_tools(data, rt_manifest_text(), rt_wasm(), fn(_k) { true })
+  let drv = RuntimeDriver::new(PluginTools::new(data, SyncBox::new()))
+  let good_pol = locked()
+  let bad_pol = reg::SafeModePolicy::Locked([reg::OwnerKey::{ key_id: key_id_of(99), sub: sub_of(99) }])
+  ck(drv.has_capability(WS, RT_ID, "cancel", policy=Some(good_pol)), "demo declares cancel")
+  ck(!drv.has_capability(WS, RT_ID, "steer", policy=Some(good_pol)), "demo does not declare steer")
+  ck(!drv.has_capability(WS, RT_ID, "compact", policy=Some(good_pol)), "demo does not declare compact")
+  ck(!drv.has_capability(WS, RT_ID, "cancel", policy=Some(bad_pol)), "revoked policy fails closed")
+  let fp = drv.fingerprint(WS, RT_ID, policy=Some(good_pol))
+  ck(fp.contains("|") && fp.length() > 64, "fingerprint populated")
+  ck(drv.fingerprint(WS, RT_ID, policy=Some(bad_pol)) == "", "revoked fingerprint empty")
+  ck(drv.has_capability(WS, RT_ID, "cancel"), "alpha-enabled unpolicied cancel check")
+  set_station_alpha_for_test(Some(false))
+  ck(!drv.has_capability(WS, RT_ID, "cancel"), "alpha-disabled fails closed")
+  ck(drv.fingerprint(WS, RT_ID) == "", "alpha-disabled fingerprint empty")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}
+
+/// Pure `monoid-plugin-v1` module verifying `OP_RUNTIME_COMPACT` (0x0905) carries `"turnId":"cmp-1"`.
+/// Emits `turn.ended("cmp-1")` on `OP_RUNTIME_CHUNK_RAW` (0x0907); errors if needle is absent.
+fn compact_turn_id_module() -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let ok_cmp = "{\"status\":\"done\",\"data\":{\"sawTurnId\":true}}"
+  let err_cmp = "{\"status\":\"error\",\"code\":\"missing_turn_id\",\"message\":\"turnId missing\"}"
+  let end_cmp = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"cmp-1\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let needle = "\"turnId\":\"cmp-1\"" // 16 bytes
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  section(out, 7, ex)
+  // locals: 1 i32 (local 3 = loop index i)
+  let ins : Array[Int] = []
+  let push = fn(xs : Array[Int]) { for x in xs { ins.push(x) } }
+  // if op == 0x0905: scan req[ptr..ptr+len] for needle at 5120 (16 bytes)
+  push([0x20, 0x00, 0x41, 0x85, 0x12, 0x46, 0x04, 0x7E])
+  push([0x02, 0x40, 0x03, 0x40]) // block $found { loop $l {
+  // if i + 16 > len: br 1 ($found)
+  push([0x20, 0x03, 0x41, 0x10, 0x6A, 0x20, 0x02, 0x4B, 0x0D, 0x01])
+  // if i64.load(ptr + i) == i64.load(5120) && i64.load(ptr + i + 8) == i64.load(5128): return ok_cmp
+  push([0x20, 0x01, 0x20, 0x03, 0x6A, 0x29, 0x00, 0x00, 0x41, 0x80, 0x28, 0x29, 0x00, 0x00, 0x51])
+  push([0x20, 0x01, 0x20, 0x03, 0x6A, 0x29, 0x00, 0x08, 0x41, 0x80, 0x28, 0x29, 0x00, 0x08, 0x51, 0x71])
+  push([0x04, 0x40])
+  push(answer_at(2048, ok_cmp))
+  push([0x0F, 0x0B]) // return; end
+  // i = i + 1; br 0 ($l)
+  push([0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03, 0x0C, 0x00])
+  push([0x0B, 0x0B]) // end loop; end block
+  push(answer_at(3072, err_cmp))
+  // else if op == 0x0907
+  push([0x05, 0x20, 0x00, 0x41, 0x87, 0x12, 0x46, 0x04, 0x7E])
+  push(answer_at(4096, end_cmp))
+  // else done
+  push([0x05])
+  push(answer_at(1024, done))
+  push([0x0B, 0x0B])
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0xC0, 0x00]) // alloc -> 8192
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(1024, done))
+  // invoke body with 1 local (i32)
+  leb(code, ins.length() + 4)
+  code.push(1)
+  code.push(1)
+  code.push(0x7F)
+  for x in ins { code.push(x) }
+  code.push(0x0B)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  let segs = [(1024, done), (2048, ok_cmp), (3072, err_cmp), (4096, end_cmp), (5120, needle)]
+  leb(data, segs.length())
+  for seg in segs {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() { data.push(b[i].to_int()) }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out { b[i] = x as Byte }
+  b
+}
+
+test "runtime_driver: compact passes turnId, tracks current_turn, enforces turn_busy, and clears on error or turn.ended" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: EPOCH_MS }
+  let wasm = compact_turn_id_module()
+  let evs : Array[proto::Json] = []
+  let (data, _, res) = rt_open_wasm("rt-cmp-tid", rt_manifest_for(wasm), wasm, fn(_k) { true }, c, [], evs)
+  let s = must_open(res)
+  match s.compact(turn_id="cmp-1", reason="user_compact") {
+    Ok(d) => ck(proto::jbool(d, "sawTurnId") == Some(true), "guest received turnId=cmp-1")
+    Err(e) => panic("compact failed: " + e)
+  }
+  ck(s.current_turn == Some("cmp-1"), "current_turn set to cmp-1")
+  match s.compact(turn_id="cmp-2", reason="user_compact") {
+    Err(e) => ck(e.starts_with("turn_busy"), "expected turn_busy on compact reentry: " + e)
+    Ok(_) => panic("reentrant compact allowed")
+  }
+  match s.turn_start("t-busy", "hi") {
+    Err(e) => ck(e.starts_with("turn_busy"), "expected turn_busy on turn_start during compact: " + e)
+    Ok(_) => panic("turn_start during compact allowed")
+  }
+  ck(s.feed_lines(["{}"]) is Ok(_), "deliver turn.ended for cmp-1")
+  ck(s.current_turn is None && evs.length() == 1 && proto::jstr_or(evs[0], "turnId", "") == "cmp-1", "turn.ended cleared current_turn")
+  match s.compact(turn_id="cmp-fail", reason="user_compact") {
+    Err(e) => ck(e.starts_with("missing_turn_id"), "expected error from guest: " + e)
+    Ok(_) => panic("cmp-fail unexpectedly matched needle")
+  }
+  ck(s.current_turn is None, "failed compact cleared current_turn")
+  match s.compact(reason="missing") {
+    Err(e) => ck(e.starts_with("bad_request"), "P2-17 empty turnId rejected: " + e)
+    Ok(_) => panic("empty turnId compact allowed")
+  }
+  ck(s.close() is Ok(_), "closed cleanly")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}

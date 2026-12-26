@@ -1,0 +1,369 @@
+// Round 3 regression tests for `plugin_runtime.pion`:
+// - P1-1: (a) `session.cancel` replying `turn.ended("cancelled")` finishes immediately without waiting `stop_grace_ms`;
+//         (b) timer firing `session.ready` starts turn and timer firing open-phase `error` closes with `open_failed`;
+//         (c) `input.stop` arriving right at turn start invokes `OP_RUNTIME_CANCEL` (never skips CANCEL)
+// - P1-3: `leave` during header wait after `Request::Written` sets `TurnFailKind::Exited` + `ACP_EXITED`,
+//         `leave` before dispatch returns `"station stopped"`, and `stop` returns `"agent stopped"`,
+//         none preempted by `turn.ended("cancelled")`
+// - P2 #2: `Request::Written` arrives in `reqs` mailbox while `head()` is still waiting for response headers
+
+import "host_http"
+import "host_plugins"
+import "host_runtime"
+import "plugin_proto" as proto
+import "station_sys"
+
+fn r3_open_custom(
+  tools : host_plugins::PluginTools,
+  id : String,
+  state : PluginRuntimeState,
+  net : host_plugins::Net,
+  env_stop : host_runtime::CancelToken,
+  hard_stop : host_runtime::CancelToken,
+) -> host_plugins::RuntimeSession {
+  let env = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net,
+    stop: env_stop,
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  match host_plugins::RuntimeDriver::new(tools).open_session(
+    PR3_WS,
+    pr3_policy_fn(),
+    id,
+    "sess-" + id,
+    "/work",
+    "m",
+    host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }),
+    env,
+    state.hooks(fn(_l) { Err("no stdio") }),
+    hard_stop=Some(hard_stop),
+    net_for_wake=Some(fn(_wake : Int) { Ok(net) }),
+  ) {
+    Ok(s) => s
+    Err((c, m)) => panic("open " + id + ": " + c + ": " + m)
+  }
+}
+
+test "plugin_runtime_r3: P1-1 cancel fast finish, timer ready/error settle, and stop sends CANCEL" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-r3-p11")
+  let home = data + "/homes/p-r3"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "mkdir home")
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let ib_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let ib = match ib_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs = match evs_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs = match reqs_r { Ok(m) => m; Err(e) => panic(e) }
+  let done = "{\"status\":\"done\"}"
+  let open_ready = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"r3\"}}],\"state\":\"\"}"
+  let net_idle = pr3_scripted_sse_net([], [])
+
+  // (a) session.cancel immediately emits turn.ended("cancelled") -> exits immediately without waiting stop_grace_ms.
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/v1/stream\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"s\"}"
+  let cancel_now = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-fast\",\"stopReason\":\"cancelled\"}}],\"state\":\"\"}"
+  let w_fast = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ready), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_CANCEL, cancel_now)], done)
+  let t_fast = pr3_install_custom(data, PR3_WS, "monoid.example.r3-fast", w_fast)
+  let st_fast = PluginRuntimeState::new("p-fast", home, "/work", "spec-fast", "", "", "")
+  let stop_fast = host_runtime::CancelToken::new()
+  let net_fast = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      let rd = fn(_ms : Int) -> Result[Option[Bytes], String] {
+        host_runtime::cancel(stop_fast)
+        Err("nothing more came within 20 ms")
+      }
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) { Ok(host_plugins::HttpHead::{ status: 200, headers: [] }) },
+        read: rd,
+        read_poll: rd,
+        close: fn() { () },
+      })
+    },
+  }
+  let s_fast = r3_open_custom(t_fast, "monoid.example.r3-fast", st_fast, net_fast, host_runtime::CancelToken::new(), host_runtime::CancelToken::new())
+  let t0 = clock_monotonic_us() / 1000L
+  let rf = plugin_runtime_exchange(st_fast, s_fast, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-fast", stop_fast, ib, evs, reqs), host_runtime::CancelToken::new(), stop_grace_ms=5000L, http_mode=true, w=Some(w))
+  let dt = clock_monotonic_us() / 1000L - t0
+  debug_assert(rf is Ok(_) && dt < 1000L, "P1-1a cancel immediate turn.ended waited " + dt.to_string() + "ms")
+  debug_assert(pr3_read_transcript(home, st_fast).contains("\"status\":\"cancelled\""), "P1-1a recorded cancelled")
+  let _ = s_fast.close()
+  s_fast.release()
+
+  // (b1) Timer firing session.ready starts turn and finishes cleanly via settle().
+  let arm_timer = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"timer\",\"delayMs\":25}],\"state\":\"\"}"
+  let timer_ready = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"tm-r\"}}],\"state\":\"\"}"
+  let turn_done = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-tr\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let w_tr = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, arm_timer), (proto::OP_RUNTIME_TIMER, timer_ready), (proto::OP_RUNTIME_TURN_START, turn_done)], done)
+  let t_tr = pr3_install_custom(data, PR3_WS, "monoid.example.r3-tready", w_tr)
+  let st_tr = PluginRuntimeState::new("p-tr", home, "/work", "spec-tr", "", "", "")
+  let s_tr = r3_open_custom(t_tr, "monoid.example.r3-tready", st_tr, net_idle, host_runtime::CancelToken::new(), host_runtime::CancelToken::new())
+  let r_tr = plugin_runtime_exchange(st_tr, s_tr, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-tr", host_runtime::CancelToken::new(), ib, evs, reqs), host_runtime::CancelToken::new(), stall_ms=2000L, http_mode=true, w=Some(w))
+  debug_assert(r_tr is Ok(_) && st_tr.ready, "P1-1b1 timer session.ready started turn via settle")
+  let _ = s_tr.close()
+  s_tr.release()
+
+  // (b2) Timer firing open-phase error fails closed with open_failed via settle().
+  let timer_err = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"error\",\"code\":\"auth_bad\",\"message\":\"bad token\"}}],\"state\":\"\"}"
+  let w_te = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, arm_timer), (proto::OP_RUNTIME_TIMER, timer_err)], done)
+  let t_te = pr3_install_custom(data, PR3_WS, "monoid.example.r3-terr", w_te)
+  let st_te = PluginRuntimeState::new("p-te", home, "/work", "spec-te", "", "", "")
+  let s_te = r3_open_custom(t_te, "monoid.example.r3-terr", st_te, net_idle, host_runtime::CancelToken::new(), host_runtime::CancelToken::new())
+  match plugin_runtime_exchange(st_te, s_te, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-te", host_runtime::CancelToken::new(), ib, evs, reqs), host_runtime::CancelToken::new(), stall_ms=2000L, http_mode=true, w=Some(w)) {
+    Err(e) => debug_assert(e.contains("auth_bad") && s_te.is_closed(), "P1-1b2 timer open error closed session: " + e)
+    Ok(_) => panic("P1-1b2 expected open_failed")
+  }
+
+  // (c) input.stop cancelled right when turn_start succeeds -> main loop sends OP_RUNTIME_CANCEL (not silent asked_stop).
+  let cancel_c = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"error\",\"code\":\"saw_cancel\",\"message\":\"cancel called\"}},{\"id\":2,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-sc\",\"stopReason\":\"cancelled\"}}],\"state\":\"\"}"
+  let w_sc = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ready), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_CANCEL, cancel_c)], done)
+  let t_sc = pr3_install_custom(data, PR3_WS, "monoid.example.r3-sc", w_sc)
+  let st_sc = PluginRuntimeState::new("p-sc", home, "/work", "spec-sc", "", "", "")
+  let stop_sc = host_runtime::CancelToken::new()
+  let net_sc = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) {
+          host_runtime::cancel(stop_sc)
+          Ok(host_plugins::HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] })
+        },
+        read: fn(_ms) { Err("nothing more came within 20 ms") },
+        read_poll: fn(_ms) { Err("nothing more came within 20 ms") },
+        close: fn() { () },
+      })
+    },
+  }
+  let s_sc = r3_open_custom(t_sc, "monoid.example.r3-sc", st_sc, net_sc, host_runtime::CancelToken::new(), host_runtime::CancelToken::new())
+  let r_sc = plugin_runtime_exchange(st_sc, s_sc, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-sc", stop_sc, ib, evs, reqs), host_runtime::CancelToken::new(), stop_grace_ms=2000L, http_mode=true, w=Some(w))
+  debug_assert(r_sc is Ok(_) && st_sc.last_error == Some(("saw_cancel", "cancel called")), "P1-1c Stop at turn start went through OP_RUNTIME_CANCEL")
+  let _ = s_sc.close()
+  s_sc.release()
+
+  ib.release(w)
+  evs.release(w)
+  reqs.release(w)
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}
+
+test "plugin_runtime_r3: P1-3 leave/stop precedence and P2 #2 Request::Written before response head" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-r3-p13")
+  let home = data + "/homes/p-r3b"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "mkdir home")
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let ib_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let ib = match ib_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs = match evs_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs = match reqs_r { Ok(m) => m; Err(e) => panic(e) }
+  let done = "{\"status\":\"done\"}"
+  let open_ready = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"p13\"}}],\"state\":\"\"}"
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/v1/stream\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"s\"}"
+  let w_p13 = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ready), (proto::OP_RUNTIME_TURN_START, open_stream)], done)
+  let t_p13 = pr3_install_custom(data, PR3_WS, "monoid.example.r3-p13", w_p13)
+
+  // P2 #2 + P1-3a: leave during head() after Request::Written arrived -> Exited + ACP_EXITED.
+  let leave_a = host_runtime::CancelToken::new()
+  let stop_a = host_runtime::CancelToken::new()
+  let saw_written_in_head = [false]
+  let net_a = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) {
+          while true {
+            match reqs.receive() {
+              Some(Request::Written(k, t)) =>
+              if k == "chat:pr3-sse" && t == "t-leave-after" {
+                saw_written_in_head[0] = true
+              }
+              Some(_) => ()
+              None => break
+            }
+          }
+          host_runtime::cancel(leave_a)
+          Err("stopped")
+        },
+        read: fn(_ms) { Ok(None) },
+        read_poll: fn(_ms) { Ok(None) },
+        close: fn() { () },
+      })
+    },
+  }
+  let st_a = PluginRuntimeState::new("p-a", home, "/work", "spec-a", "", "", "")
+  let s_a = r3_open_custom(t_p13, "monoid.example.r3-p13", st_a, net_a, host_runtime::CancelToken::any(stop_a, leave_a), host_runtime::CancelToken::new())
+  let fk_a : Array[TurnFailKind] = [TurnFailKind::Other]
+  match plugin_runtime_exchange(st_a, s_a, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-leave-after", host_runtime::CancelToken::new(), ib, evs, reqs), stop_a, leave=leave_a, fk=fk_a, http_mode=true, w=Some(w)) {
+    Err(e) => {
+      debug_assert(saw_written_in_head[0], "P2 #2 Request::Written arrived while head() was still blocked")
+      debug_assert(fk_a[0] is TurnFailKind::Exited && e == ACP_EXITED, "P1-3a leave after Written -> Exited + ACP_EXITED, got " + e)
+    }
+    Ok(_) => panic("P1-3a expected ACP_EXITED")
+  }
+
+  // P1-3b: leave before dispatch (DNS fails after leave cancelled) -> "station stopped", Other.
+  let leave_b = host_runtime::CancelToken::new()
+  let stop_b = host_runtime::CancelToken::new()
+  let net_b = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) {
+      host_runtime::cancel(leave_b)
+      Err("stopped")
+    },
+    send: fn(_ask, _ms) { panic("send should not run") },
+  }
+  let st_b = PluginRuntimeState::new("p-b", home, "/work", "spec-b", "", "", "")
+  let s_b = r3_open_custom(t_p13, "monoid.example.r3-p13", st_b, net_b, host_runtime::CancelToken::any(stop_b, leave_b), host_runtime::CancelToken::new())
+  let fk_b : Array[TurnFailKind] = [TurnFailKind::Other]
+  match plugin_runtime_exchange(st_b, s_b, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-leave-before", host_runtime::CancelToken::new(), ib, evs, reqs), stop_b, leave=leave_b, fk=fk_b, http_mode=true, w=Some(w)) {
+    Err(e) => debug_assert(fk_b[0] is TurnFailKind::Other && e == "station stopped", "P1-3b leave before dispatch -> station stopped, got " + e)
+    Ok(_) => panic("P1-3b expected station stopped")
+  }
+
+  // P1-3c: stop during head() -> "agent stopped", never preempted by turn.ended("cancelled").
+  let stop_c = host_runtime::CancelToken::new()
+  let leave_c = host_runtime::CancelToken::new()
+  let end_cancel_c = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-stop-c\",\"stopReason\":\"cancelled\"}}],\"state\":\"\"}"
+  let w_c = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ready), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_STREAM_EOF, end_cancel_c)], done)
+  let t_c = pr3_install_custom(data, PR3_WS, "monoid.example.r3-p13c", w_c)
+  let net_c = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) {
+          host_runtime::cancel(stop_c)
+          Ok(host_plugins::HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] })
+        },
+        read: fn(_ms) { Ok(None) },
+        read_poll: fn(_ms) { Ok(None) },
+        close: fn() { () },
+      })
+    },
+  }
+  let st_c = PluginRuntimeState::new("p-c", home, "/work", "spec-c", "", "", "")
+  let s_c = r3_open_custom(t_c, "monoid.example.r3-p13c", st_c, net_c, host_runtime::CancelToken::any(stop_c, leave_c), host_runtime::CancelToken::new())
+  match plugin_runtime_exchange(st_c, s_c, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-stop-c", host_runtime::CancelToken::new(), ib, evs, reqs), stop_c, leave=leave_c, http_mode=true, w=Some(w)) {
+    Err(e) => debug_assert(e == "agent stopped" && st_c.turn_ended.is_none(), "P1-3c stop -> agent stopped without turn.ended, got " + e)
+    Ok(_) => panic("P1-3c expected agent stopped")
+  }
+
+  ib.release(w)
+  evs.release(w)
+  reqs.release(w)
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}
+
+test "plugin_runtime_r4: user Stop during STREAM_EOF pending reopen keeps session alive, sends CANCEL, and next turn succeeds" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-r4-eof-stop")
+  let home = data + "/homes/p-r4"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "mkdir home")
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let ib_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let ib = match ib_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs = match evs_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs = match reqs_r { Ok(m) => m; Err(e) => panic(e) }
+
+  let done = "{\"status\":\"done\"}"
+  let open_ready = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"r4\"}}],\"state\":\"\"}"
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/v1/stream\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+  let eof_reopen = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/v1/stream-reopen\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"eof\"}"
+  let cancel_reply = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"error\",\"code\":\"saw_cancel\",\"message\":\"cancel called\"}},{\"id\":2,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-r4-1\",\"stopReason\":\"cancelled\"}}],\"state\":\"\"}"
+  let chunk_t2 = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"turn2-ok\"}},{\"id\":2,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-r4-2\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let wasm = pr3_dispatch_wasm(
+    [
+      (proto::OP_RUNTIME_OPEN, open_ready),
+      (proto::OP_RUNTIME_TURN_START, open_stream),
+      (proto::OP_RUNTIME_STREAM_EOF, eof_reopen),
+      (proto::OP_RUNTIME_CANCEL, cancel_reply),
+      (proto::OP_RUNTIME_CHUNK_BATCH, chunk_t2),
+    ],
+    done,
+  )
+  let tools = pr3_install_custom(data, PR3_WS, "monoid.example.r4-eof-stop", wasm)
+  let stop1 = host_runtime::CancelToken::new()
+  let sent_urls : Array[String] = []
+  let mut t2_sent = false
+  let net = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(ask, _ms) {
+      sent_urls.push(ask.url)
+      if ask.url.ends_with("/stream-reopen") {
+        return Ok(host_plugins::HttpAnswer::{
+          head: fn(_ms) {
+            host_runtime::cancel(stop1)
+            Err("stopped")
+          },
+          read: fn(_ms) { Ok(None) },
+          read_poll: fn(_ms) { Ok(None) },
+          close: fn() { () },
+        })
+      }
+      if sent_urls.length() == 1 {
+        return Ok(host_plugins::HttpAnswer::{
+          head: fn(_ms) { Ok(host_plugins::HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] }) },
+          read: fn(_ms) { Ok(None) },
+          read_poll: fn(_ms) { Ok(None) },
+          close: fn() { () },
+        })
+      }
+      let rd2 = fn(_ms : Int) -> Result[Option[Bytes], String] {
+        if !t2_sent {
+          t2_sent = true
+          Ok(Some("event: text.delta\ndata: {\"text\":\"turn2-ok\"}\n\nevent: turn.ended\ndata: {\"turnId\":\"t-r4-2\",\"stopReason\":\"end_turn\"}\n\n".to_bytes()))
+        } else {
+          Ok(None)
+        }
+      }
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) { Ok(host_plugins::HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] }) },
+        read: rd2,
+        read_poll: rd2,
+        close: fn() { () },
+      })
+    },
+  }
+  let state = PluginRuntimeState::new("p-r4", home, "/work", "spec-r4", "", "", "")
+  let sess = r3_open_custom(tools, "monoid.example.r4-eof-stop", state, net, host_runtime::CancelToken::new(), host_runtime::CancelToken::new())
+  match plugin_runtime_exchange(state, sess, plugin_runtime_noop_io(), "first", pr3_input(data, home, "t-r4-1", stop1, ib, evs, reqs), host_runtime::CancelToken::new(), stall_ms=2000L, http_mode=true, w=Some(w)) {
+    Ok(_) => ()
+    Err(e) => panic("r4 turn 1 failed: " + e)
+  }
+  debug_assert(!sess.is_closed(), "r4 session remained open after user Stop during STREAM_EOF reopen")
+  debug_assert(state.last_error == Some(("saw_cancel", "cancel called")), "r4 OP_RUNTIME_CANCEL invoked after STREAM_EOF Stop")
+  debug_assert(pr3_read_transcript(home, state).contains("\"status\":\"cancelled\""), "r4 turn 1 transcript recorded cancelled")
+
+  // Second turn on the exact same resident session succeeds cleanly.
+  match plugin_runtime_exchange(state, sess, plugin_runtime_noop_io(), "second", pr3_input(data, home, "t-r4-2", host_runtime::CancelToken::new(), ib, evs, reqs), host_runtime::CancelToken::new(), stall_ms=2000L, http_mode=true, w=Some(w)) {
+    Ok(_) => ()
+    Err(e) => panic("r4 turn 2 failed on same resident session: " + e)
+  }
+  let tr = pr3_read_transcript(home, state)
+  debug_assert(tr.contains("turn2-ok") && tr.contains("\"status\":\"completed\""), "r4 turn 2 recorded turn2-ok and completed: " + tr)
+  debug_assert(sent_urls.length() == 3, "r4 saw initial stream, EOF reopen, and turn 2 stream: " + sent_urls.join(","))
+
+  let _ = sess.close()
+  sess.release()
+  ib.release(w)
+  evs.release(w)
+  reqs.release(w)
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}

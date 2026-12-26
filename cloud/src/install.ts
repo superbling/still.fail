@@ -854,25 +854,19 @@ case "\${STILLFAIL_ARCHIVE:-}" in
            ????????????????????????????????????????????????????????????????) own="station/archive/$channel/$STILLFAIL_RELEASE_BUILD-$STILLFAIL_RELEASE_SHA256-$platform.tar.gz" ;;
          esac ;;
     esac
-    if [ -n "$own" ]; then
-      if ! download "$origin/releases/$own" "$tmp/stillfail.tar.gz" -fL --progress-bar; then
-        if [ "\${dl_last_code:-}" = 404 ]; then
-          download "$origin/releases/$release" "$tmp/stillfail.tar.gz" -fL --progress-bar
-        else
-          exit 1
-        fi
+    # (its status is the last download's)
+    get_release() {
+      if [ -n "$own" ]; then
+        download "$origin/releases/$own" "$tmp/stillfail.tar.gz" -fL --progress-bar && return 0
+        [ "\${dl_last_code:-}" = 404 ] || return 1
+      elif [ -n "$can_xz" ]; then
+        download "$origin/releases/\${release%.tar.gz}.tar.xz" "$tmp/stillfail.tar.gz" -fL --progress-bar && return 0
+        [ "\${dl_last_code:-}" = 404 ] || return 1
       fi
-    elif [ -n "$can_xz" ]; then
-      if ! download "$origin/releases/\${release%.tar.gz}.tar.xz" "$tmp/stillfail.tar.gz" -fL --progress-bar; then
-        if [ "\${dl_last_code:-}" = 404 ]; then
-          download "$origin/releases/$release" "$tmp/stillfail.tar.gz" -fL --progress-bar
-        else
-          exit 1
-        fi
-      fi
-    else
       download "$origin/releases/$release" "$tmp/stillfail.tar.gz" -fL --progress-bar
-    fi ;;
+    }
+    # (curl's own words stand above: what to do is said after them)
+    get_release || { echo "${say("cloud.install.downloadFailed", { origin: "${origin}" })}" >&2; exit 1; } ;;
 esac
 fail_why=other
 # A station updating itself says what the release must hash to, as its signed words say (station/src/updates/signed.ts):

@@ -1,0 +1,435 @@
+// A login card posted for a login on another station of the workspace: the page it shows in Slack, asked of that station
+// as it is posted, the code entered on it taken to the login there (the Hub's Slack too), and the still.fail link that
+// every such post says.
+
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_devices"
+import "station_jobs"
+import "station_sys"
+
+let LCE_HERE : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+let LCE_THERE : String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+let LCE_OTHER : String = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+let LCE_PAGE : String = "https://accounts.example.com/o/oauth2/auth?client_id=1&redirect_uri=https%3A%2F%2Fsdk.example.com%2Fcode"
+
+fn lce_link(id : String) -> String { "https://still.example/w/ws1/s/" + LCE_THERE + "/login/" + id }
+
+fn lce_cloud(dir : String, id : String, name : String, peer : String, peer_name : String) -> Unit {
+  lip_assert(station_sys::mkdir_p(dir + "/mesh"), "mkdir mesh")
+  let cloud = "{\"station\":\"" + id + "\",\"name\":\"" + name + "\",\"workspace\":\"ws1\",\"origin\":\"https://still.example\",\"peers\":[{\"id\":\"" + peer + "\",\"name\":\"" + peer_name + "\"}]}"
+  lip_assert(station_sys::write_file_mode(dir + "/mesh/cloud.json", cloud.to_bytes(), 420, false), "write cloud.json")
+}
+
+struct LceStation {
+  id : String
+  dir : String
+  db : sql_db::Db
+  remoting : Remoting
+  plane : host_mesh::PlaneInbox
+}
+
+fn lce_station(w : World, clock : Array[Int64], id : String, name : String, peer : String, peer_name : String) -> LceStation {
+  let dir = cei_dir("login-elsewhere-" + name)
+  lce_cloud(dir, id, name, peer, peer_name)
+  let db = cei_open_db(dir)
+  let admin = publication_slot()
+  let owner = wt_test_owner(dir)
+  let plane = host_mesh::PlaneInbox::new()
+  let remoting = open_remoting_opt(Some(w), r2_test_engine(dir, admin), dir, dir, 0, db, waiting_jobs(dir), owner.notices, Some(plane), owner.box, admin, None, now_fn=fn() -> Int64 { clock[0] })
+  LceStation::{ id, dir, db, remoting, plane }
+}
+
+// The next thing `s` asks of the other station: the request, and where its answer goes.
+fn LceStation::asks(self : LceStation) -> (base_codec::Json, host_mesh::Reply) {
+  while true {
+    match self.plane.input.try_recv() {
+      Ok(Some(host_mesh::PlaneMessage::Ask(ws, _, request, _, _, reply))) => {
+        lip_assert(ws == Some("ws1"), "asked in its workspace")
+        return (pj(request), reply)
+      }
+      Ok(Some(_)) => ()
+      _ => panic("nothing was asked of the other station")
+    }
+  }
+  panic("unreachable")
+}
+
+// `request` of station `peer` heard here.
+fn LceStation::hears(self : LceStation, peer : String, request : base_codec::Json, ws : String = "ws1") -> Unit {
+  self.remoting.login_request(host_mesh::PeerRequest::local(ws, peer, base_codec::json_stringify(request), self.plane), request)
+}
+
+fn LceStation::answered(self : LceStation) -> Result[host_mesh::PeerAnswer, String] {
+  while true {
+    match self.plane.input.try_recv() {
+      Ok(Some(host_mesh::PlaneMessage::Answered(_, result, _))) => return result
+      Ok(Some(_)) => ()
+      _ => return Err("(not answered)")
+    }
+  }
+  Err("(not answered)")
+}
+
+// `result` given to what `s` asked.
+fn LceStation::told(self : LceStation, reply : host_mesh::Reply, result : Result[host_mesh::PeerAnswer, String]) -> Unit {
+  reply.tell(result)
+  match self.remoting.peer_out.try_recv() {
+    Ok(Some(r)) => match self.remoting.asks.get(r.token) {
+      Some(done) => { let _ = self.remoting.asks.remove(r.token); done(r) }
+      None => panic("an answer to nothing asked")
+    }
+    _ => panic("no answer came")
+  }
+}
+
+fn lce_card(id : String) -> base_codec::Json {
+  base_codec::json_obj([("type", base_codec::json_str("login")), ("login", base_codec::json_str(id)), ("station", base_codec::json_str(LCE_THERE))])
+}
+
+fn lce_job(dir : String, card : base_codec::Json) -> ConnectPostJob {
+  ConnectPostJob::{ ..fpr_post_job(dir, "s1", "sl-1", "ws1", 1L, "C1", Some("1.1"), "C1/1.1", "Sign in to gcloud"), is_slack: true, card_raw: Some(base_codec::json_stringify(card)) }
+}
+
+// What `s` posts in Slack for `job`: the station that runs its login asked for the page first, as `there` answers it.
+fn LceStation::posts(self : LceStation, w : World, job : ConnectPostJob, there : LceStation) -> ConnectPostJob {
+  match login_page_ask(w, job) {
+    Some((station, request)) => {
+      lip_assert(station == there.id, "asked of the login's station")
+      there.hears(self.id, request)
+      login_shown(w, job, page=match there.answered() { Ok(a) => prop(a.json(), "page"); Err(_) => base_codec::json_null() })
+    }
+    None => login_shown(w, job)
+  }
+}
+
+fn lce_card_of(job : ConnectPostJob) -> base_codec::Json { match job.card_raw { Some(raw) => pj(raw); None => base_codec::json_null() } }
+
+fn lce_blocks(text : String, card : base_codec::Json, shown : Bool) -> String {
+  base_codec::json_stringify(base_codec::json_arr(slack_question_blocks(text, card, host_upkeep::words_for("en"), shown=shown)))
+}
+
+fn lce_paste_page(url : String) -> base_codec::Json { base_codec::json_obj([("url", base_codec::json_str(url)), ("paste", base_codec::json_bool(true))]) }
+
+fn lce_unconfirmed(dir : String) -> String { host_upkeep::words_at(dir).tr("station.slack.answerUnconfirmed", []) }
+
+// The chat of `lce_session` in the thread `C1/1.1` of `connect`'s Slack, with the card of login `lg1` as its message `1.5`.
+fn lce_thread(db : sql_db::Db, connect : String) -> Unit {
+  for sql in [
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','1.1',1)",
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','" + connect + "',1)",
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,1,'1.5','message','agent','s1','Sign in to gcloud','" + base_codec::json_stringify(lce_card("lg1")) + "',1)",
+  ] { match db.run(sql, []) { Ok(_) => (); Err(e) => panic(e.message + ": " + sql) } }
+}
+
+fn lce_session(db : sql_db::Db) -> Unit {
+  lip_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws,created_by) VALUES('s1','sl-1','s','claude','cc','m','/tmp','tok1',0,1,1,'ws1','lin@example.com')", []).is_ok(), "session")
+}
+
+test "a login an agent starts on another station: its Slack card opens its page there and takes its code there" (w : World) {
+  station_sys::set_world(w)
+  let clock = lip_clock()
+  let here = lce_station(w, clock, LCE_HERE, "Here", LCE_THERE, "There")
+  let there = lce_station(w, clock, LCE_THERE, "There", LCE_HERE, "Here")
+  lce_session(here.db)
+  let script = there.dir + "/fakegcloud.sh"
+  lip_assert(station_sys::write_file_mode(script, ("#!/bin/sh\necho 'Open " + LCE_PAGE + "'\nprintf 'Enter code: '\nread code\necho \"got [$code]\"\n").to_bytes(), 448, false), "write fakegcloud.sh")
+
+  // The agent starts it there, then says that its page gives a code to paste.
+  let told : Array[Result[String, String]] = []
+  let tool = fn(args : Array[(String, base_codec::Json)]) -> base_codec::Json {
+    here.remoting.login_tool("s1", Some("ws1"), base_codec::json_obj(args), fn(r : Result[String, String]) -> Unit { told.push(r) })
+    let (call, reply) = here.asks()
+    there.hears(LCE_HERE, call)
+    let l = there.remoting.logins
+    let id = l.manager.list()[0].id
+    if told.length() == 0 {
+      lip_assert(lip_pump_until(l, id, fn() -> Bool { lip_screen_text(l, id).contains("Enter code:") }), "the page printed")
+      l.tick(lip_at(clock, clock[0] + LOGIN_QUIET_MS + 10L))
+    }
+    let answer = there.answered()
+    here.told(reply, answer)
+    match answer { Ok(a) => a.json(); Err(e) => panic(e) }
+  }
+  let started = tool([("station", base_codec::json_str("There")), ("command", base_codec::json_str("sh " + script))])
+  let l = there.remoting.logins
+  let id = l.manager.list()[0].id
+  let job = lce_job(here.dir, lce_card(id))
+  // (what is shown is what the login is as the card is posted: nothing says yet that its page gives a code)
+  let early = here.posts(w, job, there)
+  lip_assert(early.card_raw.is_none() && early.text == "Sign in to gcloud\n\n" + lce_link(id), "its link alone: " + early.text)
+  let pasted = tool([("station", base_codec::json_str("There")), ("id", base_codec::json_str(id)), ("paste", base_codec::json_bool(true))])
+  lip_assert(told.length() == 2, "the agent told twice")
+  for t in told { match t { Ok(text) => lip_assert(!text.contains("accounts.example.com"), "the agent is never told the page: " + text); Err(e) => panic(e) } }
+  for a in [started, pasted] { lip_assert(!base_codec::json_stringify(a).contains("accounts.example.com"), "nor its station, till it posts the card") }
+
+  // Its card in Slack has the page's button and the field beside the link; where the page may not be shown, the link.
+  let posted = here.posts(w, job, there)
+  let open = lce_blocks(posted.text, lce_card_of(posted), true)
+  lip_assert(open.contains("\"url\":\"" + LCE_PAGE + "\"") && open.contains("\"sf_code\"") && open.contains(lce_link(id)), "button, field and link: " + open)
+  let hidden = lce_blocks(posted.text, lce_card_of(posted), false)
+  lip_assert(!hidden.contains("accounts.example.com") && hidden.contains(lce_link(id)) && !hidden.contains("\"sf_code\"") && !hidden.contains("\"sf_login\""), "in a channel shared outside, the link alone: " + hidden)
+  lip_assert(job.card_raw == Some(base_codec::json_stringify(lce_card(id))), "the post kept as its agent wrote it")
+
+  // Neither its page nor a code for it is for a station or workspace it was not started from.
+  let page = match login_page_ask(w, job) { Some((_, request)) => request; None => panic("not asked") }
+  let entered = fn(code : String) -> base_codec::Json { base_codec::json_obj([("method", base_codec::json_str("login.code")), ("login", base_codec::json_str(id)), ("code", base_codec::json_str(code))]) }
+  for request in [page, entered("stolen")] {
+    there.hears(LCE_OTHER, request)
+    lip_assert(there.answered() is Err("no such login"), "another station's")
+    there.hears(LCE_HERE, request, ws="ws2")
+    lip_assert(there.answered() is Err("no such login"), "another workspace's")
+  }
+
+  // The one entered on the card is.
+  let took : Array[Result[Unit, String]] = []
+  let enter = fn(code : String) -> Unit {
+    here.remoting.login_code_entered(lce_card(id), code, "ws1", "ws1", fn(r : Result[Unit, String]) -> Unit { took.push(r) })
+    let (request, reply) = here.asks()
+    there.hears(LCE_HERE, request)
+    here.told(reply, there.answered())
+  }
+  enter("4/0AX-code")
+  lip_assert(took.length() == 1 && took[0].is_ok(), "taken by the login there")
+  lip_assert(lip_pump_until(l, id, fn() -> Bool { !l.procs.contains(id) }), "the login ended")
+  lip_assert(lip_get(l, id).state == station_devices::LoginState::Done && lip_screen_text(l, id).contains("got [4/0AX-code]"), "done with that code: " + lip_screen_text(l, id))
+
+  // One entered after it ended is refused with why and where to look, and a card posted now has no page.
+  enter("late")
+  let words = host_upkeep::words_at(here.dir)
+  match took[1] { Err(e) => lip_assert(e == words.tr("station.slack.loginRefused", [("error", words.tr("station.machineLogin.ended", []) + " " + lce_link(id))]), e); Ok(_) => panic("taken after its end") }
+  lip_assert(here.posts(w, job, there).card_raw.is_none(), "no page once ended")
+  there.remoting.logins_said()
+  let (ended, _) = there.asks()
+  lip_assert(field(ended, "method") == "login.told" && !base_codec::json_stringify(ended).contains("accounts.example.com"), "its end told, never its page: that telling may wait in the Hub's mailbox")
+  l.stop()
+  here.db.close()
+  there.db.close()
+}
+
+test "the page of a login elsewhere: as its station says it, never one no device can open" (w : World) {
+  station_sys::set_world(w)
+  let dir = scratch("login-page-there")
+  lce_cloud(dir, LCE_HERE, "Here", LCE_THERE, "There")
+  let shown = fn(page : base_codec::Json) -> ConnectPostJob { login_shown(w, lce_job(dir, lce_card("lg1")), page~) }
+  lip_assert(shown(lce_paste_page(LCE_PAGE)).card_raw.is_some(), "its page")
+  for bad in ["http://accounts.example.com/x", "https://127.0.0.1:8085/x", "javascript:alert(1)", ""] {
+    let post = shown(lce_paste_page(bad))
+    lip_assert(post.card_raw.is_none() && post.text.contains(lce_link("lg1")), "no page: " + bad)
+  }
+  let coded = shown(base_codec::json_obj([("url", base_codec::json_str("https://github.example/login/device")), ("domain", base_codec::json_str("bank.example")), ("code", base_codec::json_str("1A2B-C3D4"))]))
+  let device = lce_blocks(coded.text, lce_card_of(coded), true)
+  lip_assert(device.contains("1A2B-C3D4") && device.contains("github.example") && !device.contains("bank.example") && !device.contains("\"sf_code\""), "the code to enter there, its domain its own: " + device)
+}
+
+test "every login card posted to a connect says its still.fail link, and Slack gets no card with nothing to show" (w : World) {
+  station_sys::set_world(w)
+  let dir = scratch("login-linked")
+  lce_cloud(dir, LCE_HERE, "Here", LCE_THERE, "There")
+  let raw = base_codec::json_stringify(lce_card("lg1"))
+  let base = ConnectPostJob::{ ..lce_job(dir, lce_card("lg1")), is_slack: false }
+  for job in [base, ConnectPostJob::{ ..base, is_telegram: true }, ConnectPostJob::{ ..base, is_weixin: true }, ConnectPostJob::{ ..base, is_group: true }, ConnectPostJob::{ ..base, is_plugin: true }] {
+    lip_assert(login_page_ask(w, job).is_none(), "its page asked for Slack alone")
+    let post = login_shown(w, job)
+    lip_assert(post.text == "Sign in to gcloud\n\n" + lce_link("lg1") && post.card_raw == Some(raw), "its link: " + post.text)
+  }
+  lip_assert(login_shown(w, ConnectPostJob::{ ..base, is_comma: true }).text == base.text, "Comma shows the card itself")
+  // (a renderer from before draws a code field for a card with no page: it is given the words alone)
+  let slack = login_shown(w, ConnectPostJob::{ ..base, is_slack: true })
+  lip_assert(slack.card_raw.is_none() && slack.slack_card_raw.is_none() && slack.text.ends_with(lce_link("lg1")), "words and link: " + slack.text)
+  // (this station's own login, its page read as the post was made)
+  let own_raw = "{\"type\":\"login\",\"login\":\"lg2\"}"
+  let own = ConnectPostJob::{ ..base, is_slack: true, card_raw: Some(own_raw), slack_card_raw: Some(login_card_with_page(pj(own_raw), station_devices::SlackLoginPage::{ url: LCE_PAGE, domain: "accounts.example.com", code: None, paste: true })) }
+  lip_assert(login_page_ask(w, own).is_none(), "asked of no other station")
+  let here = login_shown(w, own)
+  lip_assert(here.text.ends_with("/s/" + LCE_HERE + "/login/lg2") && here.card_raw == own.slack_card_raw, "its page and its link")
+  let said = "Sign in: " + lce_link("lg1")
+  lip_assert(login_shown(w, ConnectPostJob::{ ..base, text: said }).text == said, "said once")
+  let text_card = ConnectPostJob::{ ..base, is_slack: true, card_raw: Some("{\"type\":\"text\"}") }
+  lip_assert(login_page_ask(w, text_card).is_none() && login_shown(w, text_card).text == base.text && login_shown(w, text_card).card_raw == text_card.card_raw, "another card as it is")
+}
+
+test "a post waiting for the page of its login elsewhere holds no thread, and goes with its link where none comes" (w : World) {
+  station_sys::set_world(w)
+  let clock = lip_clock()
+  let here = lce_station(w, clock, LCE_HERE, "Here", LCE_THERE, "There")
+  // (its Slack connect is run by a third station)
+  lip_assert(remote_connect_learn(here.dir, "sl-1", LCE_OTHER, pj("{\"kind\":\"slack\",\"workspace\":\"ws1\",\"team\":\"T1\",\"beginPost\":true}")).is_ok(), "connect")
+  lce_session(here.db)
+  lce_thread(here.db, "sl-1")
+  let forwards = PeerForwards::new()
+  forwards.open()
+  let send = fn() -> Channel[host_http::Reply] {
+    let told : Channel[host_http::Reply] = Channel::new(1)
+    let job = ConnectPostJob::{ ..lce_job(here.dir, lce_card("lg1")), plane: Some(here.plane), done: host_http::Pending::waiting(told) }
+    ConnectPostSent::{ job, saw_card: false, cleanup: ImmArray::new(), kept: None, words_alone: false }.send(w, job, [], Some(forwards))
+    told
+  }
+  let went = fn() -> (String, base_codec::Json) {
+    let (post, _) = here.asks()
+    lip_assert(field(post, "method") == "connect.call" && field(post, "op") == "post", "posted: " + base_codec::json_stringify(post))
+    match prop(post, "args") { Arr(args) => (match args[1] { Str(t) => t; _ => "" }, args[3]); _ => panic("no post") }
+  }
+
+  let page_answer = fn(asked : host_mesh::Reply) -> host_mesh::PeerReply {
+    host_mesh::PeerReply::{ token: asked.token, result: Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("page", lce_paste_page(LCE_PAGE))]), None)), refused: false, unreached: false, stopped: false, stopping: false, no_bytes: false }
+  }
+  let not_posted = fn(told : Channel[host_http::Reply], why : String) -> Unit {
+    while true {
+      match here.plane.input.try_recv() {
+        Ok(Some(host_mesh::PlaneMessage::Ask(_, _, request, _, _, _))) => panic("posted, though " + why + ": " + request)
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    match told.try_recv() { Ok(Some(r)) => lip_assert(r.body.contains("\"isError\":true") && r.body.contains(why), r.body); _ => panic("its agent was not told: " + why) }
+  }
+
+  let _ = send()
+  let (page, asked) = here.asks()
+  lip_assert(field(page, "method") == "login.page" && field(page, "login") == "lg1" && forwards.waiting() == 1, "its page asked first, nothing posted meanwhile")
+  forwards.go_on(w, page_answer(asked), None)
+  let (text, card) = went()
+  lip_assert(text.ends_with(lce_link("lg1")) && field(prop(card, "page"), "url") == LCE_PAGE, "its page and its link")
+
+  // (a station from before, one away, one that says nothing in time)
+  let _ = send()
+  let _ = here.asks()
+  let late = forwards.overdue(gather_now() + LOGIN_PAGE_WAIT_MS + 1000L)
+  lip_assert(late.length() == 1, "waited for no longer than its time")
+  forwards.go_on(w, host_mesh::PeerReply::{ token: late[0], result: Err(PEER_OVERDUE), refused: false, unreached: false, stopped: false, stopping: false, no_bytes: false }, None)
+  let (bare, none) = went()
+  lip_assert(bare == "Sign in to gcloud\n\n" + lce_link("lg1") && none is Null, "its link, and no card: " + bare)
+
+  // Its chat archived while it waited: nothing is posted.
+  let archived = send()
+  let (_, asked) = here.asks()
+  lip_assert(here.db.run("UPDATE sessions SET archived_at=2 WHERE key='s1'", []).is_ok(), "archived")
+  forwards.go_on(w, page_answer(asked), None)
+  not_posted(archived, "unknown chat")
+  lip_assert(here.db.run("UPDATE sessions SET archived_at=NULL WHERE key='s1'", []).is_ok(), "back")
+
+  // The station stopping, its actor's own stop not said yet: neither one that had its answer nor one still waiting is.
+  let answered = send()
+  let (_, asked) = here.asks()
+  let waiting = send()
+  let _ = here.asks()
+  forwards.close()
+  forwards.go_on(w, page_answer(asked), None)
+  not_posted(answered, "station stopping")
+  forwards.run(w)
+  not_posted(waiting, "station stopping")
+  lip_assert(forwards.waiting() == 0, "none kept")
+  here.db.close()
+}
+
+test "a code entered on a card in the Hub's Slack reaches its login, and one not taken is told in the thread" (w : World) {
+  station_sys::set_world(w)
+  let clock = lip_clock()
+  let here = lce_station(w, clock, LCE_HERE, "Here", LCE_THERE, "There")
+  lce_session(here.db)
+  let cid = "bot@hub.ws1"
+  let desc = pj("{\"kind\":\"slack\",\"team\":\"T1\",\"workspace\":\"ws1\"}")
+  lip_assert(remote_connect_learn(here.dir, cid, station_mesh::HUB_PEER, desc, wire_id="bot").is_ok(), "the Hub's connect")
+  lce_thread(here.db, cid)
+  let owner = wt_test_owner(here.dir)
+  let pool = WaitPool::new(1, 4)
+  owner.cmft.pool = Some(pool)
+  let mut seq = 0L
+  let submit = fn(code : String, answer : Result[host_mesh::PeerAnswer, String]) -> base_codec::Json {
+    seq += 1L
+    let body = base_codec::json_obj([
+      ("method", base_codec::json_str("connect.event")), ("connect", base_codec::json_str("bot@hub")), ("described", desc),
+      ("event", base_codec::json_obj([("type", base_codec::json_str("loginCode")), ("channel", base_codec::json_str("C1")), ("threadTs", base_codec::json_str("1.1")), ("ts", base_codec::json_str("1.5")), ("user", base_codec::json_str("U1")), ("code", base_codec::json_str(code))])),
+    ])
+    let scope_key = station_store::HubInboxScope::{ hub_id: "ws://hub.example/v1/hub/ws", station_id: LCE_HERE, workspace_id: "ws1", seq, msg_id: "code-" + seq.to_string() }
+    let req = host_mesh::PeerRequest::{ ..host_mesh::PeerRequest::local("ws1", station_mesh::HUB_PEER, base_codec::json_stringify(body), here.plane), hub_inbox_scope: Some(scope_key), hub_inbox_required: true }
+    scope(w, fn(s : Scope) -> Unit { here.remoting.connect_event(w, s, r2_test_engine(here.dir, publication_slot()), owner, req, body) })
+    let (asked, reply) = here.asks()
+    here.told(reply, answer)
+    lip_assert(prop(match here.answered() { Ok(a) => a.json(); Err(e) => panic(e) }, "ok") is Bool(ok) && ok == answer.is_ok(), "answered, never given again")
+    asked
+  }
+  let asked = submit("4/0AX-code", Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([]), None)))
+  lip_assert(field(asked, "method") == "login.code" && field(asked, "login") == "lg1" && field(asked, "code") == "4/0AX-code", "the code given to the login: " + base_codec::json_stringify(asked))
+  lip_assert(pool.queue.try_recv() is Ok(None) || pool.queue.try_recv() is Err(_), "nothing more to say")
+  let said = fn() -> String {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::ConnectRefused(j))) => {
+        lip_assert(j.channel == "C1" && j.thread_ts == "1.1" && (j.hub is Some(h) && h.connect == "bot"), "in its thread, by the Hub")
+        j.said
+      }
+      _ => panic("nobody was told")
+    }
+  }
+  let words = host_upkeep::words_at(here.dir)
+  let _ = submit("late", Err("this login has ended"))
+  let refused = said()
+  lip_assert(refused == "⚠️ " + words.tr("station.slack.loginRefused", [("error", words.tr("station.machineLogin.ended", []) + " " + lce_link("lg1"))]), refused)
+  // (no answer is no refusal: the login may have it)
+  let _ = submit("unheard", Err("mesh: timed out"))
+  let unheard = said()
+  lip_assert(unheard == "⚠️ " + lce_unconfirmed(here.dir) + " " + lce_link("lg1"), unheard)
+
+  // The chat handed over to another station: the code is sent on, and one that does not get there is told all the same.
+  lip_assert(here.db.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('s1','" + LCE_THERE + "','ws1',1,7,2)", []).is_ok(), "handed over")
+  let on = submit("4/0AX-moved", Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)))
+  lip_assert(field(on, "method") == "connect.event" && prop(on, "hubRelay") is Bool(true), "sent on: " + base_codec::json_stringify(on))
+  lip_assert(!(pool.queue.try_recv() is Ok(Some(_))), "taken there: nothing more to say")
+  let _ = submit("lost", Err("station away"))
+  let lost = said()
+  lip_assert(lost == "⚠️ " + lce_unconfirmed(here.dir), lost)
+  here.db.close()
+}
+
+test "a code not taken is told to who entered it with why, where another station runs the Slack" (w : World) {
+  station_sys::set_world(w)
+  let clock = lip_clock()
+  let here = lce_station(w, clock, LCE_HERE, "Here", LCE_THERE, "There")
+  lce_session(here.db)
+  lce_thread(here.db, connect_local_of("sl-1", LCE_OTHER, LCE_HERE))
+  let desc = pj("{\"kind\":\"slack\",\"team\":\"T1\",\"workspace\":\"ws1\"}")
+  let body = base_codec::json_obj([
+    ("method", base_codec::json_str("connect.event")), ("workspace", base_codec::json_str("ws1")), ("described", desc),
+    ("connect", base_codec::json_obj([("id", base_codec::json_str("sl-1")), ("origin", base_codec::json_str(LCE_OTHER))])),
+    ("event", base_codec::json_obj([("type", base_codec::json_str("loginCode")), ("channel", base_codec::json_str("C1")), ("threadTs", base_codec::json_str("1.1")), ("ts", base_codec::json_str("1.5")), ("user", base_codec::json_str("U1")), ("code", base_codec::json_str("late"))])),
+  ])
+  let owner = wt_test_owner(here.dir)
+  scope(w, fn(s : Scope) -> Unit { here.remoting.connect_event(w, s, r2_test_engine(here.dir, publication_slot()), owner, host_mesh::PeerRequest::local("ws1", LCE_OTHER, base_codec::json_stringify(body), here.plane), body) })
+  let (asked, reply) = here.asks()
+  lip_assert(field(asked, "method") == "login.code", "given to the login's station")
+  here.told(reply, Err("this login has ended"))
+  let answer = here.answered()
+
+  // The station of the Slack says it to them, and what it heard nothing of as not known.
+  let pool = WaitPool::new(1, 4)
+  let job = SlackPressJob::{ data: "", connect_id: "sl-1", workspace: "ws1", home_ws: "ws1", channel: "C1", user: "U1", thread: "1.1", asked: "1.5", tell: "", payload: "{}", said: "", words: host_upkeep::words_for("en"), ended: "login_ok", card_type: "", text: "" }
+  let sent = PeerConnectForward::{ plane: here.plane, stop: host_runtime::CancelToken::new(), workspace: "ws1", target: LCE_HERE, request: "{}", on_done: Some(ForwardDone::Press(pool, job, SlackPressJob::{ ..job, tell: "Unconfirmed", ended: "" }, None)), on_status: None }
+  let told = fn(got : Result[host_mesh::PeerAnswer, String]) -> String {
+    sent.told(w, got)
+    match pool.queue.try_recv() { Ok(Some(Job::SlackPress(j))) => if j.ended == "login_ok" { "(taken)" } else { j.tell }; _ => panic("nobody was told") }
+  }
+  let words = host_upkeep::words_at(here.dir)
+  let why = told(answer)
+  lip_assert(why == words.tr("station.slack.loginRefused", [("error", words.tr("station.machineLogin.ended", []) + " " + lce_link("lg1"))]), why)
+  lip_assert(told(Err("mesh: timed out")) == "Unconfirmed", "not known")
+  lip_assert(told(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))) == "(taken)", "taken")
+  here.db.close()
+}
+
+test "a login card is kept in one form: its ids with no space around them, and no station where that is this one" (w : World) {
+  station_sys::set_world(w)
+  let dir = scratch("login-card-kept")
+  lce_cloud(dir, LCE_HERE, "Here", LCE_THERE, "There")
+  let kept = fn(login : String, station : String) -> String {
+    let card = base_codec::json_obj([("type", base_codec::json_str("login")), ("login", base_codec::json_str(login)), ("station", base_codec::json_str(station)), ("page", base_codec::json_str("x"))])
+    match validate_and_serialize_card(card, data=dir) { Ok(s) => s; Err(e) => panic(e) }
+  }
+  lip_assert(kept(" lg1 ", " " + LCE_THERE + "\n") == base_codec::json_stringify(lce_card("lg1")), "another station's: " + kept(" lg1 ", LCE_THERE))
+  for station in [LCE_HERE, " " + LCE_HERE + " ", " "] { lip_assert(kept("lg2", station) == "{\"type\":\"login\",\"login\":\"lg2\"}", "this station's: " + kept("lg2", station)) }
+}

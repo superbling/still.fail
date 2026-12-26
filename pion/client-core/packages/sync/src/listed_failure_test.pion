@@ -1,0 +1,272 @@
+// The mark on an open list and on its whole row, through the real wire, with a SQLite account.
+import "base_codec"
+import "effect"
+import "present"
+import "store"
+
+fn lf_core(rt : effect::Runtime) -> ClientCore {
+  let (core, _) = pcs_open(rt, 1)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  mis_put(core, DL_ST, [mis_fail("c8", 8, 5000L)])
+  core
+}
+
+fn lf_open(core : ClientCore, id : Int) -> (base_codec::Json, base_codec::Json) {
+  let list = ch_topic(core, id, "{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\"}")
+  let row = ch_topic(core, id + 1, "{\"topic\":\"chatRow\",\"station\":\"" + DL_ST + "\",\"session\":\"c8\"}")
+  (list, row)
+}
+
+fn lf_check(pair : (base_codec::Json, base_codec::Json), gone : Bool) -> Unit {
+  let day = b6a_ix(present::cj_at(pair.0, "days"), 0)
+  let listed = b6a_ix(present::cj_at(day, "items"), 0)
+  for row in [listed, pair.1] {
+    let tone = if gone { "absent" } else { "alert" }
+    let stage = if gone { "absent" } else { "wait" }
+    if ch_s(row, "id") != "c8" || ch_s(row, "state") != "failed" || ch_s(row, "tone") != tone || ch_s(row, "stage") != stage {
+      panic("expected failed row with " + tone + "/" + stage + ", got " + b6a_json(row))
+    }
+  }
+}
+
+fn lf_update(core : ClientCore, before : (base_codec::Json, base_codec::Json), gone : Bool) -> (base_codec::Json, base_codec::Json) {
+  let frames = ops_frames(core)
+  if b6a_of(frames, 1).length() != 1 || b6a_of(frames, 2).length() != 1 {
+    panic("expected one update each to chats and chatRow, got " + b6a_of(frames, 1).length().to_string() + " and " + b6a_of(frames, 2).length().to_string())
+  }
+  let after = (b6a_follow(before.0, frames, 1), b6a_follow(before.1, frames, 2))
+  lf_check(after, gone)
+  after
+}
+
+test "listed failure: legacy prefs update open rows and only dismiss that turn" {
+  let core = lf_core(effect::Runtime::new())
+  let before = lf_open(core, 1)
+  lf_check(before, false)
+  let _ = ops_frames(core)
+  let key = DL_ST + "/c8@5000"
+  imt_ok(core, 3, "prefs.set", "{\"failsGone\":{\"" + OPS_WS + "\":[\"" + key + "\"]}}")
+  let _ = lf_update(core, before, true)
+  lf_check(lf_open(core, 4), true)
+  dns_ok(core.db.flush_soon())
+  mis_put(core, DL_ST, [mis_fail("c8", 8, 9000L)])
+  lf_check(lf_open(core, 6), false)
+}
+
+test "listed failure: inbox press updates open rows before prefs mirror and undo wins over it" {
+  let core = lf_core(effect::Runtime::new())
+  imt_ok(core, 3, "prefs.set", "{\"experimental\":{\"inbox\":true}}")
+  let before = lf_open(core, 1)
+  lf_check(before, false)
+  let _ = ops_frames(core)
+  let dismiss = "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + DL_ST + "/c8@5000\""
+  imt_ok(core, 4, "inbox.dismiss", dismiss + "}")
+  let dismissed = lf_update(core, before, true)
+  imt_ok(core, 5, "inbox.dismiss", dismiss + ",\"undo\":true}")
+  let _ = lf_update(core, dismissed, false)
+  lf_check(lf_open(core, 6), false)
+}
+
+test "listed failure: station dismissal follows the viewer, survives reopen and is undone live" {
+  let rt = effect::Runtime::new()
+  let core = lf_core(rt)
+  let st = CarryStation::new()
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS)
+  core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { 1000000L })
+  let ev = ss_events(core)
+  let before = lf_open(core, 1)
+  lf_check(before, false)
+  let _ = ops_frames(core)
+  let key = DL_ST + "/c8@5000"
+  let state = "{\"state\":{\"v\":1,\"snoozed\":{},\"dismissed\":{\"fail:" + key + "\":"
+  let _ = ev.apply_sse_batch([ss_inbox("a1.5", OPS_WS)])
+  let _ = rt.run_ready()
+  st.answer("GET /inbox-state", 200, state + "{\"at\":500}}}}")
+  let _ = rt.run_ready()
+  if !inbox_is_dismissed(core.inbox_state_shown(OPS_WS), "fail:" + key, key) { panic("station dismissal missing") }
+  let _ = lf_update(core, before, true)
+  let _ = psr_wire(core, "{\"id\":1,\"unsubscribe\":true}")
+  let _ = psr_wire(core, "{\"id\":2,\"unsubscribe\":true}")
+  core.membership.account_sub = "u-bob"
+  if core.current_fails_gone_for_station(DL_ST).length() != 0 { panic("another viewer inherited the dismissal") }
+  core.membership.account_sub = "u-alice"
+  let reopened = lf_open(core, 1)
+  lf_check(reopened, true)
+  let _ = ops_frames(core)
+  let _ = ev.apply_sse_batch([ss_inbox("a1.6", OPS_WS)])
+  let _ = rt.run_ready()
+  st.answer("GET /inbox-state", 200, state + "{\"at\":600,\"deleted\":true}}}}")
+  let _ = rt.run_ready()
+  let _ = lf_update(core, reopened, false)
+}
+
+test "listed failure: deferred failure refresh and no chat refresh for an ordinary inbox write" {
+  let core = lf_core(effect::Runtime::new())
+  let before = lf_open(core, 1)
+  let _ = ops_frames(core)
+  let _ = core.take_device_touched()
+  let dismiss = "{\"workspace\":\"" + OPS_WS + "\",\"key\":\""
+  imt_ok(core, 3, "inbox.dismiss", dismiss + "chat:" + DL_ST + "/other\"}")
+  let ordinary = core.take_device_touched()
+  core.with_deferred_marks_push(true, fn() -> Unit {
+    imt_ok(core, 4, "inbox.dismiss", dismiss + "fail:" + DL_ST + "/c8@5000\"}")
+  })
+  let deferred = core.take_device_touched()
+  for topic in ["chat", "chats", "chatRow"] {
+    if ordinary.contains(topic) { panic("ordinary dismissal refreshed " + topic) }
+    if !deferred.contains(topic) { panic("deferred dismissal did not touch " + topic) }
+  }
+  if ops_frames(core).length() != 0 { panic("a deferred write pushed early") }
+  core.push_topic_changes("chats")
+  core.push_topic_changes("chatRow")
+  let _ = lf_update(core, before, true)
+}
+
+test "listed failure: a cold grouped list reads the inbox and folder preferences together" {
+  let (core, shell) = pa_core(effect::Runtime::new(), false)
+  let cold = shell.ran.length()
+  let _ = core.answer_chats_topic(1L, clw_topic(), core.own_topic_host())
+  let prefs = fn(start : Int) -> Int {
+    sbs_count(shell, start, store::sql_pref_get()) + sbs_count(shell, start, store::sql_pref_pair()) + sbs_count(shell, start, store::sql_pref_many())
+  }
+  gp_must(core.rows_memo.rows_made > 0 && prefs(cold) == 1, "cold preference reads: " + prefs(cold).to_string())
+  let warm = shell.ran.length()
+  let _ = core.answer_chats_topic(2L, clw_topic(), core.own_topic_host())
+  gp_must(prefs(warm) == 0 && sbs_count(shell, warm, store::INBOX_ITEM_MADE) == 0, "read the inbox again")
+}
+
+test "listed failure: warm lookups share sorted station keys without another SQLite read" {
+  let (core, shell) = pcs_open(effect::Runtime::new(), 2)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  let other = OPS_WS + "/st2"
+  let a = DL_ST + "/a@5"
+  let b = DL_ST + "/b@5"
+  let c = other + "/a@5"
+  let dismissed = ["fail:" + b, "fail:" + c, a, "fail:" + a, "chat:" + DL_ST + "/other"]
+  for i in 0..<180 { dismissed.push(imt_key(i)) }
+  irk_put(core.db, OPS_WS, imt_state_text(dismissed, []))
+  let keys = core.current_fails_gone_for_station(DL_ST)
+  if keys != [a, b] || core.current_fails_gone_for_station(other) != [c] { panic("wrong station keys: " + keys.join(",")) }
+  let reads = shell.ran.length()
+  for _i in 0..<20 {
+    if !physical_equal(keys, core.current_fails_gone_for_station(DL_ST)) { panic("rebuilt unchanged dismissals") }
+  }
+  if shell.ran.length() != reads { panic("read SQLite again for unchanged dismissals") }
+  // A synced undo takes precedence over the old spellings even if one still stands in the same record.
+  imt_ok(core, 1, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + a + "\",\"undo\":true}")
+  if core.current_fails_gone_for_station(DL_ST) != [b] { panic("legacy dismissal overrode undo") }
+}
+
+fn lf_collapsed(core : ClientCore) -> String {
+  personal_seed(core, [gp_chat("other", 11, "alpha", 1790000000000L)])
+  pa_collapse(core, 10, "\\\"unclassified\\\"")
+  "{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\"}"
+}
+
+fn lf_counts(value : base_codec::Json, alerts : Int, unread : Int = 0) -> Unit {
+  let group = arc_group(value, "unclassified")
+  if !pa_bool(group, "collapsed") || present::cj_arr(group, "items").length() != 0 ||
+  arc_n(group, "alertCount") != alerts || arc_n(group, "unreadCount") != unread {
+    panic("expected collapsed alerts/unread " + alerts.to_string() + "/" + unread.to_string() + ", got " + b6a_json(group))
+  }
+}
+
+test "listed failure: collapsed unclassified follows inbox dismissal, reopen and undo" {
+  let core = lf_core(effect::Runtime::new())
+  let topic = lf_collapsed(core)
+  imt_ok(core, 3, "prefs.set", "{\"experimental\":{\"inbox\":true}}")
+  let before = ch_topic(core, 1, topic)
+  lf_counts(before, 1)
+  let _ = ops_frames(core)
+  let dismiss = "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + DL_ST + "/c8@5000\""
+  imt_ok(core, 4, "inbox.dismiss", dismiss + "}")
+  lf_counts(b6a_follow(before, ops_frames(core), 1), 0)
+  let _ = psr_wire(core, "{\"id\":1,\"unsubscribe\":true}")
+  let reopened = ch_topic(core, 2, topic)
+  lf_counts(reopened, 0)
+  imt_ok(core, 5, "inbox.dismiss", dismiss + ",\"undo\":true}")
+  lf_counts(b6a_follow(reopened, ops_frames(core), 2), 1)
+}
+
+test "listed failure: collapsed unclassified counts only matching turns in the group" {
+  let rt = effect::Runtime::new()
+  let (core, _) = pcs_open(rt, 2)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  let topic = lf_collapsed(core)
+  let row = mis_fail("c8", 8, 5000L)
+  let pin = mis_fail("pin", 9, 5000L)
+  let filed = mis_fail("filed", 10, 5000L)
+  mis_put(core, DL_ST, [
+    "{\"unread\":true," + row.slice(1, row.length()),
+    "{\"pinned\":1," + pin.slice(1, pin.length()),
+    "{\"pinFolder\":\"alpha\",\"pinFolderAt\":1," + filed.slice(1, filed.length()),
+    mis_fail("send", 11, 5000L), mis_done("done", 12, 1),
+  ])
+  mis_put(core, pa_station(1), [row])
+  mis_unsent(core, DL_ST, 11, "retry")
+  let before = ch_topic(core, 1, topic)
+  lf_counts(before, 3, 1)
+  let _ = ops_frames(core)
+  let keys = [DL_ST + "/c8@4000", DL_ST + "/c8@5000", DL_ST + "/pin@5000", DL_ST + "/filed@5000", DL_ST + "/send@5000"]
+  imt_ok(core, 3, "prefs.set", "{\"failsGone\":{\"" + OPS_WS + "\":" + arc_text(keys) + "}}")
+  lf_counts(b6a_follow(before, ops_frames(core), 1), 2, 2)
+  imc_feed_sse_row(core, mis_fail("c8", 8, 9000L))
+  rt.advance(200)
+  lf_counts(ch_topic(core, 4, topic), 3, 1)
+}
+
+test "listed failure: grouped alerts read slim marks and fall back on a miss or unverified table" {
+  let core = lf_core(effect::Runtime::new())
+  let db = core.db
+  let row = mis_fail("c8", 8, 5000L)
+  mis_put(core, DL_ST, ["{\"unread\":true,\"brief\":\"" + om_repeat("a", 48000) + "\"," + row.slice(1, row.length())])
+  let q = store::ChatWindowQuery::{ stations: [DL_ST], mine: false, hidden: 0, watching: false, apart_threads: [], apart_sessions: [], limit: 30 }
+  let read = fn() -> String {
+    let rows = dns_ok(store::query_chat_group_alerts(db, q, store::chat_list_filter_none(), [(DL_ST, "c8")]))
+    gp_must(rows.length() == 1 && rows[0].0.unread == Some(1), "current unread")
+    rows[0].0.json
+  }
+  let hit = read()
+  db.verified_tables.remove(store::CHAT_MARKS_ROW)
+  let full = read()
+  db.verified_tables.set(store::CHAT_MARKS_ROW, true)
+  mt_exec(db, "DELETE FROM chat_marks_row")
+  gp_must(read() == full && full.length() > 48000, "read the record on either miss")
+  gp_must(hit == store::chat_marks_slim_json(full) && hit.length() < 1024, "group alert bytes: " + hit.length().to_string())
+}
+
+test "listed failure: an old cached interruption cannot bring back a dismissed failure" {
+  let rt = effect::Runtime::new()
+  let (core, shell) = pcs_open(rt, 1)
+  core.set_viewer("lin@example.com", sub="u-alice")
+  let stopped = cfn_agent("other", 2, 6000, outcome="aborted", detail="other: cut off by restart")
+  cfn_seed(core, 2, stopped + "," + cfn_agent("k", 1, 5000), owner="\"mine\":true")
+  cfn_write(core, 1, false, DL_ST + "/c8@5000")
+  let _ = lf_open(core, 2)
+  let entries : Array[(String, Int64, Option[Int64])] = [(ikb_key(1, "c8"), 9000L, None)]
+  let _ = mis_view(core, false)
+  let want = mkst_same(core, entries, "fresh inbox item")
+  let _ = mkst_flush(core, "keep inbox reason")
+  core.rows_memo.flush_listed(core.db)
+  dns_ok(core.db.flush_soon())
+  // Version 5 kept an alert on this row and pointed to the interruption.
+  let suffix = store::LISTED_CHAT_KEY_PREFIX.length() + 1
+  let old = "UPDATE chat_row SET key='pion/5/'||substr(key, ?), state=json_set(state,'$.w','stopped'), " +
+  "sent=json_set(sent,'$.tone','alert','$.stage','wait','$.stateAbout',2) WHERE id='c8'"
+  ikb_run(core, old, [base_codec::json_int(suffix)])
+  imt_must(mkst_int(core.db, "SELECT count(*) FROM chat_row WHERE id='c8' AND key LIKE 'pion/5/%' AND json_extract(state,'$.w')='stopped'") == 1, "no cached row")
+  core.stop()
+  core.db.close()
+  let again = dk_open(rt, shell, FileStation::new())
+  again.set_viewer("lin@example.com", sub="u-alice")
+  mfu_check(mis_view(again, false), "", false)
+  let kept = mkst_same(again, entries, "inbox item after upgrade")
+  let pair = lf_open(again, 1)
+  lf_check(pair, true)
+  let day = b6a_ix(present::cj_at(pair.0, "days"), 0)
+  for item in [b6a_ix(present::cj_at(day, "items"), 0), pair.1] {
+    imt_must(ch_s(item, "stateAbout") == "1", "row points to the interruption")
+  }
+  imt_must(kept == want, "inbox kept the old stop reason")
+  shell.dispose()
+}

@@ -4,7 +4,8 @@
 // is B's (the card carries B's key, the link is B's page), it acts only on the logins it started there, and when the
 // person's step is done on B, the agent on A is told (a station notice) and its card's id is closed there.
 //
-//   node station/side/login-peer-e2e.ts    (from a worktree with `pnpm run build` done in station/, the iroh dev relay
+//   node scripts/native.ts run station-pion -- node station/side/login-peer-e2e.ts
+//                                            (from a worktree with `pnpm run build` done in station/, the iroh dev relay
 //                                             on :3340; PORT, default 8907, and PORT+1..+4 free)
 //
 // It prints a line per check and a table at the end, and exits 1 if any check failed. Real processes and a real relay:
@@ -13,9 +14,8 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { endRunner, groupAlive } from "../src/agents/process.ts";
-import { liveRunners } from "../src/agents/runner.ts";
 import { stationProgram } from "../test/node-engine.ts";
+import { existingRunners, RunnerConnection } from "../test/support/agents/runner.ts";
 // The core, as the desktop app runs it (still.fail's Pion core in a process of its own, e2e/pion-core-driver.ts):
 // imported by its path at run time (see lock-e2e.ts).
 const CORE = "../../e2e/pion-core-driver.ts";
@@ -52,6 +52,16 @@ const until = async <T>(what: () => Promise<T | null | undefined | false>, label
   throw new Error(`gave up waiting: ${label}`);
 };
 
+/// Whether a process of group `pgid` is there.
+const groupAlive = (pgid: number) => {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+};
+
 // Wait until the launcher has stopped its station before the gate removes the data directory.
 function stopWhenAsked(child: ChildProcess): () => Promise<void> {
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
@@ -66,13 +76,17 @@ const stations: Array<{ data: string; stop: () => Promise<void> }> = [];
 async function stopStations() {
   const stopped = await Promise.allSettled(stations.map(async ({ data, stop }) => {
     await stop();
-    // A station leaves warm runners for its successor. This test has no successor.
-    const runners = await liveRunners(data, { strict: true });
-    for (const info of runners) await endRunner(data, info.id, "peer login test finished", info);
-    const remaining = await liveRunners(data, { strict: true });
-    if (remaining.length > 0 || runners.some((info) => groupAlive(info.pgid))) {
-      throw new Error("peer login test left a live runner or agent under " + data);
+    // A station leaves warm runners for its successor. This test has no successor: each is asked to end its agent, and
+    // goes once that is told.
+    const runners = existingRunners(data);
+    for (const info of runners) {
+      const conn = new RunnerConnection(info, () => {});
+      conn.signal("KILL");
+      // (one on its way out has let its socket go)
+      await conn.exited.catch(() => undefined);
+      conn.done();
     }
+    await until(async () => existingRunners(data).length === 0 && !runners.some((info) => groupAlive(info.pgid)), "the runners and agents under " + data + " gone");
     if (runners.length > 0) console.log("Stopped %d warm runner(s) in %s", runners.length, data);
   }));
   for (const result of stopped) if (result.status === "rejected") throw result.reason;
@@ -132,7 +146,7 @@ async function api(who: Account, method: string, path: string, body?: unknown): 
 
 const bin = join(WORK, "bin");
 const approved = join(WORK, "approved");
-const env = () => ({ ...process.env, PATH: `${bin}:${join(ROOT, "station/test/fake")}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), FAKE_DUMP: join(WORK, "claude.dump") });
+const env = () => ({ ...process.env, PATH: `${bin}:${join(ROOT, "station/test/fake")}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), FAKE_DUMP: join(WORK, "claude.dump") });
 type Station = { name: string; data: string; id: string };
 function makeStation(name: string, enroll: string[]): Station {
   const dir = join(WORK, name);

@@ -847,6 +847,26 @@ fn reconcile_remote_connects_impl(
             }
           }
         }
+        // Drop a stale qualified alias (`<id>@<here>`) even when only the alias exists in `remote-connects.json`.
+        if !removed && holder == here && origin == here && is_active_local_connect_in_ws(data, local, ws, home_ws) {
+          let qual_alias = cid + "@" + here
+          let mut dropped_alias = false
+          let next_fs : Array[(String, base_codec::Json)] = []
+          for kv in fs {
+            let drop_alias = kv.0 == qual_alias && field(kv.1, "station") != station_mesh::HUB_PEER && (field(prop(kv.1, "described"), "workspace") == "" || ws == "" || field(prop(kv.1, "described"), "workspace") == ws)
+            if drop_alias {
+              deleted_keys.push(kv.0)
+              dropped_alias = true
+            } else {
+              next_fs.push(kv)
+            }
+          }
+          if dropped_alias {
+            fs.clear()
+            for kv in next_fs { fs.push(kv) }
+            phase1_changed = phase1_changed + 1
+          }
+        }
         // Collect stale double-`@` residue (`id@origin@peer...`); promote `local` in Phase 1 before
         // Phase 2 persists coexistence, Phase 3 repoints SQLite, and Phase 4 removes cleared ghosts.
         if local.contains("@") && (removed || holder != "") {
@@ -1427,8 +1447,11 @@ fn handle_connect_event_db(db : sql_db::Db, data : String, here : String, home_w
   let ev_opt = if !from_hub && origin == PLUGIN_ORIGIN {
     // (a connect plugin's, of the station holding it: plugin_connect_peer.pion; where it is held is the directory's word,
     // so nothing of it is kept in `remote-connects.json`)
-    if host_upkeep::plugin_connect_holder(data, workspace, id) == here { return Err("that connect runs on this station") }
-    Some(plugin_remote_event(workspace, id, request)?)
+    let holder = host_upkeep::plugin_connect_holder(data, workspace, id)
+    if holder == here { return Err("that connect runs on this station") }
+    let ev = plugin_remote_event(workspace, id, request)?
+    if workspace_channel(ev) && holder != peer { return Err("not the workspace connect holder") }
+    Some(ev)
   } else if imported.is_some() {
     let c = match local_connect_entry(data,local) { Some(c) => c; None => return Err("Imported connector is not available yet") }
     let event = prop(request,"event")
@@ -1521,14 +1544,15 @@ fn handle_connect_event_db(db : sql_db::Db, data : String, here : String, home_w
           }
         }
       }
-      let auto = if ev.kind == "slack-edit" || ev.explicit_runtime != "" || ev.explicit_model != "" || imported.is_some() {
+      let auto = if workspace_channel(ev) || ev.kind == "slack-edit" || ev.explicit_runtime != "" || ev.explicit_model != "" || imported.is_some() {
         None
       } else {
         auto_run_of(bind)
       }
-      let (picked, refused) = match account { Some(f) => f(ev, bind); None => (None, "") }
-      let eff_cfg = if !(cfg_json is Null) { cfg_json } else { config_json_from_snapshot(data) }
-      handle_connect_inbound_in_db(db,data,home_ws,now,ev,auto=auto,hub_description=desc,picked=picked,refused=refused,quoted=quoted,quoted_text=quoted_text,quoted_files_json=quoted_files_json,origin_session~,card_message_id~,made=made,cfg_json=eff_cfg,on_rows~,hub_inbox_key~,hub_relay_key~,hub_dup~,console_only=console_only)
+      let pick = fn() { match account { Some(f) => f(ev, bind); None => (None, "") } }
+      let (picked, refused) = if workspace_channel(ev) { (None, "") } else { pick() }
+      let eff_cfg = if workspace_channel(ev) || !(cfg_json is Null) { cfg_json } else { config_json_from_snapshot(data) }
+      handle_connect_inbound_in_db(db,data,home_ws,now,ev,auto=auto,hub_description=desc,workspace_pick=Some(pick),picked=picked,refused=refused,quoted=quoted,quoted_text=quoted_text,quoted_files_json=quoted_files_json,origin_session~,card_message_id~,made=made,cfg_json=eff_cfg,on_rows~,hub_inbox_key~,hub_relay_key~,hub_dup~,console_only=console_only)
     }
   }
 }
@@ -1637,7 +1661,16 @@ fn Remoting::connect_event(self : Remoting, w : World, s : Scope, engine : Sessi
         None => ()
       }
       let retry = if kind == "loginCode" || kind == "capAction" { None } else { Some(fn(why : String) -> Unit { req.retry_hub_event(why) }) }
-      self.ask(Some(req.workspace),target,out,None,fn(reply : Result[host_mesh::PeerAnswer,String]) -> Unit { req.answer(reply) },unreached=retry)
+      self.ask(Some(req.workspace),target,out,None,fn(reply : Result[host_mesh::PeerAnswer,String]) -> Unit {
+        match reply {
+          // (a code is given once: the Hub's mailbox would give one answered with an error again, for as long as a day)
+          Err(e) if kind == "loginCode" => {
+            hub_login_refused_told(w,owner,self.plane,req.workspace,connect,channel,thread,self.login_code_untaken(e,None))
+            req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok",base_codec::json_bool(false))]),None)))
+          }
+          _ => req.answer(reply)
+        }
+      },unreached=retry)
       return
     }
     // Bind `hub_relay_key` strictly AFTER verifying handover alias, ownership, AND that `req.peer`
@@ -1733,7 +1766,11 @@ fn Remoting::connect_event(self : Remoting, w : World, s : Scope, engine : Sessi
       return
     }
     if kind == "loginCode" {
-      req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok",base_codec::json_bool(false))]),None)))
+      handle_slack_login_code(self.db, self, home, req.workspace, local, connect_base_surface("slack", relay_described_team(desc)), channel, thread, field(item, "ts"), field(item, "code"), fn(taken : Result[Unit, String]) -> Unit {
+        match taken { Ok(_) => (); Err(e) => hub_login_refused_told(w, owner, self.plane, req.workspace, connect, channel, thread, e) }
+        // (answered either way: a code is given once, never again by the Hub's mailbox)
+        req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok",base_codec::json_bool(taken.is_ok()))]),None)))
+      })
       return
     }
     if kind == "capAction" {
@@ -1775,10 +1812,13 @@ fn Remoting::connect_event(self : Remoting, w : World, s : Scope, engine : Sessi
         Ok(v) => v
         Err(e) => { req.answer(Err(e)); return }
       }
-      match handle_slack_login_code(self.db, self, home_ws, req.workspace, local, surface, field(ev, "channel"), field(ev, "threadTs"), field(ev, "ts"), field(ev, "user"), field(ev, "code")) {
-        Ok(_) => req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)))
-        Err(e) => req.answer(Err(e))
-      }
+      handle_slack_login_code(self.db, self, home_ws, req.workspace, local, surface, field(ev, "channel"), field(ev, "threadTs"), field(ev, "ts"), field(ev, "code"), fn(taken : Result[Unit, String]) -> Unit {
+        // (one not taken is an answer too: its connect's station tells the sender why, `PeerConnectForward::told`)
+        req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj(match taken {
+          Ok(_) => [("ok", base_codec::json_bool(true))]
+          Err(said) => [("ok", base_codec::json_bool(false)), ("tell", base_codec::json_str(said))]
+        }), None)))
+      })
       return
     }
     if field(ev, "type") == "stop" {
@@ -1821,7 +1861,8 @@ fn Remoting::connect_event(self : Remoting, w : World, s : Scope, engine : Sessi
   let mut auto_ws : Option[String] = None
   let mut heard : Option[host_connects::ConnectInboundEvent] = None
   let peer_forwarded = !from_hub && imported.is_none() && !(prop(request, "kept") is Bool(true))
-  let cfg_json = if field(ev, "type") == "message" {
+  let shared = !from_hub && field(prop(request, "connect"), "origin") == PLUGIN_ORIGIN && field(prop(ev, "message"), "threadTs") == station_store::WORKSPACE_THREAD
+  let cfg_json = if field(ev, "type") == "message" && !shared {
     base_codec::json_obj(read_config_obj(w, self.data))
   } else {
     base_codec::json_null()
@@ -1830,6 +1871,9 @@ fn Remoting::connect_event(self : Remoting, w : World, s : Scope, engine : Sessi
   let console_only = effective_console_only(owner.borrow.share, self.data)
   let account = fn(ev : host_connects::ConnectInboundEvent, bind : base_codec::Json) -> (Option[InboundRun], String) {
     heard = Some(ev)
+    if workspace_channel(ev) {
+      return workspace_channel_run(Some(w), self.db, owner, config_json_from_snapshot(self.data), home, ev, owner.wall_ms(w))
+    }
     let ws = if ev.workspace != "" { Some(ev.workspace) } else { home }
     let runtime = if ev.explicit_runtime != "" { ev.explicit_runtime } else { ev.bind_runtime }
     let skip_auto = ev.kind == "slack-edit" || ev.explicit_runtime != "" || ev.explicit_model != ""

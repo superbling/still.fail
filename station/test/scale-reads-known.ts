@@ -6,7 +6,9 @@
 
 /// `<read> | station | <fingerprint> | <kind>`: the most of its measure at three times the station.
 export const KNOWN_RUN: Record<string, number> = {
-  "chatMarks | station | * | pages": 371,
+  // (371 before threads took agent_numbers: a byte more a row, one more page)
+  "chatMarks | station | * | pages": 372,
+  "chatMarks | station | * | totalSteps": 8635,
   "chatMarks | station | 6791bd09107822ac | steps": 3473,
   "chatMarks | station | 6791bd09107822ac | stepsMax": 3473,
   "chatMarks | station | 274c7af9a1db57ce | steps": 3312,
@@ -15,7 +17,9 @@ export const KNOWN_RUN: Record<string, number> = {
   "chatMarks | station | 51e85ddbdbc6b9e4 | stepsMax": 1361,
   "chatMarks | station | ac5882b4df849454 | steps": 758,
   "chatMarks | station | ac5882b4df849454 | stepsMax": 758,
-  "searchChatList | station | * | pages": 701,
+  // (701 before threads took agent_numbers: one more page)
+  "searchChatList | station | * | pages": 702,
+  "searchChatList | station | * | totalSteps": 100540,
   "searchChatList | station | 5d0b4cd69c7aad66 | steps": 82514,
   "searchChatList | station | 5d0b4cd69c7aad66 | stepsMax": 82514,
   "searchChatList | station | 0b50e3cfe3d60dc6 | steps": 9006,
@@ -23,6 +27,7 @@ export const KNOWN_RUN: Record<string, number> = {
   "searchChatList | station | 3b4b61bd4ea98ad7 | steps": 9006,
   "searchChatList | station | 3b4b61bd4ea98ad7 | stepsMax": 9006,
   "usageWorkload | station | a1d1f7f5b81d9041 | steps": 2810,
+  "usageWorkload | station | * | totalSteps": 3466,
   "usageWorkload | station | a1d1f7f5b81d9041 | stepsMax": 2810,
   "usageWorkload | station | 81ca0a5ad7ac3b4f | steps": 460,
   "usageWorkload | station | 81ca0a5ad7ac3b4f | stepsMax": 460,
@@ -31,8 +36,10 @@ export const KNOWN_RUN: Record<string, number> = {
 /// The daily run checks each violation against its own 10x upper limit. Keys use the same format as KNOWN_RUN.
 /// Remove entries that no longer fail. Each fingerprint needs an explanation and a mender in WHY.
 export const KNOWN_TEN: Record<string, number> = {
-  // (1191 before threads took project_rev: a byte more a row, five more pages; reads made narrower since gave two back)
-  "chatMarks | station | * | pages": 1194,
+  // (1191 before threads took project_rev: a byte more a row, five more pages; reads made narrower since gave two back;
+  // one more page as it took agent_numbers)
+  "chatMarks | station | * | pages": 1195,
+  "chatMarks | station | * | totalSteps": 28235,
   "chatMarks | station | 6791bd09107822ac | steps": 11523,
   "chatMarks | station | 6791bd09107822ac | stepsMax": 11523,
   "chatMarks | station | 274c7af9a1db57ce | steps": 11012,
@@ -41,7 +48,7 @@ export const KNOWN_TEN: Record<string, number> = {
   "archiveLook | station | 948d8e0e2e76ca23 | fullscan": 2,
   "changed chats | station | 3151ed7eb1245907 | fullscan": 499,
   "changed sharedChats | station | 3151ed7eb1245907 | fullscan": 499,
-  "changed threads | station | 425fea07371f64a0 | fullscan": 4999,
+  "changed threads | station | ee24190eb2fc6c06 | fullscan": 4999,
   "chatMarks | station | 51e85ddbdbc6b9e4 | steps": 4511,
   "chatMarks | station | 51e85ddbdbc6b9e4 | stepsMax": 4511,
   "chatMarks | station | ac5882b4df849454 | fullscan": 499,
@@ -57,8 +64,9 @@ export const KNOWN_TEN: Record<string, number> = {
   "chats | station | 3151ed7eb1245907 | fullscan": 499,
   "internalCardMessagePage | station | a5616f5e4815ea8e | fullscan": 18,
   "recentChatList | station | 2fda11798f46633f | fullscan": 9,
-  // (2339 before threads took project_rev: four more pages, two given back since)
-  "searchChatList | station | * | pages": 2341,
+  // (2339 before threads took project_rev: four more pages, two given back since; one more as it took agent_numbers)
+  "searchChatList | station | * | pages": 2342,
+  "searchChatList | station | * | totalSteps": 335040,
   "searchChatList | station | 5d0b4cd69c7aad66 | fullscan": 4999,
   "searchChatList | station | 0b50e3cfe3d60dc6 | fullscan": 4999,
   "searchChatList | station | 3b4b61bd4ea98ad7 | fullscan": 4999,
@@ -69,12 +77,14 @@ export const KNOWN_TEN: Record<string, number> = {
   "searchChatList | station | 3b4b61bd4ea98ad7 | steps": 30006,
   "searchChatList | station | 3b4b61bd4ea98ad7 | stepsMax": 30006,
   "threadList | station | 7d84ac30a11bab4c | fullscan": 4999,
-  "threads | station | 425fea07371f64a0 | fullscan": 4999,
+  "threads | station | ee24190eb2fc6c06 | fullscan": 4999,
   "threads active page | station | * | pages": 949,
-  "threads active page | station | 7bfd0435195d7658 | stepsPerG": 19176,
+  // (19176, and 19579 below, before it read agent_numbers: a step more a thread answered)
+  "threads active page | station | 4b43140d94af5716 | stepsPerG": 19377,
   "threads active page mid | station | * | pages": 949,
-  "threads active page mid | station | 092b61593c2f5fb1 | stepsPerG": 19579,
+  "threads active page mid | station | a7e94a7d31c8d447 | stepsPerG": 19780,
   "usageWorkload | station | a1d1f7f5b81d9041 | steps": 9362,
+  "usageWorkload | station | * | totalSteps": 11071,
   "usageWorkload | station | a1d1f7f5b81d9041 | stepsMax": 9362,
   "usageWorkload | station | 81ca0a5ad7ac3b4f | steps": 1513,
   "usageWorkload | station | 81ca0a5ad7ac3b4f | stepsMax": 1513,
@@ -87,7 +97,7 @@ export const FULLSCAN: Record<string, number> = {
   "archiveLook | station | 948d8e0e2e76ca23 | fullscan": 2,
   "changed chats | station | 3151ed7eb1245907 | fullscan": 149,
   "changed sharedChats | station | 3151ed7eb1245907 | fullscan": 149,
-  "changed threads | station | 425fea07371f64a0 | fullscan": 1499,
+  "changed threads | station | ee24190eb2fc6c06 | fullscan": 1499,
   "chatMarks | station | ac5882b4df849454 | fullscan": 149,
   "chats archived | station | 040e5703f35418a2 | fullscan": 1499,
   "chats archived | station | 1f089d97efdaa32b | fullscan": 1499,
@@ -103,7 +113,7 @@ export const FULLSCAN: Record<string, number> = {
   "searchChatList | station | 0b50e3cfe3d60dc6 | fullscan": 1499,
   "searchChatList | station | 3b4b61bd4ea98ad7 | fullscan": 1499,
   "threadList | station | 7d84ac30a11bab4c | fullscan": 1499,
-  "threads | station | 425fea07371f64a0 | fullscan": 1499,
+  "threads | station | ee24190eb2fc6c06 | fullscan": 1499,
 };
 
 /// What each statement the tables name is (its fingerprint; `*` a whole read's), and who mends it.
@@ -124,12 +134,12 @@ export const WHY: Record<string, string> = {
     "Reads sessions whole (a full scan); its steps a run grow with the station (sessions). Mender: the database performance line, ordering it by what core.held shows in use.",
   "5a4596b2c11cecbd":
     "Reads sessions whole (a full scan). Mender: the database performance line, ordering it by what core.held shows in use.",
-  "425fea07371f64a0":
+  "ee24190eb2fc6c06":
     "Reads threads, reads whole (a full scan). Mender: the database performance line, ordering it by what core.held shows in use.",
-  "7bfd0435195d7658":
-    "A page of the live chats' threads: it goes over every live chat before it takes its 200, about 17 steps a live chat and 54 a thread it answers (50 live chats, 50 answered: 3525 steps; 500 live, 200 answered: 19176), so its steps follow the live chats, never the archive. Mender: the database performance line, seeking a page's threads by id.",
-  "092b61593c2f5fb1":
-    "The same page below an id: it too goes over every live chat before it takes its 200 (50 live chats, 50 answered: 3626 steps; 500 live, 200 answered: 19579). Mender: the database performance line, seeking a page's threads by id.",
+  "4b43140d94af5716":
+    "A page of the live chats' threads: it goes over every live chat before it takes its 200, about 17 steps a live chat and 55 a thread it answers (50 live chats, 50 answered: 3575 steps; 500 live, 200 answered: 19377), so its steps follow the live chats, never the archive. Mender: the database performance line, seeking a page's threads by id.",
+  "a7e94a7d31c8d447":
+    "The same page below an id: it too goes over every live chat before it takes its 200 (50 live chats, 50 answered: 3676 steps; 500 live, 200 answered: 19780). Mender: the database performance line, seeking a page's threads by id.",
   "7d84ac30a11bab4c":
     "Reads threads, reads whole (a full scan): threadList by design (a device keeps the list whole). In chats archived it is the archive read whole for cores from before its pages (`GET /chats?archived=1` without `page`, the old contract): the archive is most of the station, so a scan is its cheapest plan; current cores read it a page at a time. Mender: the station line, taking the read out with its old cores once OLDEST_CORE passes them.",
   "948d8e0e2e76ca23":

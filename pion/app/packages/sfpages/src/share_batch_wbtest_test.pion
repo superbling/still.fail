@@ -14,23 +14,32 @@ test "share batches: the second asked while the first goes waits its turn, then 
   let calls : Array[(String, codec::Json, (Result[codec::Json, codec::Json]) -> Unit)] = []
   let base = sfbase::settings_core(sffixture::fixture("settings"), rig_workspace)
   let core = settings::Core::{ ..base, call: fn(name, params, done) { calls.push((name, params, done)) }, say: fn(_) { () } }
-  let sharing = signals::signal(false)
-  let waiting : Array[ShareBatch] = []
+  let batch = ProfilesBatch::new()
+  let sharing = fn() { signals::untracked(fn() { batch.sharing.get() }) }
+  // (the key of the bar whose batch goes: the first asked by ⋯'s 停止分享, the second by 分享's own dialog, open since)
+  let works = fn(key : BatchKey) { signals::untracked(fn() { batch.works(key) }) }
   let finished : Array[Int] = []
   let one = fn(id : String, on : Bool) -> (String, String, codec::Json) {
     (id, "profile.share", settings::obj([("station", settings::str("ws1/st1")), ("id", settings::str(id)), ("on", if on { codec::Json::True } else { codec::Json::False })]))
   }
-  share_batch_go(core, [one("p1", true), one("p2", true)], sharing, waiting, fn(_) { finished.push(1) }, fn() { true })
-  if !(calls.length() == 2 && signals::untracked(fn() { sharing.get() })) { panic("the first batch goes at once: " + calls.length().to_string()) }
-  share_batch_go(core, [one("p1", false)], sharing, waiting, fn(_) { finished.push(2) }, fn() { true })
-  if !(calls.length() == 2 && waiting.length() == 1) { panic("the second waits its turn, nothing locked") }
+  share_batch_go(core, batch, .More, [one("p1", true), one("p2", true)], fn(_) { finished.push(1) }, fn() { true })
+  if !(calls.length() == 2 && sharing()) { panic("the first batch goes at once: " + calls.length().to_string()) }
+  share_batch_go(core, batch, .Share, [one("p1", false)], fn(_) { finished.push(2) }, fn() { true })
+  if !(calls.length() == 2 && batch.share_waiting.length() == 1) { panic("the second waits its turn, nothing locked") }
+  if !(works(.More) && !works(.Share)) { panic("the first's key at work while it goes") }
   (calls[0].2)(Ok(settings::obj([])))
   if !(calls.length() == 2) { panic("still the first's") }
   (calls[1].2)(Ok(settings::obj([])))
-  if !(calls.length() == 3 && finished == [1] && signals::untracked(fn() { sharing.get() })) { panic("the second goes as the first is answered") }
+  if !(calls.length() == 3 && finished == [1] && sharing()) { panic("the second goes as the first is answered") }
+  if !(works(.Share) && !works(.More)) { panic("the second's key at work as it goes, the first's no more") }
   if !(settings::field(Some(calls[2].1), "on") == Some(codec::Json::False)) { panic("in the order asked") }
   (calls[2].2)(Err(settings::obj([("message", settings::str("no"))])))
-  if !(finished == [1, 2] && !signals::untracked(fn() { sharing.get() }) && waiting.length() == 0) { panic("all answered: progress ends") }
+  if !(finished == [1, 2] && !sharing() && batch.share_waiting.length() == 0) { panic("all answered: progress ends") }
+  if works(.Share) || works(.More) { panic("no key at work once all are answered") }
+  // (asked anew with nothing running: its own key's, whoever's was the last)
+  share_batch_go(core, batch, .More, [one("p1", false)], fn(_) { () }, fn() { true })
+  if !(works(.More) && !works(.Share)) { panic("the key that asked it at work") }
+  (calls[3].2)(Ok(settings::obj([])))
 }
 
 test "批量管理 rate limit per station, serialize refreshes and keep failures per row" {

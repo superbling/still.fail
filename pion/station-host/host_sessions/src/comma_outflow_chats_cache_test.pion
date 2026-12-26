@@ -79,11 +79,11 @@ struct OccFills {
 
 // What the keeper answers another station asking `args` (its text) of `ws` at `now_ms`, through `cache`, counting the
 // reads it made: as comma_indexes.pion `Read` asks it.
-fn occ_answer(cache : ChatsCache, reads : sql_db::Db, dir : String, fills : OccFills, ws : String, args : String, words : host_upkeep::Words, now_ms : Int64) -> String {
+fn occ_answer(cache : Mutex[ChatsCache], reads : sql_db::Db, dir : String, fills : OccFills, ws : String, args : String, words : host_upkeep::Words, now_ms : Int64) -> String {
   let (asked, home) = comma_peer_args(dir, ws, args, words)
   let pages = comma_pages_of(dir, Some(ws), now_ms.to_double() / 1000.0)
   let key = comma_chats_cache_key(ws, home, field(asked, "lang"), pages, asked, comma_chats_words(words))
-  let got = cache.answer(reads, dir, key, now_ms, fn() -> Result[(String, Bool), String] {
+  let got = chats_answer(cache, reads, dir, key, now_ms, fn() -> Result[(String, Bool), String] {
     fills.n = fills.n + 1
     comma_read_chats_made(dir, reads, asked, words, now_ms, pages, usage_aux_sig(dir))
   })
@@ -103,7 +103,7 @@ test "comma-outflow-chats-cache: peers asking at their own nows share one read, 
   let dir = occ_dir("fan")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let fills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
   // (the first read makes the chat order: not kept)
@@ -179,7 +179,7 @@ test "comma-outflow-chats-cache: a write on another connection is read at once" 
   let dir = occ_dir("write")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let fills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
   let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW)
@@ -216,7 +216,7 @@ test "comma-outflow-chats-cache: a people file or the config changed is read at 
   let dir = occ_dir("aux")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let fills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
   let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW)
@@ -242,16 +242,16 @@ test "comma-outflow-chats-cache: an answer that made the chat order is not kept,
   let dir = occ_dir("made")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let n = OccFills::{ n: 0 }
-  let made = cache.answer(reads, dir, "k", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("made", true)) })
-  let again = cache.answer(reads, dir, "k", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("read", false)) })
-  let kept = cache.answer(reads, dir, "k", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("other", false)) })
+  let made = chats_answer(cache, reads, dir, "k", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("made", true)) })
+  let again = chats_answer(cache, reads, dir, "k", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("read", false)) })
+  let kept = chats_answer(cache, reads, dir, "k", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("other", false)) })
   debug_assert(made == Ok("made") && again == Ok("read") && kept == Ok("read") && n.n == 2, "made, then read and kept")
   // (a read that failed keeps nothing)
-  let failed = cache.answer(reads, dir, "f", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Err("no") })
+  let failed = chats_answer(cache, reads, dir, "f", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Err("no") })
   debug_assert(failed == Err("no"), "the failure said")
-  let _ = cache.answer(reads, dir, "f", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("x", false)) })
+  let _ = chats_answer(cache, reads, dir, "f", OCC_NOW, fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("x", false)) })
   debug_assert(n.n == 4, "read after a failure")
   // (the first real read makes the order on `reads` itself: then read again)
   let fills = OccFills::{ n: 0 }
@@ -260,7 +260,7 @@ test "comma-outflow-chats-cache: an answer that made the chat order is not kept,
   let second = occ_answer(cache, reads, dir, fills, "w1", OCC_KEYED, en, OCC_NOW + 1L)
   debug_assert(fills.n == 2 && first == second, "the made one read again, the same: " + fills.n.to_string())
   // (cleared, as `reads` is made again)
-  cache.clear()
+  cache.with_lock(fn(c : ChatsCache) -> Unit { c.clear() })
   let _ = occ_answer(cache, reads, dir, fills, "w1", OCC_KEYED, en, OCC_NOW + 2L)
   debug_assert(fills.n == 3, "read after clear")
   reads.close()
@@ -273,14 +273,14 @@ test "comma-outflow-chats-cache: at most its cap kept, the least used let go" (w
   let dir = occ_dir("cap")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let n = OccFills::{ n: 0 }
   let fill = fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("a", false)) }
-  for i in 0..<(OUTFLOW_CHATS_CACHE_CAP + 1) { let _ = cache.answer(reads, dir, "k" + i.to_string(), OCC_NOW, fill) }
-  debug_assert(cache.kept.length() == OUTFLOW_CHATS_CACHE_CAP, "at most the cap")
-  let _ = cache.answer(reads, dir, "k1", OCC_NOW, fill)
+  for i in 0..<(OUTFLOW_CHATS_CACHE_CAP + 1) { let _ = chats_answer(cache, reads, dir, "k" + i.to_string(), OCC_NOW, fill) }
+  debug_assert(ccb_kept(cache).length() == OUTFLOW_CHATS_CACHE_CAP, "at most the cap")
+  let _ = chats_answer(cache, reads, dir, "k1", OCC_NOW, fill)
   debug_assert(n.n == OUTFLOW_CHATS_CACHE_CAP + 1, "k1 kept")
-  let _ = cache.answer(reads, dir, "k0", OCC_NOW, fill)
+  let _ = chats_answer(cache, reads, dir, "k0", OCC_NOW, fill)
   debug_assert(n.n == OUTFLOW_CHATS_CACHE_CAP + 2, "k0 let go")
   reads.close()
   writer.close()
@@ -328,7 +328,7 @@ test "comma-outflow-chats-cache: unrelated commits share the 15 second window, a
   let dir = occ_dir("ttl")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let fills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
   let read = fn(dt : Int64) -> String { occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + dt) }
@@ -375,7 +375,7 @@ test "comma-outflow-chats-cache: reads during a transaction expire at commit" (w
   let dir = occ_dir("commit")
   let writer = occ_store(dir)
   let reads = match sql_db::Db::attach(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let fills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
   let read = fn() -> String { occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW) }
@@ -402,11 +402,11 @@ test "comma-outflow-chats-cache: reads during a transaction expire at commit" (w
     let got = read()
     debug_assert(fills.n == n + 1 && got == occ_direct(reads, dir, "w1", OCC_PAGED, en, OCC_NOW), sql)
   }
-  let _ = cache.answer(reads, dir, "race", OCC_NOW, fn() -> Result[(String, Bool), String] {
+  let _ = chats_answer(cache, reads, dir, "race", OCC_NOW, fn() -> Result[(String, Bool), String] {
     occ_run(writer, "UPDATE threads SET title='During fill' WHERE id=3")
     Ok(("before", false))
   })
-  let got = cache.answer(reads, dir, "race", OCC_NOW, fn() -> Result[(String, Bool), String] { Ok(("after", false)) })
+  let got = chats_answer(cache, reads, dir, "race", OCC_NOW, fn() -> Result[(String, Bool), String] { Ok(("after", false)) })
   debug_assert(got == Ok("after"), "a write during fill prevents reuse")
   reads.close()
   writer.close()
@@ -450,7 +450,7 @@ test "comma-outflow-chats-cache: the busiest writes to sessions, threads and job
   let writer = occ_store(dir)
   occ_run(writer, "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j','s1','job','true','/w','j','running',1,'')")
   let reads = match sql_db::Db::attach(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
-  let cache = ChatsCache::new()
+  let cache = Mutex::new(ChatsCache::new())
   let fills = OccFills::{ n: 0 }
   let en = occ_words(station_ops::Lang::En)
   let read = fn(dt : Int64) -> String { occ_answer(cache, reads, dir, fills, "w1", OCC_PAGED, en, OCC_NOW + dt) }

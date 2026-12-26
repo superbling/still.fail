@@ -179,10 +179,42 @@ fn Works::take(self : Works) -> Array[Work] {
   out
 }
 
+struct RuntimeRunJob {
+  kind : String
+  gen : Int
+  task_stop : host_runtime::CancelToken
+  prev_done : Option[host_runtime::CancelToken]
+  done : host_runtime::CancelToken
+  plan : How
+  removal : Bool
+  heal : Bool
+}
+
+struct CodexRepairJob {
+  gen : Int
+  task_stop : host_runtime::CancelToken
+  prev_done : Option[host_runtime::CancelToken]
+  done : host_runtime::CancelToken
+  found : Found
+  plan : How
+  prefix : String
+}
+
+/// Leavable background jobs dispatched onto the `updates_reads` thread (loose.pion).
+enum UpdatesReadJob {
+  Check(Bool, Bool, String, Bool, ImmArray[(String, Int)], Bool)
+  StationRead(String, Bool)
+  RuntimeRead(String, Int)
+  OldCodexRead(Int)
+  DropCodexRepairsLeft(ImmArray[String])
+  RuntimeRun(RuntimeRunJob)
+  CodexRepair(CodexRepairJob)
+}
+
 /// The actor's state.
 struct Updates {
-  // Where what loses nothing if ended runs, which a stop may leave (loose.pion); none in a test, which joins it with the rest.
-  mut loose : Option[Scope]
+  // Channel to the leavable `updates_reads` dispatcher (loose.pion); none in unit tests, which join in `s`.
+  reads_ch : Option[Channel[UpdatesReadJob]]
   logins : host_upkeep::MachineLogins
   data : String
   app : String
@@ -204,8 +236,8 @@ struct Updates {
   kinds : Array[String]
   mut checked_at : Option[Int64]
   mut last_check : Option[Int64]
-  // A runtime's latest version not read in the reading under way, and how long after the last reading the next is due
-  // for that (0: all were read, the next EVERY_MS after).
+  // The station's feed or a runtime's latest version not read in the reading under way, and how long after the last
+  // reading the next is due for that (0: all were read, the next EVERY_MS after).
   mut unread : Bool
   mut read_retry : Int64
   mut checking : Bool
@@ -221,10 +253,10 @@ struct Updates {
   // An update ended: the station's feed is read as soon as no check goes on (`on_follow_finished`).
   mut station_check_due : Bool
   // Those waiting for the check under way, and for the one after it.
-  waiters : Array[Channel[Result[Unit, (Int, String, Option[String])]]]
-  waiters_again : Array[Channel[Result[Unit, (Int, String, Option[String])]]]
+  waiters : Array[host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]]]
+  waiters_again : Array[host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]]]
   // An update of the station being planned: who asked, to be answered once it started or was refused.
-  mut planning : Option[Channel[Result[Unit, (Int, String, Option[String])]]]
+  mut planning : Option[host_runtime::WaitChan[Result[Unit, (Int, String, Option[String])]]]
   mut latest_release : Option[station_cli::SignedRelease]
   mut latest_included : Option[Included]
   mut tried : Option[String]
@@ -265,8 +297,6 @@ struct Updates {
   mut repaired : Option[(Int, String)]
   old_codex : OldCodexWaits
 }
-
-fn Updates::reads_in(self : Updates, s : Scope) -> Scope { self.loose.unwrap_or(s) }
 
 fn kind_name(kind : String) -> String {
   if kind == "station" { return "Station" }

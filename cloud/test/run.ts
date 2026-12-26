@@ -146,19 +146,47 @@ try {
         : packLpt(files, concurrency);
 
     const startWall = performance.now();
-    const workers = new Map<number, { child: ChildProcess; files: string[]; startedAt: number }>();
+    const workers = new Map<number, { child: ChildProcess; files: string[]; startedAt: number; lastLine: string }>();
     const totals = { tests: 0, suites: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
     let completedShards = 0;
     let failed = false;
     let signalled = false;
 
+    const killWorker = (child: ChildProcess, signal: NodeJS.Signals) => {
+      const pid = child.pid;
+      if (pid === undefined || pid <= 0) return;
+      if (process.platform !== "win32") {
+        try {
+          process.kill(-pid, signal);
+          return;
+        } catch {
+          // Process group may already have exited; fall back to direct child kill.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Already exited.
+      }
+    };
+    const recordLast = (worker: { lastLine: string }, line: string) => {
+      const trimmed = line.trim();
+      if (trimmed) worker.lastLine = trimmed.slice(0, 160);
+    };
+
     const onSignal = (signal: NodeJS.Signals) => {
-      if (signalled) return;
+      if (signalled) {
+        for (const w of workers.values()) killWorker(w.child, "SIGKILL");
+        return;
+      }
       signalled = true;
       const now = performance.now();
-      const running = Array.from(workers.entries(), ([id, w]) => `shard#${id + 1}(${w.files.length} files, ${((now - w.startedAt) / 1000).toFixed(1)}s)`);
+      const running = Array.from(
+        workers.entries(),
+        ([id, w]) => `shard#${id + 1}(${w.files.length} files, ${((now - w.startedAt) / 1000).toFixed(1)}s, last: ${w.lastLine || "none"})`,
+      );
       console.error(`Cloud tests: ${completedShards}/${shards.length} shards complete, running: ${running.join(", ") || "none"}`);
-      for (const w of workers.values()) w.child.kill(signal);
+      for (const w of workers.values()) killWorker(w.child, signal);
     };
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, onSignal);
 
@@ -186,10 +214,12 @@ try {
                   `--test-timeout=${shardTimeout}`,
                   ...shard.files,
                 ],
-                { stdio: ["ignore", "pipe", "pipe"], env: workerEnv },
+                { stdio: ["ignore", "pipe", "pipe"], env: workerEnv, detached: process.platform !== "win32" },
               );
-              workers.set(id, { child, files: shard.files, startedAt: performance.now() });
+              const worker = { child, files: shard.files, startedAt: performance.now(), lastLine: "" };
+              workers.set(id, worker);
               let buf = "";
+              let errBuf = "";
               child.stdout.setEncoding("utf8");
               child.stdout.on("data", (chunk: string) => {
                 buf += chunk;
@@ -197,6 +227,7 @@ try {
                 while ((nl = buf.indexOf("\n")) !== -1) {
                   const line = buf.slice(0, nl);
                   buf = buf.slice(nl + 1);
+                  recordLast(worker, line);
                   const m = SUMMARY_RE.exec(line);
                   if (m) {
                     totals[m[1] as keyof typeof totals] += Number(m[2]);
@@ -206,14 +237,23 @@ try {
                 }
               });
               child.stderr.on("data", (chunk: Buffer) => {
+                errBuf += chunk.toString("utf8");
+                let nl: number;
+                while ((nl = errBuf.indexOf("\n")) !== -1) {
+                  const line = errBuf.slice(0, nl);
+                  errBuf = errBuf.slice(nl + 1);
+                  recordLast(worker, line);
+                }
                 process.stderr.write(chunk);
               });
               child.on("close", (exitCode, signal) => {
                 if (buf) {
+                  recordLast(worker, buf);
                   const m = SUMMARY_RE.exec(buf);
                   if (m) totals[m[1] as keyof typeof totals] += Number(m[2]);
                   else if (!DURATION_RE.test(buf)) process.stdout.write(buf + "\n");
                 }
+                if (errBuf) recordLast(worker, errBuf);
                 workers.delete(id);
                 completedShards++;
                 if (!signalled && (exitCode !== 0 || signal !== null)) {

@@ -5,6 +5,7 @@
 
 import "base_codec"
 import "host_shim"
+import "imm_map"
 import "sql_db"
 
 let IDENTITIES_CACHE_MAX : Int = 16
@@ -21,9 +22,9 @@ struct IdentitiesCacheEntry {
   conn_token : Int64
   dv : Int64
   overflow : Bool
-  by_viewer : Map[String, Array[String]]
+  by_viewer : imm_map::ImmMap[String, ImmArray[String]]
   // Reverse map `slack_user -> unique lower(viewer)` member emails (excluding `UNCLAIMED`/`account:` sentinels).
-  by_slack : Map[String, Array[String]]
+  by_slack : imm_map::ImmMap[String, ImmArray[String]]
 }
 
 let IDENTITIES_CACHE : Mutex[Map[String, IdentitiesCacheEntry]] = Mutex::new(Map::new())
@@ -60,7 +61,7 @@ fn id_own_ext_token(tok : Option[(String, Int)]) -> Option[(String, Int)] {
   }
 }
 
-fn id_copy_strings(xs : Array[String]) -> Array[String] {
+fn id_copy_strings(xs : ImmArray[String]) -> Array[String] {
   let out : Array[String] = []
   for x in xs {
     out.push(id_own_str(x))
@@ -68,7 +69,7 @@ fn id_copy_strings(xs : Array[String]) -> Array[String] {
   out
 }
 
-fn id_lookup_copy(by_viewer : Map[String, Array[String]], key : String) -> Array[String] {
+fn id_lookup_copy(by_viewer : imm_map::ImmMap[String, ImmArray[String]], key : String) -> Array[String] {
   match by_viewer.get(key) {
     Some(arr) => id_copy_strings(arr)
     None => []
@@ -82,7 +83,7 @@ fn id_slack_unique_member_email(raw : String) -> Option[String] {
   Some(id_own_str(raw))
 }
 
-fn id_reverse_lookup_copy(by_slack : Map[String, Array[String]], users : Array[String]) -> Map[String, Array[String]] {
+fn id_reverse_lookup_copy(by_slack : imm_map::ImmMap[String, ImmArray[String]], users : Array[String]) -> Map[String, Array[String]] {
   let out : Map[String, Array[String]] = Map::new()
   for u in users {
     match by_slack.get(u) {
@@ -91,6 +92,12 @@ fn id_reverse_lookup_copy(by_slack : Map[String, Array[String]], users : Array[S
     }
   }
   out
+}
+
+fn id_publish(read_by : Map[String, Array[String]], overflow : Bool) -> imm_map::ImmMap[String, ImmArray[String]] {
+  let out : Map[String, ImmArray[String]] = Map::new()
+  if !overflow { for k in read_by.keys() { out.set(k, read_by[k].to_imm()) } }
+  imm_map::take_imm(move out)
 }
 
 fn id_direct_sql(db : sql_db::Db, viewer : String) -> Result[Array[String], sql_db::SqlError] {
@@ -137,7 +144,7 @@ fn id_should_bump_lru(map_len : Int, cur_seq : Int, entry_seq : Int) -> Bool {
   map_len >= IDENTITIES_CACHE_MAX && (cur_seq - entry_seq >= IDENTITIES_LRU_BUMP_GAP || cur_seq < entry_seq)
 }
 
-fn id_cache_put(path : String, entry : IdentitiesCacheEntry) -> Unit {
+fn id_cache_put(path : String, move entry : IdentitiesCacheEntry) -> Unit {
   IDENTITIES_CACHE.with_lock(fn(m : Map[String, IdentitiesCacheEntry]) -> Unit {
     if sql_db::identities_committing() || sql_db::identities_write_gen() != entry.gen {
       return
@@ -162,7 +169,7 @@ fn id_cache_put(path : String, entry : IdentitiesCacheEntry) -> Unit {
         None => ()
       }
     }
-    m.set(id_own_str(path), entry)
+    m.set(id_own_str(path), move entry)
   })
 }
 
@@ -201,7 +208,7 @@ fn id_cache_renew(
 fn identities_cache_with[T](
   db : sql_db::Db,
   now_ms : Int64,
-  on_hit : (Map[String, Array[String]], Map[String, Array[String]]) -> T,
+  on_hit : (imm_map::ImmMap[String, ImmArray[String]], imm_map::ImmMap[String, ImmArray[String]]) -> T,
 ) -> Result[Option[T], sql_db::SqlError] {
   let g0 = match db.identities_cache_gen() {
     Some(g) => g
@@ -282,8 +289,8 @@ fn identities_cache_with[T](
     Some(_) => 0L
     None => db.data_version()?
   }
-  let by_viewer : Map[String, Array[String]] = Map::new()
-  let by_slack : Map[String, Array[String]] = Map::new()
+  let read_by : Map[String, Array[String]] = Map::new()
+  let read_slack : Map[String, Array[String]] = Map::new()
   let mut count = 0
   db.each_row(
     "SELECT lower(viewer), slack_user FROM identities ORDER BY at LIMIT 4097",
@@ -293,13 +300,13 @@ fn identities_cache_with[T](
       if count <= IDENTITIES_ROW_LIMIT {
         let lv = id_own_str(cur.str(0))
         let su = id_own_str(cur.str(1))
-        match by_viewer.get(lv) {
+        match read_by.get(lv) {
           Some(arr) => arr.push(su)
-          None => by_viewer.set(lv, [su])
+          None => read_by.set(lv, [su])
         }
         match id_slack_unique_member_email(lv) {
-          Some(em) => match by_slack.get(su) {
-            None => by_slack.set(id_own_str(su), [em])
+          Some(em) => match read_slack.get(su) {
+            None => read_slack.set(id_own_str(su), [em])
             Some(arr) => {
               if !arr.contains(em) {
                 arr.push(em)
@@ -312,6 +319,8 @@ fn identities_cache_with[T](
     },
   )?
   let overflow = count > IDENTITIES_ROW_LIMIT
+  let by_viewer = id_publish(read_by, overflow)
+  let by_slack = id_publish(read_slack, overflow)
   // Skip caching inside a read snapshot only when this snapshot's own pre-BEGIN external token
   // is unavailable or already invalidated, so fresh snapshots after an unrelated external write
   // refill the cache once instead of bypassing it indefinitely.
@@ -331,8 +340,8 @@ fn identities_cache_with[T](
         conn_token: conn_tok,
         dv: dv_fill,
         overflow,
-        by_viewer: if overflow { Map::new() } else { by_viewer },
-        by_slack: if overflow { Map::new() } else { by_slack },
+        by_viewer,
+        by_slack,
       },
     )
   }

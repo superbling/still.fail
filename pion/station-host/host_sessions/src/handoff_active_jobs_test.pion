@@ -1,0 +1,158 @@
+// Whether a session has an active job (handoff_subscription.pion `handoff_session_has_active_jobs`): what is kept of the
+// active ones alone answers as reading its every job does, at a cost its ended ones add nothing to; and
+// `handoff_session_eligible` asks it only where nothing in memory refuses first.
+import "base_codec"
+import "builders_index"
+import "sql_db"
+import "station_sys"
+
+// What `body` ran on `db`: each statement, its parameters and its steps.
+fn haj_ran(db : sql_db::Db, body : () -> Unit) -> Array[(String, Array[base_codec::Json], Int)] {
+  let ran : Array[(String, Array[base_codec::Json], Int)] = []
+  db.set_query_observer(Some(fn(sql : String, params : Array[base_codec::Json], _rows : Int, steps : Int) -> Unit { ran.push((sql, params, steps)) }))
+  body()
+  db.set_query_observer(None)
+  ran
+}
+
+fn haj_names(ran : Array[(String, Array[base_codec::Json], Int)], part : String) -> Bool {
+  for r in ran {
+    if r.0.contains(part) { return true }
+  }
+  false
+}
+
+// Each of `want` (a session, whether it has an active job) is answered so, reading its every job only if `whole`.
+fn haj_check(db : sql_db::Db, want : Array[(String, Bool)], whole : Bool, what : String) -> Unit {
+  for c in want {
+    let (key, active) = c
+    let mut said = !active
+    let ran = haj_ran(db, fn() -> Unit { said = handoff_session_has_active_jobs(db, key) })
+    sched_must(said == active, what + ": " + key + " is said active: " + said.to_string())
+    sched_must(haj_names(ran, "FROM jobs WHERE session_key") == whole, what + ": " + key + " must read every job: " + whole.to_string())
+  }
+}
+
+// A session for each state of a job, with and without a port, a schedule's or not; and whether it is active.
+fn haj_seed(db : sql_db::Db) -> Array[(String, Bool)] {
+  let want : Array[(String, Bool)] = [("none", false)]
+  for state in ["running", "exited", "stopped", "failed", "paused"] {
+    for port in [false, true] {
+      for schedule in [false, true] {
+        let key = state + (if port { "+port" } else { "" }) + (if schedule { "+schedule" } else { "" })
+        abp_seed_job(db, key, key, state, if port { Some(8080) } else { None })
+        if schedule { cps_exec(db, "UPDATE jobs SET kind='schedule' WHERE id='" + key + "'") }
+        want.push((key, state == "running" || state == "exited" && port || state == "paused" && schedule))
+      }
+    }
+  }
+  want
+}
+
+test "handoff active jobs: what is kept of them answers as every job read does, whole or not" (w : World) {
+  station_sys::set_world(w)
+  let dir = hs_dir("active-jobs")
+  let store = hs_store(dir)
+  let db = store.db
+  let want = haj_seed(db)
+  haj_check(db, want, false, "kept from the first job on")
+  cps_exec(db, "DELETE FROM session_up_job_rows; DELETE FROM session_up_job_scopes; UPDATE session_up_job_meta SET fresh=0")
+  haj_check(db, want, true, "an older store, nothing kept yet")
+  for c in want { sched_must(builders_index::session_up_jobs_step(db, c.0) is Ok(true), "keep those of " + c.0) }
+  haj_check(db, want, false, "an older store, each session's kept")
+  cps_exec(db, "DROP INDEX jobs_schedule_paused")
+  haj_check(db, want, true, "no index of paused schedules")
+  store.close()
+  clone_rm_rf(dir)
+
+  let bare_dir = scratch("haj-bare")
+  let bare = wt_setup_db(bare_dir)
+  let bare_want = haj_seed(bare)
+  haj_check(bare, bare_want, true, "the tables alone")
+  cps_exec(bare, "ALTER TABLE jobs DROP COLUMN kind")
+  sched_must(!handoff_session_has_active_jobs(bare, "running"), "a jobs table from before schedules answers none, as ever")
+  bare.close()
+  clone_rm_rf(bare_dir)
+}
+
+test "handoff active jobs: a transaction reads what it just wrote, a rollback leaves nothing of it" (w : World) {
+  station_sys::set_world(w)
+  let dir = hs_dir("active-jobs-tx")
+  let store = hs_store(dir)
+  let db = store.db
+  abp_seed_job(db, "kept", "kept", "running", None)
+  let undone = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let after = fn(sql : String, a : Bool, b : Bool) -> Unit {
+      cps_exec(t, sql)
+      haj_check(t, [("a", a), ("b", b)], false, sql)
+    }
+    after("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j','a','j','true','/','j','running',1,'/l')", true, false)
+    after("UPDATE jobs SET state='exited' WHERE id='j'", false, false)
+    after("UPDATE jobs SET port=8080 WHERE id='j'", true, false)
+    after("UPDATE jobs SET state='stopped' WHERE id='j'", false, false)
+    after("UPDATE jobs SET state='paused', kind='schedule' WHERE id='j'", true, false)
+    after("UPDATE jobs SET session_key='b' WHERE id='j'", false, true)
+    after("UPDATE jobs SET state='running' WHERE id='j'", false, true)
+    after("INSERT OR REPLACE INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES('j','a','j','true','/','j','running',2,'/l')", true, false)
+    after("DELETE FROM jobs", false, false)
+    haj_check(t, [("kept", false)], false, "deleted with the rest")
+    Err(sql_db::sql_error(1, "roll back"))
+  })
+  sched_must(undone.is_err(), "rolled back")
+  haj_check(db, [("a", false), ("b", false), ("kept", true)], false, "after the rollback")
+  store.close()
+  clone_rm_rf(dir)
+}
+
+test "handoff active jobs: 2,000 ended jobs cost what 3 do, each read a seek" (w : World) {
+  station_sys::set_world(w)
+  let dir = hs_dir("active-jobs-scale")
+  let store = hs_store(dir)
+  let db = store.db
+  let with_ended = fn(n : Int) -> Array[(String, Array[base_codec::Json], Int)] {
+    cps_exec(db, "WITH RECURSIVE ids(i) AS (SELECT COUNT(*)+1 FROM jobs UNION ALL SELECT i+1 FROM ids WHERE i<" + n.to_string() +
+      ") INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) SELECT 'j'||i,'s','j','true','/','j'||i,'exited',i,'/l' FROM ids")
+    sched_must(abp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE session_key='s'") == n.to_int64(), "seed " + n.to_string())
+    haj_ran(db, fn() -> Unit { sched_must(!handoff_session_has_active_jobs(db, "s"), "none is active") })
+  }
+  let steps = fn(ran : Array[(String, Array[base_codec::Json], Int)]) -> Int {
+    let mut sum = 0
+    for r in ran { sum += r.2 }
+    sum
+  }
+  let few = steps(with_ended(3))
+  let ran = with_ended(2000)
+  sched_must(few > 0 && steps(ran) == few, "steps with 3 ended jobs " + few.to_string() + ", with 2,000 " + steps(ran).to_string())
+  let mut plans = ""
+  for r in ran { plans += abp_explain(db, r.0, r.1) + "\n" }
+  sched_must(!plans.contains("SCAN") && !plans.contains("jobs_by_session"), plans)
+  sched_must(plans.contains("SEARCH session_up_job_rows USING PRIMARY KEY (session=?)") && plans.contains("USING COVERING INDEX jobs_schedule_paused (session_key=?)"), plans)
+  store.close()
+  clone_rm_rf(dir)
+}
+
+test "handoff active jobs: the store is not asked where memory alone keeps a session here" (w : World) {
+  station_sys::set_world(w)
+  let dir = hs_dir("active-jobs-eligible")
+  hs_config(dir, false, false)
+  let store = hs_store(dir)
+  let db = store.db
+  let owner = hs_owner(dir)
+  hs_seed_connect(db, "s", "a", "1.1")
+  let check = fn(pinned : Bool, may : Bool, what : String) -> Unit {
+    let row = hs_row(db, "s")
+    let mut said = !may
+    let ran = haj_ran(db, fn() -> Unit { said = handoff_session_eligible(db, owner, row, pinned) })
+    sched_must(said == may, what + ": may go " + said.to_string())
+    sched_must(if may { haj_names(ran, "job") } else { ran.is_empty() }, what + ": " + ran.length().to_string() + " statements")
+  }
+  check(false, true, "nothing keeps it")
+  check(true, false, "pinned to its account")
+  cps_exec(db, "UPDATE sessions SET profiles='[\"a\"]' WHERE key='s'")
+  check(false, false, "kept to accounts of its own")
+  cps_exec(db, "UPDATE sessions SET profiles=NULL WHERE key='s'")
+  owner.failover.handoff_pool = None
+  check(false, false, "no pool to hand it on")
+  store.close()
+  clone_rm_rf(dir)
+}

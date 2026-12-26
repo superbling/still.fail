@@ -176,14 +176,14 @@ fn Conn::close(self : Conn) -> Unit {
   // next has it alone)
   if self.wal_worker > 0L {
     let _ = self.db.wal_hook_clear()
-    let _ = sqn_wal_detach(self.wal_worker)
+    let _ = unsafe { sqn_wal_detach(self.wal_worker) }
   }
   self.kept.drop_all()
   self.drop_tx_kept()
   self.prints.clear()
   let _ = self.db.close()
   // (released strictly after worker detach and `db.close()` so another process never sees an open handle)
-  if self.win_lock > 0L { sqn_win_lock_close(self.win_lock) }
+  if self.win_lock > 0L { unsafe { sqn_win_lock_close(self.win_lock) } }
 }
 
 // ── opening and closing ──
@@ -272,7 +272,7 @@ fn own_checkpoint(db : sqlite_ffi::Db) -> Result[Int64, sqlite_ffi::SqliteError]
 
 /// Whether an account's database here gives its WAL back on the worker's thread (the file's head).
 pub fn wal_worker_usable() -> Bool {
-  sqn_wal_supported() != 0 && (sqlite_ffi::libversion_number() >= WAL_WORKER_MIN_VERSION || WAL_WORKER_FORCED.length() > 0) && (sqlite_ffi::has_vfs("unix-excl") || sqlite_ffi::has_vfs("win32"))
+  unsafe { sqn_wal_supported() } != 0 && (sqlite_ffi::libversion_number() >= WAL_WORKER_MIN_VERSION || WAL_WORKER_FORCED.length() > 0) && (sqlite_ffi::has_vfs("unix-excl") || sqlite_ffi::has_vfs("win32"))
 }
 
 /// (a test's) The worker used with the SQLite the test links, whatever its version.
@@ -299,7 +299,7 @@ pub fn excl_uri(path : String) -> String {
 /// `db` (configured for the worker) handed to it: its slot, or 0 where it could not be, the database then as it is
 /// anywhere else (`EXCLUSIVE`, SQLite's own checkpoint).
 fn attach_worker(db : sqlite_ffi::Db, uri : String, is_uri : Bool) -> Result[Int64, sqlite_ffi::SqliteError] {
-  let h = sqn_wal_attach(db.handle, uri.as_cstr(), if is_uri { 1 } else { 0 })
+  let h = unsafe { sqn_wal_attach(db.handle, uri.as_cstr(), if is_uri { 1 } else { 0 }) }
   let _ = uri.length()
   if h > 0L { return Ok(h) }
   own_checkpoint(db)
@@ -314,14 +314,14 @@ fn open_db(dir : String, name : String) -> Result[Int, shell::ShellError] {
       return fail("not a database name: " + name)
     }
     let databases = dir + "/databases"
-    let made = sqn_mkdir_p(databases.as_cstr())
+    let made = unsafe { sqn_mkdir_p(databases.as_cstr()) }
     let _ = databases.length()
     if made != 0 {
       return fail("cannot make " + databases + " (os error " + made.to_string() + ")")
     }
     Some(databases + "/" + name + ".db")
   }
-  let open_wait_ms = sqn_open_wait_ms()
+  let open_wait_ms = unsafe { sqn_open_wait_ms() }
   let open_t0 = clock_monotonic_us()
   let has_excl = sqlite_ffi::has_vfs("unix-excl")
   let mut worker = path.is_some() && wal_worker_usable()
@@ -329,7 +329,7 @@ fn open_db(dir : String, name : String) -> Result[Int, shell::ShellError] {
   if worker && !has_excl {
     match path {
       Some(p) => {
-        let lk = sqn_win_lock_open(p.as_cstr(), open_wait_ms)
+        let lk = unsafe { sqn_win_lock_open(p.as_cstr(), open_wait_ms) }
         let _ = p.length()
         if lk == 0L { return fail("database is locked") }
         if lk < 0L { worker = false } else { win_lock = lk }
@@ -349,7 +349,7 @@ fn open_db(dir : String, name : String) -> Result[Int, shell::ShellError] {
   let db = match sqlite_ffi::Db::open(target, flags, busy_timeout_ms=remaining_wait_ms) {
     Ok(db) => db
     Err(e) => {
-      if win_lock > 0L { sqn_win_lock_close(win_lock) }
+      if win_lock > 0L { unsafe { sqn_win_lock_close(win_lock) } }
       return fail(e.message)
     }
   }
@@ -362,7 +362,7 @@ fn open_db(dir : String, name : String) -> Result[Int, shell::ShellError] {
     Ok(h) => Ok(keep_conn(db, path, h, win_lock))
     Err(e) => {
       let _ = db.close()
-      if win_lock > 0L { sqn_win_lock_close(win_lock) }
+      if win_lock > 0L { unsafe { sqn_win_lock_close(win_lock) } }
       fail(e.message)
     }
   }
@@ -408,7 +408,7 @@ fn close_all() -> Unit {
     close_db(id)
   }
   // (its thread joined, none attached now: the next commit past its threshold starts it again)
-  sqn_wal_shutdown()
+  unsafe { sqn_wal_shutdown() }
 }
 
 /// `sql.delete`: database `name`'s connections closed and its files removed (none there is no failure).
@@ -427,7 +427,7 @@ fn delete_db(dir : String, name : String) -> Result[Unit, shell::ShellError] {
   }
   for end in ["", "-wal", "-shm", "-journal", "-lock"] {
     let file = path + end
-    let rc = sqn_unlink_if_exists(file.as_cstr())
+    let rc = unsafe { sqn_unlink_if_exists(file.as_cstr()) }
     let _ = file.length()
     if rc != 0 {
       return fail("cannot remove " + file + " (os error " + rc.to_string() + ")")
@@ -530,7 +530,7 @@ let SLOW_COMMIT_US : Int64 = 5000L
 let PEAK_TTL_US : Int64 = 10000000L
 
 fn file_size(path : String) -> Int64 {
-  let n = sqn_file_size(path.as_cstr())
+  let n = unsafe { sqn_file_size(path.as_cstr()) }
   let _ = path.length()
   n
 }
@@ -879,7 +879,7 @@ fn statement(id : Int, op : String, sql : String, params : Array[sql::SqlParam],
   if h <= 0L { return run_statement(id, op, sql, params, own, sink, 0L) }
   let asked = checkpoint_asked(sql)
   if asked == 2 {
-    let _ = sqn_wal_pause(h)
+    let _ = unsafe { sqn_wal_pause(h) }
     // (whether it gave every frame back, as its row says: where it is not read, the worker looks again)
     let mut whole = false
     let watched = match sink {
@@ -895,7 +895,7 @@ fn statement(id : Int, op : String, sql : String, params : Array[sql::SqlParam],
       Sink::Rows(out) => whole = out.length() == 1 && sql::SqlRow::of_json(out[0]).wal_checkpoint() is sql::WalCheckpoint::Complete(_)
       _ => ()
     }
-    let _ = sqn_wal_resume(h, if r is Ok(_) && whole { 1 } else { 0 })
+    let _ = unsafe { sqn_wal_resume(h, if r is Ok(_) && whole { 1 } else { 0 }) }
     return r
   }
   run_statement(id, op, sql, params, own, sink, if asked == 1 && !(sink is Sink::Write) && params.length() == 0 { h } else { 0L })
@@ -904,11 +904,11 @@ fn statement(id : Int, op : String, sql : String, params : Array[sql::SqlParam],
 /// The worker's answer to the quiet checkpoint of slot `h`: its frames and those given back where it is at it (busy,
 /// as SQLite answers while another connection checkpoints), none where the core's own PASSIVE is to run.
 fn kicked(h : Int64) -> Option[(Int, Int)] {
-  let out = ptr_alloc(8L)
-  let at = sqn_wal_kick(h, out, ptr_offset(out, 4L))
-  let frames = ptr_read_i32(out, 0L)
-  let done = ptr_read_i32(out, 4L)
-  ptr_free(out)
+  let out = unsafe { ptr_alloc(8L) }
+  let at = unsafe { sqn_wal_kick(h, out, ptr_offset(out, 4L)) }
+  let frames = unsafe { ptr_read_i32(out, 0L) }
+  let done = unsafe { ptr_read_i32(out, 4L) }
+  unsafe { ptr_free(out) }
   if at == 0 { Some((frames, done)) } else { None }
 }
 
@@ -1243,7 +1243,44 @@ pub fn cache_misses() -> Int64 {
   n
 }
 
-/// `sql.turn`: the 3 fingerprints of the most steps among the statements that ended in the last `ms`, every
+/// Whether `(fp, text, calls, steps, us)` entry `a` ranks ahead of `b`:
+/// duration descending, then steps descending, then fingerprint ascending.
+fn turn_top_better(
+  a : (String, String, Int64, Int64, Int64),
+  b : (String, String, Int64, Int64, Int64),
+) -> Bool {
+  a.4 > b.4 || (a.4 == b.4 && a.3 > b.3) || (a.4 == b.4 && a.3 == b.3 && a.0 < b.0)
+}
+
+/// Select up to the top 3 `(fp, text, calls, steps, us)` entries in a single O(N) pass
+/// with zero intermediate sorting allocation.
+fn pick_turn_top3(
+  list : Array[(String, String, Int64, Int64, Int64)],
+) -> Array[(String, String, Int64, Int64, Int64)] {
+  let mut i0 = -1
+  let mut i1 = -1
+  let mut i2 = -1
+  for i in 0..<list.length() {
+    let cur = list[i]
+    if i0 < 0 || turn_top_better(cur, list[i0]) {
+      i2 = i1
+      i1 = i0
+      i0 = i
+    } else if i1 < 0 || turn_top_better(cur, list[i1]) {
+      i2 = i1
+      i1 = i
+    } else if i2 < 0 || turn_top_better(cur, list[i2]) {
+      i2 = i
+    }
+  }
+  let out : Array[(String, String, Int64, Int64, Int64)] = []
+  if i0 >= 0 { out.push(list[i0]) }
+  if i1 >= 0 { out.push(list[i1]) }
+  if i2 >= 0 { out.push(list[i2]) }
+  out
+}
+
+/// `sql.turn`: the 3 fingerprints of the longest duration (then most steps, then `fp`) among the statements that ended in the last `ms`, every
 /// connection's merged (a core's turn reads several), each with its calls, steps and µs summed.
 fn turn_top(ms : Int64) -> base_codec::Json {
   // (fp, text, calls, steps, µs)
@@ -1277,7 +1314,8 @@ fn turn_top(ms : Int64) -> base_codec::Json {
     }
     c.peak_commit_ended = 0L
     c.last_commit_ended = 0L
-    let parsed = match base_codec::json_parse(c.db.meter_turn_json(ms * 1000L, most=1000)) {
+    // Request STQ_RECENT (1024) so the C side's `by_steps` sort cannot evict a low-step slow query before sorting by `us`.
+    let parsed = match base_codec::json_parse(c.db.meter_turn_json(ms * 1000L, most=1024)) {
       base_codec::JsonParseResult::Ok(j) => j
       base_codec::JsonParseResult::Err(_) => base_codec::json_null()
     }
@@ -1297,18 +1335,8 @@ fn turn_top(ms : Int64) -> base_codec::Json {
       }
     }
   }
-  for i in 1..<list.length() {
-    let cur = list[i]
-    let mut j = i
-    while j > 0 && (list[j - 1].3 < cur.3 || (list[j - 1].3 == cur.3 && list[j - 1].0 > cur.0)) {
-      list[j] = list[j - 1]
-      j -= 1
-    }
-    list[j] = cur
-  }
   let top : Array[base_codec::Json] = []
-  for i in 0..<(if list.length() < 3 { list.length() } else { 3 }) {
-    let r = list[i]
+  for r in pick_turn_top3(list) {
     top.push(base_codec::json_obj([("fp", base_codec::json_str(r.0)), ("text", base_codec::json_str(r.1)), ("calls", base_codec::json_int64(r.2)), ("steps", base_codec::json_int64(r.3)), ("us", base_codec::json_int64(r.4))]))
   }
   let fields = [("top", base_codec::json_arr(top)), ("lost", base_codec::json_bool(lost))]
@@ -1345,13 +1373,13 @@ fn wal_worker_said(h : Int64, wal : Array[(String, base_codec::Json)]) -> Unit {
 
 /// The worker's 12 counts of slot `h` (`sqn_wal_stats`), none where it holds no such slot.
 fn wal_worker_stats(h : Int64) -> Option[Array[Int64]] {
-  let out = ptr_alloc(96L)
-  let got = sqn_wal_stats(h, out) == 0
+  let out = unsafe { ptr_alloc(96L) }
+  let got = unsafe { sqn_wal_stats(h, out) } == 0
   let counts : Array[Int64] = []
   if got {
-    for i in 0..<12 { counts.push(ptr_read_i64(out, i.to_int64() * 8L)) }
+    for i in 0..<12 { counts.push(unsafe { ptr_read_i64(out, i.to_int64() * 8L) }) }
   }
-  ptr_free(out)
+  unsafe { ptr_free(out) }
   if got { Some(counts) } else { None }
 }
 
@@ -1387,8 +1415,8 @@ fn open_wal_bytes(id : Int) -> Int64 {
   }
 }
 
-fn tell_waiting(word : Ptr) -> Unit {
-  sqlite_ffi::set_waiting(word)
+fn tell_waiting(word : shell_native::WaitingWord) -> Unit {
+  unsafe { sqlite_ffi::set_waiting(word.at) }
 }
 
 /// Every statement of a native shell opened from now (`shell_native::open`) answered here: the waiting word the host

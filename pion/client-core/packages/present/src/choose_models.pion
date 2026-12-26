@@ -5,6 +5,7 @@
 
 import "account_rules"
 import "base_codec"
+import "core_bus"
 import "i18n"
 
 /// Used up for no one knows how long (`Infinity`).
@@ -630,11 +631,14 @@ pub fn station_models(overview : base_codec::Json, now : Int64, lang : String, i
         let best = gather_profiles_of(g, r)[0]
         ranks.set(r, best)
         let mut pos = sorted_rts.length()
+        let cur_rt_pos = profile_runtime_pos(best.profile, r)
         while pos > 0 {
           let prev = sorted_rts[pos - 1]
-          let order = model_account_order(ranks.get(prev).unwrap_or(best), best)
+          let prev_best = ranks.get(prev).unwrap_or(best)
+          let order = model_account_order(prev_best, best)
           let gone = uninstalled.has(prev)
-          let after = if gone != uninstalled.has(r) { gone } else { (if order != 0 { order } else { runtime_rank(prev) - runtime_rank(r) }) > 0 }
+          let rt_pos_diff = profile_runtime_pos(prev_best.profile, prev) - cur_rt_pos
+          let after = if gone != uninstalled.has(r) { gone } else { (if order != 0 { order } else if rt_pos_diff != 0 { rt_pos_diff } else { runtime_rank(prev) - runtime_rank(r) }) > 0 }
           if after { pos -= 1 } else { break }
         }
         sorted_rts.push(r)
@@ -838,19 +842,24 @@ pub fn session_choices(overview : base_codec::Json, session : base_codec::Json, 
 }
 
 /// `spentView`: used up until a time (or for no one knows how long), in words.
-fn spent_view(until : Double, now : Int64, lang : String) -> base_codec::Json {
+fn spent_view_typed(until : Double, now : Int64, lang : String) -> core_bus::TypedSpent {
   if until >= CH_FOREVER {
-    return base_codec::json_obj([
-      ("until", base_codec::Json::Null),
-      ("text", base_codec::json_str(i18n::tr(lang, "core-views.spent.text"))),
-      ("back", base_codec::Json::Null),
-    ])
+    return core_bus::TypedSpent::{ until: None, text: i18n::tr(lang, "core-views.spent.text"), back: None }
   }
   let back = i18n::tr(lang, "core-views.spent.back", args=[("when", time_until(until, now, lang))])
+  core_bus::TypedSpent::{
+    until: Some(until),
+    text: i18n::tr(lang, "core-views.spent.until", args=[("back", back)]),
+    back: Some(back),
+  }
+}
+
+fn spent_view(until : Double, now : Int64, lang : String) -> base_codec::Json {
+  let s = spent_view_typed(until, now, lang)
   base_codec::json_obj([
-    ("until", cj_opt_num(Some(until))),
-    ("text", base_codec::json_str(i18n::tr(lang, "core-views.spent.until", args=[("back", back)]))),
-    ("back", base_codec::json_str(back)),
+    ("until", cj_opt_num(s.until)),
+    ("text", base_codec::json_str(s.text)),
+    ("back", cj_opt_str(s.back)),
   ])
 }
 
@@ -971,16 +980,16 @@ fn spent_until(quota : base_codec::Json, now : Int64) -> Option[Double] {
   }
 }
 
-/// `quotaLine`: what is left of an account's allowance, in a few words (`QuotaLine`); null where none.
-fn quota_line(quota : base_codec::Json, lang : String) -> base_codec::Json {
+/// `quotaLine`: what is left of an account's allowance, in a few words (`QuotaLine`); none where none.
+fn quota_line_typed(quota : base_codec::Json, lang : String) -> Option[core_bus::TypedQuotaLine] {
   if !cj_is_obj(quota) {
-    return base_codec::Json::Null
+    return None
   }
   let windows = cj_arr(quota, "windows")
   if cj_string(quota, "state") != Some("ok") || windows.length() == 0 {
     return match cj_text(quota, "detail") {
-      Some(d) => base_codec::json_obj([("text", base_codec::json_str(d))])
-      None => base_codec::Json::Null
+      Some(d) => Some(core_bus::TypedQuotaLine::{ text: d, level: None })
+      None => None
     }
   }
   // (each window's label, what is left, how full, and where it goes: a stable sort by that)
@@ -1013,18 +1022,27 @@ fn quota_line(quota : base_codec::Json, lang : String) -> base_codec::Json {
     }
   }
   match low {
-    Some(l) =>
-    base_codec::json_obj([
-      ("text", base_codec::json_str(i18n::tr(lang, "core-logic.choose.quota.low", args=[("label", l.0), ("left", l.1.to_string())]))),
-      ("level", base_codec::json_str(l.2)),
-    ])
+    Some(l) => Some(core_bus::TypedQuotaLine::{
+      text: i18n::tr(lang, "core-logic.choose.quota.low", args=[("label", l.0), ("left", l.1.to_string())]),
+      level: Some(l.2),
+    })
     None => {
       let parts : Array[String] = []
       for i in 0..<shown.length() {
         parts.push(shown[i].0 + " " + shown[i].1.to_string() + "%")
       }
-      base_codec::json_obj([("text", base_codec::json_str(mn_join(parts, " · ")))])
+      Some(core_bus::TypedQuotaLine::{ text: mn_join(parts, " · "), level: None })
     }
+  }
+}
+
+fn quota_line(quota : base_codec::Json, lang : String) -> base_codec::Json {
+  match quota_line_typed(quota, lang) {
+    Some(ql) => match ql.level {
+      Some(level) => base_codec::json_obj([("text", base_codec::json_str(ql.text)), ("level", base_codec::json_str(level))])
+      None => base_codec::json_obj([("text", base_codec::json_str(ql.text))])
+    }
+    None => base_codec::Json::Null
   }
 }
 

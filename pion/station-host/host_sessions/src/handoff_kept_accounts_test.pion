@@ -1,0 +1,166 @@
+// A chat a person keeps to chosen accounts, moved away without its files and back: still kept to them, and never put on
+// another. `prof-0` comes first in the station's config, so an ordinary pick takes it.
+import "base_codec"
+import "sql_db"
+import "station_sys"
+
+// (a station alone hands no chat back to the one it came from within `HANDOFF_COOLDOWN_MS`)
+let HK_LATER : Int64 = 80000L
+
+let HK_ONE : String = "UPDATE sessions SET profile_pinned=1, profiles='[\"prof-1\"]' WHERE key=?1"
+
+let HK_LIST : String = "UPDATE sessions SET profiles='[\"prof-1\",\"prof-2\"]' WHERE key=?1"
+
+let HK_SPENT : String = "UPDATE profile_status SET quota_json='{\"state\":\"ok\",\"windows\":[{\"label\":\"weekly\",\"minutes\":10080,\"usedPercent\":100,\"resetsAt\":9000000}]}', quota_at=15000 WHERE profile='prof-1' AND ?1<>''"
+
+let HK_FAILED : String = "UPDATE profile_status SET check_json='{\"state\":\"failed\"}' WHERE profile='prof-1' AND ?1<>''"
+
+/// The chat's account here, whether it is pinned, and its list.
+fn hk_kept(s : LrStation) -> String {
+  lr_one(s, "SELECT profile || ' ' || profile_pinned || ' ' || COALESCE(profiles,'-') AS v FROM sessions WHERE key=?1")
+}
+
+fn hk_ws(s : LrStation) -> String { lr_one(s, "SELECT ws AS v FROM sessions WHERE key=?1") }
+
+/// The chat kept by `sql` on A, which has another account, and moved to B; `ran`: its agent ran there.
+fn hk_away(w : World, tag : String, sql : String, own~ : Array[(String, base_codec::Json)] = [], ran~ : Bool = true) -> (LrStation, LrStation) {
+  let a = lr_first(tag)
+  let b = lr_station(tag, "station-b")
+  lr_second_account(w, a, own~)
+  lr_run(a, sql)
+  lr_move(w, a, b, 10000L)
+  debug_assert(hk_kept(b) == "prof-1 0 -", tag + ": on B any account: " + hk_kept(b))
+  if ran { lr_turn(b, 12000) }
+  (a, b)
+}
+
+fn hk_abort(a : LrStation, out : NativeChatHandoffOutcome) -> Unit {
+  let req = base_codec::json_obj([("method", base_codec::json_str(HANDOFF_ABORT)), ("workspace", base_codec::json_str("ws-1")), ("handoffId", base_codec::json_str(out.handoff_id)), ("session", base_codec::json_str(LR_KEY))])
+  debug_assert(handoff_handle_abort(a.db, a.owner, a.dir, "station-b", "ws-1", req).is_ok(), "called off")
+}
+
+test "handoff_kept_accounts: a chat back keeps its pin and its list, whether its session goes on or a new one starts" (w : World) {
+  station_sys::set_world(w)
+  for c in [("pin", HK_ONE, "prof-1 1 [\"prof-1\"]"), ("list", HK_LIST, "prof-1 0 [\"prof-1\",\"prof-2\"]")] {
+    for ran in [false, true] {
+      let (a, b) = hk_away(w, "keep-" + c.0, c.1, ran~)
+      lr_move(w, b, a, 20000L)
+      debug_assert(hk_kept(a) == c.2, c.0 + ": as it left: " + hk_kept(a))
+      debug_assert(lr_state(a) == (if ran { "- 1 1" } else { "rt-a 0 0" }), c.0 + ": " + lr_state(a))
+      a.db.close()
+      b.db.close()
+    }
+  }
+}
+
+test "handoff_kept_accounts: no way back picks an account the chat is not kept to" (w : World) {
+  station_sys::set_world(w)
+  for reason in ["manual", "rate_limit", "model_change"] {
+    for sql in [HK_ONE, HK_LIST] {
+      let (a, b) = hk_away(w, "only-" + reason, sql)
+      let out = lr_ask(w, b, [a], HK_LATER, reason~)
+      debug_assert(out.ok, reason + ": " + out.error)
+      debug_assert(lr_account(a) == "prof-1", reason + ": " + lr_account(a))
+      a.db.close()
+      b.db.close()
+    }
+  }
+}
+
+test "handoff_kept_accounts: a chat a person brings back waits on its own account where that is used up or full" (w : World) {
+  station_sys::set_world(w)
+  for sql in [HK_ONE, HK_LIST] {
+    for full in [false, true] {
+      let (a, b) = hk_away(w, "wait", sql, own=[("maxConcurrentSessions", base_codec::json_int(1))])
+      let left = hk_kept(a)
+      if full { a.owner.active.set("other", nac_fake_running("prof-1", "other", 1L)) } else { lr_run(a, HK_SPENT) }
+      lr_move(w, b, a, 20000L)
+      debug_assert(hk_kept(a) == left, "back on it: " + hk_kept(a))
+      a.db.close()
+      b.db.close()
+    }
+  }
+}
+
+test "handoff_kept_accounts: a chat a person brings back passes its own account that fails its check, and waits on the next of its list" (w : World) {
+  station_sys::set_world(w)
+  let (a, b) = hk_away(w, "next", "UPDATE sessions SET profiles='[\"prof-1\",\"prof-0\"]' WHERE key=?1")
+  lr_run(a, HK_FAILED)
+  lr_run(a, HK_SPENT.replace("prof-1", "prof-0"))
+  lr_move(w, b, a, 20000L)
+  debug_assert(hk_kept(a) == "prof-0 0 [\"prof-1\",\"prof-0\"]", "on the one only used up: " + hk_kept(a))
+  a.db.close()
+  b.db.close()
+}
+
+test "handoff_kept_accounts: a chat whose accounts are off, gone, signed out or without its model, or failing its check or blocked, stays, told why" (w : World) {
+  station_sys::set_world(w)
+  let no_model = base_codec::json_arr([base_codec::json_str("claude-sonnet-4-6")])
+  for c in [
+    ("off", [("enabled", base_codec::json_bool(false))], ""),
+    ("gone", [("id", base_codec::json_str("prof-9"))], ""),
+    ("model", [("disabledModels", no_model)], ""),
+    ("login", [], "UPDATE profile_status SET check_json='{\"state\":\"login\"}' WHERE profile='prof-1' AND ?1<>''"),
+    ("failed", [], HK_FAILED),
+    ("blocked", [], "UPDATE profile_status SET quota_json='{\"state\":\"blocked\",\"windows\":[]}', quota_at=15000 WHERE profile='prof-1' AND ?1<>''"),
+  ] {
+    for sql in [HK_ONE, HK_LIST] {
+      let (a, b) = hk_away(w, "stay-" + c.0, sql, own=c.1)
+      if c.2 != "" { lr_run(a, c.2) }
+      let left = hk_kept(a)
+      let out = lr_ask(w, b, [a], 20000L)
+      debug_assert(!out.ok, c.0 + ": not taken")
+      debug_assert(hk_kept(a) == left && hk_ws(a) == "handed:ws-1", c.0 + ": A as it was: " + hk_kept(a) + " " + hk_ws(a))
+      debug_assert(hk_ws(b) == "ws-1", c.0 + ": the chat works on B: " + hk_ws(b))
+      debug_assert(!may_have_run_handoff_error(out.error), c.0 + ": it is sure to have stayed: " + out.error)
+      debug_assert(unmoved_code(out.error) == Some("station.refused.chat.keptAccountsThere"), c.0 + ": " + out.error)
+      let lang = host_upkeep::config_lang(w, a.dir)
+      let said = unmoved_words(lang, out.error)
+      debug_assert(said.starts_with(lang.tr("station.refused.chat.keptAccountsThere", []).slice(0, 30)) && !said.contains(HANDOFF_KEPT_THERE) && !said.contains("prof-"), said)
+      a.db.close()
+      b.db.close()
+    }
+  }
+}
+
+test "handoff_kept_accounts: a way back called off leaves the pin and the list as they were" (w : World) {
+  station_sys::set_world(w)
+  for sql in [HK_ONE, HK_LIST] {
+    // (`past`: staged by a station from before, whose record does not say the list; what the row says stands)
+    for past in [false, true] {
+      let (a, b) = hk_away(w, "abort", sql)
+      let left = hk_kept(a)
+      let out = lr_stage(w, b, a, 20000L)
+      if past {
+        let path = handoff_in_path(a.dir, LR_KEY)
+        let meta = match handoff_read_json(path) { Some(m) => m; None => panic("no record") }
+        let prev = prop(meta, "prevSession")
+        let kept : Array[(String, base_codec::Json)] = []
+        for k in ["ws", "runtime", "profile", "profile_pinned", "came_from", "began_on", "title", "model", "runtime_session_id", "afresh"] { kept.push((k, prop(prev, k))) }
+        debug_assert(handoff_write_json(path, with_key(meta, "prevSession", base_codec::json_obj(kept))), "the record is written")
+      }
+      hk_abort(a, out)
+      debug_assert(hk_kept(a) == left && hk_ws(a) == "handed:ws-1", "as it left: " + hk_kept(a) + " " + hk_ws(a))
+      a.db.close()
+      b.db.close()
+    }
+  }
+}
+
+test "handoff_kept_accounts: a chat handed over by itself passes the station whose chosen accounts cannot run it" (w : World) {
+  station_sys::set_world(w)
+  for sql in [HK_ONE, HK_LIST] {
+    let (a, b) = hk_away(w, "auto", sql)
+    let c = lr_station("auto", "station-c")
+    lr_run(a, HK_SPENT)
+    let left = hk_kept(a)
+    let alone = lr_ask(w, b, [a], HK_LATER, reason="rate_limit")
+    debug_assert(!alone.ok && alone.error.contains(NO_ACCOUNT_THERE), "A refuses it: " + alone.error)
+    let out = lr_ask(w, b, [a, c], HK_LATER, reason="rate_limit")
+    debug_assert(out.ok && out.to == "station-c", "C has it: " + out.to + " " + out.error)
+    debug_assert(hk_kept(a) == left && hk_ws(a) == "handed:ws-1", "A as it was: " + hk_kept(a) + " " + hk_ws(a))
+    a.db.close()
+    b.db.close()
+    c.db.close()
+  }
+}

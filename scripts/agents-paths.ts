@@ -15,6 +15,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
+import { GONE } from "./station-support-apart.ts";
 
 /// Each AGENTS.md without its CLAUDE.md, each CLAUDE.md without its AGENTS.md, and each CLAUDE.md that says more than
 /// `@AGENTS.md` (and at most one line end after it).
@@ -45,6 +46,34 @@ export function sizeIssue(file: string, bytes: number, over: Record<string, numb
   return null;
 }
 
+/// Rules that a native part is made of too (scripts/native.ts), so that a word changed in one builds that part again
+/// everywhere: what they name of the Node station, gone (the root AGENTS.md), is put right with the part's next change.
+export const WITH_THEIR_PART = ["station/native/helper/AGENTS.md", "station/native/rescue/AGENTS.md"];
+
+const PATH = /^[\w.@+-]+(\/[\w.@+-]+)*\/?$/;
+/// Each line of `file` (an AGENTS.md saying `text`) that names a path not among those `there`.
+export function pathIssues(file: string, text: string, there: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  const dir = dirname(file);
+  let old = false;
+  text.split("\n").forEach((line, i) => {
+    for (const match of line.matchAll(/`([^`\n]+)`/g)) {
+      const word = match[1] ?? "";
+      if (!word.includes("/") || !PATH.test(word) || word.startsWith("@")) continue;
+      const path = word.replace(/\/$/, "");
+      const from = [normalize(join(dir, path)), normalize(path)];
+      const first = path.split("/")[0] ?? "";
+      const named = /\.\w+$/.test(path);
+      if (!named && !there.has(normalize(join(dir, first))) && !there.has(first)) continue;
+      if (from.some((p) => there.has(p))) continue;
+      if (WITH_THEIR_PART.includes(file) && `${path}/`.startsWith(`${GONE}/`)) old = true;
+      else out.push(`${file}:${i + 1}: \`${word}\` is not in the repository`);
+    }
+  });
+  if (WITH_THEIR_PART.includes(file) && !old) out.push(`${file}: names nothing of the Node station any more: take it out of WITH_THEIR_PART in scripts/agents-paths.ts`);
+  return out;
+}
+
 if (import.meta.main) main();
 
 function main() {
@@ -57,32 +86,16 @@ function main() {
   }
 
   const OVER: Record<string, number> = {
-    "pion/station/AGENTS.md": 26_020,
-    "station/src/replica/AGENTS.md": 18_940,
-    "station/src/sessions/AGENTS.md": 18_574,
+    "pion/station/AGENTS.md": 25_400,
   };
 
-  const PATH = /^[\w.@+-]+(\/[\w.@+-]+)*\/?$/;
   const missing: string[] = [];
   for (const file of tracked.filter((f) => f === "AGENTS.md" || f.endsWith("/AGENTS.md"))) {
-    const dir = dirname(file);
     const text = readFileSync(join(root, file), "utf8");
     const bytes = Buffer.byteLength(text);
     const tooBig = sizeIssue(file, bytes, OVER);
     if (tooBig) missing.push(tooBig);
-    const lines = text.split("\n");
-    lines.forEach((line, i) => {
-      for (const match of line.matchAll(/`([^`\n]+)`/g)) {
-        const word = match[1] ?? "";
-        if (!word.includes("/") || !PATH.test(word) || word.startsWith("@")) continue;
-        const path = word.replace(/\/$/, "");
-        const from = [normalize(join(dir, path)), normalize(path)];
-        const first = path.split("/")[0] ?? "";
-        const named = /\.\w+$/.test(path);
-        if (!named && !there.has(normalize(join(dir, first))) && !there.has(first)) continue;
-        if (!from.some((p) => there.has(p))) missing.push(`${file}:${i + 1}: \`${word}\` is not in the repository`);
-      }
-    });
+    missing.push(...pathIssues(file, text, there));
   }
   for (const file of Object.keys(OVER)) {
     if (!tracked.includes(file)) missing.push(`${file}: not in the repository: take it out of OVER in scripts/agents-paths.ts`);

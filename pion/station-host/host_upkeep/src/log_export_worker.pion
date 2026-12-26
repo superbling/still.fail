@@ -107,10 +107,10 @@ pub fn LogExportHandle::set_logs_enabled(self : LogExportHandle, enabled : Bool)
 /// Reads `config.json` and publishes `logs_enabled` strictly under `upkeep_config_lock()`,
 /// totally ordered with in-process `update_config_now` writes and all other background refreshes.
 fn LogExportHandle::refresh_enabled_locked(self : LogExportHandle) -> Bool {
-  upkeep_config_lock()
+  unsafe { upkeep_config_lock() }
   let enabled = config_logs_enabled(self.data)
   self.set_logs_enabled(enabled)
-  upkeep_config_unlock()
+  unsafe { upkeep_config_unlock() }
   enabled
 }
 
@@ -239,10 +239,10 @@ fn post_cloud_logs_http_cancel(
     let wake = host_runtime::subscribe(stop)
     if wake < 0 { return Err("cannot watch log export cancellation") }
     let payload = payload_str.to_bytes()
-    let out = ptr_alloc(12L)
+    let out = unsafe { ptr_alloc(12L) }
     let err_cap = 512
-    let err_buf = ptr_alloc(err_cap.to_int64())
-    let raw = hn_http_full_err(
+    let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+    let raw = unsafe { hn_http_full_err(
       "POST".as_cstr(),
       url.as_cstr(),
       headers.as_cstr(),
@@ -256,18 +256,18 @@ fn post_cloud_logs_http_cancel(
       ptr_offset(out, 8L),
       err_buf,
       err_cap,
-    )
+    ) }
     let _ = payload.length()
     host_runtime::unsubscribe(w, stop, wake)
-    let why = if ptr_is_null(raw) { gc_read_cstr(err_buf, err_cap).trim() } else { "" }
-    ptr_free(err_buf)
+    let why = if ptr_is_null(raw) { unsafe { gc_read_cstr(err_buf, err_cap) }.trim() } else { "" }
+    unsafe { ptr_free(err_buf) }
     if ptr_is_null(raw) {
-      ptr_free(out)
+      unsafe { ptr_free(out) }
       return Err(if host_runtime::cancelled(stop) { "shutdown budget exceeded" } else { cloud_unreachable(why) })
     }
-    let status = ptr_read_i32(out, 0L)
-    ptr_free(out)
-    ptr_free(raw)
+    let status = unsafe { ptr_read_i32(out, 0L) }
+    unsafe { ptr_free(out) }
+    unsafe { ptr_free(raw) }
     Ok(status)
   })
 }
@@ -297,32 +297,33 @@ fn LogExportHandle::sending_done(self : LogExportHandle) -> Unit {
   })
 }
 
-// The batch on its way put back before the lines waiting, asked with `waiting` held. Nothing where a stop took it.
-fn LogExportHandle::unsent_in_lock(self : LogExportHandle, q : Array[host_mesh::QueuedLogLine]) -> (Array[host_mesh::QueuedLogLine], Int) {
-  let merged : Array[host_mesh::QueuedLogLine] = []
-  self.sending.with_lock(fn(batch) { for l in batch { merged.push(l) } })
-  for l in q { merged.push(l) }
+// The batch on its way put back before the lines waiting `q`, `waiting`'s lock held: how many lines were dropped in
+// all. Nothing put back where a stop took it.
+fn LogExportHandle::unsent_in_lock(self : LogExportHandle, q : Array[host_mesh::QueuedLogLine]) -> Int {
+  let after : Array[host_mesh::QueuedLogLine] = []
+  for l in q { after.push(l) }
+  q.clear()
+  self.sending.with_lock(fn(batch) {
+    for l in batch { q.push(l) }
+    batch.clear()
+  })
+  for l in after { q.push(l) }
   let dropped = self.dropped.load() + self.sending_dropped.load()
-  self.sending.update(fn(_) { [] })
   self.sending_dropped.store(0)
-  host_mesh::trim_queued_logs(merged, dropped, LOG_MAX_WAITING)
+  host_mesh::trim_queued_logs(q, dropped, LOG_MAX_WAITING)
 }
 
 fn LogExportHandle::requeue_sending(self : LogExportHandle) -> Unit {
-  self.waiting.with_lock(fn(q) {
-    let (lines, dropped) = self.unsent_in_lock(q)
-    self.waiting.set(lines)
-    self.dropped.store(dropped)
-  })
+  self.waiting.with_lock(fn(q) { self.dropped.store(self.unsent_in_lock(q)) })
 }
 
 // Everything not sent, and how many were dropped before it, taken in one step: no line is left between the two.
 fn LogExportHandle::take_unsent(self : LogExportHandle) -> (Array[LogLine], Int) {
   let out : Array[LogLine] = []
   let dropped = self.waiting.with_lock(fn(q) {
-    let (lines, n) = self.unsent_in_lock(q)
-    for l in lines { out.push(from_queued_line(l)) }
-    self.waiting.set([])
+    let n = self.unsent_in_lock(q)
+    for l in q { out.push(from_queued_line(l)) }
+    q.clear()
     self.dropped.store(0)
     n
   })
@@ -347,17 +348,18 @@ fn LogExportHandle::body(self : LogExportHandle, station : String, held : Int) -
 // after them. False where a stop took the batch meanwhile, or logs were turned off.
 fn LogExportHandle::send_only(self : LogExportHandle, n : Int) -> Bool {
   self.waiting.with_lock(fn(q) {
-    let going : Array[host_mesh::QueuedLogLine] = []
     let rest : Array[host_mesh::QueuedLogLine] = []
-    self.sending.with_lock(fn(batch) {
-      for i in 0..<batch.length() { if i < n { going.push(batch[i]) } else { rest.push(batch[i]) } }
+    let going = self.sending.with_lock(fn(batch) {
+      if n <= 0 || batch.length() == 0 { return false }
+      for i in n..<batch.length() { rest.push(batch[i]) }
+      while batch.length() > n { let _ = batch.pop() }
+      true
     })
-    if going.length() == 0 { return false }
+    if !going { return false }
     for l in q { rest.push(l) }
-    let (lines, dropped) = host_mesh::trim_queued_logs(rest, self.dropped.load(), LOG_MAX_WAITING)
-    self.waiting.set(lines)
-    self.dropped.store(dropped)
-    self.sending.update(fn(_) { going })
+    q.clear()
+    for l in rest { q.push(l) }
+    self.dropped.store(host_mesh::trim_queued_logs(q, self.dropped.load(), LOG_MAX_WAITING))
     true
   })
 }
@@ -387,10 +389,10 @@ pub fn drain_handle_with(
       } else {
         let batch_dropped = h.dropped.load()
         h.dropped.store(0)
-        h.waiting.set(rest)
+        h.waiting.set(move rest)
         let going : Array[host_mesh::QueuedLogLine] = []
         for l in batch { going.push(l) }
-        h.sending.update(fn(_) { going })
+        h.sending.update(fn(_) { move going })
         h.sending_dropped.store(batch_dropped)
         batch_dropped
       }
@@ -441,9 +443,9 @@ pub fn new_log_export_handle(
   runtime : String,
   role : String,
 ) -> LogExportHandle {
-  upkeep_config_lock()
+  unsafe { upkeep_config_lock() }
   let initial_enabled = if config_logs_enabled(data) { 1 } else { 0 }
-  upkeep_config_unlock()
+  unsafe { upkeep_config_unlock() }
   LogExportHandle::{
     data,
     version,

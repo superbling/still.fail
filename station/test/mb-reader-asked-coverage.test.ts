@@ -4,10 +4,9 @@
 //    branches and failing closed on any unresolved non-literal op argument.
 // 2. Asserts 100% bidirectional set equality against the frozen machine-readable whitelist
 //    `station/test/sessions-host-ops.json` (any missing or unregistered op fails immediately).
-// 3. Verifies every whitelisted outbound op has a real handling path in the Node host
-//    (`mb-actor.ts`, `mb-agents.ts`, `jobs.ts`, `remote.ts`, `live.ts`, `actor.ts`, `agents/`, `store/`).
-// 4. Runs negative self-tests proving the scanner rejects unregistered ops, unresolved non-literal ops,
-//    stale whitelist entries, and dropped host handlers.
+// 3. Runs negative self-tests proving the scanner rejects unregistered ops, unresolved non-literal ops and
+//    stale whitelist entries.
+// It reads sources alone, with nothing installed: scripts/check.sh runs it on a pull request with the static guards.
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -57,9 +56,6 @@ const walk = (dir: string, keep: (p: string) => boolean): string[] =>
     return statSync(p).isDirectory() ? walk(p, keep) : keep(p) ? [p] : [];
   });
 
-const tsSources = (dir: string) =>
-  walk(dir, (p) => p.endsWith(".ts") && !p.endsWith(".test.ts")).map(read).join("\n");
-
 function sortedUnique(items: Iterable<string>): string[] {
   return [...new Set(items)].sort();
 }
@@ -96,19 +92,6 @@ function loadPionSources(pkgs: readonly string[]): Sources {
     }
   }
   return out;
-}
-
-function loadHostSources(): Sources {
-  return {
-    "src/sessions/mb-actor.ts": read(join(station, "src", "sessions", "mb-actor.ts")),
-    "src/sessions/actor.ts": read(join(station, "src", "sessions", "actor.ts")),
-    "src/agents/mb-agents.ts": read(join(station, "src", "agents", "mb-agents.ts")),
-    "src/agents": tsSources(join(station, "src", "agents")),
-    "src/store": tsSources(join(station, "src", "store")),
-    "src/jobs/jobs.ts": read(join(station, "src", "jobs", "jobs.ts")),
-    "src/sessions/live.ts": read(join(station, "src", "sessions", "live.ts")),
-    "src/jobs/remote.ts": read(join(station, "src", "jobs", "remote.ts")),
-  };
 }
 
 /// Strip single-line `//` comments while preserving line count and string literals.
@@ -542,168 +525,6 @@ function checkWhitelistAgainstPion(manifest: OpsManifest, pion: Sources): string
   ];
 }
 
-function methodBody(text: string, header: string): string {
-  const start = text.indexOf(header);
-  assert.ok(start >= 0, `no ${header}`);
-  const end = text.indexOf("\n  }\n", start);
-  assert.ok(end > start, `no end of ${header}`);
-  return text.slice(start, end + 4);
-}
-
-function casesAt(snippet: string, indent: number): Set<string> {
-  return new Set([...snippet.matchAll(new RegExp(`^ {${indent}}case "([^"]+)":`, "gm"))].map((m) => m[1]!));
-}
-
-function allInlineCases(snippet: string): Set<string> {
-  return new Set([...snippet.matchAll(/\bcase "([^"]+)":/g)].map((m) => m[1]!));
-}
-
-function compared(snippet: string): Set<string> {
-  return new Set([...snippet.matchAll(/\bf === "([^"]+)"/g)].map((m) => m[1]!));
-}
-
-const storeHas = (storeText: string, name: string) =>
-  new RegExp(`^\\s+(?:async\\s+)?${name}\\s*[(<]`, "m").test(storeText);
-
-function sessionMethods(agents: string): Set<string> {
-  const out = new Set<string>();
-  const bodies = [
-    ...agents.matchAll(
-      /^export interface AgentSession \{\n[\s\S]*?\n\}\n|^(?:export )?(?:abstract )?class \w*Session\b(?:<[^\n]*?>)?(?: extends [^\n{]*?)?(?: implements [^\n{]*?)? \{\n[\s\S]*?\n\}\n/gm,
-    ),
-  ].map((m) => m[0]);
-  for (const b of bodies) {
-    for (const m of b.matchAll(
-      /^ {2}(?:(?:public|protected|private|override|abstract|async|static)\s+)*([A-Za-z_]\w*)\??\s*[(<]/gm,
-    )) {
-      if (m[1] !== "constructor") out.add(m[1]!);
-    }
-  }
-  return out;
-}
-
-function checkWhitelistAgainstHost(manifest: OpsManifest, host: Sources): string[] {
-  const wrong: string[] = [];
-  const mbActor = host["src/sessions/mb-actor.ts"]!;
-  const actorTs = host["src/sessions/actor.ts"]!;
-  const mbAgents = host["src/agents/mb-agents.ts"]!;
-
-  const asked = methodBody(mbActor, "  async asked(f: string");
-  const agentStart = asked.indexOf('    if (part === "agent") {');
-  const agentEnd = asked.indexOf("\n    }\n", agentStart);
-  const agentCases = casesAt(asked.slice(agentStart, agentEnd), 8);
-  const nodeBlock = asked.slice(agentEnd);
-  const nodeCases = casesAt(nodeBlock, 6);
-  const tAnswered = /^ {4}if \(f === "t"\) return /m.test(nodeBlock);
-  const toldCases = casesAt(methodBody(mbActor, "  told(f: string, args: Json[]) {"), 6);
-  const wordsCases = allInlineCases(methodBody(mbActor, "  #words(name: string, args: Json[])"));
-
-  const depsStart = actorTs.indexOf("export type SessionDeps =");
-  const depsText = `${actorTs.slice(depsStart)}\n${mbActor}`;
-  const methods = sessionMethods(host["src/agents"]!);
-  const storeText = `${mbActor}\n${actorTs}\n${host["src/store"]}`;
-
-  // 1. Actor outbound channels
-  for (const op of manifest.outbound.actor.store) {
-    if (!new RegExp(`\\b${op}\\??\\s*\\(`).test(storeText)) {
-      wrong.push(`host missing actor store.${op}`);
-    }
-  }
-  for (const op of manifest.outbound.actor.deps) {
-    if (!new RegExp(`\\b${op}\\??\\s*[(:]`).test(depsText)) {
-      wrong.push(`host missing actor deps.${op}`);
-    }
-  }
-  for (const op of manifest.outbound.actor.agent) {
-    if (!agentCases.has(op) && !methods.has(op)) {
-      wrong.push(`host missing actor agent.${op}`);
-    }
-  }
-  for (const op of manifest.outbound.actor.node) {
-    if (op === "t") {
-      if (!tAnswered) wrong.push(`host mb-actor.ts asked() missing "t"`);
-    } else if (op.startsWith("node.")) {
-      const name = op.slice("node.".length);
-      if (!nodeCases.has(name)) wrong.push(`host mb-actor.ts asked() missing ${op}`);
-    } else {
-      wrong.push(`unexpected actor node op "${op}"`);
-    }
-  }
-  for (const w of manifest.outbound.actor.words) {
-    if (!wordsCases.has(w)) wrong.push(`host mb-actor.ts #words() missing "${w}"`);
-  }
-  for (const t of manifest.outbound.actor.tell) {
-    if (!toldCases.has(t)) wrong.push(`host mb-actor.ts told() missing "${t}"`);
-  }
-
-  // 2. Agents stdout frames
-  const saidMethod = methodBody(mbAgents, "  #said(said: Json) {");
-  for (const frame of manifest.outbound.envelopes.agents) {
-    if (!new RegExp(`\\bsaid\\??\\.${frame}\\b`).test(saidMethod)) {
-      wrong.push(`host mb-agents.ts #said() missing agent frame "${frame}"`);
-    }
-  }
-
-  // 3. Pseudo-actors (#jobs, #live, #remote)
-  const pseudos = [
-    {
-      name: "jobs",
-      ts: "src/jobs/jobs.ts",
-      askedHeader: "  private async asked(f: string",
-      toldHeader: "  private told(f: string",
-      prefix: "node.",
-      nodeOps: manifest.outbound.jobs.node,
-      storeOps: manifest.outbound.jobs.store,
-      tellOps: manifest.outbound.jobs.tell,
-    },
-    {
-      name: "live",
-      ts: "src/sessions/live.ts",
-      askedHeader: "  async #asked(f: string",
-      toldHeader: "  #tellOf(f: string",
-      prefix: "",
-      nodeOps: manifest.outbound.live.node,
-      storeOps: [] as string[],
-      tellOps: manifest.outbound.live.tell,
-    },
-    {
-      name: "remote",
-      ts: "src/jobs/remote.ts",
-      askedHeader: "  private async asked(f: string",
-      toldHeader: "  private told(f: string",
-      prefix: "node.",
-      nodeOps: manifest.outbound.remote.node,
-      storeOps: manifest.outbound.remote.store,
-      tellOps: manifest.outbound.remote.tell,
-    },
-  ] as const;
-
-  for (const p of pseudos) {
-    const src = host[p.ts]!;
-    const pAsked = methodBody(src, p.askedHeader);
-    const pTold = methodBody(src, p.toldHeader);
-    const askedNames = new Set([...casesAt(pAsked, 6), ...compared(pAsked)]);
-    const toldNames = new Set([...casesAt(pTold, 6), ...compared(pTold)]);
-    for (const op of p.nodeOps) {
-      if (!askedNames.has(p.prefix + op)) {
-        wrong.push(`host ${p.ts} asked() missing "${p.prefix}${op}"`);
-      }
-    }
-    for (const op of p.storeOps) {
-      if (!storeHas(host["src/store"]!, op)) {
-        wrong.push(`host station/src/store/ missing ${p.name} store.${op}`);
-      }
-    }
-    for (const op of p.tellOps) {
-      if (!toldNames.has(op)) {
-        wrong.push(`host ${p.ts} told() missing "${op}"`);
-      }
-    }
-  }
-
-  return wrong;
-}
-
 test("sessions-host-ops.json has 100% bidirectional set parity with Pion --sessions sources", () => {
   const manifest = loadManifest();
   const pion = loadPionSources(manifest.sourcePackages);
@@ -735,13 +556,6 @@ test("sessions-host-ops.json has 100% bidirectional set parity with Pion --sessi
   assert.equal(manifest.inbound.calls.jobs.length, 12);
   assert.equal(manifest.inbound.calls.live.length, 13);
   assert.equal(manifest.inbound.calls.remote.length, 18);
-});
-
-test("every op in sessions-host-ops.json has a real handling path in the Node host", () => {
-  const manifest = loadManifest();
-  const host = loadHostSources();
-  const errors = checkWhitelistAgainstHost(manifest, host);
-  assert.deepEqual(errors, [], errors.join("\n"));
 });
 
 test("negative: bidirectional scanner catches unregistered ops, unresolved non-literal ops, and stale whitelist entries", () => {
@@ -782,23 +596,4 @@ test("negative: bidirectional scanner catches unregistered ops, unresolved non-l
   };
   const staleErrors = checkWhitelistAgainstPion(staleManifest, pion);
   assert.ok(staleErrors.some((e) => e.includes("staleRemovedRemoteOp")), staleErrors.join("\n"));
-});
-
-test("negative: host coverage check catches removed Node host handler cases", () => {
-  const manifest = loadManifest();
-  const host = loadHostSources();
-  const brokenHost: Sources = {
-    ...host,
-    "src/sessions/mb-actor.ts": host["src/sessions/mb-actor.ts"]!.replace(
-      'case "stateWrite": {',
-      'case "removedStateWrite": {',
-    ),
-    "src/jobs/remote.ts": host["src/jobs/remote.ts"]!.replace(
-      'case "node.bringBack":',
-      'case "node.removedBringBack":',
-    ),
-  };
-  const errors = checkWhitelistAgainstHost(manifest, brokenHost);
-  assert.ok(errors.some((e) => e.includes("node.stateWrite")), errors.join("\n"));
-  assert.ok(errors.some((e) => e.includes("node.bringBack")), errors.join("\n"));
 });

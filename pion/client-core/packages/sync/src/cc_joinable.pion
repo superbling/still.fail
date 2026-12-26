@@ -2,6 +2,7 @@
 // `joinable`: of what is held of the viewer's workspaces alone, nothing asked for it.
 
 import "base_codec"
+import "core_bus"
 import "i18n"
 import "present"
 import "protocol"
@@ -34,11 +35,11 @@ fn ClientCore::evaluate_joinable_topic(self : ClientCore, id : Int64, topic : pr
   if !self.can_read_confirmed_key(ws, "workspace:" + ws) {
     return Some(protocol::CoreEvent::Waiting(id))
   }
-  Some(protocol::CoreEvent::Value(id, present::as_shaped("JoinableView", self.joinable_value(ws)), None))
+  Some(protocol::CoreEvent::View(id, core_bus::TypedView::Joinable(self.joinable_value(ws))))
 }
 
 /// `joinable(inner, workspace)`: of every account's workspaces (`xshare_places`), each read of its owner's core.
-fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Json {
+fn ClientCore::joinable_value(self : ClientCore, ws : String) -> core_bus::TypedJoinableView {
   let lang = self.lang
   let all = self.xshare_places()
   let mut here_role : Option[String] = None
@@ -51,7 +52,7 @@ fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Jso
   let manager_here = manager(here_role)
   let can_add_here = manager_here || here_role == Some("member")
   if !can_add_here {
-    return base_codec::json_obj([("offered", base_codec::json_bool(false)), ("loading", base_codec::json_bool(false)), ("items", base_codec::json_arr([]))])
+    return core_bus::TypedJoinableView::{ offered: false, loading: false, items: core_bus::Rows::of([]), pairing: None }
   }
   let here_stations = self.joinable_listed(ws, "stations")
   let here : Map[String, Bool] = Map::new()
@@ -72,32 +73,32 @@ fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Jso
   let mut loading = here_stations.is_none()
   // (a station of a workspace in safe mode joins only workspaces in it too: listed, not to be picked, saying so)
   let locked = self.vault_safe(ws)
-  let mut locked_by_id : Option[Map[String, Array[(String, String, Bool)]]] = None
-  let locked_elsewhere = fn(sid : String) -> Array[(String, String, Bool)] {
+  let mut locked_by_id : Option[Map[String, Array[core_bus::TypedJoinableLockSource]]] = None
+  let locked_elsewhere = fn(sid : String) -> Array[core_bus::TypedJoinableLockSource] {
     if locked {
       return []
     }
     let m = match locked_by_id {
       Some(x) => x
       None => {
-        let built : Map[String, Array[(String, String, Bool)]] = Map::new()
+        let built : Map[String, Array[core_bus::TypedJoinableLockSource]] = Map::new()
         let ids : Array[String] = []
         let add_lock = fn(id : String, ws_id : String, ws_name : String, is_owner : Bool) {
           let list = match built.get(id) {
             Some(xs) => xs
             None => {
-              let xs : Array[(String, String, Bool)] = []
+              let xs : Array[core_bus::TypedJoinableLockSource] = []
               built.set(id, xs)
               ids.push(id)
               xs
             }
           }
           for existing in list {
-            if existing.0 == ws_id {
+            if existing.id == ws_id {
               return
             }
           }
-          list.push((ws_id, ws_name, is_owner))
+          list.push(core_bus::TypedJoinableLockSource::{ id: ws_id, name: ws_name, owner: is_owner })
         }
         for q in others {
           let qc = self.core_of_workspace(q.id)
@@ -119,20 +120,14 @@ fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Jso
           }
         }
         // Keep owner-manageable locked workspaces first while preserving source order within each group.
-        let ordered : Map[String, Array[(String, String, Bool)]] = Map::new()
+        let ordered : Map[String, Array[core_bus::TypedJoinableLockSource]] = Map::new()
         for id in ids {
-          let owners : Array[(String, String, Bool)] = []
-          let others_locked : Array[(String, String, Bool)] = []
+          let owners : Array[core_bus::TypedJoinableLockSource] = []
+          let others_locked : Array[core_bus::TypedJoinableLockSource] = []
           for src in built.get(id).unwrap_or([]) {
-            if src.2 {
-              owners.push(src)
-            } else {
-              others_locked.push(src)
-            }
+            if src.owner { owners.push(src) } else { others_locked.push(src) }
           }
-          for src in others_locked {
-            owners.push(src)
-          }
+          for src in others_locked { owners.push(src) }
           ordered.set(id, owners)
         }
         locked_by_id = Some(ordered)
@@ -142,9 +137,9 @@ fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Jso
     m.get(sid).unwrap_or([])
   }
   let mut has_source = false
-  let items : Array[base_codec::Json] = []
+  let items : Array[core_bus::TypedJoinableStation] = []
   let seen : Map[String, Bool] = Map::new()
-  let item = fn(p : XsharePlace, x : base_codec::Json, sid : String, online : Bool, rig : Bool) -> base_codec::Json {
+  let item = fn(p : XsharePlace, x : base_codec::Json, sid : String, online : Bool, rig : Bool) -> core_bus::TypedJoinableStation {
     let needs = locked_elsewhere(sid)
     let state = if online { i18n::tr(lang, "core-views.joinable.online") } else { i18n::tr(lang, "core-views.joinable.offline") }
     let line = if needs.is_empty() {
@@ -155,46 +150,18 @@ fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Jso
         _ => ", "
       }
       let names : Array[String] = []
-      for src in needs {
-        names.push(src.1)
-      }
+      for src in needs { names.push(src.name) }
       i18n::tr(lang, "core-views.joinable.needsLock", [("workspace", names.join(sep))])
     }
-    let fs : Array[(String, base_codec::Json)] = [
-      ("station", base_codec::json_str(p.id + "/" + sid)),
-      ("id", base_codec::json_str(sid)),
-      ("name", base_codec::json_str(match cj_string(x, "name") { Some(n) => n; None => sid })),
-    ]
-    match present::cj_text(x, "emoji") {
-      Some(e) => fs.push(("emoji", base_codec::json_str(e)))
-      None => ()
+    core_bus::TypedJoinableStation::{
+      station: p.id + "/" + sid, id: sid,
+      name: match cj_string(x, "name") { Some(n) => n; None => sid },
+      emoji: present::cj_text(x, "emoji"), icon: present::cj_text(x, "icon"),
+      workspace: p.id, workspace_name: p.name, workspace_emoji: p.emoji, workspace_icon: p.icon,
+      online, line, needs_lock: !needs.is_empty(),
+      locked_workspaces: if needs.is_empty() { None } else { Some(core_bus::Rows::of(needs)) },
+      rig, can_full: !rig && manager_here,
     }
-    match present::cj_text(x, "icon") {
-      Some(i) => fs.push(("icon", base_codec::json_str(i)))
-      None => ()
-    }
-    fs.push(("workspace", base_codec::json_str(p.id)))
-    fs.push(("workspaceName", base_codec::json_str(p.name)))
-    for m in xshare_mark_of(Some(p), prefix="workspace") {
-      fs.push(m)
-    }
-    fs.push(("online", base_codec::json_bool(online)))
-    fs.push(("rig", base_codec::json_bool(rig)))
-    fs.push(("canFull", base_codec::json_bool(!rig && manager_here)))
-    fs.push(("line", base_codec::json_str(line)))
-    if !needs.is_empty() {
-      let locked_arr : Array[base_codec::Json] = []
-      for src in needs {
-        locked_arr.push(base_codec::json_obj([
-          ("id", base_codec::json_str(src.0)),
-          ("name", base_codec::json_str(src.1)),
-          ("owner", base_codec::json_bool(src.2)),
-        ]))
-      }
-      fs.push(("needsLock", base_codec::json_bool(true)))
-      fs.push(("lockedWorkspaces", base_codec::json_arr(locked_arr)))
-    }
-    base_codec::json_obj(fs)
   }
   // (the whole stations of the other workspaces the viewer manages)
   for p in others {
@@ -282,14 +249,8 @@ fn ClientCore::joinable_value(self : ClientCore, ws : String) -> base_codec::Jso
       items.push(item(p, r, sid, online, true))
     }
   }
-  let out = [
-    ("offered", base_codec::json_bool(has_source && can_add_here)),
-    ("loading", base_codec::json_bool(loading)),
-    ("items", base_codec::json_arr(items)),
-  ]
-  match self.station_pair_value(ws) {
-    base_codec::Json::Null => ()
-    pairing => out.push(("pairing", pairing))
+  core_bus::TypedJoinableView::{
+    offered: has_source && can_add_here, loading,
+    items: core_bus::Rows::of(items), pairing: self.station_pair_value(ws),
   }
-  base_codec::json_obj(out)
 }

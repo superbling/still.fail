@@ -51,7 +51,7 @@ pub enum Entry {
   Working(Agent)
   CacheCold(String, String, String, Bool)
   MoveFailed(String, String, String, Double)
-  SwitchStation(ChatSwitchStation)
+  SwitchStation(core_bus::TypedChatSwitchStation)
   Archived
   /// Its station is not reached (and is not updating): said at the foot of its list, with the way on from there.
   Away
@@ -101,7 +101,11 @@ pub struct Reading {
   pub mut lined : Bool
   pub asked : signals::Signal[Double]
   pub asked_newer : signals::Signal[Double]
-  pub mut latest_asked : Bool
+  // Superseded reads can still be visible in the core's list of running calls.
+  pub latest_calls : signals::Signal[Int]
+  pub page_request : signals::Signal[Option[(ChatDestination, Int)]]
+  // A bell press can take over a pending request without changing its callback's identity.
+  priv mut latest_intent : Int
   pub mut end_asked : Bool
   pub mut told : String
   pub mut seen_whole : Double
@@ -196,7 +200,9 @@ pub fn reading_of(key : String) -> Reading {
         lined: false,
         asked: signals::signal(-1.0),
         asked_newer: signals::signal(-1.0, same=fn(a, b) { a == b }),
-        latest_asked: false,
+        latest_calls: signals::signal(0),
+        latest_intent: -1,
+        page_request: signals::signal(Option::None),
         end_asked: false,
         told: "",
         seen_whole: -1.0,
@@ -377,7 +383,7 @@ pub fn answered_at(v : ChatView, still : Array[LocalSent]) -> Array[Agent] {
     }
   }, fn() {
     match collections::arr_rev_iter(v.messages).find_first(fn(m) { !m.system }) {
-      Some(m) if m.card is Some(_) && (m.decision is Some(d) && d.resolved && !d.dismissed) => m.by.agent
+      Some(m) if m.card is Some(_) && (m.decision is Some(d) && d.resolved && !d.dismissed.unwrap_or(false)) => m.by.agent
       _ => ""
     }
   })
@@ -437,7 +443,7 @@ fn sent_here_view(r : ChatRef, v : ChatView, list : Array[Entry]) -> (ChatView, 
   let said = sf::t("core-logic.decisions.replied", args=[("name", sf::t("core-logic.decisions.you"))])
   let messages = v.messages.copy()
   // (no more asked: letting it go is not offered under it)
-  messages[at] = Message::{ ..m, asked: false, decision: Some(Decision::{ resolved: true, dismissed: false, text: Some(said), chosen: Option::None, chosen_options: [] }) }
+  messages[at] = Message::{ ..m, asked: false, decision: Some(core_bus::TypedMessageDecision::{ resolved: true, dismissed: Some(false), text: Some(said), chosen: Option::None, chosen_options: Option::None }) }
   let asks = collections::arr_filter(v.asks, fn(seq) { seq != m.seq })
   let made = ChatView::{ ..v, messages: messages, asks: asks, ask_clear: v.ask_clear && !asks.is_empty(), state: Option::None, state_ask: Option::None }
   let out = (made, chat_entries(made).0)
@@ -595,7 +601,7 @@ pub fn notice_stands_of(m : Message) -> String {
 ///|
 /// Whether notice `m` is the one that says how the agent `sw` would move stands: the switch to another station is one of
 /// the ways on it offers.
-pub fn notice_carries_switch(m : Message, sw : ChatSwitchStation) -> Bool {
+pub fn notice_carries_switch(m : Message, sw : core_bus::TypedChatSwitchStation) -> Bool {
   m.system && sw.session != "" && notice_stands_of(m) == sw.session
 }
 
@@ -603,7 +609,7 @@ pub fn notice_carries_switch(m : Message, sw : ChatSwitchStation) -> Bool {
 /// Whether one of a chat's messages carries the switch `sw` (notice_carries_switch), however far back: no row of its own
 /// at the chat's end then, or one press would be offered twice. Of the `count` messages, `stands` gives the session whose
 /// standing the `i`th says, "" none.
-pub fn switch_carried(sw : ChatSwitchStation, count : Int, stands : (Int) -> String) -> Bool {
+pub fn switch_carried(sw : core_bus::TypedChatSwitchStation, count : Int, stands : (Int) -> String) -> Bool {
   let mut i = if sw.session == "" { 0 } else { count }
   while i > 0 {
     i -= 1
@@ -983,10 +989,13 @@ fn chat_entries_same(a : ChatView, b : ChatView) -> Bool {
   a.newer == b.newer &&
   a.unread_line == b.unread_line &&
   chat_away(a) == chat_away(b) &&
+  (!a.messages.is_empty() || a.more || chat_hides_empty(a) == chat_hides_empty(b)) &&
   a.state == b.state &&
   a.cache_cold == b.cache_cold &&
   a.moving == b.moving &&
   a.move_failed == b.move_failed &&
+  a.switch_station == b.switch_station &&
+  (a.switch_station is Option::None || a.offline == b.offline) &&
   a.archived == b.archived &&
   a.elsewhere.is_empty() && b.elsewhere.is_empty() &&
   a.outbox.is_empty() && b.outbox.is_empty() &&
@@ -1752,35 +1761,70 @@ pub fn tell_focus(src : Source, r : ChatRef, v : ChatView, rd : Reading, seen : 
 }
 
 ///|
-/// Asked at once, for a page made as nodes (its press's handler): the place kept forgotten, and where the
-/// window is short of the chat's end its latest page asked (true; false where it is not short of it). `ok`: its
-/// answer came (the page may still be coming in its view); `failed`: it could not be had.
-pub fn chat_latest_now(src : Source, r : ChatRef, v : ChatView, what : String, ok? : () -> Unit, failed? : () -> Unit) -> Bool {
-  let ok = match ok { Some(x) => x, None => fn() { } }
-  let failed = match failed { Some(x) => x, None => fn() { } }
+/// A withdrawn selection can still have a page in flight. The next request
+/// replaces it in the core, and only that request can clear the busy state.
+pub fn Reading::begin_page(self : Reading, chat : String, page : ChatDestination) -> Int {
+  let gen = chat_generation(chat)
+  if page is Latest {
+    self.latest_intent = gen
+    self.latest_calls.set(self.latest_calls.untracked() + 1)
+  }
+  self.page_request.set(Some((page, gen)))
+  gen
+}
 
-  place_forget(r.station + "\u{1}" + r.session)
-  guard v.newer && v.thread is Some(th) else { return false }
-  let rd = reading_of(r.station + "\u{1}" + r.session)
-  rd.latest_asked = true
-  chat_latest_act(src, chat_thread_station(r, v), th, what, rd, ok=ok, failed=failed)
+/// A cached page can outlive the reading it was showing.
+pub fn leave_reading(chat : String) -> Unit {
+  if readings.get(chat) is Some(rd) {
+    readings.remove(chat)
+    rd.page_request.set(Option::None)
+  }
+}
+
+pub fn Reading::end_page(self : Reading, chat : String, page : ChatDestination, gen : Int) -> Bool {
+  guard readings.get(chat) is Some(active) && physical_equal(active, self) else { return false }
+  if page is Latest { self.latest_calls.set(self.latest_calls.untracked() - 1) }
+  if self.page_request.untracked() != Some((page, gen)) { return false }
+  self.page_request.set(Option::None)
   true
 }
 
-///|
-/// The chat's latest page asked (`chat.latest`), its Reading `rd` told as it is answered either way (asked no more: a
-/// press after it asks again), and `ok` or `failed`.
-fn chat_latest_act(src : Source, station : String, th : Double, what : String, rd : Reading, ok? : () -> Unit, failed? : () -> Unit) -> Unit {
-  let ok = match ok { Some(v) => v, None => fn() { } }
-  let failed = match failed { Some(v) => v, None => fn() { } }
+pub fn Reading::loading_message(self : Reading, seq : Double) -> Bool {
+  match self.page_request.untracked() {
+    Some((ChatDestination::Message(n), _)) => n == seq
+    _ => false
+  }
+}
 
-  act(src, what, "", "chat.latest", codec::Json::Object(collections::ordered_map_from_array([("station", codec::Json::String(station)), ("thread", codec::Json::Number(th, Option::None))])), ok=fn(_) {
-    rd.latest_asked = false
-    ok()
+/// Send, Jump to latest and the bell all replace the previous destination here.
+/// Even a visible tail needs a request when the core could still replace it with an older page.
+/// Return whether a request covers this action. A visible tail can scroll immediately.
+pub fn chat_latest_now(src : Source, r : ChatRef, v : ChatView, what : String, share~ : Bool = false) -> Bool {
+  let chat = r.station + "\u{1}" + r.session
+  let rd = reading_of(chat)
+  let request = rd.page_request.untracked()
+  let reuse = share && request is Some((ChatDestination::Latest, _)) && rd.latest_intent == chat_generation(chat)
+  let pending = match request {
+    Some((ChatDestination::Latest, _)) | None => false
+    _ => true
+  }
+  let latest = ChatDestination::Latest
+  let gen = navigate(chat, latest)
+  if !v.newer { take_latest(chat) |> ignore }
+  if reuse {
+    rd.latest_intent = gen
+    return true
+  }
+  guard (v.newer || pending) && v.thread is Some(th) else { return false }
+  rd.begin_page(chat, latest) |> ignore
+  let params = codec::Json::Object(collections::ordered_map_from_array([("station", codec::Json::String(chat_thread_station(r, v))), ("thread", codec::Json::Number(th, Option::None))]))
+  act(src, what, "", "chat.latest", params, ok=fn(_) {
+    rd.end_page(chat, latest, gen) |> ignore
   }, failed=fn() {
-    rd.latest_asked = false
-    failed()
+    let intent = rd.latest_intent
+    if rd.end_page(chat, latest, gen) && chat_generation(chat) == intent { take_latest(chat) |> ignore }
   })
+  true
 }
 
 ///|

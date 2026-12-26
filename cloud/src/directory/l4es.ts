@@ -11,7 +11,7 @@
 import { digest, nowSeconds } from "../auth";
 import type { ManagedStationView, WorkspaceL4es } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { ENROLLMENT_TTL_SEC, MANAGERS, fail, type Row } from "./types";
+import { DirectoryError, ENROLLMENT_TTL_SEC, MANAGERS, fail, type Row } from "./types";
 
 /** What starts a sealed token as kept here (its version: a token written before sealing has none, `sealLegacy`). */
 export const SEALED = "sealed1:";
@@ -116,6 +116,8 @@ export class DirectoryCompute {
     const row = this.#db.one("SELECT workspace, sub, url, verifier FROM l4es_grants WHERE state = ? AND expires_at > ?", state, nowSeconds());
     if (!row) fail(409, "l4es_expired");
     if (row!.sub !== sub || row!.workspace !== workspace) fail(403, "forbidden");
+    this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkByod(workspace);
     this.#db.run("DELETE FROM l4es_grants WHERE state = ? OR expires_at <= ?", state, nowSeconds());
     return { url: row!.url as string, verifier: row!.verifier as string };
   }
@@ -123,27 +125,69 @@ export class DirectoryCompute {
   /**
    * The token L4ES granted, kept as the workspace's binding (one who began the authorization manages it still). The
    * stations made in one L4ES workspace live there: connecting another while any is kept is refused.
+   *
+   * When `options?.structured` is true (new Worker opt-in), confirmed pre-commit failures return
+   * `{ saved: false, error, status, internal? }` instead of throwing so the caller knows it may safely revoke the
+   * unstored token without revoking a committed binding on post-commit notification or RPC reply failures; unexpected
+   * pre-commit errors (such as seal or SQLite aborts) are logged server-side and returned with a generic
+   * `"internal_error"` / 500 without exposing raw error text. Legacy 3-argument callers keep the original throwing
+   * behavior and `{ l4es }` shape.
    */
-  async connect(sub: string, workspace: string, granted: { url: string; org_id: number; org_name: string; token: string }): Promise<{ l4es: WorkspaceL4es }> {
-    this.#db.role(sub, workspace, MANAGERS);
-    this.#db.enterprise.checkByod(workspace);
-    const sealed = await this.#sealer.seal(granted.token);
-    // (asked again after the await)
-    this.#db.role(sub, workspace, MANAGERS);
-    this.#db.enterprise.checkByod(workspace);
-    const was = this.#db.one("SELECT l4es_url, l4es_org_id FROM workspace_l4es WHERE workspace = ?", workspace);
-    const elsewhere = !was || was.l4es_url !== granted.url || was.l4es_org_id !== granted.org_id;
-    if (elsewhere && this.#db.one("SELECT 1 AS x FROM managed_stations WHERE workspace = ?", workspace)) fail(409, "l4es_in_use");
-    const { token, ...organization } = granted;
-    const summary = { ...organization, token_prefix: token.slice(0, Math.min(12, token.length - 1)), updated_at: nowSeconds() };
-    this.#db.run(`INSERT INTO workspace_l4es (workspace, l4es_url, l4es_org_id, l4es_org_name, token_prefix, token, updated_at, updated_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (workspace) DO UPDATE SET l4es_url = excluded.l4es_url, l4es_org_id = excluded.l4es_org_id,
-      l4es_org_name = excluded.l4es_org_name, token_prefix = excluded.token_prefix, token = excluded.token,
-      updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
-      workspace, summary.url, summary.org_id, summary.org_name, summary.token_prefix, sealed, summary.updated_at, sub);
+  async connect(
+    sub: string,
+    workspace: string,
+    granted: { url: string; org_id: number; org_name: string; token: string },
+  ): Promise<{ l4es: WorkspaceL4es }>;
+  async connect(
+    sub: string,
+    workspace: string,
+    granted: { url: string; org_id: number; org_name: string; token: string },
+    options: { structured: true },
+  ): Promise<{ saved: true; l4es: WorkspaceL4es } | { saved: false; error: string; status: number; internal?: true }>;
+  async connect(
+    sub: string,
+    workspace: string,
+    granted: { url: string; org_id: number; org_name: string; token: string },
+    options?: { structured?: boolean },
+  ): Promise<{ l4es: WorkspaceL4es } | { saved: true; l4es: WorkspaceL4es } | { saved: false; error: string; status: number; internal?: true }>;
+  async connect(
+    sub: string,
+    workspace: string,
+    granted: { url: string; org_id: number; org_name: string; token: string },
+    options?: { structured?: boolean },
+  ): Promise<{ l4es: WorkspaceL4es } | { saved: true; l4es: WorkspaceL4es } | { saved: false; error: string; status: number; internal?: true }> {
+    const structured = options?.structured === true;
+    let summary: WorkspaceL4es;
+    try {
+      this.#db.role(sub, workspace, MANAGERS);
+      this.#db.enterprise.checkByod(workspace);
+      const sealed = await this.#sealer.seal(granted.token);
+      // (asked again after the await)
+      this.#db.role(sub, workspace, MANAGERS);
+      this.#db.enterprise.checkByod(workspace);
+      const was = this.#db.one("SELECT l4es_url, l4es_org_id FROM workspace_l4es WHERE workspace = ?", workspace);
+      const elsewhere = !was || was.l4es_url !== granted.url || was.l4es_org_id !== granted.org_id;
+      if (elsewhere && this.#db.one("SELECT 1 AS x FROM managed_stations WHERE workspace = ?", workspace)) fail(409, "l4es_in_use");
+      const { token, ...organization } = granted;
+      summary = { ...organization, token_prefix: token.slice(0, Math.min(12, token.length - 1)), updated_at: nowSeconds() };
+      this.#db.run(`INSERT INTO workspace_l4es (workspace, l4es_url, l4es_org_id, l4es_org_name, token_prefix, token, updated_at, updated_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (workspace) DO UPDATE SET l4es_url = excluded.l4es_url, l4es_org_id = excluded.l4es_org_id,
+        l4es_org_name = excluded.l4es_org_name, token_prefix = excluded.token_prefix, token = excluded.token,
+        updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+        workspace, summary.url, summary.org_id, summary.org_name, summary.token_prefix, sealed, summary.updated_at, sub);
+    } catch (error) {
+      if (structured) {
+        if (error instanceof DirectoryError) {
+          return { saved: false, error: error.code, status: error.status };
+        }
+        console.error("l4es.connect: pre-commit failure", error);
+        return { saved: false, error: "internal_error", status: 500, internal: true };
+      }
+      throw error;
+    }
     this.#host.changed(workspace, false, [], null, "none");
-    return { l4es: summary };
+    return structured ? { saved: true, l4es: summary } : { l4es: summary };
   }
 
   /** The binding dropped, its token retired (l4es_retired's trigger) for the worker to give back to L4ES. */
@@ -254,13 +298,20 @@ export class DirectoryCompute {
   /** What deleting a managed station asks of its provider: its names there and the binding's token. */
   async deleting(sub: string, workspace: string, id: string): Promise<{ l4es: L4esAccess }> {
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     if (!this.#db.one("SELECT 1 AS x FROM managed_stations WHERE workspace = ? AND id = ?", workspace, id)) fail(404, "managed_not_found");
-    return { l4es: await this.#usable(workspace) };
+    const l4es = await this.#usable(workspace);
+    // (asked again after the await: role, writability, or the station record may have changed while unsealing)
+    this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
+    if (!this.#db.one("SELECT 1 AS x FROM managed_stations WHERE workspace = ? AND id = ?", workspace, id)) fail(404, "managed_not_found");
+    return { l4es };
   }
 
   /** Its sandbox and volume gone at the provider: the station leaves the workspace, its enrollment and record go. */
   async deleted(sub: string, workspace: string, id: string): Promise<{ ok: true }> {
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     const row = this.#db.one("SELECT enrollment, station FROM managed_stations WHERE workspace = ? AND id = ?", workspace, id);
     if (!row) return { ok: true };
     const stillMember = row.station !== null

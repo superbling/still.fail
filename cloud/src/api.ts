@@ -54,7 +54,7 @@ const STATUS: Record<string, number> = {
   feedback_not_found: 404, unauthorized: 401, invalid_cursor: 400,
   invalid_signature: 401, wrong_relay_kind: 403, too_many_mesh_relays: 409, mesh_registry_capacity: 409, mesh_generation_exhausted: 409, mesh_relay_not_registered: 403, stale_mesh_address: 409, invalid_node: 400, mesh_relay_not_found: 404,
   invalid_target: 400, invalid_move_to: 400, too_many_relays: 429, relay_not_found: 404, invalid_token: 403, wrong_relay: 403, unknown_relay: 400, invalid_secret: 403, not_from_relay: 403, relay_move_forbidden: 403, relay_not_movable: 409, relay_now_required: 409, relay_taken: 409, relay_elsewhere: 409, relay_move_conflict: 409, invalid_request: 400,
-  hub_not_configured: 404, hub_kick_cooldown: 503, l4es_in_use: 409, l4es_not_connected: 409, l4es_unreachable: 409, l4es_not_configured: 503, l4es_misconfigured: 503, l4es_expired: 409, garden_not_started: 409, garden_expired: 409, garden_upgrade_required: 409, garden_access_missing: 409, managed_not_found: 404, hub_not_enabled: 403, invalid_hub_url: 400, invalid_hub_mode: 400, invalid_transport_mode: 400, transport_mode_requires_org: 400, transport_mode_requires_hub: 409, rotation_in_progress: 409,
+  hub_not_configured: 404, hub_kick_cooldown: 503, l4es_in_use: 409, l4es_not_connected: 409, l4es_unreachable: 409, l4es_not_configured: 503, l4es_misconfigured: 503, l4es_expired: 409, garden_not_started: 409, garden_not_connected: 409, garden_expired: 409, garden_upgrade_required: 409, garden_access_missing: 409, managed_not_found: 404, hub_not_enabled: 403, invalid_hub_url: 400, invalid_hub_mode: 400, invalid_transport_mode: 400, transport_mode_requires_org: 400, transport_mode_requires_hub: 409, rotation_in_progress: 409,
   invalid_lock_entries: 400, invalid_moved_return: 400, lock_exists: 409, lock_conflict: 409, lock_fork: 409, lock_does_not_follow: 409, lock_refused: 409, lock_role_required: 409, lock_member_required: 409, lock_station_required: 409, invalid_device: 400, invalid_kind: 400,
 };
 
@@ -228,10 +228,9 @@ export const onTestChannel = new WeakSet<Request>();
 /** What a request's account's object said of its token, asked once a request (index.ts asks first on the test channel). */
 const said = new WeakMap<Request, Promise<Live>>();
 /**
- * The locks' routes (the workspace's lock, the person's own, the devices that came): kept here only for the stations
- * and devices from before the stations carried them (the root AGENTS.md, The cloud is the account system), and counted
- * apart from the account system's requests a minute (account.ts `charge`), which they are not to use up. They go with
- * what they serve.
+ * The locks' routes (the workspace's lock, the person's own, the devices that came): each device reads a lock again
+ * after every change to it, so they are counted on a minute of their own (account.ts `charge`, 360), not to use up the
+ * account system's requests, nor the next change to a lock.
  */
 const LOCK_ROUTE = /^\/v1\/(me\/personal-lock|workspaces\/[^/]+\/(lock(\/.*)?|devices))$/;
 /**
@@ -839,6 +838,7 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
   if (kind === "l4es" && target === "finish" && parts.length === 3 && method === "POST") return directory(() => finishL4esConnect(dir, sub, ws, input, env));
   // The workspace's Monoid Garden binding (garden.ts): device authorization flow and best-effort token revoke on disconnect.
   if (kind === "garden" && parts.length === 2 && method === "DELETE") return directory(() => disconnectGarden(dir, sub, ws));
+  if (kind === "garden" && target === "files" && parts.length === 3 && method === "PUT") return directory(() => dir.gardenFiles(sub, ws, input.files));
   if (kind === "garden" && target === "connect" && parts.length === 3 && method === "POST") return directory(() => beginGardenConnect(dir, sub, ws, env));
   if (kind === "garden" && target === "finish" && parts.length === 3 && method === "POST") return directory(() => finishGardenConnect(dir, sub, ws));
   if (kind === "serverless-stations" && !target && method === "POST") return directory(() => createServerlessStation(dir, sub, ws, input, env));

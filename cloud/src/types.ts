@@ -93,7 +93,7 @@ export interface StationMembershipsEntry { id: string; workspaces: StationMember
 /** rev: the version of what the view says alike to every member (directory.ts `#told`), once a change was told so. */
 export interface WorkspaceL4es { url: string; org_id: number; org_name: string; token_prefix: string; updated_at: number }
 /** Read-only summary of a workspace's connected Monoid Garden binding (never carries secrets). */
-export interface WorkspaceGarden { origin: string; tenant_slug: string; handle: string; updated_at: number }
+export interface WorkspaceGarden { origin: string; tenant_slug: string; handle: string; updated_at: number; /** Whether the chats' attachments are uploaded there, as a manager chose; absent (also from a cloud before it), nobody chose and none are. */ files?: boolean }
 /** A station still.fail runs for the workspace at its connected provider (directory/l4es.ts): `station` once it enrolled. */
 export interface ManagedStationView { id: string; provider: "l4es"; name: string; size: "standard" | "large"; /** Absent for Linux (and from a cloud before macOS ones). */ system?: "macos"; station?: string; /** A create went wrong and what it may have made at L4ES is not deleted yet: delete it again; or its sandbox ended before it joined. */ failed?: true; /** Why it did not join, for the app to say in its words: its sandbox `ended`, is `gone` from L4ES, or its enrollment ran out (`late`). */ failed_code?: "ended" | "gone" | "late"; /** Its sandbox in one line, where L4ES said. */ failed_why?: string; created_at: number }
 

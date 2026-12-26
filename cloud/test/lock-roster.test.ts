@@ -178,3 +178,67 @@ test("a lock turned off holds nothing; a moved chain's members the cloud never r
     await h.close();
   }
 });
+
+test("a linear lock on: addMembers and invitation acceptance refuse conflicting roles for locked pending or returning members", async () => {
+  const h = await harness();
+  try {
+    const { alice, aliceSub, ws, people } = await team(h, ["bob"]);
+    const bob = people.bob!;
+    assert.equal((await alice("POST", `/v1/workspaces/${ws}/members`, { role: "member", emails: ["dan@example.test"] })).status, 200);
+
+    const lock = chain(alice, aliceSub, ws);
+    await lock.begin({});
+    await lock.add("member", { sub: bob.sub, email: "bob@example.test", role: "member" });
+    await lock.add("member", { sub: "pending:dan@example.test", email: "", role: "member" });
+
+    const addedRoleOf = async (email: string) =>
+      ((await (await alice("GET", `/v1/workspaces/${ws}`)).json()) as any).added.find((a: any) => a.email === email)?.role;
+
+    // Re-adding a locked pending email with a different role fails atomically without adding other batch entries.
+    assert.deepEqual(
+      await said(await alice("POST", `/v1/workspaces/${ws}/members`, { role: "admin", emails: ["fresh@example.test", "dan@example.test"] })),
+      [409, "lock_role_required"],
+    );
+    assert.equal(await addedRoleOf("dan@example.test"), "member");
+    assert.equal(await addedRoleOf("fresh@example.test"), undefined);
+
+    // Matching the signed lock role still succeeds; signing the new role first then permits updating added.role.
+    assert.equal((await alice("POST", `/v1/workspaces/${ws}/members`, { role: "member", emails: ["dan@example.test"] })).status, 200);
+    await lock.add("member", { sub: "pending:dan@example.test", email: "", role: "admin" });
+    assert.equal((await alice("POST", `/v1/workspaces/${ws}/members`, { role: "admin", emails: ["dan@example.test"] })).status, 200);
+    assert.equal(await addedRoleOf("dan@example.test"), "admin");
+
+    // Brand-new emails absent from the lock can still be added as admin so the client can sign them next.
+    assert.equal((await alice("POST", `/v1/workspaces/${ws}/members`, { role: "admin", emails: ["newcomer@example.test"] })).status, 200);
+    assert.equal(await addedRoleOf("newcomer@example.test"), "admin");
+
+    // Bob leaves by himself while still held in the linear lock as a member.
+    assert.equal((await bob.as("DELETE", `/v1/workspaces/${ws}/members/${bob.sub}`)).status, 200);
+    assert.equal(await roleOf(alice, ws, bob.sub), undefined);
+
+    // Re-adding Bob or letting Bob accept an invitation at a role the lock does not sign is refused.
+    assert.deepEqual(
+      await said(await alice("POST", `/v1/workspaces/${ws}/members`, { role: "admin", emails: ["bob@example.test"] })),
+      [409, "lock_role_required"],
+    );
+    assert.equal(await roleOf(alice, ws, bob.sub), undefined);
+
+    const adminLink = (await (await alice("POST", `/v1/workspaces/${ws}/invitations`, { role: "admin" })).json()) as any;
+    const adminDirect = (await (await alice("POST", `/v1/workspaces/${ws}/invitations`, { role: "admin", email: "bob@example.test" })).json()) as any;
+    assert.deepEqual(await said(await bob.as("POST", "/v1/invitations/accept", { token: adminLink.token })), [409, "lock_role_required"]);
+    assert.deepEqual(await said(await bob.as("POST", `/v1/invitations/${adminDirect.id}/accept`)), [409, "lock_role_required"]);
+    assert.equal(await roleOf(alice, ws, bob.sub), undefined);
+    assert.equal((await bob.as("POST", "/v1/invitations/preview", { token: adminLink.token })).status, 200);
+    assert.equal((await bob.as("POST", "/v1/invitations/preview", { token: adminDirect.token })).status, 200);
+
+    // Accepting or re-adding at the signed lock role succeeds; signing admin first also allows rejoining as admin.
+    assert.equal((await alice("POST", `/v1/workspaces/${ws}/members`, { role: "member", emails: ["bob@example.test"] })).status, 200);
+    assert.equal(await roleOf(alice, ws, bob.sub), "member");
+    assert.equal((await bob.as("DELETE", `/v1/workspaces/${ws}/members/${bob.sub}`)).status, 200);
+    await lock.add("member", { sub: bob.sub, email: "bob@example.test", role: "admin" });
+    assert.equal((await bob.as("POST", "/v1/invitations/accept", { token: adminLink.token })).status, 200);
+    assert.equal(await roleOf(alice, ws, bob.sub), "admin");
+  } finally {
+    await h.close();
+  }
+});

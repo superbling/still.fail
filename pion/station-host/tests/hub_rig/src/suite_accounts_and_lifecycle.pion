@@ -246,8 +246,8 @@ fn suite_runner_takeup_responsive(w : World) -> Unit {
 }
 
 // 12. agent-start-errors.test.ts (cut-off restart recovery):
-// - Non-update restart ends in-flight undeclared turn as aborted ("other: cut off by restart"), does NOT auto-spawn,
-//   posts restart notice, and Command::Retry resumes cleanly;
+// - Non-update restart ends in-flight undeclared turn as aborted ("other: cut off by restart") and goes on with it by
+//   itself, once, its chat told so;
 // - Cut-off turn that already declared `all_done` keeps declared='all_done' and posts NO restart-interrupted notice!
 fn suite_agent_start_errors_restart(w : World) -> Unit {
   scope(w, fn(s : Scope) -> Unit {
@@ -264,22 +264,24 @@ fn suite_agent_start_errors_restart(w : World) -> Unit {
     let _ = rig.mcp_ok(t2.credential, "chat_state", base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("finished"))]))
 
     // Simulate an abrupt crash: stop rig1, then restore the exact DB state left by a crash
-    // (`turns.ended_at IS NULL, outcome IS NULL` and `sessions.running = 1`, no handover.json)
+    // (`turns.ended_at IS NULL, outcome IS NULL`, about no notice of a stop, and `sessions.running = 1`, no handover.json)
     // so `rig2`'s startup recovery exercises `adopt_turn.pion::end_cut_off`!
     let dir = rig.data
     rig.stop_keep_dir()
     let _ = (station_jobs::sys_fs().remove_file)(dir + "/run/handover.json")
     let crash_db = match sql_db::Db::attach(dir + "/stillfail.db", 5000) { Ok(d) => d; Err(e) => panic(e.message) }
-    let _ = crash_db.run("UPDATE turns SET ended_at=NULL, outcome=NULL, detail=NULL WHERE session_key IN (?1, ?2)", [base_codec::json_str(k1), base_codec::json_str(k2)])
+    let _ = crash_db.run("UPDATE turns SET ended_at=NULL, outcome=NULL, detail=NULL, about_n=NULL WHERE session_key IN (?1, ?2)", [base_codec::json_str(k1), base_codec::json_str(k2)])
     let _ = crash_db.run("UPDATE sessions SET running=1 WHERE key IN (?1, ?2)", [base_codec::json_str(k1), base_codec::json_str(k2)])
     crash_db.close()
 
-    // Reopen actor over same DB: cut-off turns are settled cleanly, no auto-spawn!
+    // Reopen actor over same DB: the one that said nothing goes on by itself, the one done does not.
     let rig2 = HubTestRig::start_in_dir(w, s, dir)
-    rig_assert(rig2.try_wait_turn(timeout_ms=80L).is_none(), "non-update restart must NOT auto-spawn cut-off turns")
+    let on = rig2.wait_turn()
+    rig_assert(on.key == k1 && on.prompt.contains("restarted while you were in the middle of a turn"), "the undeclared one goes on: " + on.key)
+    rig_assert(rig2.try_wait_turn(timeout_ms=80L).is_none(), "a turn that said all_done must NOT go on")
 
     let db = rig2.db()
-    let r1 = match db.first("SELECT outcome, declared, ended_at FROM turns WHERE session_key=?1 ORDER BY started_at DESC LIMIT 1", [base_codec::json_str(k1)]) {
+    let r1 = match db.first("SELECT outcome, declared, ended_at FROM turns WHERE session_key=?1 AND kind='message' ORDER BY started_at DESC LIMIT 1", [base_codec::json_str(k1)]) {
       Ok(Some(r)) => r
       _ => panic("missing k1 turn")
     }

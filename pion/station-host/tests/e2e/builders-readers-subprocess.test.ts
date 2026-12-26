@@ -1,7 +1,8 @@
 // Real-binary Pion subprocess contract suite for `stillfail-pion`:
 // - reader-contract-builders.test.ts (empty stdin exit 0, missing DB non-zero exit, archive-marks first-batch done:false, >16 MiB lines)
 // - reader-contract-packed.test.ts (empty stdin exit 0, live pipe pipelining, exact seek table bytes, workspace.pack + workspace.file found:true, >16 MiB framing)
-// - reader-contract-stdio.test.ts (ready numeric loadedMs, checkpoint binary body, true mid-UTF-8 & >128 KiB pipelining, exact SIGTERM, strict parser)
+// - reader-contract-stdio.test.ts (ready numeric loadedMs, checkpoint binary body, true mid-UTF-8 & >128 KiB pipelining, exact SIGTERM, strict parser;
+//   one process that goes on: a checkpoint of a database it cannot open answered 500 and the next ones done once it can, and malformed asks answered as such)
 // - builders-stateful.test.ts (live OS SIGKILL mid-batch restart 0-diff including sqlite_master type/name/sql, exact table set & meta/epoch/token)
 // - builders-requested.test.ts (exact exit code 1 on startup failure, cc-index top-level dispatch error, live twin-run 0-diff parity)
 // - builders-permit.test.ts (live --builder turn-counts & said Permit interleaving, empty Permit reply != EOF, cancel, zero extra/trailing frames)
@@ -10,7 +11,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -506,6 +507,85 @@ test("subprocess(reader-contract-stdio): ready numeric loadedMs/openedMs, checkp
       } finally {
         await pTerm.kill();
       }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/// An error's frame, a line alone (no bytes after it): what it says, but for the times a slow reader may put beside it.
+function assertErrorFrame(frame: any, expected: Record<string, unknown>): void {
+  const { readerUs, readerCpuUs, ...error } = frame;
+  if (readerUs !== undefined) assert.ok(Number.isSafeInteger(readerUs) && readerUs >= 200_000, `readerUs is said of a slow answer alone, got ${readerUs}`);
+  if (readerCpuUs !== undefined) assert.ok(readerUs !== undefined && Number.isSafeInteger(readerCpuUs) && readerCpuUs >= 0, `readerCpuUs beside readerUs, got ${readerCpuUs}`);
+  assert.deepEqual(error, expected);
+}
+
+/// A checkpoint asked of `p` and done: its answer's bytes, the three counts SQLite gives.
+async function assertCheckpointed(p: LineChild, id: number): Promise<void> {
+  const head = await p.askJson({ id, op: "checkpoint", args: {}, lang: "en", names: [], processes: [], clientKeys: [] });
+  assert.equal(head.id, id);
+  assert.ok(typeof head.bytes === "number" && head.bytes > 0, `checkpoint must return bytes-framed header, got ${JSON.stringify(head)}`);
+  const body = await p.nextBytes(head.bytes);
+  assert.notEqual(body, null, "checkpoint binary body must be complete");
+  assert.deepEqual(Object.keys(JSON.parse(body!.toString("utf8"))).sort(), ["busy", "checkpointed", "log"]);
+}
+
+test("subprocess(reader-contract-stdio): a checkpoint of a database that cannot be opened is a 500, and the same process does the next ones once it can", async () => {
+  const bin = resolvePionReader();
+  const dir = freshDir("sf-sub-reopen-");
+  try {
+    const path = join(dir, "stillfail.db");
+    const saved = join(dir, "saved.db");
+    seedMinimalStationDb(path).close();
+    renameSync(path, saved);
+    mkdirSync(path); // (a directory in its place: SQLite cannot open it)
+    const p = new LineChild(bin, ["--data", dir]);
+    try {
+      assertReadyMessage(JSON.parse((await p.nextLine())!));
+      const refused = await p.askJson({ id: 1, op: "checkpoint", args: {} });
+      assert.equal(refused.id, 1);
+      assert.equal(refused.status, 500);
+      assert.equal(typeof refused.error, "string");
+      assert.equal(refused.bytes, undefined, "an error's frame has no bytes after it");
+      rmSync(path, { recursive: true });
+      renameSync(saved, path);
+      for (const id of [2, 3]) await assertCheckpointed(p, id);
+      const ex = await p.finish();
+      assert.equal(ex.code, 0, "data reader exits 0 on EOF");
+      assertNoExtraOutput(ex, "data reader reopened");
+    } finally {
+      await p.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("subprocess(reader-contract-stdio): invalid JSON and malformed asks are answered as such, and the same process goes on", async () => {
+  const bin = resolvePionReader();
+  const dir = freshDir("sf-sub-malformed-");
+  try {
+    seedMinimalStationDb(join(dir, "stillfail.db")).close();
+    const p = new LineChild(bin, ["--data", dir]);
+    const said = async (line: string) => {
+      p.writeRaw(`${line}\n`);
+      return JSON.parse((await p.nextLine())!);
+    };
+    try {
+      assertReadyMessage(JSON.parse((await p.nextLine())!));
+      const broken = await said("{broken json");
+      assert.match(String(broken.error), /^not JSON:/);
+      assertErrorFrame(broken, { id: null, status: 400, error: broken.error });
+      assertErrorFrame(await said('{"id": 301, "args": {}}'), { id: 301, status: 400, error: "no op" });
+      assertErrorFrame(await said("[1, 2, 3]"), { id: null, status: 400, error: "no op" });
+      assertErrorFrame(await said('{"id": 302, "op": "doesNotExist", "args": {}}'), { id: 302, status: 500, error: "no read doesNotExist" });
+      await assertCheckpointed(p, 303);
+      const ex = await p.finish();
+      assert.equal(ex.code, 0, "data reader exits 0 on EOF");
+      assertNoExtraOutput(ex, "data reader malformed asks");
+    } finally {
+      await p.kill();
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

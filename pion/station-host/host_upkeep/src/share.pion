@@ -40,12 +40,12 @@ pub enum ShareMsg {
   Unlend(String,String,Bool,Bool,Channel[Bool])
   // A profile's host moved to a station (`share_take.pion`): the profile, the station, the workspace the move is of;
   // told its id there and its share.
-  MoveHost(String,String,String,Channel[Result[(String,String),String]],String)
+  MoveHost(String,String,String,host_runtime::WaitChan[Result[(String,String),String]],String)
   Changed
   // A copy's check and allowance asked of its host (`share.status`, share_status.pion): profile, recheck, restricted, reply.
-  Status(String,Bool,String,Channel[Result[String,String]])
+  Status(String,Bool,String,host_runtime::WaitChan[Result[String,String]])
   // Copy `profile`'s Gemini Team account tried now by its host, as a person asks (share_team_limits.pion).
-  TeamTry(String,Channel[Result[String,String]])
+  TeamTry(String,host_runtime::WaitChan[Result[String,String]])
   // A profile of this station's own whose copies are to ask again what its host knows of its account.
   StatusUpdated(String)
   // Where the sessions actor takes the copies placed anew (local id and host status), woken as `Sessions` says.
@@ -53,10 +53,10 @@ pub enum ShareMsg {
   // Where the sessions actor takes async share events (not_lent, host recovery, incoming host share.status).
   Events(ShareEventQueue)
   // Borrowed Copilot API credential lease (`share.copilotLease`): profile id, rejected token, reply.
-  CopilotLease(String,String,Channel[Result[CopilotLease,String]])
+  CopilotLease(String,String,host_runtime::WaitChan[Result[CopilotLease,String]])
   // Cross-station concurrency slot claim (`share.slotClaim`): profile id, session key, force, reply (JSON text).
   // (the last: the model group it is for, where this station knows of a Team account's limit, share_team_limits.pion)
-  SlotClaim(String,String,String,Bool,Channel[Result[String,String]],String)
+  SlotClaim(String,String,String,Bool,host_runtime::WaitChan[Result[String,String]],String)
   Team(TeamLimits)
   // Cross-station concurrency slot release (`share.slotRelease`): session key.
   SlotRelease(String)
@@ -150,12 +150,12 @@ enum Asked {
   BorrowPolicy(String,String,String,base_codec::Json,Bool,Bool,Channel[Result[LentShare,String]],Option[base_codec::Json])
   // A profile handed to a station to host, its `share.take` asked (`share_take.pion`).
   TakeAsked(HostMove)
-  TakePolicyDescribed(String,String,String,Channel[Result[(String,String),String]],String)
+  TakePolicyDescribed(String,String,String,host_runtime::WaitChan[Result[(String,String),String]],String)
   // A station told where a share that moved went (`share.changed` `host`): the share, the station.
   MovedTold(String,String)
   // A copy's check and allowance asked of its host (`share.status`): (host, reply).
-  Status(String,Channel[Result[String,String]])
-  CopilotLeaseAsked(String,String,Int,Int64,Channel[Result[CopilotLease,String]])
+  Status(String,host_runtime::WaitChan[Result[String,String]])
+  CopilotLeaseAsked(String,String,Int,Int64,host_runtime::WaitChan[Result[CopilotLease,String]])
   CopilotInvalidated
   SlotPushed(String,String)
   SlotClaimed(Int64)
@@ -290,9 +290,9 @@ pub fn ShareHandle::start(w : World, s : Scope, data : String, plane : host_mesh
   let made : Result[host_runtime::Mailbox[SkillWatch],String] = host_runtime::Mailbox::new(64)
   let watch = match made { Ok(m) => Some(m); Err(_) => None }
   let h = ShareHandle::{skill_watch:watch,input:input,peers:host_mesh::PeerQueue::new(),answers:host_mesh::ReplyQueue::new(128),roster_latch:host_mesh::RosterLatch::new(),roster_pending:AtomicInt::new(0), local_active_latch: host_mesh::RosterLatch::new(), local_active_pending: AtomicInt::new(0),seen:Mutex::new(Map::new()),agy:AgyRenewer::start(w,s,input,data),copilot_exchanger:CopilotExchanger::start(w,s,data,input),local_active:Mutex::new(Map::new()),slots_view:Mutex::new(Map::new()),slot_freed:AtomicInt::new(0)}
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("share_peers", fn() -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else if !h.input.send(Peer(r)) { break }; None => break } } }) })
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("share_answers", fn() -> Unit { while true { match h.answers.recv() { Some(r) => { if !h.input.send(Heard(r)) { break } }; None => break } } }) })
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("share_rosters", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "share_peers", fn(s : Scope) -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else if !h.input.send(Peer(r)) { break }; None => break } } }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "share_answers", fn(s : Scope) -> Unit { while true { match h.answers.recv() { Some(r) => { if !h.input.send(Heard(r)) { break } }; None => break } } }) })
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "share_rosters", fn(s : Scope) -> Unit {
     while h.roster_latch.wait() {
       if h.roster_pending.fetch_add(1) == 0 {
         if !h.input.send(ShareMsg::Changed) { break }
@@ -301,7 +301,7 @@ pub fn ShareHandle::start(w : World, s : Scope, data : String, plane : host_mesh
   }) })
   h.forward_local_active(s)
   let ready : Channel[Bool] = Channel::new(1)
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("share", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "share", fn(s : Scope) -> Unit {
     let (loaded_pool, pool_err) = load_pool_checked(Some(w),data)
     let sharing = Sharing::{data:data,plane:plane,answers:h.answers,state:load_state(Some(w),data),rosters:no_rosters(),rosters_unreadable:false,asks:Map::new(),next:0L,passing:false,again:false,outstanding:0,pending:false,retry_at:-1L,retry_ms:SHARE_RETRY_MS,checked:Map::new(),gens:Map::new(),lending:Lending::new(),agy:h.agy,sessions:None,auto_said:"",auto_untold:Map::new(),auto_told:Map::new(),auto_peers_checked:Map::new(),auto_peers_gen:Map::new(),auto_describing:Map::new(),seen:h.seen,statuses:None,copilot_leases:CopilotLeases::new(),copilot_exchanger:h.copilot_exchanger,borrowed_copilot:BorrowedCopilotLeases::new(),slots:SlotBook::new(),local_active:h.local_active,slots_view:h.slots_view,slot_freed:h.slot_freed,skill_watch:watch,watched:Map::new(),sel:ShareSelectors::new(),pool:loaded_pool,pool_read_error:pool_err,pool_untold:Map::new(),pool_retry_ms:SHARE_RETRY_MS,pool_retry_at:0L,pool_c:PoolConsumer::new(),status_db:None,pool_moves_inflight:Map::new(),pool_move_retries:Map::new()}
     match sharing.pool_read_error {
@@ -330,7 +330,7 @@ pub fn ShareHandle::start(w : World, s : Scope, data : String, plane : host_mesh
 // Only this forwarder waits for space in the mailbox. The sessions actor publishes the latest counts.
 fn ShareHandle::forward_local_active(self : ShareHandle, s : Scope) -> Unit {
   let h = self
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("share_local_active", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "share_local_active", fn(s : Scope) -> Unit {
     while h.local_active_latch.wait() {
       if h.local_active_pending.fetch_add(1) == 0 {
         if !h.input.send(ShareMsg::LocalActiveChanged) { break }

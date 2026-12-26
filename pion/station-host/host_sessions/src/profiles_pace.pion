@@ -5,9 +5,11 @@ import "builders_usage"
 import "crypto"
 import "host_http"
 import "host_mesh"
+import "host_plugins"
 import "host_runtime"
 import "host_shim"
 import "host_upkeep"
+import "host_vault"
 import "js_json"
 import "sql_db"
 import "station_common"
@@ -673,6 +675,8 @@ fn driver_profile_of_json(entry : base_codec::Json) -> station_drivers::Profile 
     ..base,
     acp: station_drivers::acp_spec(prop(p,"acp")),
     models: string_items(prop(p, "models")),
+    disabled_runtimes: string_items(prop(p, "disabledRuntimes")),
+    runtime_order: string_items(prop(p, "runtimeOrder")),
     allowed_models: station_drivers::profile_allowed_models(p),
     models_off_here: station_drivers::profile_models_off_here(p),
     borrowed: is_borrowed(p),
@@ -687,6 +691,15 @@ fn driver_profile_of_json(entry : base_codec::Json) -> station_drivers::Profile 
   }
 }
 
+fn supported_profile_runtimes_of(p : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  for rk in station_drivers::supported_profile_runtimes(driver_profile_of_json(p)) {
+    let s = station_drivers::runtime_kind_to_str(rk)
+    if !out.contains(s) { out.push(s) }
+  }
+  out
+}
+
 fn resolved_profile_runtimes(p : base_codec::Json) -> Array[String] {
   let out : Array[String] = []
   for rk in station_drivers::profile_runtimes(driver_profile_of_json(p)) {
@@ -694,6 +707,34 @@ fn resolved_profile_runtimes(p : base_codec::Json) -> Array[String] {
     if !out.contains(s) { out.push(s) }
   }
   out
+}
+
+// Effective enabled runtimes for a raw config profile JSON entry, applying `disabledRuntimes` and `runtimeOrder`
+// even when legacy `runtimes` is present, and never falling back to `runtime` when all supported runtimes are disabled.
+fn effective_profile_runtimes(p : base_codec::Json) -> Array[String] {
+  let raw_legacy = string_items(prop(p, "runtimes"))
+  if raw_legacy.length() > 0 {
+    let disabled = string_items(prop(p, "disabledRuntimes"))
+    let order = string_items(prop(p, "runtimeOrder"))
+    let enabled : Array[String] = []
+    for r in raw_legacy {
+      if r != "" && !disabled.contains(r) && !enabled.contains(r) { enabled.push(r) }
+    }
+    if order.length() == 0 || enabled.length() <= 1 { return enabled }
+    let out : Array[String] = []
+    for r in order {
+      if enabled.contains(r) && !out.contains(r) { out.push(r) }
+    }
+    for r in enabled {
+      if !out.contains(r) { out.push(r) }
+    }
+    return out
+  }
+  let derived = resolved_profile_runtimes(p)
+  if derived.length() > 0 { return derived }
+  if supported_profile_runtimes_of(p).length() > 0 { return [] }
+  let r = field(p, "runtime")
+  if r != "" && !string_items(prop(p, "disabledRuntimes")).contains(r) { [r] } else { [] }
 }
 
 // P1-1 & P1-2 R5: Reuse `station_drivers::protocol_from_str` & `station_drivers::profile_runtimes` (no hand-written provider tables).
@@ -814,7 +855,12 @@ fn unnamed_profile_label(words : host_upkeep::Words, runtime : String, kind : St
   }
 }
 
-fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
+fn ProfileCreateJob::run(
+  self : ProfileCreateJob,
+  w : World,
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+) -> Unit {
   if host_runtime::cancelled(self.stop) {
     release_profile_slot(self.box, self.ask, self.reserved)
     self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
@@ -864,7 +910,7 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
   if self.runtime == "acp" {
     candidate_fields.push(("acp",prop(body,"acp")))
     match base_codec::json_get(body,"env") { Some(v) => candidate_fields.push(("env",v)); None => () }
-    match generic_probe(w,self.stop,self.data,base_codec::json_obj(candidate_fields)) {
+    match generic_probe(w,self.stop,self.data,base_codec::json_obj(candidate_fields),plugins=plugins,vault=vault,ws=self.ask.viewer.workspace) {
       Ok((agent,check)) => {
         let asked = field(body,"name").trim()
         label = if asked == "" { agent } else { asked }
@@ -1058,7 +1104,7 @@ fn adopt_machine_profile_config(
         ("env", base_codec::json_obj([])),
       ]
       match acp {
-        Some((command, args)) => made_fields.push(("acp", station_drivers::acp_spec_json(station_drivers::AcpSpec::{ builtin: None, command: command, args: args })))
+        Some((command, args)) => made_fields.push(("acp", station_drivers::acp_spec_json(station_drivers::AcpSpec::{ builtin: None, command: command, args: args, plugin: None, config: None })))
         None => made_fields.push(("machine", base_codec::json_bool(true)))
       }
       append_profile_manager_fields(made_fields, body)

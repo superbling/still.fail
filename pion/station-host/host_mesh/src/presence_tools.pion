@@ -91,7 +91,6 @@ fn pending_items_take(xs : ImmArray[(Int64, KeptPresenceProc)], k : Int64) -> (O
 
 pub struct PresenceTools {
   data_dir : String
-  proc_scope : Option[Scope]
   home_override : String
   env_override : Option[Map[String, String]]
   protect_extra : Array[String]
@@ -108,7 +107,6 @@ pub struct PresenceTools {
 
 pub fn PresenceTools::new(
   data_dir : String,
-  proc_scope : Option[Scope] = None,
   home : String = "",
   env : Option[Map[String, String]] = None,
   protect : Array[String] = [],
@@ -117,14 +115,13 @@ pub fn PresenceTools::new(
 ) -> PresenceTools {
   PresenceTools::{
     data_dir: data_dir,
-    proc_scope: proc_scope,
     home_override: home,
     env_override: env,
     protect_extra: protect,
     stopping: AtomicInt::new(0),
     inflight: AtomicInt::new(0),
     ws_gen: 0L,
-    pending_mu: Mutex::new(PendingProcsBox::{ shutting_down: false, reserved: 0, items: [].to_imm() }),
+    pending_mu: Mutex::new(PendingProcsBox::{ shutting_down: false, reserved: 0, items: ImmArray::new() }),
     pending_seq: AtomicInt::new(1),
     procs: Map::new(),
     next_id: 1L,
@@ -224,7 +221,7 @@ fn run_presence_stdin_writer(
       })
     }
     if should_close {
-      pt_proc_close_stdin(h)
+      unsafe { pt_proc_close_stdin(h) }
       break
     }
     match chunk_opt {
@@ -240,14 +237,14 @@ fn run_presence_stdin_writer(
           }
         })
         if !ok {
-          pt_proc_close_stdin(h)
+          unsafe { pt_proc_close_stdin(h) }
           break
         }
       }
       // (nothing to write: woken by the next write, its end, a stop or the child's exit, never on a clock)
       None => {
         if stdin_stop.load() != 0 {
-          pt_proc_close_stdin(h)
+          unsafe { pt_proc_close_stdin(h) }
           break
         }
         let _ = stdin_wake.wait()
@@ -292,8 +289,8 @@ fn run_presence_proc_worker(
       return
     }
   }
-  let pid = pt_proc_pid(h)
-  let stdin_fd = mesh_stdin_writer_of(pid)
+  let pid = unsafe { pt_proc_pid(h) }
+  let stdin_fd = unsafe { mesh_stdin_writer_of(pid) }
   let _ = started.send(Ok(pid))
   let stdin_stop = AtomicInt::new(0)
   // (the writer's thread, so a write under way can be called off on Windows, and whether it has left)
@@ -301,7 +298,7 @@ fn run_presence_proc_worker(
   let writer_done = AtomicInt::new(0)
   scope(w, fn(inner : Scope) -> Unit {
     spawn(inner, fn() -> Unit {
-      writer_thread.store(mesh_io_thread_self())
+      writer_thread.store(unsafe { mesh_io_thread_self() })
       run_presence_stdin_writer(h, stdin_fd, stdin_mu, stdin_wake, stdin_stop)
       writer_done.store(1)
     })
@@ -382,7 +379,7 @@ fn run_presence_proc_worker(
         Ok(None) => {
           kill_mu.unlock()
           if stdout_eof && stderr_eof {
-            let _ = usleep(15000)
+            let _ = unsafe { usleep(15000) }
           }
         }
         Err(_) => {
@@ -403,14 +400,14 @@ fn run_presence_proc_worker(
     stdin_stop.store(1)
     stdin_wake.notify()
     while writer_done.load() == 0 {
-      mesh_io_cancel(writer_thread.load())
+      unsafe { mesh_io_cancel(writer_thread.load()) }
       // timer: a cancelled write's leaving, looked at again (a writer that had not yet begun its write)
-      let _ = usleep(5000)
+      let _ = unsafe { usleep(5000) }
     }
   })
-  mesh_io_thread_close(writer_thread.load())
+  unsafe { mesh_io_thread_close(writer_thread.load()) }
   // Only close the proc handle AFTER `scope(inner)` has joined `run_presence_stdin_writer`.
-  pt_proc_close(h)
+  unsafe { pt_proc_close(h) }
 }
 
 fn proc_out_status(p : KeptPresenceProc) -> (Bool, Option[Int]) {
@@ -455,7 +452,7 @@ pub fn PresenceTools::stop_all(self : PresenceTools, _w : World) -> Unit {
     for i in 0..<box.items.length() {
       drained.push(box.items[i].1)
     }
-    self.pending_mu.set(PendingProcsBox::{ shutting_down: true, reserved: 0, items: [].to_imm() })
+    self.pending_mu.set(PendingProcsBox::{ shutting_down: true, reserved: 0, items: ImmArray::new() })
     self.pending_mu.unlock()
   }
   for p in drained { stop_kept_proc(p) }
@@ -498,6 +495,7 @@ pub fn PresenceTools::dispatch_process_op(
   w : World,
   op : String,
   args : base_codec::Json,
+  proc_scope : Option[Scope] = None,
 ) -> Option[base_codec::Json] {
   if op == "process.list" {
     let items : Array[base_codec::Json] = []
@@ -537,14 +535,14 @@ pub fn PresenceTools::dispatch_process_op(
       Err(err_j) => return Some(err_j)
     }
     let (env_keys, env_vals) = pt_merge_env(self.env_override, env_entries)
-    let sc = match self.proc_scope {
+    let sc = match proc_scope {
       Some(s) => s
       None => return Some(station_devices::dt_err("unavailable", "process scope unavailable"))
     }
     let started : Channel[Result[Int, String]] = Channel::new(1)
     let stdin_mu = Mutex::new(StdinBox::new())
     let stdin_wake = RosterLatch::new()
-    let out_mu = Mutex::new(OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: false, exit_code: None })
+    let out_mu = Mutex::new(OutSnap::{ chunks: ImmArray::new(), base: 0, total: 0, exited: false, exit_code: None })
     let kill_mu = Mutex::new(false)
     spawn(sc, fn() -> Unit {
       run_presence_proc_worker(w, cmd, cwd, env_keys, env_vals, started, stdin_mu, stdin_wake, out_mu, kill_mu)
@@ -748,7 +746,7 @@ pub fn PresenceTools::handle_async(
   ws_gen : Int64,
   inbox : PlaneInbox,
   has_sessions : Bool,
-  station_id : String, remote_id : Option[String] = None,
+  station_id : String, remote_id : Option[String] = None, proc_scope : Option[Scope] = None,
 ) -> Option[base_codec::Json] {
   let cfg_raw = read_tools_config_json(w, self.data_dir)
   let (has_cloud, home_ws, gws) = match cloud.state {
@@ -776,7 +774,7 @@ pub fn PresenceTools::handle_async(
       Ok(v) => v
       Err(err_j) => return Some(err_j)
     }
-    let sc = match self.proc_scope {
+    let sc = match proc_scope {
       Some(s) => s
       None => return Some(station_devices::dt_err("unavailable", "process scope unavailable"))
     }
@@ -845,7 +843,7 @@ pub fn PresenceTools::handle_async(
       let started : Channel[Result[Int, String]] = Channel::new(1)
       let stdin_mu = Mutex::new(StdinBox::new())
       let stdin_wake = RosterLatch::new()
-      let out_mu = Mutex::new(OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: false, exit_code: None })
+      let out_mu = Mutex::new(OutSnap::{ chunks: ImmArray::new(), base: 0, total: 0, exited: false, exit_code: None })
       let kill_mu = Mutex::new(false)
       spawn(sc, fn() -> Unit {
         run_presence_proc_worker(w, cmd, cwd, env_keys, env_vals, started, stdin_mu, stdin_wake, out_mu, kill_mu)
@@ -920,7 +918,7 @@ pub fn PresenceTools::handle_async(
   }
   let context = base_codec::json_get(req_j, "context").unwrap_or(base_codec::json_obj([]))
   let home = pt_home_dir(self.home_override, self.env_override)
-  match self.proc_scope {
+  match proc_scope {
     Some(sc) => {
       if self.inflight.fetch_add(1) >= PRESENCE_MAX_INFLIGHT_TOOLS {
         let _ = self.inflight.fetch_add(-1)

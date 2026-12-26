@@ -89,9 +89,9 @@ sh "$root/pion/station/scripts/ensure-pionc.sh" --with-cc "$work/cc" \
 
 "$@" -std=c11 -O2 "-DMONOID_TUI_VERSION=\"$version\"" -c "$root/pion/tui/packages/monoid_app/native/platform_posix.c" -o "$work/platform.o"
 if [ "$target" = linux-x64 ]; then
-    "$@" -std=c11 -O2 '-D__builtin_cpu_supports(x)=0' -DPION_RT_WITH_MATH -c "$PION_RT_SRC" -o "$work/pion_rt.o"
+    "$@" -std=c11 -O2 '-D__builtin_cpu_supports(x)=0' -DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_SRC" -o "$work/pion_rt.o"
 else
-    "$@" -std=c11 -O2 -DPION_RT_WITH_MATH -c "$PION_RT_SRC" -o "$work/pion_rt.o"
+    "$@" -std=c11 -O2 -DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_SRC" -o "$work/pion_rt.o"
 fi
 
 # Resolve the platform calls with the versioned object before scanning pionc's archive.

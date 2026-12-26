@@ -20,13 +20,16 @@ import "view"
 // the clipboard goes both ways and files picked go onto its machine.
 
 ///|
-/// The fake core's side of a view: what was asked, what the call says next.
+/// The fake core's side of a view: what was asked, what the call says next. A call named in `holds` that `answer` says
+/// nothing of is answered by hand: `held`, as they were asked.
 struct ScreenRig {
   t : ui::Tester
   calls : Array[(String, codec::Json, Option[Bytes])]
   views : Array[((codec::Json, Option[Bytes]) -> Unit, (Result[codec::Json, codec::Json]) -> Unit)]
   cancelled : Array[Int]
   answer : signals::Ref[(String, codec::Json) -> Option[Result[codec::Json, codec::Json]]]
+  holds : signals::Ref[Array[String]]
+  held : Array[(Result[codec::Json, codec::Json]) -> Unit]
   quality : signals::Signal[String]
   bitrate : signals::Signal[Int]
   chroma444 : signals::Signal[Bool]
@@ -46,7 +49,7 @@ struct ScreenRig {
 // moved to 00_init_order_test.pion: rig_h
 
 ///|
-fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform? : Int, until_gone? : Bool, screen? : String, here? : String, h264? : Bool, os? : String, key_map? : String, keep_ctrl? : String, screens? : codec::Json, terminals? : codec::Json, in_tab? : Bool, tab_pads? : Bool, keep_screen? : Bool, net? : codec::Json, comma? : Bool, doing? : signals::Signal[Option[codec::Json]]) -> ScreenRig {
+fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform? : Int, until_gone? : Bool, screen? : String, here? : String, h264? : Bool, os? : String, key_map? : String, keep_ctrl? : String, screens? : codec::Json, terminals? : codec::Json, in_tab? : Bool, tab_pads? : Bool, keep_screen? : Bool, net? : codec::Json, comma? : Bool, doing? : signals::Signal[Option[codec::Json]], said? : (String) -> Option[codec::Json]) -> ScreenRig {
   let w = match w { Some(x) => x, None => 390.0 }
   let h = match h { Some(x) => x, None => 844.0 }
   let dark = match dark { Some(x) => x, None => false }
@@ -77,6 +80,9 @@ fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform?
   let base = sfbase::made_source(topic=fn(name, _) {
     if name == "prefs" {
       Some(codec::Json::Object(collections::ordered_map_new()))
+    } else if (name == "screens" || name == "terminals") && said is Some(says) {
+      // (what the station says of itself as it changes, in the place of `screens` and `terminals`)
+      says(name)
     } else if name == "screens" {
       screens
     } else if name == "terminals" {
@@ -107,10 +113,13 @@ fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform?
   let fps_ = signals::signal(0)
   let key_map_ = signals::signal(key_map)
   let keep_ctrl_ = signals::signal(keep_ctrl)
+  let holds : signals::Ref[Array[String]] = signals::ref_new([])
+  let held : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
   let ask = fn(name : String, params : codec::Json, bytes : Option[Bytes], done : (Result[codec::Json, codec::Json]) -> Unit, fallback : () -> Unit) {
     calls.push((name, params, bytes))
     match (answer.v)(name, params) {
       Some(r) => done(r)
+      None if holds.v.contains(name) => held.push(done)
       None =>
       if name.starts_with("screen.") || name == "drive.upload.part" {
         done(Ok(codec::Json::Null))
@@ -119,7 +128,8 @@ fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform?
       }
     }
   }
-  let src : sfbase::Source = sfbase::Source::{ ..base, asks_terminals: if terminals is Some(_) { fn() { true } } else { base.asks_terminals }, topic_read: fn(name, params) {
+  // (each answer in the window that asked it, as the app's own source has them)
+  let src : sfbase::Source = sfbase::shell_answers(sfbase::Source::{ ..base, asks_terminals: if terminals is Some(_) || said is Some(_) { fn() { true } } else { base.asks_terminals }, topic_read: fn(name, params) {
     let tp = base.topic(name, params).get().snapshot()
     if name == "stations" && os != "" {
       sfbase::Topic::{ ..tp, value: Some(codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([("station", codec::Json::String("ws-1/st-1")), ("host", codec::Json::Object(collections::ordered_map_from_array([("os", codec::Json::String(os))])))]))])) }
@@ -254,7 +264,7 @@ fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform?
     calls.push((name, params, bytes))
     views.push((on_value, done))
     views.length()
-  }, cancel: fn(id) { cancelled.push(id) } }
+  }, cancel: fn(id) { cancelled.push(id) } })
   // the page alone, while it is the stack's top, the presenters over it; left (closed), let go of as the shell lets a
   // page go (screen_left): by a node of the window's tree for each screen on top, which lets it go as it goes
   let t = ui::Tester::new(// (the old frame around the window's tree, its old view put here, in still.fail's theme, as the app's)
@@ -310,6 +320,8 @@ fn screen_rig(w? : Double, h? : Double, dark? : Bool, touch? : String, platform?
     views: views,
     cancelled: cancelled,
     answer: answer,
+    holds: holds,
+    held: held,
     quality: quality_,
     bitrate: bitrate_,
     chroma444: chroma444_,
@@ -4692,8 +4704,7 @@ test "a simulator back after it stopped resets per-boot DebugLogs state, recordi
     d.enrolled.set(Some(true))
     d.pose_asked.set(1)
     d.half_open = true
-    d.shot_said = true
-    d.relaunch_said = "relaunched"
+    d.said.push(("screen.relaunch", "relaunched"))
     d.acted.set("old action")
     d.failed.set("old failure")
     d.buttons_held.set("home", true)
@@ -4701,7 +4712,7 @@ test "a simulator back after it stopped resets per-boot DebugLogs state, recordi
     let mut answered_old = false
     debug_logs_ask(s_logs, d, fn() { answered_old = true })
     if !(log_calls.length() == 1 && log_calls[0].0 == 450.0) { panic(case_ + ": old log ask used after=450") }
-    if !debug_going(d) { panic(case_ + ": recording before stop") }
+    if !d.recording.get() { panic(case_ + ": recording before stop") }
     r.state("away", others=[], message=away_sim_why)
     if case_ == "pressed" {
       r.t.tap_text("重新打开")
@@ -4713,13 +4724,13 @@ test "a simulator back after it stopped resets per-boot DebugLogs state, recordi
     (log_calls[0].1)(Ok(codec::Json::Object(collections::ordered_map_from_array([("next", codec::Json::Number(999.0, Option::None)), ("lines", codec::Json::Array([]))]))))
     if !answered_old { panic(case_ + ": answered callback still fires to keep polling alive") }
     if !(d.after == 0.0) { panic(case_ + ": log cursor reset to 0 and stale reply ignored") }
-    if debug_going(d) { panic(case_ + ": recording button returns to 录屏") }
+    if d.recording.get() { panic(case_ + ": recording button returns to 录屏") }
     if d.settings.untracked() is Some(codec::Json::Object(_)) { panic(case_ + ": settings of before let go of") }
     if d.tidy_bar.untracked() { panic(case_ + ": tidy_bar reset") }
     if !(d.enrolled.untracked() is Option::None) { panic(case_ + ": enrolled reset") }
     if !(d.pose_asked.untracked() == -1 && !d.half_open) { panic(case_ + ": pose reset") }
     if !(d.buttons_held.is_empty()) { panic(case_ + ": buttons_held cleared") }
-    if d.shot_said || d.relaunch_said != "" || d.acted.untracked() != "" || d.failed.untracked() != "" { panic(case_ + ": transient messages cleared") }
+    if !d.said.is_empty() || d.acted.untracked() != "" || d.failed.untracked() != "" { panic(case_ + ": transient messages cleared") }
     // User-chosen panel/tab state and existing lines preserved
     if !(d.tab.untracked() == 1 && d.shown.untracked() && d.lines.untracked().length() == 1 && d.lines.untracked()[0] == old_line) { panic(case_ + ": user choices and lines kept") }
     // Next log ask starts from after=0
@@ -4755,7 +4766,7 @@ test "a simulator back after it stopped has its settings read again where they w
   let late : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
   let kept_call = s.src.call
   let slow : sfbase::Source = sfbase::Source::{ ..s.src, call: fn(name, params, done) { if name == "screen.relaunch" { late.push(done) } else { kept_call(name, params, done) } } }
-  debug_relaunch(ScreenSess::{ ..s, src: slow }, d, "com.example.app", "App")
+  debug_relaunch(ScreenSess::{ ..s, src: slow }, d, "com.example.app", "App", .ToolKey)
   let told = d.told.untracked()
   r.state("away", others=[], message=away_sim_why)
   r.answer.v = fn(name, _) { if name == "screen.settings" { Some(Ok(light)) } else { Option::None } }
@@ -4763,7 +4774,7 @@ test "a simulator back after it stopped has its settings read again where they w
   if asked() != 2 { panic("settings shown are read again as it is back: \{asked()}") }
   if settings::text(d.settings.untracked(), "appearance") != "light" { panic("the settings it has now") }
   late[0](Ok(codec::Json::Null))
-  if d.relaunch_said != "" || d.told.untracked() != told { panic("an answer from before it stopped is not said") }
+  if !d.said.is_empty() || d.told.untracked() != told { panic("an answer from before it stopped is not said") }
   r.live()
   // still starting, its read refused: read again as they show next
   r.state("away", others=[], message=away_sim_why)

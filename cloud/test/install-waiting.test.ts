@@ -304,7 +304,11 @@ async function hearing(context: TestContext, { old = false, silent = false } = {
   const arrived: Record<string, unknown>[] = [];
   const told: { slot: string; install: string; k: number; step: string; reason?: string }[] = [];
   let answered = 0;
-  let look = () => {};
+  const waiters = new Set<() => void>();
+  const cancels = new Set<() => void>();
+  const notify = () => {
+    for (const wake of [...waiters]) wake();
+  };
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (d) => (body += d));
@@ -316,24 +320,60 @@ async function hearing(context: TestContext, { old = false, silent = false } = {
       }
       assert.equal(req.url, "/v1/pair/install");
       told.push(said);
-      look();
+      notify();
       if (silent) return;
       answered++;
       res.end('{"ok":true}');
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  context.after(() => { server.closeAllConnections(); server.close(); });
+  context.after(() => {
+    for (const cancel of [...cancels]) cancel();
+    server.closeAllConnections();
+    server.close();
+  });
   const steps = (run: number) => told.filter((t) => Number(t.install) === run).sort((a, b) => a.k - b.k).map((t) => [t.slot, t.k, t.step, ...(t.reason ? [t.reason] : [])].join(" "));
   return {
     url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
     arrived, told, steps,
     answered: () => answered,
     /** What run `run` said, once it said `count` things. */
-    said: (run: number, count: number) => new Promise<string[]>((resolve) => {
-      look = () => { if (steps(run).length >= count) resolve(steps(run)); };
-      look();
-    }),
+    said: (run: number, count: number) => {
+      const current = steps(run);
+      if (current.length >= count) return Promise.resolve(current);
+      return new Promise<string[]>((resolve, reject) => {
+        const signal = AbortSignal.timeout(10_000);
+        const cleanup = () => {
+          waiters.delete(wake);
+          cancels.delete(onCancel);
+          signal.removeEventListener("abort", onAbort);
+        };
+        const wake = () => {
+          const got = steps(run);
+          if (got.length >= count) {
+            cleanup();
+            resolve(got);
+          }
+        };
+        const onAbort = () => {
+          cleanup();
+          reject(new Error(
+            `timed out waiting for install report run=${run} count=${count}; ` +
+            `arrived=${JSON.stringify(arrived)} told=${JSON.stringify(told)}`,
+          ));
+        };
+        const onCancel = () => {
+          cleanup();
+          reject(new Error(
+            `server closed waiting for install report run=${run} count=${count}; ` +
+            `arrived=${JSON.stringify(arrived)} told=${JSON.stringify(told)}`,
+          ));
+        };
+        waiters.add(wake);
+        cancels.add(onCancel);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    },
   };
 }
 

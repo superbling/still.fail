@@ -416,6 +416,36 @@ test "F-33: claude_transcript_at and claude_bring_transcript verify and link tra
   let (kept_spec, kept_lost) = resolve_claude_resume_spec(w, planned_claude, home)
   debug_assert(!kept_lost, "found cross-cwd transcript must report resume_lost=false")
   debug_assert(kept_spec.args.contains("--resume") && kept_spec.args.contains("sess-moved"), "resolve_claude_resume_spec keeps --resume when transcript exists")
+  // One Claude Code was killed over before it wrote a message down: `--resume` finds no conversation in it.
+  let bare = home + "/projects/" + new_proj + "/sess-bare.jsonl"
+  let queued = "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"{\\\"type\\\":\\\"user\\\"}\",\"sessionId\":\"sess-bare\"}\n"
+  crow.set("runtime_session_id", base_codec::json_str("sess-bare"))
+  let bare_spec = match plan(w, cdb, cdata, cassets, 8080, "", crow, None, true) {
+    Ok((spec, _, _)) => spec
+    Err(e) => panic("plan() failed for Claude bare: " + e)
+  }
+  let user = "{\"type\":\"user\",\"message\":{}}"
+  let long = StringBuilder::new()
+  while long.length() < CLAUDE_BARE_MAX_BYTES.to_int() { long.write_string(queued) }
+  let cases = [
+    ("", true),
+    (queued, true),
+    (queued + user + "\n", false),
+    // (not surely so: its session is kept)
+    (queued + user.slice(0, 20), false),
+    ("{\"type\":\"queue-op", false),
+    (queued + "not json\n", false),
+    (queued + "{\"type\":\"of-a-later-version\"}\n", false),
+    (queued + "{\"content\":1}\n", false),
+    (long.to_string(), false),
+  ]
+  for case in cases {
+    let (text, lost) = case
+    rsd_write(bare, text)
+    let (bare_next, bare_lost) = resolve_claude_resume_spec(w, bare_spec, home)
+    debug_assert(bare_lost == lost && bare_next.args.contains("--resume") != lost, "begun afresh only where it surely holds no message: " + text.slice(0, if text.length() < 200 { text.length() } else { 200 }))
+  }
+  debug_assert(!claude_transcript_bare(home + "/projects/" + new_proj) && !claude_transcript_bare(bare + ".none"), "one not read is taken to hold one")
   crow.set("runtime_session_id", base_codec::json_str("sess-missing"))
   let missing_spec = match plan(w, cdb, cdata, cassets, 8080, "", crow, None, true) {
     Ok((spec, _, _)) => spec
@@ -1538,7 +1568,7 @@ test "F-37: device_use routes whole-station and rig devices without phone fallba
     ])
     let audio_file_path = root + "/sample-bin.mp3"
     debug_assert(station_sys::write_file_atomic(audio_file_path, expected_audio), "write binary audio fixture")
-    let received_audio : Mutex[Array[Bytes]] = Mutex::new([])
+    let received_audio : Mutex[Array[ImmBytes]] = Mutex::new([])
     let mock_http_listen = tcp_listen(w, "127.0.0.1", 0)
     debug_assert(mock_http_listen >= 0, "listen mock device http server")
     let mock_http_port = tcp_local_port(w, mock_http_listen)
@@ -1608,7 +1638,7 @@ test "F-37: device_use routes whole-station and rig devices without phone fallba
                     let _ = host_devices::write_all_bytes_nosig(w, cfd, station_common::bytes_concat_all([hdr, mock_png]), mock_http_stop, 5000)
                   } else if head.starts_with("POST /stream-audio") {
                     let body_part = if sep >= 0 { req_raw.slice(sep + 4, req_raw.length()) } else { Bytes::new(0) }
-                    received_audio.with_lock(fn(a) { a.push(body_part) })
+                    received_audio.with_lock(fn(a) { a.push(body_part.to_imm()) })
                     let body = "{\"ok\":true,\"result\":{\"streamed\":true}}"
                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
                     let _ = host_devices::write_all_bytes_nosig(w, cfd, resp.to_bytes(), mock_http_stop, 5000)
@@ -1762,9 +1792,9 @@ test "F-37: device_use routes whole-station and rig devices without phone fallba
       Ok(sres) => debug_assert(sres.contains("streamed"), "stream-audio reply: " + sres)
       Err(e) => panic("stream-audio failed: " + e)
     }
-    let mut got_audio = Bytes::new(0)
+    let mut got_audio = ImmBytes::new()
     received_audio.with_lock(fn(a) { if a.length() > 0 { got_audio = a[0] } })
-    debug_assert(got_audio == expected_audio, "POST /stream-audio preserved non-UTF-8 and NUL bytes (len=" + got_audio.length().to_string() + ")")
+    debug_assert(got_audio == expected_audio.to_imm(), "POST /stream-audio preserved non-UTF-8 and NUL bytes (len=" + got_audio.length().to_string() + ")")
 
     // Verify local TCP security check refuses link-local target (169.254.169.254:80).
     match connect_local_tcp_device(w, tok, Some(plane), "169.254.169.254", 80) {
@@ -1828,12 +1858,12 @@ test "F-37: device_use routes whole-station and rig devices without phone fallba
 
 fn rsd_bytes(xs : Array[Int]) -> Bytes {
   let n = xs.length()
-  let p = ptr_alloc(n.to_int64())
+  let p = unsafe { ptr_alloc(n.to_int64()) }
   for i in 0..<n {
-    ptr_write_u8(p, i.to_int64(), xs[i])
+    unsafe { ptr_write_u8(p, i.to_int64(), xs[i]) }
   }
-  let out = bytes_from_ptr(p, n)
-  ptr_free(p)
+  let out = unsafe { bytes_from_ptr(p, n) }
+  unsafe { ptr_free(p) }
   out
 }
 
@@ -2115,7 +2145,7 @@ test "F-37 Wave1: P0-1 dual-session process gate, P0-2 rig detach/held revocatio
     let dead_stop = host_runtime::CancelToken::new()
     host_runtime::cancel(dead_stop)
     let tunnels = LocalDeviceTunnels::new()
-    let fail_res = tunnels.open(w, s, dead_stop, None, data, root, "sess-a", "ws-w1", "dev-dead", "Dead", "tcp", "127.0.0.1:9", 0, [].to_imm())
+    let fail_res = tunnels.open(w, s, dead_stop, None, data, root, "sess-a", "ws-w1", "dev-dead", "Dead", "tcp", "127.0.0.1:9", 0, ImmArray::new())
     debug_assert(fail_res.is_err(), "cancelled stop must fail LocalDeviceTunnels::open")
     debug_assert(tunnels.port("sess-a", "dev-dead").is_none(), "failed open must not publish port")
 
@@ -2304,7 +2334,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     })
     let whole_body = "{\"id\":\"dev-whole-tcp\",\"name\":\"Lab TCP\",\"kind\":\"tcp\",\"target\":\"127.0.0.1:" + echo_port.to_string() + "\",\"owner\":\"lin\"}"
     debug_assert(db.run("INSERT INTO devices(id, ws, body) VALUES('dev-whole-tcp', 'ws-w2', ?1)", [base_codec::json_str(whole_body)]).is_ok(), "insert whole tcp")
-    let whole_port = match tunnels.open(w, s, tok, None, data, root, "sess-w2", "ws-w2", "dev-whole-tcp", "Lab TCP", "tcp", "127.0.0.1:" + echo_port.to_string(), 0, [].to_imm(), svc=Some(svc), check_process_owner=false) {
+    let whole_port = match tunnels.open(w, s, tok, None, data, root, "sess-w2", "ws-w2", "dev-whole-tcp", "Lab TCP", "tcp", "127.0.0.1:" + echo_port.to_string(), 0, ImmArray::new(), svc=Some(svc), check_process_owner=false) {
       Ok(p) => p
       Err(e) => panic("open whole tcp tunnel: " + e)
     }
@@ -2327,7 +2357,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
       tcp_close(w, cfd2)
     }
     debug_assert(
-      tunnels.open(w, s, tok, None, data, root, "sess-w2", "ws-w2", "dev-whole-tcp", "Lab TCP", "tcp", "127.0.0.1:" + echo_port.to_string(), 0, [].to_imm(), svc=Some(svc), check_process_owner=false).is_err(),
+      tunnels.open(w, s, tok, None, data, root, "sess-w2", "ws-w2", "dev-whole-tcp", "Lab TCP", "tcp", "127.0.0.1:" + echo_port.to_string(), 0, ImmArray::new(), svc=Some(svc), check_process_owner=false).is_err(),
       "P0: reopening deleted whole-station device must be refused",
     )
     host_runtime::cancel(echo_stop)
@@ -2398,7 +2428,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     let shot_job = DeviceControlJob::{
       data: data,
       assets: root,
-      device: DeviceControlTarget::AndroidTv("tv-1", "ws-w2", "127.0.0.1:5555", [].to_imm()),
+      device: DeviceControlTarget::AndroidTv("tv-1", "ws-w2", "127.0.0.1:5555", ImmArray::new()),
       directory: shot_dir,
       action: "screenshot",
       payload: "{}",
@@ -2517,7 +2547,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     let open_out : Channel[Result[Int, String]] = Channel::new(1)
     spawn(s, fn() -> Unit {
       let r = tunnels.open(
-        w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier", "Barrier", "tcp", "127.0.0.1:9", 0, [].to_imm(),
+        w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier", "Barrier", "tcp", "127.0.0.1:9", 0, ImmArray::new(),
         check_process_owner=false,
         test_before_publish=Some(fn() -> Unit {
           let _ = entered.send(true)
@@ -2536,7 +2566,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     debug_assert(tunnels.port("sess-barrier", "dev-barrier").is_none(), "P1-4: no orphan port published after archive")
     // Stale expected_gen also rejected immediately.
     debug_assert(
-      tunnels.open(w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier", "Barrier", "tcp", "127.0.0.1:9", 0, [].to_imm(), check_process_owner=false, expected_gen=Some((0L, 0L))).is_err(),
+      tunnels.open(w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier", "Barrier", "tcp", "127.0.0.1:9", 0, ImmArray::new(), check_process_owner=false, expected_gen=Some((0L, 0L))).is_err(),
       "P1-4: stale expected_gen refused",
     )
     // close(session, Some(device_id)) during open prevents orphan port.
@@ -2545,7 +2575,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     let open_out_one : Channel[Result[Int, String]] = Channel::new(1)
     spawn(s, fn() -> Unit {
       let r = tunnels.open(
-        w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier", "Barrier", "tcp", "127.0.0.1:9", 0, [].to_imm(),
+        w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier", "Barrier", "tcp", "127.0.0.1:9", 0, ImmArray::new(),
         check_process_owner=false,
         test_before_publish=Some(fn() -> Unit {
           let _ = entered_one.send(true)
@@ -2568,7 +2598,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     let open_out_all : Channel[Result[Int, String]] = Channel::new(1)
     spawn(s, fn() -> Unit {
       let r = tunnels.open(
-        w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier-all", "BarrierAll", "tcp", "127.0.0.1:9", 0, [].to_imm(),
+        w, s, tok, None, data, root, "sess-barrier", "ws-w2", "dev-barrier-all", "BarrierAll", "tcp", "127.0.0.1:9", 0, ImmArray::new(),
         check_process_owner=false,
         test_before_publish=Some(fn() -> Unit {
           let _ = entered_all.send(true)
@@ -2587,7 +2617,7 @@ test "F-37 Wave2: P0 whole-device cut, P1-1 cancel & kind-change, P1-2 rig tunne
     debug_assert(tunnels.port("sess-barrier", "dev-barrier-all").is_none(), "P1-4: no orphan port after close_all")
 
     // P2-2: Real OS reactor.add failure (EBADF on closed listen_fd) fails cleanly and publishes no port.
-    match tunnels.open(w, s, tok, None, data, root, "sess-ebadf", "ws-w2", "dev-ebadf", "BadFD", "tcp", "127.0.0.1:9", 0, [].to_imm(), check_process_owner=false, test_close_fd_before_add=true) {
+    match tunnels.open(w, s, tok, None, data, root, "sess-ebadf", "ws-w2", "dev-ebadf", "BadFD", "tcp", "127.0.0.1:9", 0, ImmArray::new(), check_process_owner=false, test_close_fd_before_add=true) {
       Err(msg) => debug_assert(msg.contains("reactor add failed"), "P2-2: real reactor.add failure reported: " + msg)
       Ok(_) => panic("P2-2: expected real reactor.add failure")
     }

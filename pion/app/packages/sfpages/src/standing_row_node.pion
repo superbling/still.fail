@@ -1,3 +1,4 @@
+import "core_bus"
 import "hostapi"
 import "sf"
 import "sfbase"
@@ -32,11 +33,12 @@ enum StandingFace {
 enum StandingAct {
   Call(String, String, String)
   Install(sfbase::Install)
-  Software(sfbase::NoticeSoftware)
+  Software(core_bus::TypedNoticeSoftware)
   Profile(String)
   Elsewhere(String)
   Move(String, Bool)
   Dismiss(String)
+  DismissFailure(String)
 }
 
 ///|
@@ -49,6 +51,7 @@ fn StandingAct::words(self : StandingAct) -> String {
     .Elsewhere(words) => words
     .Move(words, _) => words
     .Dismiss(words) => words
+    .DismissFailure(_) => sf::t("web-main.attention.dismiss")
   }
 }
 
@@ -132,19 +135,19 @@ fn standing_left_words(left : Double, seconds : Option[(Int) -> String], minutes
 }
 
 ///|
-/// What a row's clock says at `now` (StandingClock); once it is there, that it waits its turn to try, the quota's own
-/// said no more.
+/// What a row's clock says at `now` (StandingClock), nothing once that is past; but of a retry that it tries now, for as
+/// long as that may take to show (standing_due_for).
 fn standing_clock_words(clock : StandingClock, now : Double) -> String {
   let n = fn(x : Int) { x.to_string() }
   match clock {
     .NoClock => ""
     .Retries(at) => {
-      if at <= now { return sf::t("web-main.chat.standing.retryDue") }
+      if at <= now { return if now - at < standing_due_for { sf::t("web-main.chat.standing.retryDue") } else { "" } }
       let minutes = fn(m : Int) { sf::t("web-main.chat.standing.retryMinutes", args=[("n", n(m))]) }
       standing_left_words(at - now, Some(fn(s) { sf::t("web-main.chat.standing.retrySeconds", args=[("n", n(s))]) }), minutes, fn(h, m) { minutes(h * 60 + m) }, fn(d, h) { minutes((d * 24 + h) * 60) })
     }
     .GoesOn(at) => {
-      if at <= now { return sf::t("web-main.chat.standing.retryDue") }
+      if at <= now { return "" }
       standing_left_words(at - now, Option::None, fn(m) { sf::t("web-main.chat.standing.resumeMinutes", args=[("m", n(m))]) }, fn(h, m) { sf::t("web-main.chat.standing.resumeHours", args=[("h", n(h)), ("m", n(m))]) }, fn(d, h) { sf::t("web-main.chat.standing.resumeDays", args=[("d", n(d)), ("h", n(h))]) })
     }
     .Refills(at) => {
@@ -177,12 +180,53 @@ fn standing_title_look(ring : StandingRing) -> ui::TextStyle {
 }
 
 ///|
-/// The mark of row `s` in `v`, in its ring (StandingRing) as an agent at work wears its picture (working_said_node), as
-/// tall as the row's first line stands.
+/// How far over its baseline the middle of the ink of `words` is, said in `look` in `v`: of Chinese, Japanese and Korean by
+/// their own letters in the font that says them, which one system's has lower than another's; else, and where the host
+/// does not say how they stand, as words are centred anywhere (ui::ink_middle).
+fn standing_ink_middle(v : view::View, words : String, look : ui::TextStyle) -> Double {
+  let l = ui::style_words(look)
+  let size = ui::sp_at(v.words_scale(), l.size)
+  // (those letters alone, all as tall as their font has them: no bracket or stop, no Latin letter's tail)
+  let own = StringBuilder()
+  let mut at = 0
+  while at < words.length() {
+    let (c, next) = utf16::cursor_step(words, at)
+    if c.to_int() >= 0x3040 && c.to_int() <= 0xFAFF { own.write_char(c) }
+    at = next
+  }
+  let letters = own.to_string()
+  // (seven numbers a letter, the fifth and the seventh its ink's edges, down from the baseline: hostapi's)
+  let edges = FixedArray::make(7 * utf16::len(letters), 0.0)
+  let mut top = 0.0
+  let mut foot = 0.0
+  for i in 0..<hostapi::glyph_ink_bbox(letters, size, l.weight, 0, edges) {
+    let (over, under) = (edges[7 * i + 4], edges[7 * i + 6])
+    if over < under {
+      if top == foot || over < top { top = over }
+      if top == foot || under > foot { foot = under }
+    }
+  }
+  if top == foot { ui::ink_middle(words, size, weight=l.weight) } else { -(top + foot) / 2.0 }
+}
+
+///|
+/// The mark of row `s` in `v`, in its ring (StandingRing) as an agent at work wears its picture (working_said_node), its
+/// middle on that of the first line's ink beside it (the row lines up by baselines: standing_row).
 fn standing_face_node(v : view::View, here : MessageNodeHere, s : () -> Standing) -> Unit {
   let loc = "src/sfpages/standing_row_node.pion@stillfail"
+  // (how far under its top that line has its baseline: as far under its middle as the line's ink has its own over it. By
+  // the ink, never the middle of the line's box, which Chinese stands over, by as much as each system's font has it)
+  let foot = v.memo(fn() {
+    ring_side / 2.0 +
+    (match s().who {
+      Some((_, who)) => standing_ink_middle(v, who, msg_name_whole)
+      Option::None => standing_ink_middle(v, s().title, standing_title_look(s().ring))
+    })
+  })
   v.box(fn(at) {
-    at.height(.Is(Some(ring_side)), loc=loc).shrink(.Is(0.0), loc=loc).lies_along(.Is(.Middle), loc=loc) |> ignore
+    at.shrink(.Is(0.0), loc=loc) |> ignore
+    // (what the row takes for its first line: nothing drawn, no room taken)
+    at.box(fn(k) { k.height(.By(fn() { Some(foot()) }), loc=loc).margin(.By(fn() { (0.0, 0.0, 0.0, -foot()) }), loc=loc) |> ignore }, loc=loc) |> ignore
     at.box(fn(face) {
       sf::style_node(face, fn() { if message_inline(here) { activity_face() } else { activity_face_out() } }, loc=loc)
       face.pick(fn() { s().face is .Agent(_, _) }, fn(of, agent) {
@@ -252,7 +296,7 @@ fn standing_row_node(v : view::View, src : sfbase::Source, here : MessageNodeHer
   let open = fn() { notice is Some(of) && of.opened.get(n().ts).unwrap_or(false) }
   let tick = agent_card_seconds(v, src, fn() {
     match s().clock {
-      .Retries(at) => Some((at - standing_retry_clock_from, Some(standing_retry_clock_from)))
+      .Retries(at) => Some((at - standing_retry_clock_from, Some(standing_retry_clock_from + standing_due_for)))
       .GoesOn(at) => Some((at - refill_clock_from, Some(refill_clock_from)))
       .Refills(at) => Some((at - refill_clock_from, Some(refill_clock_from)))
       .NoClock => Option::None
@@ -278,6 +322,13 @@ fn standing_row_node(v : view::View, src : sfbase::Source, here : MessageNodeHer
   }
   // (when it was, as the time of any message; how it goes on is said as what else there is to know)
   let after_ink = fn() -> ui::Color { if clock.get() != "" || s().goes != "" { .Muted } else { .Subtle } }
+  // (smaller words beside what happened stand in its middle, as Chinese, Japanese and Korean letters of two sizes do:
+  // on its baseline they are as much lower; Latin ones keep to that)
+  let up = v.memo(fn() {
+    let words = s().title
+    if standing_breaks_within(words) { standing_ink_middle(v, words, standing_title_look(s().ring)) - standing_ink_middle(v, words, standing_after) } else { 0.0 }
+  })
+  let raised = fn() { (0.0, -up()) }
   // (kept whole, whatever room is left on its line: words that break only at their spaces run on after what happened, no
   // space of theirs breaking; those that break anywhere stand as a part of their own, taking the next line together)
   let runs_on = fn() { after() != "" && !standing_breaks_within(after()) }
@@ -351,7 +402,7 @@ fn standing_row_node(v : view::View, src : sfbase::Source, here : MessageNodeHer
           }, loc=loc)
           said.show(fn() { after() != "" && !runs_on() }, along_row=true, fn(k) {
             // (as wide as they are on one line as well: longer than the row, they break on lines of their own)
-            k.shrink(.Is(1.0), loc=loc).min_width(.Is(Some(0.0)), loc=loc).basis(.By(fn() {
+            k.offset(.By(raised), loc=loc).shrink(.Is(1.0), loc=loc).min_width(.Is(Some(0.0)), loc=loc).basis(.By(fn() {
               let l = ui::style_words(standing_after)
               Some(ui::text_advance(after(), size=ui::sp_at(k.words_scale(), l.size), weight=l.weight, style=hostapi::style_tabular).ceil())
             }), loc=loc)
@@ -361,6 +412,7 @@ fn standing_row_node(v : view::View, src : sfbase::Source, here : MessageNodeHer
         }, loc=loc)
         |> ignore
         head.show(fn() { in_line() && has_beside(beside()) }, along_row=true, fn(a) {
+          a.offset(.By(raised), loc=loc) |> ignore
           a.pick(beside, fn(line, now) { quiet(line, now.0, now.1, now.2) }, loc=loc)
         }, loc=loc)
       }, loc=loc)

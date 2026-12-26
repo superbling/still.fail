@@ -79,7 +79,7 @@ CREATE TABLE threads (
   project_locked INTEGER NOT NULL DEFAULT 0,
   auto_project INTEGER NOT NULL DEFAULT 1,
   tags TEXT,
-  default_hidden INTEGER NOT NULL DEFAULT 0, cloud_evicted_at INTEGER, project_rev INTEGER NOT NULL DEFAULT 0,
+  default_hidden INTEGER NOT NULL DEFAULT 0, cloud_evicted_at INTEGER, project_rev INTEGER NOT NULL DEFAULT 0, agent_numbers TEXT,
   UNIQUE (surface, channel, thread_ts)
 );
 CREATE TABLE thread_sessions (

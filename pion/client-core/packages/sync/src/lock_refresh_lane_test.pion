@@ -1,0 +1,107 @@
+// The lock's refresh loop where the station's lane has no room as its next round begins (`SyncScheduler::lock_refresh_round`):
+// a station's stream coming back asks for its lists and its lock at once, while the read of the lock from before is out.
+
+import "effect"
+import "outbox"
+import "protocol"
+import "shell"
+import "sql"
+
+fn lrl_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+/// A scheduler whose reads of the lock are answered by hand: `reads` holds each begun, in order.
+struct LrlCase {
+  rt : effect::Runtime
+  sync : SyncScheduler
+  reads : Array[effect::Deferred[LockFetchOutcome]]
+}
+
+fn LrlCase::new() -> LrlCase {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let sh = shell::Shell::stood_in(rt, fn(_, _, _, _) -> Unit {}, fn(op, args) -> shell::AskResult { sim.answer(op, args) }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  let db = match sql::Sql::open(sh, "acct-lock-lane") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("sql open: " + e.to_string())
+  }
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tr = SimStation::new(rt).transport()
+  let sync = SyncScheduler::new("ws", "ws/st", StationEvents::new("ws", "ws/st", db, ob, tr), tr)
+  let reads : Array[effect::Deferred[LockFetchOutcome]] = []
+  sync.set_lock_reader(fn(k : (LockFetchOutcome) -> Unit) -> Unit {
+    let answer : effect::Deferred[LockFetchOutcome] = effect::Deferred::new()
+    reads.push(answer)
+    // (as `lock_station_ask_k` answers: on the request's own task, which ends right after)
+    let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      answer.wait_k(fn(ex : effect::Exit[LockFetchOutcome]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(out) => k(out)
+          _ => k(LockFetchOutcome::Interrupted)
+        }
+        fk(effect::Exit::Succeeded(()))
+      })
+    })
+  })
+  LrlCase::{ rt, sync, reads }
+}
+
+/// A read of `key` a page waits on, taking a place of the lane from when it has one until it is given its end.
+fn LrlCase::hold(self : LrlCase, key : String) -> effect::Deferred[Unit] {
+  let done : effect::Deferred[Unit] = effect::Deferred::new()
+  let _ = self.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.sync.lane.run_k(key, effect::priority_shown(), fn(_ : effect::Preempt, tk : (effect::Exit[Unit]) -> Unit) -> Unit { done.wait_k(tk) }, fk)
+  })
+  done
+}
+
+fn LrlCase::answer(self : LrlCase, at : Int, out : LockFetchOutcome) -> Unit {
+  let _ = self.reads[at].succeed(out)
+  let _ = self.rt.run_ready()
+}
+
+fn LrlCase::ask(self : LrlCase) -> Unit {
+  self.sync.schedule_lock_refresh(self.rt)
+  let _ = self.rt.run_ready()
+}
+
+test "lock refresh: one asked while a read is out goes once the lane has room, and the lock is read on after it" {
+  let c = LrlCase::new()
+  c.ask()
+  lrl_must(c.reads.length() == 1, "the lock read")
+  // (the stream back meanwhile: its lists take the lane's places, its lock asked again)
+  let lists = [c.hold("overview"), c.hold("marks"), c.hold("shared")]
+  c.ask()
+  c.answer(0, LockFetchOutcome::Done(true))
+  lrl_must(c.reads.length() == 1, "no room yet for the read asked meanwhile")
+  for l in lists {
+    let _ = l.succeed(())
+    let _ = c.rt.run_ready()
+  }
+  lrl_must(c.reads.length() == 2, "the read asked meanwhile gone once there is room: " + c.reads.length().to_string())
+  c.answer(1, LockFetchOutcome::Done(true))
+  lrl_must(!c.sync.has_pending_lock_refresh() && !c.sync.lane.busy(), "nothing left waiting")
+  c.ask()
+  lrl_must(c.reads.length() == 3, "a lock event after it read")
+}
+
+test "lock refresh: a read that failed for now is tried again though the lane has no room as its wait ends" {
+  let c = LrlCase::new()
+  c.ask()
+  let lists = [c.hold("overview"), c.hold("marks"), c.hold("shared")]
+  c.answer(0, LockFetchOutcome::TransientFail(effect::EffectError::Custom("connection reset")))
+  c.rt.advance(100)
+  lrl_must(c.reads.length() == 1, "no room yet for the try after it")
+  for l in lists {
+    let _ = l.succeed(())
+    let _ = c.rt.run_ready()
+  }
+  lrl_must(c.reads.length() == 2, "tried again once there is room: " + c.reads.length().to_string())
+  c.answer(1, LockFetchOutcome::Done(true))
+  lrl_must(!c.sync.has_pending_lock_refresh() && !c.sync.lane.busy(), "nothing left waiting")
+  c.ask()
+  lrl_must(c.reads.length() == 3, "a lock event after it read")
+}

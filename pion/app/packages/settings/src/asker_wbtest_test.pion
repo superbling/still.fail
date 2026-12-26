@@ -1,0 +1,262 @@
+import "codec"
+import "collections"
+import "core_bus"
+import "signals"
+
+// Whose a call is that several controls ask, each for a setting of its own (Core::asker), and which failure was the last
+// one (refused_of), read of the core's `doing` as its rows come and go.
+
+///|
+/// A row of the core's `doing`: `call` about what `on` names, asked at `since`, failed or on its way.
+fn ak_row(call : String, on : Array[(String, String)], since : Int64, failed? : Bool) -> core_bus::TypedDoing {
+  let failed = failed.unwrap_or(false)
+  core_bus::TypedDoing::{ call, params: core_bus::TypedWords::{ items: on.copy().take_imm() }, since, stage: if failed { "failed" } else { "running" }, error: if failed { Some("no " + since.to_string()) } else { None } }
+}
+
+///|
+/// `f` done with a core whose `doing` holds `rows` as they are and which gives each call's answer to `answers`; what was
+/// read of it before put back after.
+fn ak_over(rows : signals::Signal[Array[core_bus::TypedDoing]], answers : Array[(Result[codec::Json, codec::Json]) -> Unit], f : (Core) -> Unit) -> Unit {
+  let read = doing_read.v
+  reset()
+  doing_read.v = fn(_) { rows.get().copy().take_imm() }
+  f(Core::{ ..pw_ask_test_core(signals::signal(codec::Json::Null), []), call: fn(_, _, done) { answers.push(done) } })
+  doing_read.v = read
+  reset()
+}
+
+///|
+/// `copies.setSettings` asked by `a` about `station`.
+fn ak_ask(a : Asker, station : String) -> Unit {
+  (a.core.call)("copies.setSettings", obj([("station", str(station)), ("uploadMbps", codec::Json::Null)]), fn(_) { })
+}
+
+///|
+/// Held to what `a` says: whether its own is on its way, whether any is, and which failure was its own and the last, by
+/// when that was asked (0L: none).
+fn ak_holds(a : Asker, busy : Bool, held : Bool, failed : Int64, when : String) -> Unit {
+  let (b, h, r, f) = signals::untracked(fn() { ((a.busy)(), (a.held)(), (a.refused)(), (a.failed)()) })
+  let why = if failed == 0L { None } else { Some("no " + failed.to_string()) }
+  if (b, h, r, f) != (busy, held, failed, why) {
+    panic("\{when}: \{b.to_string()}, \{h.to_string()}, \{r.to_string()}, \{f.unwrap_or("-")}; not \{busy.to_string()}, \{held.to_string()}, \{failed.to_string()}")
+  }
+}
+
+///|
+test "a call several controls ask is on its way at the one that asked it, till it is answered, however many are at once; the others are held; one asked by none of them is nobody's, and a call of another name goes through unnoted" {
+  let on = [("station", "ws1/st1")]
+  let rows = signals::signal([])
+  let answers = []
+  ak_over(rows, answers, fn(core) {
+    let asker = fn(by : String) { core.asker(by, "copies.setSettings", fn() { on }) }
+    let (mode, images) = (asker("mode"), asker("images"))
+    ak_holds(mode, false, false, 0L, "nothing asked")
+    ak_ask(mode, "ws1/st1")
+    ak_holds(mode, false, false, 0L, "asked, not on its way yet")
+    rows.set([ak_row("copies.setSettings", on, 1L)])
+    ak_holds(mode, true, true, 0L, "one asked: its own")
+    ak_holds(images, false, true, 0L, "one asked: another's")
+    // (what is made of it anew says the same: a page made again meanwhile)
+    ak_holds(asker("mode"), true, true, 0L, "one asked: its own, made again")
+    ak_ask(images, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 1L), ak_row("copies.setSettings", on, 2L)])
+    ak_holds(mode, true, true, 0L, "two asked: the first's")
+    ak_holds(images, true, true, 0L, "two asked: the second's")
+    // (answered before its row goes, then after)
+    answers[0](Ok(codec::Json::Null))
+    ak_holds(mode, false, true, 0L, "the first answered: its own")
+    rows.set([ak_row("copies.setSettings", on, 2L)])
+    ak_holds(mode, false, true, 0L, "the first gone: its own")
+    ak_holds(images, true, true, 0L, "the first gone: the second's")
+    rows.set([])
+    ak_holds(images, false, false, 0L, "the second gone, not answered yet")
+    answers[1](Ok(codec::Json::Null))
+    rows.set([ak_row("copies.setSettings", on, 3L)])
+    ak_holds(mode, false, true, 0L, "asked by none of them: the first's")
+    ak_holds(images, false, true, 0L, "asked by none of them: the second's")
+    rows.set([]);
+    (mode.core.call)("device.setOpen", obj([("station", str("ws1/st1"))]), fn(_) { })
+    if answers.length() != 3 { panic("a call of another name: not asked") }
+    rows.set([ak_row("copies.setSettings", on, 4L)])
+    ak_holds(mode, false, true, 0L, "a call of another name asked: one of this by none of them")
+  })
+}
+
+///|
+test "whose it is goes by what the call itself is about, and a page that shows another thing meanwhile says nothing of it" {
+  let shown = signals::signal("ws1/st1")
+  let rows = signals::signal([])
+  let answers = []
+  ak_over(rows, answers, fn(core) {
+    let mode = core.asker("mode", "copies.setSettings", fn() { [("station", shown.get())] })
+    ak_ask(mode, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", [("station", "ws1/st1")], 1L)])
+    ak_holds(mode, true, true, 0L, "asked of the one shown")
+    shown.set("ws1/st2")
+    ak_holds(mode, false, false, 0L, "another shown")
+    // (asked of the first still, by a dialog opened while it was shown)
+    ak_ask(mode, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", [("station", "ws1/st1")], 1L), ak_row("copies.setSettings", [("station", "ws1/st2")], 2L)])
+    ak_holds(mode, false, true, 0L, "the first asked again: the other's own row is nobody's")
+    shown.set("ws1/st1")
+    ak_holds(mode, true, true, 0L, "the first shown again")
+    // (the other asked of as well: each its own, and the answer about the one leaves the other's on its way)
+    ak_ask(mode, "ws1/st2")
+    rows.set([ak_row("copies.setSettings", [("station", "ws1/st1")], 1L), ak_row("copies.setSettings", [("station", "ws1/st2")], 3L)])
+    ak_holds(mode, true, true, 0L, "the other asked too: the first's")
+    shown.set("ws1/st2")
+    ak_holds(mode, true, true, 0L, "the other asked too: its own")
+    answers[2](Ok(codec::Json::Null))
+    rows.set([ak_row("copies.setSettings", [("station", "ws1/st1")], 1L)])
+    ak_holds(mode, false, false, 0L, "the other answered: its own")
+    shown.set("ws1/st1")
+    ak_holds(mode, true, true, 0L, "the other answered: the first's")
+  })
+}
+
+///|
+test "one control's call about two things: what it asked about the one, on its way or refused, is told as it was while it asks about the other, however that goes" {
+  let shown = signals::signal("ws1/st1")
+  let rows = signals::signal([])
+  let answers = []
+  let row = fn(station : String, since : Int64, failed : Bool) { ak_row("copies.setSettings", [("station", station)], since, failed=failed) }
+  ak_over(rows, answers, fn(core) {
+    let mode = core.asker("mode", "copies.setSettings", fn() { [("station", shown.get())] })
+    ak_ask(mode, "ws1/st1")
+    rows.set([row("ws1/st1", 1L, false)])
+    ak_ask(mode, "ws1/st2")
+    rows.set([row("ws1/st1", 1L, false), row("ws1/st2", 2L, false)])
+    ak_holds(mode, true, true, 0L, "the other asked about: the first's")
+    answers[0](Err(codec::Json::Null))
+    rows.set([row("ws1/st1", 1L, true), row("ws1/st2", 2L, false)])
+    ak_holds(mode, false, false, 1L, "the first refused")
+    answers[1](Err(codec::Json::Null))
+    rows.set([row("ws1/st1", 1L, true), row("ws1/st2", 2L, true)])
+    ak_holds(mode, false, false, 1L, "the other refused too: the first's")
+    shown.set("ws1/st2")
+    ak_holds(mode, false, false, 2L, "the other refused too: its own")
+    ak_ask(mode, "ws1/st2")
+    rows.set([row("ws1/st1", 1L, true), row("ws1/st2", 3L, false)])
+    ak_holds(mode, true, true, 0L, "the other asked anew: its own")
+    shown.set("ws1/st1")
+    ak_holds(mode, false, false, 1L, "the other asked anew: the first's")
+  })
+}
+
+///|
+test "an answer that never came, its window closed meanwhile: whose it was is let go as another asks once nothing of it is on its way, and kept while it is" {
+  let on = [("station", "ws1/st1")]
+  let rows = signals::signal([])
+  let answers = []
+  ak_over(rows, answers, fn(core) {
+    let asker = fn(by : String) { core.asker(by, "copies.setSettings", fn() { on }) }
+    let (mode, images) = (asker("mode"), asker("images"))
+    ak_ask(mode, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 1L)])
+    ak_ask(images, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 1L), ak_row("copies.setSettings", on, 2L)])
+    ak_holds(mode, true, true, 0L, "two on their way: the first's")
+    ak_holds(images, true, true, 0L, "two on their way: the second's")
+    // (both gone, no answer heard; then one asked again)
+    rows.set([])
+    ak_ask(images, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 3L)])
+    ak_holds(mode, false, true, 0L, "one asked again: the one whose answer never came")
+    ak_holds(images, true, true, 0L, "one asked again: its own")
+    answers[2](Ok(codec::Json::Null))
+    ak_holds(images, false, true, 0L, "answered")
+  })
+}
+
+///|
+test "that one was refused, and why, is told at the one last refused alone, till any of them is asked anew or the core tells it no more" {
+  let on = [("station", "ws1/st1")]
+  let rows = signals::signal([])
+  let answers = []
+  ak_over(rows, answers, fn(core) {
+    let asker = fn(by : String) { core.asker(by, "copies.setSettings", fn() { on }) }
+    let (mode, images) = (asker("mode"), asker("images"))
+    ak_ask(mode, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 1L)])
+    answers[0](Err(codec::Json::Null))
+    ak_holds(mode, false, true, 0L, "refused, its row on its way still")
+    rows.set([ak_row("copies.setSettings", on, 1L, failed=true)])
+    ak_holds(mode, false, false, 1L, "refused: its own")
+    ak_holds(images, false, false, 0L, "refused: another's")
+    // (another asked while the core tells it still)
+    ak_ask(images, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 1L, failed=true), ak_row("copies.setSettings", on, 2L)])
+    ak_holds(mode, false, true, 0L, "another asked: the one refused")
+    ak_holds(images, true, true, 0L, "another asked: its own")
+    answers[1](Err(codec::Json::Null))
+    rows.set([ak_row("copies.setSettings", on, 1L, failed=true), ak_row("copies.setSettings", on, 2L, failed=true)])
+    ak_holds(mode, false, false, 0L, "that refused too: the first")
+    ak_holds(images, false, false, 2L, "that refused too: its own")
+    rows.set([])
+    ak_holds(images, false, false, 0L, "told no more")
+    // (two at once, both refused: the last one's)
+    ak_ask(mode, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 3L)])
+    ak_ask(images, "ws1/st1")
+    answers[2](Err(codec::Json::Null))
+    answers[3](Err(codec::Json::Null))
+    rows.set([ak_row("copies.setSettings", on, 3L, failed=true), ak_row("copies.setSettings", on, 4L, failed=true)])
+    ak_holds(mode, false, false, 0L, "both refused: the first one's")
+    ak_holds(images, false, false, 4L, "both refused: the last one's")
+    // (one answered as asked says nothing of another's refusal)
+    ak_ask(mode, "ws1/st1")
+    rows.set([ak_row("copies.setSettings", on, 5L)])
+    answers[4](Ok(codec::Json::Null))
+    rows.set([])
+    ak_holds(mode, false, false, 0L, "done")
+    ak_holds(images, false, false, 0L, "done: another's")
+  })
+}
+
+///|
+test "one control's call asked again before its first is answered: on its way there till the last is answered, whichever is first, and refused where the last was" {
+  let on = [("station", "ws1/st1")]
+  for last_first in [false, true] {
+    let rows = signals::signal([])
+    let answers = []
+    ak_over(rows, answers, fn(core) {
+      let mode = core.asker("mode", "copies.setSettings", fn() { on })
+      let (first, second) = if last_first { (1, 0) } else { (0, 1) }
+      let row = fn(i : Int, failed : Bool) { ak_row("copies.setSettings", on, (i + 1).to_int64(), failed=failed) }
+      ak_ask(mode, "ws1/st1")
+      rows.set([row(0, false)])
+      ak_ask(mode, "ws1/st1")
+      rows.set([row(0, false), row(1, false)])
+      ak_holds(mode, true, true, 0L, "asked twice")
+      answers[first](Ok(codec::Json::Null))
+      rows.set([row(second, false)])
+      ak_holds(mode, true, true, 0L, "one of the two answered")
+      answers[second](Err(codec::Json::Null))
+      rows.set([row(second, true)])
+      ak_holds(mode, false, false, (second + 1).to_int64(), "the other refused")
+    })
+  }
+}
+
+///|
+test "which failure of a call was the last: none, then another each time one fails, whatever else failed or is on its way" {
+  let on = [("station", "ws1/st1")]
+  let rows = signals::signal([])
+  ak_over(rows, [], fn(core) {
+    let refused = fn() { signals::untracked(fn() { refused_of(core, ["rig.setDht", "rig.setOpen"], on) }) }
+    let reads = fn(want : Int64, when : String) { if refused() != want { panic("\{when}: \{refused().to_string()}, not \{want.to_string()}") } }
+    reads(0L, "nothing asked")
+    rows.set([ak_row("rig.setDht", on, 7L)])
+    reads(0L, "on its way")
+    rows.set([ak_row("rig.setDht", on, 7L, failed=true)])
+    reads(7L, "failed")
+    rows.set([ak_row("rig.setDht", on, 7L, failed=true), ak_row("rig.setOpen", on, 9L)])
+    reads(7L, "another on its way")
+    rows.set([ak_row("rig.setDht", on, 7L, failed=true), ak_row("rig.setOpen", on, 9L, failed=true)])
+    reads(9L, "that failed too")
+    rows.set([ak_row("rig.setDht", [("station", "ws1/st2")], 11L, failed=true), ak_row("rig.decide", on, 12L, failed=true)])
+    reads(0L, "another station's, and another call")
+    rows.set([ak_row("rig.setDht", on, 0L, failed=true)])
+    reads(1L, "failed at no moment said")
+  })
+}

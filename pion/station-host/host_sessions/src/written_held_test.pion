@@ -7,7 +7,7 @@ import "station_sys"
 
 fn wh_held(w : World, tag : String, then : (String, sql_db::Db, TurnOwner) -> Unit) -> Unit {
   station_sys::set_world(w)
-  let (dir, db, first, _) = ws_written(tag)
+  let (dir, db, first, _) = ws_written(w, tag)
   ws_hand_over(dir, db, first)
   debug_assert(written_steers_back(db, WS_KEY, "t", held=true).is_ok() && db.exec("UPDATE turns SET ended_at=2300 WHERE id='t'").is_ok())
   let next = wt_test_owner(dir)
@@ -26,7 +26,7 @@ test "written held: a person's stop holds none any longer, but one said after it
   wh_held(w, "wh-stop", fn(_, db, next) {
     debug_assert(drop_pending(db, WS_KEY, 2700L, owner=Some(next), upto=Some(station_store::HandedBound::{ at: 1L, thread: 1L, n: 1L })).is_ok() && next.failover.held_runners.length() == 1, "said after it")
     debug_assert(drop_pending(db, WS_KEY, 2700L, owner=Some(next)) is Ok(true) && next.failover.held_runners.length() == 0, "at once")
-    debug_assert(!wl_given(next, db) && dreg_stamp_of(db, WS_KEY, false, "unread words") == 2700L, "never given after")
+    debug_assert(!wl_given(w, next, db) && dreg_stamp_of(db, WS_KEY, false, "unread words") == 2700L, "never given after")
     // (let go of with no word to the owner)
     written_hold(next, WS_KEY, "r", None)
     wh_let_go(db, next)
@@ -41,11 +41,11 @@ test "written held: a chat archived holds them till the process is over, back me
       let _ = written_held_tick(db, next, fn(j : HeldEndJob) -> Bool { asked.push(j); true }, fn(why : String) -> Unit { panic(why) })
       debug_assert(asked.length() == 1 && ws_rows(db) == 1L && next.failover.held_runners.length() == 1, "its end asked all the same")
       let back = fn() -> Unit { debug_assert(station_store::unarchive_session(db, WS_KEY).is_ok()) }
-      if back_first { back(); debug_assert(!wl_given(next, db), "back, it waits") }
-      debug_assert(written_held_ended(db, next, WS_KEY, "r", true, fn(why : String) -> Unit { panic(why) }) && ws_rows(db) == 0L)
-      if !back_first { debug_assert(!wl_given(next, db), "none for one archived"); back() }
+      if back_first { back(); debug_assert(!wl_given(w, next, db), "back, it waits") }
+      debug_assert(written_held_ended(db, next, WS_KEY, "r", true, Map::new(), fn(why : String) -> Unit { panic(why) }) && ws_rows(db) == 0L)
+      if !back_first { debug_assert(!wl_given(w, next, db), "none for one archived"); back() }
       written_steers_left(db, next, fn(why : String) -> Unit { panic(why) })
-      debug_assert(wl_given(next, db) && !wl_given(next, db), "once")
+      debug_assert(wl_given(w, next, db) && !wl_given(w, next, db), "once")
     })
   }
 }
@@ -61,11 +61,11 @@ test "written held: a chat deleted leaves nothing of it" (w : World) {
 test "written held: a store that refuses leaves them held, and is asked again" (w : World) {
   wh_held(w, "wh-busy", fn(_, db, next) {
     let said : Array[String] = []
-    let over = fn() -> Bool { written_held_ended(db, next, WS_KEY, "r", true, fn(why : String) -> Unit { said.push(why) }) }
+    let over = fn() -> Bool { written_held_ended(db, next, WS_KEY, "r", true, Map::new(), fn(why : String) -> Unit { said.push(why) }) }
     debug_assert(db.exec("PRAGMA query_only=1").is_ok() && !over() && said.length() == 1)
     let h = next.failover.held_runners[WS_KEY]
-    debug_assert(db.exec("PRAGMA query_only=0").is_ok() && !h.asked && h.due > next.mono_ms() && ws_rows(db) == 1L && !wl_given(next, db), "held still")
-    debug_assert(over() && next.failover.held_runners.length() == 0 && ws_rows(db) == 0L && wl_given(next, db))
+    debug_assert(db.exec("PRAGMA query_only=0").is_ok() && !h.asked && h.due > next.mono_ms() && ws_rows(db) == 1L && !wl_given(w, next, db), "held still")
+    debug_assert(over() && next.failover.held_runners.length() == 0 && ws_rows(db) == 0L && wl_given(w, next, db))
   })
 }
 
@@ -75,8 +75,8 @@ test "written held: nothing begins for its chat by itself or as asked, and nothi
     let engine = r2_test_engine(dir, next.events)
     let said = fn() -> Int64 { match db.first("SELECT (SELECT COUNT(*) FROM turns) + (SELECT COUNT(*) FROM entries) AS n", []) { Ok(Some(r)) => int_column(r, "n"); _ => panic("not counted") } }
     let before = said()
-    auto_resume_turn_with(None, db, next, WS_KEY, "t", 1L, fn(_) { panic("its login looked at") }, fn(_, _, _) { panic("resumed") }, 2400L)
     scope(w, fn(sc : Scope) -> Unit {
+      auto_resume_turn_with(Some(w), sc, db, next, WS_KEY, "t", 1L, fn(_) { panic("its login looked at") }, fn(_, _, _, _) { panic("resumed") }, 2400L)
       debug_assert(resume_turn(w, sc, engine, db, next, row, WS_KEY, 1L, "go on") is Err((409, _)), "a wait that is over, a retry")
       debug_assert(db.exec("UPDATE sessions SET context_before=9").is_ok() && !try_compact_to_cap(w, sc, engine, db, next, WS_KEY))
       debug_assert(db.first("SELECT 1 FROM sessions WHERE context_before=9", []) is Ok(Some(_)), "a lowered cap is still owed its compaction")
@@ -99,7 +99,7 @@ test "written held: what goes on by itself waits, armed, till the process is ove
     let all : Array[(String, () -> Unit, () -> Bool)] = [
       ("a wait that is over", fn() -> Unit { next.waiting.set(WS_KEY, WaitingTimer::{ due_mono_ms: now, seconds: 30L }) }, fn() -> Bool { next.waiting.contains(WS_KEY) }),
       ("tools unheard", fn() -> Unit { next.failover.tools.retry_due.set(WS_KEY, PendingToolsRetry::{ key: WS_KEY, due_ms: now, thread_id: 1L, trigger_ts: "" }) }, fn() -> Bool { next.failover.tools.retry_due.contains(WS_KEY) }),
-      ("a start made again", fn() -> Unit { net_redeliver_at(next, WS_KEY, "claude", now) }, fn() -> Bool { net_redeliver_held(next, WS_KEY) }),
+      ("held for its account's limit", fn() -> Unit { next.retries.set_team_hold(WS_KEY, Some(now)) }, fn() -> Bool { team_hold_left(next, WS_KEY, now) is Some(_) }),
       ("a loan asked again", fn() -> Unit { borrows(BorrowQueueKind::Redeliver) }, fn() -> Bool { borrow_items(next, BorrowQueueKind::Redeliver).length() == 1 }),
       ("a resume that waits for a loan", fn() -> Unit { borrows(BorrowQueueKind::AutoResume) }, fn() -> Bool { borrow_items(next, BorrowQueueKind::AutoResume).length() == 1 }),
     ]
@@ -125,7 +125,7 @@ test "written held: what goes on by itself waits, armed, till the process is ove
       looks("a wake that waited for its account", armed)
     })
     debug_assert(wrong == [], wrong.join("; "))
-    debug_assert(written_held_ended(db, next, WS_KEY, "r", true, fn(why : String) -> Unit { panic(why) }))
+    debug_assert(written_held_ended(db, next, WS_KEY, "r", true, Map::new(), fn(why : String) -> Unit { panic(why) }))
     for one in all { let (what, _, armed) = one; debug_assert(armed(), what + ": kept") }
     debug_assert(waiting_delay_ms(next, now) == 0L, "due at once when it is over")
     engine.close()

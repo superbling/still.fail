@@ -121,8 +121,9 @@ test "wave8b: 16-dirty-leaf live_publish_commit holds 0 P1 leaf GETs and 0 P1 le
   let detail = cat.commit_detail()
   debug_assert(cat.last_stats.dirty_pages == 16, "expected dirty_pages=16, got " + detail)
   debug_assert(cat.last_stats.pw_hit == 16 && cat.last_stats.pw_miss == 0, "expected pw_hit=16 pw_miss=0, got " + detail)
-  debug_assert(locked_idx_puts == 1,
-    "expected exactly 1 locked /idx/ PUT (root C1 only), got " + locked_idx_puts.to_string() + " | " + detail)
+  debug_assert(cat.last_stats.pw_root == "hit", "expected pw_root=hit, got " + detail)
+  debug_assert(locked_idx_puts == 0,
+    "expected 0 locked /idx/ PUTs (all P1 + C1 prewritten), got " + locked_idx_puts.to_string() + " | " + detail)
   debug_assert(locked_leaf_gets == 0,
     "expected 0 locked P1 leaf GETs, got " + locked_leaf_gets.to_string() + " | " + detail)
   debug_assert(locked_bundle_gets == 0,
@@ -249,8 +250,8 @@ test "wave8b: delete_batch and compact with shared bundle hold 0 locked bundle G
   ca_round_must(drained == 1, "delete_batch drained s1")
   ca_round_must(locked_bundle_gets == 0,
     "delete_batch locked bundle GETs must be 0, got " + locked_bundle_gets.to_string())
-  ca_round_must(locked_idx_puts == 1,
-    "delete_batch locked /idx/ PUTs must be 1 (C1 root only), got " + locked_idx_puts.to_string())
+  ca_round_must(locked_idx_puts == 0,
+    "delete_batch locked /idx/ PUTs must be 0 (all P1 + C1 prewritten), got " + locked_idx_puts.to_string())
   ca_round_must(locked_leaf_gets == 0,
     "delete_batch locked leaf GETs must be 0, got " + locked_leaf_gets.to_string())
   let verify_del = live_ok(rig1.cloud().catalog(rig1.db, t1, "ws", CA_ORIGIN))
@@ -296,8 +297,8 @@ test "wave8b: delete_batch and compact with shared bundle hold 0 locked bundle G
   ca_round_must(root_after_cmp != root_before_cmp, "compact committed new C1 root")
   ca_round_must(locked_bundle_gets == 0,
     "compact locked bundle GETs must be 0, got " + locked_bundle_gets.to_string())
-  ca_round_must(locked_idx_puts == 1,
-    "compact locked /idx/ PUTs must be 1 (C1 root only even after clock advance), got " + locked_idx_puts.to_string())
+  ca_round_must(locked_idx_puts == 0,
+    "compact locked /idx/ PUTs must be 0 (all P1 + C1 prewritten even after clock advance), got " + locked_idx_puts.to_string())
   ca_round_must(locked_leaf_gets == 0,
     "compact locked leaf GETs must be 0, got " + locked_leaf_gets.to_string())
   rig2.db.close()
@@ -445,7 +446,7 @@ test "wave8b: catalog_access cross-op flush, shutdown flush, and error-path head
   flush_catalog_lock_stats(now_ms=now, log=log_fn)
   debug_assert(logs.length() == 0, "second shutdown flush must emit nothing")
 
-  // 3) Full live_publish entry: pre-fence C1 PUT failure deletes prewritten leaves + uploaded unpublished head object.
+  // 3) Full live_publish entry: pre-fence C1 PUT failure (unlocked prewrite + locked fallback) deletes prewritten leaves + unlocked head object.
   let rig = LpuRig::new("w8b-head-err")
   let (_, _) = w8b_seed_split_live_16(rig)
   let (new_files, _) = w8b_bucket_chunks(rig, "err", 1)
@@ -457,8 +458,9 @@ test "wave8b: catalog_access cross-op flush, shutdown flush, and error-path head
     let key = dcu_url_key(rig.target.bucket, url)
     if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
       pw_puts_err.push(key)
+      if pw_puts_err.length() == 17 { return Err("simulated prewritten C1 PUT failure") }
     }
-    if catalog_write_locks_held() > 0 && method == "PUT" && key.contains("/objects/head/") {
+    if method == "PUT" && key.contains("/objects/head/") {
       uploaded_unpub_head = key
       return base_send(method, url, h, body)
     }
@@ -470,7 +472,7 @@ test "wave8b: catalog_access cross-op flush, shutdown flush, and error-path head
   let level_err = lpu_level(rig.target, send_err)
   let res_err = lpu_publish(level_err, rig, next_head)
   debug_assert(res_err.is_err(), "expected error when C1 PUT fails")
-  debug_assert(pw_puts_err.length() == 16, "expected 16 prewritten leaves before pre-fence error, got " + pw_puts_err.length().to_string())
+  debug_assert(pw_puts_err.length() == 17, "expected 16 prewritten leaves + 1 attempted C1 root, got " + pw_puts_err.length().to_string())
   debug_assert(uploaded_unpub_head != "", "expected unpublished head PUT before C1 PUT failure")
   let objs_err = rig.bucket.objects_in(rig.target.bucket)
   debug_assert(!objs_err.contains(uploaded_unpub_head), "pre-fence failure leaked unpublished head object: " + uploaded_unpub_head)

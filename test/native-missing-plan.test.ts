@@ -2741,7 +2741,7 @@ test("check-base and check-linux take what changed from plan's range, so a queue
     const all = await run("all", "", 1);
     assert.deepEqual([all.status, all.out, all.calls], [0, "range=all", []], `${job}: all`);
     // 2. Only product files: the two-dot range alone is diffed and kept.
-    const plain = await run("aaa..bbb", "pion/client-core/x.pion\nstation/src/y.ts\n");
+    const plain = await run("aaa..bbb", "pion/client-core/x.pion\ncloud/src/y.ts\n");
     assert.deepEqual([plain.status, plain.out, plain.calls], [0, "range=aaa..bbb", ["diff --name-only aaa..bbb"]], `${job}: product files`);
     // 3. Only a workflow the escalation leaves out: kept.
     const exempt = await run("aaa..bbb", ".github/workflows/pion-station-main.yml\n");
@@ -2886,12 +2886,7 @@ test("pion-station-main token, engines, and rows-parity jobs never build standal
 
 test("pion-station gate jobs skip when build-linux was skipped due to wait-shell failure", () => {
   const wf = readFileSync(join(root, ".github/workflows/pion-station.yml"), "utf8");
-  const expectedJobs = [
-    "gate-data-2-workers-sqlite",
-    "gate-data-1-replica",
-    "gate-w8-sessions-1",
-    "gate-w7-w8-sessions",
-  ];
+  const expectedJobs = ["gate-reader-parity"];
   const needsBuildLinux = (body: string): boolean => {
     const m = /^([ \t]+)needs:[ \t]*(.*)$/m.exec(body);
     if (!m) return false;
@@ -3042,7 +3037,7 @@ test("pion-station checks out the pipeline merge tree while pion-station-main st
   const expectedRef = "ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}";
   for (const [name, minCount] of [
     ["pion-station-main.yml", 12],
-    ["pion-station.yml", 8],
+    ["pion-station.yml", 4],
   ] as const) {
     const wf = readFileSync(join(root, ".github/workflows", name), "utf8");
     if (name === "pion-station.yml") {
@@ -3291,6 +3286,15 @@ test("pipeline.yml plan natives step scopes Linux want to actual consumers and s
       [...new Set([...BRANCH.BRANCH_NATIVES!, "station-pion:linux-x64"])].sort(),
       `${ev} station_tests+check_base_g3 natives`,
     );
+  });
+
+  // side_core=true: the core's end to end runs (scripts/e2e-local.sh) run the shipped station, alone or beside G3.
+  for (const ev of ["pull_request", "merge_group"]) for (const g3 of ["false", "true"]) cases.push(async () => {
+    const r = await runNatives(ev, { side_core: "true", check_base: g3, check_base_g3: g3 });
+    assert.equal(r.missingCalls.length, 1);
+    const parts = r.missingCalls[0]!.trim().split(/\s+/);
+    assert.equal(parts.length, new Set(parts).size, `${ev} side_core has no duplicates: ${parts}`);
+    assert.deepEqual(parts.sort(), [...BRANCH.BRANCH_NATIVES!, "station-pion:linux-x64"].sort(), `${ev} side_core natives`);
   });
 
   // merge_group macOS station-host shard split: neither unit/build nor sessions plans natives-mac-reader (sessions builds missing cli in place).

@@ -24,6 +24,8 @@ test "parity(replica-pace): S3Backup samples the connections' round trips and dr
     closed: AtomicInt::new(0),
     history: history,
     retry_gate: RetryGate::load(dir, 0L),
+    pending_unpins: Mutex::new([]),
+    refresh_log_state: Mutex::new(Map::new()),
   }
   debug_assert(s3.sample_rtts().length() == 0, "initially no peer RTTs")
 
@@ -67,6 +69,8 @@ test "parity(replica-pace): connections direct to the local network are left out
     closed: AtomicInt::new(0),
     history: CopyHistory::load(dir),
     retry_gate: RetryGate::load(dir, 0L),
+    pending_unpins: Mutex::new([]),
+    refresh_log_state: Mutex::new(Map::new()),
   }
   let lan = ["192.168.1.2:1234", "192.168.1.3:1234", "[fe80::1]:5", "10.0.0.2:443", "127.0.0.1:9"]
   for i in 0..<lan.length() {
@@ -126,6 +130,8 @@ test "parity(replica-pace): S3Backup::sync top-level wires self.sample_rtts() in
     closed: AtomicInt::new(0),
     history: history,
     retry_gate: RetryGate::load(dir, 0L),
+    pending_unpins: Mutex::new([]),
+    refresh_log_state: Mutex::new(Map::new()),
   }
   let stop = host_runtime::CancelToken::new()
   let exports : host_runtime::BoundedChan[ExportAsk] = host_runtime::BoundedChan::new(1)
@@ -167,8 +173,8 @@ test "parity(replica-pace): S3Backup::sync top-level wires self.sample_rtts() in
     force_path_style: true,
     include_transcripts: false,
   }
-  let state = S3Keeping::{ live: None, identity: "id1", known: None, done: "", tries: 0, again: -1L, to: 0L, at: None, reason: "", local_change_head: "", local_change_tries: 0, local_change_streak: 0, step_yields: 0, retained_logs: Map::new(), verified_packs: LiveVerifiedPacks::new() }
-  let pace = station_replica::Pace::new()
+  let state = S3Keeping::{ live: None, identity: "id1", known: None, done: "", tries: 0, again: -1L, to: 0L, at: None, reason: "", local_change_head: "", local_change_tries: 0, local_change_streak: 0, step_yields: 0, pin_ticket: S3PinTicket::NotSent, retained_logs: Map::new(), verified_packs: LiveVerifiedPacks::new(), conditions_checked: Map::new() }
+  let pace = UploadPace::new()
   let stub_send = fn(method : String, url : String, _headers : Map[String, String], _body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
     if method == "GET" && url.contains("list-type=2") {
       Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_bytes() })
@@ -179,9 +185,52 @@ test "parity(replica-pace): S3Backup::sync top-level wires self.sample_rtts() in
     }
   }
   s3.sync(None, dir, exports, stop, head, target, state, "slot1", 8.0, pace, send=Some(stub_send))
-  let sampled = pace.bases.keys()
+  let sampled = pace.state.with_lock(fn(p) { p.bases.keys() })
   debug_assert(sampled.length() == 1 && sampled[0].contains("peer-conn"), "S3Backup::sync must pass the connections' round trips to s3_pace")
-  let _ = upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000)
+  let _ = unsafe { upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000) }
+}
+
+test "uploads on several threads share one rate, each handle its own" (w : World) {
+  let bytes = station_replica::pace_slice
+  let ceiling = 1000000.0
+  let (threads, each) = (4, 200)
+  // What one taker is told of as many takes, all at one moment.
+  let alone = station_replica::Pace::new()
+  let expected : Array[Double] = []
+  for _ in 0..<threads * each { expected.push(alone.take_wait_ms(bytes, ceiling, 0.0, [])) }
+  let pace = UploadPace::new()
+  let told : Channel[Double] = Channel::new(threads * each)
+  scope(w, fn(s : Scope) -> Unit {
+    for _ in 0..<threads {
+      spawn(s, fn() -> Unit {
+        for _ in 0..<each { let _ = told.send(pace.take_wait_ms(bytes, ceiling, 0.0, [])) }
+      })
+    }
+  })
+  let waits : Array[Double] = []
+  for _ in 0..<threads * each {
+    // Put in where it sorts: threads are told in any order.
+    waits.push(told.recv().unwrap_or(-1.0))
+    let mut i = waits.length() - 1
+    while i > 0 && waits[i - 1] > waits[i] {
+      let later = waits[i - 1]
+      waits[i - 1] = waits[i]
+      waits[i] = later
+      i -= 1
+    }
+  }
+  assert(waits == expected, "no take is lost or told twice")
+  // Two uploads given one handle share its burst. One given another has its own.
+  let stop = host_runtime::CancelToken::new()
+  let none = fn() -> Array[station_replica::RttSample] { [] }
+  let shared = UploadPace::new()
+  let a = s3_pace(None, stop, shared, fn() { 8.0 }, none)
+  let b = s3_pace(None, stop, shared, fn() { 8.0 }, none)
+  let c = s3_pace(None, stop, UploadPace::new(), fn() { 8.0 }, none)
+  let burst = (ceiling * station_replica::pace_burst_ms / 1000.0).to_int()
+  assert((a.take_wait)(burst, ceiling, 0.0, []) == 0.0, "the burst goes at once")
+  assert((b.take_wait)(1000, ceiling, 0.0, []) == 1.0, "the next upload of the handle waits its bytes")
+  assert((c.take_wait)(burst, ceiling, 0.0, []) == 0.0, "another handle's burst is whole")
 }
 
 test "parity(replica-chat-builder): ChatReads::emit_telemetry_if_due throttles by STILLFAIL_TELEMETRY_MS and emits readers engine summary" (w : World) {
@@ -230,7 +279,7 @@ test "parity(replica-chat-builder): ChatReads::emit_telemetry_if_due throttles b
   debug_assert(joined.contains("p95Ms"), "OTel log batch contains p95Ms")
   debug_assert(joined.contains("maxMs"), "OTel log batch contains maxMs")
   debug_assert(joined.contains("avgMs"), "OTel log batch contains avgMs")
-  let _ = upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000)
+  let _ = unsafe { upkeep_rm_rf_one_fs(station_sys::tmpdir().as_cstr(), dir.as_cstr(), -1, 30000) }
 }
 
 test "S3 coalesces until the first deadline and drains on shutdown" (w : World) {

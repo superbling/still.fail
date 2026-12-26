@@ -5,15 +5,16 @@ import { nowSeconds } from "../auth";
 import type { WorkspaceGarden } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
 import { SEALED } from "./l4es";
-import { MANAGERS, fail, type Role, type Row } from "./types";
+import { DirectoryError, MANAGERS, fail, type Role, type Row } from "./types";
 
-export const GARDEN_SUMMARY_COLUMNS = "origin, tenant_slug, handle, updated_at";
+export const GARDEN_SUMMARY_COLUMNS = "origin, tenant_slug, handle, updated_at, files";
 
 /** Grace period after `expires_at` before another workspace's `beginGrant` sweeps an expired row, far past Garden's 10s HTTP timeouts. */
 const GRANT_SWEEP_GRACE_SEC = 60 * 60;
 
-/** Decrypted binding delivered to full stations in their presence `state` frame. */
-export type StationGarden = { origin: string; tenant_slug: string; handle: string; token: string };
+/** Decrypted binding delivered to full stations in their presence `state` frame. `files`: a manager chose to upload the
+ * chats' attachments, shown first who can open them there; absent, a station uploads none. */
+export type StationGarden = { origin: string; tenant_slug: string; handle: string; token: string; files?: true };
 
 /** Seals and unseals Garden tokens and device codes under distinct purposes (src/sealed.ts). */
 export type GardenSealer = {
@@ -30,6 +31,8 @@ export function workspaceGarden(row: Row | null | undefined): WorkspaceGarden | 
         tenant_slug: row.tenant_slug as string,
         handle: row.handle as string,
         updated_at: row.updated_at as number,
+        // (null: no manager answered yet)
+        ...(row.files === null || row.files === undefined ? {} : { files: row.files === 1 }),
       }
     : null;
 }
@@ -53,7 +56,7 @@ export class DirectoryGarden {
   /** Hydrates the in-memory decrypted mirror at DO startup inside `blockConcurrencyWhile`. */
   async hydrate(): Promise<void> {
     this.#mirror.clear();
-    const rows = this.#db.rows("SELECT workspace, origin, tenant_slug, handle, token FROM workspace_garden");
+    const rows = this.#db.rows("SELECT workspace, origin, tenant_slug, handle, token, files FROM workspace_garden");
     for (const r of rows) {
       const sealed = r.token as string;
       const token = sealed.startsWith(SEALED) ? await this.#sealer.unsealToken(sealed) : null;
@@ -63,6 +66,7 @@ export class DirectoryGarden {
         tenant_slug: r.tenant_slug as string,
         handle: r.handle as string,
         token,
+        ...(r.files === 1 ? { files: true as const } : {}),
       });
     }
   }
@@ -70,6 +74,25 @@ export class DirectoryGarden {
   /** Synchronous read for `DirectorySockets.frame(station)`. */
   stationGarden(workspace: string): StationGarden | null {
     return this.#mirror.get(workspace) ?? null;
+  }
+
+  /** A manager's answer to whether the chats' attachments are uploaded to the connected Garden. */
+  setFiles(sub: string, workspace: string, files: unknown): { garden: WorkspaceGarden } {
+    this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
+    if (typeof files !== "boolean") fail(400, "invalid_request");
+    const was = readWorkspaceGarden(this.#db, workspace);
+    if (!was) fail(409, "garden_not_connected");
+    if (was!.files !== files) {
+      this.#db.run("UPDATE workspace_garden SET files = ? WHERE workspace = ?", files ? 1 : 0, workspace);
+      const held = this.#mirror.get(workspace);
+      if (held) {
+        const { files: _, ...rest } = held;
+        this.#mirror.set(workspace, files ? { ...rest, files: true } : rest);
+      }
+      this.#host.changed(workspace, true, [], null, "full");
+    }
+    return { garden: { ...was!, files: files as boolean } };
   }
 
   /** Clears the in-memory entry when a workspace is deleted. */
@@ -98,6 +121,7 @@ export class DirectoryGarden {
     expected_token_id: string | null;
   } {
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     const row = this.#db.one("SELECT name FROM workspaces WHERE id = ?", workspace);
     if (!row) fail(404, "workspace_not_found");
     return {
@@ -121,8 +145,10 @@ export class DirectoryGarden {
     },
   ): Promise<{ saved: true } | { saved: false }> {
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     const sealed = await this.#sealer.sealGrant(input.device_code);
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     const now = nowSeconds();
     const current = this.#db.one(
       "SELECT device_code, expires_at FROM garden_grants WHERE workspace = ?",
@@ -161,6 +187,7 @@ export class DirectoryGarden {
     workspace: string,
   ): Promise<{ origin: string; device_code: string; sealed: string }> {
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     const row = this.#db.one(
       "SELECT sub, origin, device_code, expires_at FROM garden_grants WHERE workspace = ?",
       workspace,
@@ -184,7 +211,7 @@ export class DirectoryGarden {
     this.#db.run("DELETE FROM garden_grants WHERE workspace = ? AND sub = ? AND device_code = ?", workspace, sub, sealed);
   }
 
-  /** Consumes the exact pending grant and persists a new Garden binding, returning `{ saved: false, error }` without writing if stale or unauthorized. */
+  /** Consumes the exact pending grant and persists a new Garden binding, returning `{ saved: false, error, status }` without writing if stale, unauthorized, or non-writable. */
   async connect(
     sub: string,
     workspace: string,
@@ -200,13 +227,17 @@ export class DirectoryGarden {
     },
   ): Promise<
     | { saved: true; garden: WorkspaceGarden; revoke: { origin: string; token_id: string; token: string } | null }
-    | { saved: false; error: "forbidden" | "garden_not_started" }
+    | { saved: false; error: string; status: number }
   > {
-    if (!this.#isManager(sub, workspace)) return { saved: false, error: "forbidden" };
+    if (!this.#isManager(sub, workspace)) return { saved: false, error: "forbidden", status: 403 };
+    const deniedBefore = this.#checkWritablePreCommit(workspace);
+    if (deniedBefore) return deniedBefore;
     const sealed = await this.#sealer.sealToken(granted.token);
-    if (!this.#isManager(sub, workspace)) return { saved: false, error: "forbidden" };
+    if (!this.#isManager(sub, workspace)) return { saved: false, error: "forbidden", status: 403 };
+    const deniedAfter = this.#checkWritablePreCommit(workspace);
+    if (deniedAfter) return deniedAfter;
     const updated_at = nowSeconds();
-    const tx = this.#db.ctx.storage.transactionSync((): { oldRow: Row | null } | null => {
+    const tx = this.#db.ctx.storage.transactionSync((): { oldRow: Row | null; files: number | null } | null => {
       const consumed = this.#db.one(
         "DELETE FROM garden_grants WHERE workspace = ? AND sub = ? AND device_code = ? RETURNING 1 AS consumed",
         workspace,
@@ -214,13 +245,17 @@ export class DirectoryGarden {
         granted.expected_sealed,
       );
       if (!consumed) return null;
-      const oldRow = this.#db.one("SELECT origin, token_id, token FROM workspace_garden WHERE workspace = ?", workspace);
+      const oldRow = this.#db.one("SELECT origin, tenant_id, token_id, token, files FROM workspace_garden WHERE workspace = ?", workspace);
+      // (the answer was about who reads this Garden workspace: another one is asked about again)
+      const same = oldRow?.origin === granted.origin && oldRow?.tenant_id === granted.tenant_id;
+      const files = same ? (oldRow!.files as number | null) : null;
       this.#db.run(
-        `INSERT INTO workspace_garden (workspace, origin, tenant_id, tenant_slug, principal_id, handle, token_id, token, updated_at, updated_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO workspace_garden (workspace, origin, tenant_id, tenant_slug, principal_id, handle, token_id, token, updated_at, updated_by, files)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (workspace) DO UPDATE SET origin = excluded.origin, tenant_id = excluded.tenant_id,
          tenant_slug = excluded.tenant_slug, principal_id = excluded.principal_id, handle = excluded.handle,
-         token_id = excluded.token_id, token = excluded.token, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+         token_id = excluded.token_id, token = excluded.token, updated_at = excluded.updated_at, updated_by = excluded.updated_by,
+         files = excluded.files`,
         workspace,
         granted.origin,
         granted.tenant_id,
@@ -231,15 +266,17 @@ export class DirectoryGarden {
         sealed,
         updated_at,
         sub,
+        files,
       );
-      return { oldRow: oldRow ?? null };
+      return { oldRow: oldRow ?? null, files };
     });
-    if (!tx) return { saved: false, error: "garden_not_started" };
+    if (!tx) return { saved: false, error: "garden_not_started", status: 409 };
     this.#mirror.set(workspace, {
       origin: granted.origin,
       tenant_slug: granted.tenant_slug,
       handle: granted.handle,
       token: granted.token,
+      ...(tx.files === 1 ? { files: true as const } : {}),
     });
     this.#host.changed(workspace, true, [], null, "full");
     let revoke: { origin: string; token_id: string; token: string } | null = null;
@@ -260,9 +297,22 @@ export class DirectoryGarden {
         tenant_slug: granted.tenant_slug,
         handle: granted.handle,
         updated_at,
+        ...(tx.files === null ? {} : { files: tx.files === 1 }),
       },
       revoke,
     };
+  }
+
+  #checkWritablePreCommit(workspace: string): { saved: false; error: string; status: number } | null {
+    try {
+      this.#db.enterprise.checkWorkspaceWritable(workspace);
+      return null;
+    } catch (error) {
+      if (error instanceof DirectoryError) {
+        return { saved: false, error: error.code, status: error.status };
+      }
+      throw error;
+    }
   }
 
   #isManager(sub: string, workspace: string): boolean {
@@ -276,6 +326,7 @@ export class DirectoryGarden {
     workspace: string,
   ): Promise<{ garden: null; revoke: { origin: string; token_id: string; token: string } | null }> {
     this.#db.role(sub, workspace, MANAGERS);
+    this.#db.enterprise.checkWorkspaceWritable(workspace);
     const row = this.#db.one("SELECT origin, token_id, token FROM workspace_garden WHERE workspace = ?", workspace);
     this.#db.ctx.storage.transactionSync(() => {
       this.#db.run("DELETE FROM workspace_garden WHERE workspace = ?", workspace);

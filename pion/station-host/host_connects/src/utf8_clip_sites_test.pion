@@ -1,0 +1,302 @@
+import "base_codec"
+import "host_upkeep"
+import "station_sys"
+
+fn hc_repeat(unit : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _ in 0..<n { sb.write_string(unit) }
+  sb.to_string()
+}
+
+fn hc_is_valid_utf8(s : String) -> Bool {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    if c0 < 0x80 {
+      i += 1
+    } else if c0 >= 0xC2 && c0 <= 0xDF {
+      if i + 1 >= n { return false }
+      let c1 = b[i + 1].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 { return false }
+      i += 2
+    } else if c0 >= 0xE0 && c0 <= 0xEF {
+      if i + 2 >= n { return false }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 { return false }
+      if c0 == 0xE0 && c1 < 0xA0 { return false }
+      if c0 == 0xED && c1 >= 0xA0 { return false }
+      i += 3
+    } else if c0 >= 0xF0 && c0 <= 0xF4 {
+      if i + 3 >= n { return false }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 { return false }
+      if c0 == 0xF0 && c1 < 0x90 { return false }
+      if c0 == 0xF4 && c1 >= 0x90 { return false }
+      i += 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn hc_slack_initial_words(view : base_codec::Json) -> String {
+  match base_codec::json_get(view, "blocks") {
+    Some(Arr(blocks)) if blocks.length() >= 2 => {
+      match base_codec::json_get(blocks[1], "element") {
+        Some(el) => j_str(el, "initial_value")
+        None => ""
+      }
+    }
+    _ => ""
+  }
+}
+
+test "host_connects utf8 clip: Slack modal, Comma question, and Group decision preserve codepoint limits and valid UTF-8" {
+  // 1. Slack modal option labels (75 chars) and initial_value (3000 chars).
+  let words = host_upkeep::words_for("zh")
+  let model_short = "a" + hc_repeat("汉", 40)
+  let opt_short = slack_model_option(SlackModelChoice::{ runtime: "claude", model: Some(model_short) }, words)
+  let opt_short_text = match base_codec::json_get(opt_short, "text") { Some(t) => j_str(t, "text"); None => "" }
+  debug_assert(hc_is_valid_utf8(opt_short_text), "short Slack model option must remain valid UTF-8")
+  debug_assert(opt_short_text == "Claude Code · " + model_short, "55-char CJK Slack option must not clip at 75 bytes")
+
+  let model_long = "a" + hc_repeat("汉", 80)
+  let opt_long = slack_model_option(SlackModelChoice::{ runtime: "claude", model: Some(model_long) }, words)
+  let opt_long_text = match base_codec::json_get(opt_long, "text") { Some(t) => j_str(t, "text"); None => "" }
+  debug_assert(hc_is_valid_utf8(opt_long_text), "clipped Slack model option must remain valid UTF-8")
+  debug_assert(utf8_char_count(opt_long_text) == 75 && opt_long_text == "Claude Code · a" + hc_repeat("汉", 59) + "…", "Slack option clips at 74 code points + ellipsis")
+
+  let emoji_clipped = slack_clip_chars(hc_repeat("🚀", 80), 75)
+  debug_assert(hc_is_valid_utf8(emoji_clipped), "emoji Slack clip must remain valid UTF-8")
+  debug_assert(utf8_char_count(emoji_clipped) == 75 && emoji_clipped == hc_repeat("🚀", 74) + "…", "emoji Slack clip counts 4-byte code points")
+
+  let words_short = "a" + hc_repeat("汉", 1200)
+  let init_short = hc_slack_initial_words(slack_new_chat_view([], "C1", words_short, words))
+  debug_assert(hc_is_valid_utf8(init_short) && init_short == words_short, "1201-char CJK Slack modal initial_value must stay intact")
+
+  let words_long = "a" + hc_repeat("汉", 3005)
+  let init_long = hc_slack_initial_words(slack_new_chat_view([], "C1", words_long, words))
+  debug_assert(hc_is_valid_utf8(init_long) && utf8_char_count(init_long) == 3000 && init_long == "a" + hc_repeat("汉", 2999), "over-limit CJK Slack modal initial_value clips at 3000 code points")
+
+  // 2. Comma question labels (100 chars), descriptions (300 chars), and prompt (600 chars).
+  let opt0_label = "a" + hc_repeat("项", 40)
+  let opt0_detail = "a" + hc_repeat("详", 110)
+  let opt1_label = "a" + hc_repeat("项", 105)
+  let opt1_detail = "a" + hc_repeat("详", 305)
+  let comma_card = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([
+      base_codec::json_obj([("label", base_codec::json_str(opt0_label)), ("detail", base_codec::json_str(opt0_detail))]),
+      base_codec::json_obj([("label", base_codec::json_str(opt1_label)), ("detail", base_codec::json_str(opt1_detail))]),
+    ])),
+  ])
+  let msg_short = "a" + hc_repeat("问", 210) + "？"
+  let q_short = match comma_question_of(comma_card, msg_short) { Some(q) => q; None => panic("expected comma question") }
+  let p_short = j_str(q_short, "prompt")
+  debug_assert(hc_is_valid_utf8(p_short) && p_short == msg_short, "212-char CJK Comma prompt must not clip at 600 bytes")
+  match base_codec::json_get(q_short, "choices") {
+    Some(Arr(cs)) if cs.length() == 2 => {
+      let c0_l = j_str(cs[0], "label")
+      let c0_d = j_str(cs[0], "description")
+      let c1_l = j_str(cs[1], "label")
+      let c1_d = j_str(cs[1], "description")
+      debug_assert(hc_is_valid_utf8(c0_l) && c0_l == opt0_label, "41-char CJK Comma label must stay intact")
+      debug_assert(hc_is_valid_utf8(c0_d) && c0_d == opt0_detail, "111-char CJK Comma description must stay intact")
+      debug_assert(hc_is_valid_utf8(c1_l) && c1_l == "a" + hc_repeat("项", 99), "over-limit CJK Comma label clips at 100 code points")
+      debug_assert(hc_is_valid_utf8(c1_d) && c1_d == "a" + hc_repeat("详", 299), "over-limit CJK Comma description clips at 300 code points")
+    }
+    _ => panic("expected two comma choices")
+  }
+  let msg_long = "a" + hc_repeat("问", 605) + "？"
+  let q_long = match comma_question_of(comma_card, msg_long) { Some(q) => q; None => panic("expected long comma question") }
+  let p_long = j_str(q_long, "prompt")
+  debug_assert(hc_is_valid_utf8(p_long) && utf8_char_count(p_long) == 600 && p_long == "a" + hc_repeat("问", 599), "over-limit CJK Comma prompt clips at 600 code points")
+
+  // 3. Group decision body placeholder, option labels, and details (GROUP_OPTION_MOST = 200 chars).
+  let ph_short = "a" + hc_repeat("提", 70)
+  let (t_body_short, _) = group_decision_body("Ask", base_codec::json_obj([("type", base_codec::json_str("text")), ("placeholder", base_codec::json_str(ph_short))]), [])
+  let got_ph_short = j_str(t_body_short, "placeholder")
+  debug_assert(hc_is_valid_utf8(got_ph_short) && got_ph_short == ph_short, "71-char CJK group placeholder must stay intact")
+
+  let ph_long = "a" + hc_repeat("提", 205)
+  let (t_body_long, _) = group_decision_body("Ask", base_codec::json_obj([("type", base_codec::json_str("text")), ("placeholder", base_codec::json_str(ph_long))]), [])
+  let got_ph_long = j_str(t_body_long, "placeholder")
+  debug_assert(hc_is_valid_utf8(got_ph_long) && utf8_char_count(got_ph_long) == 200 && got_ph_long == "a" + hc_repeat("提", 199), "over-limit CJK group placeholder clips at 200 code points")
+
+  let g_lbl_short = "a" + hc_repeat("选", 70)
+  let g_dtl_short = "a" + hc_repeat("说", 70)
+  let g_lbl_long = "a" + hc_repeat("选", 205)
+  let g_dtl_long = "a" + hc_repeat("说", 205)
+  let g_card = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([
+      base_codec::json_obj([("label", base_codec::json_str(g_lbl_short)), ("detail", base_codec::json_str(g_dtl_short))]),
+      base_codec::json_obj([("label", base_codec::json_str(g_lbl_long)), ("detail", base_codec::json_str(g_dtl_long))]),
+    ])),
+  ])
+  let (o_body, o_labels) = group_decision_body("Choose", g_card, [])
+  debug_assert(o_labels.length() == 2 && o_labels[0] == g_lbl_short && o_labels[1] == "a" + hc_repeat("选", 199), "group option labels clip by code points")
+  match base_codec::json_get(o_body, "options") {
+    Some(Arr(opts)) if opts.length() == 2 => {
+      let d0 = j_str(opts[0], "detail")
+      let d1 = j_str(opts[1], "detail")
+      debug_assert(hc_is_valid_utf8(d0) && d0 == g_dtl_short, "71-char CJK group option detail must stay intact")
+      debug_assert(hc_is_valid_utf8(d1) && d1 == "a" + hc_repeat("说", 199), "over-limit CJK group option detail clips at 200 code points")
+    }
+    _ => panic("expected two group options")
+  }
+}
+
+test "host_connects utf8 clip: Group secret_heard clips CJK label by code points without splitting UTF-8" (w : World) {
+  station_sys::set_world(w)
+  let dir = make_temp_dir("utf8_secret_label")
+  let bridge = GroupBridge::new()
+  let cfg_json = match base_codec::json_parse("{\"connects\":[{\"id\":\"g-utf8\",\"kind\":\"group\",\"group\":{\"memberId\":\"u_bot\",\"server\":\"srv\",\"key\":\"0011\"}}]}") {
+    Ok(j) => j
+    Err(e) => panic("cfg parse: " + e)
+  }
+  let st = GroupWorkerState::new(dir, connects_of_config(cfg_json)[0], "ws-1", Bytes::new(32), "dev-1", bridge.threads_lock)
+  st.space_rows.set("sp1", GroupSpace::{ id: "sp1", kind: "space", name: "S", members: ["u_alice", "u_bot"] })
+  st.members.set("u_alice", "Alice")
+
+  let short_label = "a" + hc_repeat("密", 30)
+  let long_label = "a" + hc_repeat("密", 85)
+  let heard : Channel[(String, String)] = Channel::new(4)
+  scope(w, fn(s) {
+    spawn(s, fn() -> Unit {
+      while true {
+        match bridge.rpc_in.recv() {
+          Some(rpc) => {
+            match rpc.kind {
+              GroupRpcKind::InboundMessage(_, _, _, _, _, _, _, text, _, files_j, _, _, _, _, _) => {
+                let _ = heard.send((text, files_j))
+              }
+              _ => ()
+            }
+            let _ = rpc.reply.send(Ok(""))
+          }
+          None => return
+        }
+      }
+    })
+    let r1 = st.secret_heard(bridge, base_codec::json_obj([
+      ("id", base_codec::json_str("a1b2c3d4")),
+      ("space", base_codec::json_str("sp1")),
+      ("from", base_codec::json_str("u_alice")),
+      ("label", base_codec::json_str(short_label)),
+      ("value", base_codec::json_str("sec-1")),
+    ]))
+    let r2 = st.secret_heard(bridge, base_codec::json_obj([
+      ("id", base_codec::json_str("b2c3d4e5")),
+      ("space", base_codec::json_str("sp1")),
+      ("from", base_codec::json_str("u_alice")),
+      ("label", base_codec::json_str(long_label)),
+      ("value", base_codec::json_str("sec-2")),
+    ]))
+    debug_assert(r1.is_ok() && r2.is_ok(), "secret_heard should succeed")
+    bridge.rpc_in.close()
+  })
+  group_secret_let_go("sp1", "secret-a1b2c3d4")
+  group_secret_let_go("sp1", "secret-b2c3d4e5")
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), dir)
+
+  let (t1, f1) = match heard.try_recv() { Ok(Some(pair)) => pair; _ => panic("missing first secret inbound message") }
+  let (t2, f2) = match heard.try_recv() { Ok(Some(pair)) => pair; _ => panic("missing second secret inbound message") }
+  debug_assert(hc_is_valid_utf8(t1) && t1.contains(short_label), "31-char CJK secret label must remain valid UTF-8 and intact")
+  debug_assert(hc_is_valid_utf8(t2) && t2.contains("a" + hc_repeat("密", 79)) && !t2.contains("a" + hc_repeat("密", 80)), "86-char CJK secret label clips at 80 code points")
+  let fname1 = match base_codec::json_parse(f1) { Ok(Arr(xs)) if xs.length() == 1 => j_str(xs[0], "name"); _ => "" }
+  let fname2 = match base_codec::json_parse(f2) { Ok(Arr(xs)) if xs.length() == 1 => j_str(xs[0], "name"); _ => "" }
+  debug_assert(fname1 == "a" + hc_repeat("_", 30) + ".secret", "31-char CJK secret filename keeps 31 safe chars: " + fname1)
+  debug_assert(fname2 == "a" + hc_repeat("_", 79) + ".secret", "86-char CJK secret filename clips to 80 safe chars: " + fname2)
+}
+
+fn hc_assert(ok : Bool, msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn hc_check_comma_card(q : base_codec::Json, exp_prompt : String, exp_l0 : String, exp_d0 : String, exp_l1 : String, exp_d1 : String, ctx : String) -> Unit {
+  hc_assert(j_str(q, "type") == "question", ctx + ": type must be question")
+  hc_assert(j_bool(q, "allow_other", false), ctx + ": allow_other must be true")
+  let p = j_str(q, "prompt")
+  hc_assert(hc_is_valid_utf8(p) && utf8_char_count(p) <= 600 && p.to_bytes().length() <= 2000 && p == exp_prompt, ctx + ": prompt mismatch (bytes=" + p.to_bytes().length().to_string() + ", chars=" + utf8_char_count(p).to_string() + ")")
+  match base_codec::json_get(q, "choices") {
+    Some(Arr(cs)) if cs.length() == 2 => {
+      let l0 = j_str(cs[0], "label")
+      let d0 = j_str(cs[0], "description")
+      let l1 = j_str(cs[1], "label")
+      let d1 = j_str(cs[1], "description")
+      hc_assert(hc_is_valid_utf8(l0) && utf8_char_count(l0) <= 100 && l0.to_bytes().length() <= 300 && l0 == exp_l0, ctx + ": l0 mismatch (bytes=" + l0.to_bytes().length().to_string() + ")")
+      hc_assert(hc_is_valid_utf8(d0) && utf8_char_count(d0) <= 300 && d0.to_bytes().length() <= 1000 && d0 == exp_d0, ctx + ": d0 mismatch (bytes=" + d0.to_bytes().length().to_string() + ")")
+      hc_assert(hc_is_valid_utf8(l1) && utf8_char_count(l1) <= 100 && l1.to_bytes().length() <= 300 && l1 == exp_l1, ctx + ": l1 mismatch (bytes=" + l1.to_bytes().length().to_string() + ")")
+      hc_assert(hc_is_valid_utf8(d1) && utf8_char_count(d1) <= 300 && d1.to_bytes().length() <= 1000 && d1 == exp_d1, ctx + ": d1 mismatch (bytes=" + d1.to_bytes().length().to_string() + ")")
+    }
+    _ => panic(ctx + ": expected two comma choices")
+  }
+}
+
+test "host_connects utf8 clip: Comma question enforces UTF-8 byte caps (300/1000/2000) alongside codepoint caps" {
+  // 1. Exact byte limits: 100*3B=300B / 75*4B=300B label, 250*4B=1000B / 100*4B+200*3B=1000B description, 500*4B=2000B prompt.
+  let exact_l0 = hc_repeat("汉", 100)
+  let exact_l1 = hc_repeat("🚀", 75)
+  let exact_d0 = hc_repeat("🚀", 250)
+  let exact_d1 = hc_repeat("🚀", 100) + hc_repeat("汉", 200)
+  let exact_prompt = hc_repeat("🚀", 500)
+  let exact_card = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([
+      base_codec::json_obj([("label", base_codec::json_str(exact_l0)), ("detail", base_codec::json_str(exact_d0))]),
+      base_codec::json_obj([("label", base_codec::json_str(exact_l1)), ("detail", base_codec::json_str(exact_d1))]),
+    ])),
+  ])
+  let q_exact = match comma_question_of(exact_card, exact_prompt) { Some(q) => q; None => panic("exact card dropped") }
+  hc_check_comma_card(q_exact, exact_prompt, exact_l0, exact_d0, exact_l1, exact_d1, "exact-byte-cap")
+
+  // 2. +1 byte over limit on each field with mixed 4-byte emoji + 3-byte CJK / ASCII.
+  let over1_l0 = "🚀" + hc_repeat("汉", 99) // 100 chars, 301 B -> 99 chars, 298 B
+  let over1_l1 = "a" + hc_repeat("🚀", 75) // 76 chars, 301 B -> 75 chars, 297 B
+  let over1_d0 = hc_repeat("🚀", 101) + hc_repeat("汉", 199) // 300 chars, 1001 B -> 299 chars, 998 B
+  let over1_d1 = "a" + hc_repeat("🚀", 250) // 251 chars, 1001 B -> 250 chars, 997 B
+  let over1_prompt = hc_repeat("🚀", 201) + hc_repeat("汉", 399) // 600 chars, 2001 B -> 599 chars, 1998 B
+  let over1_card = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([
+      base_codec::json_obj([("label", base_codec::json_str(over1_l0)), ("detail", base_codec::json_str(over1_d0))]),
+      base_codec::json_obj([("label", base_codec::json_str(over1_l1)), ("detail", base_codec::json_str(over1_d1))]),
+    ])),
+  ])
+  let q_over1 = match comma_question_of(over1_card, over1_prompt) { Some(q) => q; None => panic("over1 card dropped") }
+  hc_check_comma_card(
+    q_over1,
+    hc_repeat("🚀", 201) + hc_repeat("汉", 398),
+    "🚀" + hc_repeat("汉", 98),
+    hc_repeat("🚀", 101) + hc_repeat("汉", 198),
+    "a" + hc_repeat("🚀", 74),
+    "a" + hc_repeat("🚀", 249),
+    "plus-one-byte",
+  )
+
+  // 3. Pure 4-byte emoji exceeding byte caps while still under 100/300/600 codepoint caps.
+  let emoji_card = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([
+      base_codec::json_obj([("label", base_codec::json_str(hc_repeat("🚀", 76))), ("detail", base_codec::json_str(hc_repeat("🚀", 251)))]),
+      base_codec::json_obj([("label", base_codec::json_str("a" + hc_repeat("🚀", 76))), ("detail", base_codec::json_str("a" + hc_repeat("🚀", 251)))]),
+    ])),
+  ])
+  let q_emoji = match comma_question_of(emoji_card, hc_repeat("🚀", 501)) { Some(q) => q; None => panic("emoji card dropped") }
+  hc_check_comma_card(
+    q_emoji,
+    hc_repeat("🚀", 500),
+    hc_repeat("🚀", 75),
+    hc_repeat("🚀", 250),
+    "a" + hc_repeat("🚀", 74),
+    "a" + hc_repeat("🚀", 249),
+    "emoji-over-byte-cap",
+  )
+}

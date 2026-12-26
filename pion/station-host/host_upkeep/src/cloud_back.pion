@@ -20,9 +20,9 @@ import "station_sys"
 /// (`whole`) everything of the conversations of `sessions`.
 pub struct CloudBackAsk {
   pub replay_key : String
-  pub deleted_set : Array[String]
-  pub threads : Array[Int64]
-  pub sessions : Array[String]
+  pub deleted_set : ImmArray[String]
+  pub threads : ImmArray[Int64]
+  pub sessions : ImmArray[String]
   pub whole : Bool
   pub reply : Channel[Result[Unit, String]]
 }
@@ -154,7 +154,7 @@ pub fn cloud_back_ask(threads : Array[Int64], sessions : Array[String], whole : 
       Some(_) => {
         CLOUD_BACK_ASKS.with_lock(fn(asks) {
           if asks.length() < CLOUD_ASKS_MOST {
-            asks.push(CloudBackAsk::{ deleted_set:deleted_set,replay_key:replay_key, threads: threads, sessions: sessions, whole: whole, reply: reply })
+            asks.push(CloudBackAsk::{ deleted_set: deleted_set.to_imm(), replay_key: replay_key, threads: threads.to_imm(), sessions: sessions.to_imm(), whole: whole, reply: reply })
             taken = true
           }
         })
@@ -211,8 +211,8 @@ pub fn cloud_evicted_changes_json(threads : Array[Int64], sessions : Array[Strin
 
 fn ask_should_defer(
   data : String,
-  threads : Array[Int64],
-  sessions : Array[String],
+  threads : ImmArray[Int64],
+  sessions : ImmArray[String],
   skip_anchor : String,
   is_recovering : Bool,
 ) -> Bool {
@@ -350,9 +350,9 @@ fn worker_archive(
       Some(s3_pace(Some(w), stop, upload_pace(), fn() { upload_mbps_live(data, mbps) }, fn() -> Array[station_replica::RttSample] { upload_rtts() }))
     },
     config_held: fn(f : () -> Result[Bool, String]) -> Result[Bool, String] {
-      upkeep_config_lock()
+      unsafe { upkeep_config_lock() }
       let r = f()
-      upkeep_config_unlock()
+      unsafe { upkeep_config_unlock() }
       r
     },
     // Serialized on this thread + tracks any active restore in CLOUD_RESTORING.
@@ -522,13 +522,14 @@ fn cloud_back_answer(w : World, stop : host_runtime::CancelToken, data : String,
       None => ()
     }
     let now = clock_now_ms(w)
+    let deleted_set = ask.deleted_set.to_array()
     let targets = backup_config(w, data).s3
     let send = fn(method : String, url : String, headers : Map[String, String], b : Bytes) -> Result[station_replica::S3HttpResponse, String] { s3_send(w, stop, method, url, headers, b) }
     // (what comes back told its copies, as what was let go: the archive's `on_evicted`)
     let on_back = match archive { Some(arch) => arch.cfg.on_evicted; None => fn(_ : Array[Int64], _ : Array[String]) -> Unit {} }
     let settled = fn(f : () -> Result[Unit, String]) -> Result[Unit, String] { match archive { Some(arch) => arch.settled(f); None => f() } }
-    for a in chats { cloud_bring_back(data, origin, db, targets, send, now, a, true, ask.whole,replay_key=ask.replay_key,deleted_set=ask.deleted_set,on_back=on_back,settled=settled)? }
-    for a in others { cloud_bring_back(data, origin, db, targets, send, now, a, ask.whole, true,replay_key=ask.replay_key,deleted_set=ask.deleted_set,on_back=on_back,settled=settled)? }
+    for a in chats { cloud_bring_back(data, origin, db, targets, send, now, a, true, ask.whole,replay_key=ask.replay_key,deleted_set=deleted_set,on_back=on_back,settled=settled)? }
+    for a in others { cloud_bring_back(data, origin, db, targets, send, now, a, ask.whole, true,replay_key=ask.replay_key,deleted_set=deleted_set,on_back=on_back,settled=settled)? }
     Ok(())
   }()
   db.close()
@@ -899,7 +900,7 @@ fn cloud_blob_back(src : CloudSource, a : station_replica::CloudAttachment, rang
     if !closed { return Err("cannot write " + dir + "/" + a.name) }
     if whole.finalize_hex() != a.sha256 { return Err("a file in the cloud archive is not the one sent") }
     // (on the disk before it is named: a power cut never leaves an empty file taken for brought back)
-    if upkeep_sync((dir + "/" + part).as_cstr()) != 0 { return Err("cannot sync " + dir + "/" + a.name) }
+    if (unsafe { upkeep_sync((dir + "/" + part).as_cstr()) }) != 0 { return Err("cannot sync " + dir + "/" + a.name) }
     src.check_read()?
     if !station_sys::rename(dir + "/" + part, dir + "/" + a.name) { return Err("cannot put " + dir + "/" + a.name + " in place") }
     Ok(())
@@ -981,7 +982,7 @@ fn cloud_file_back(src : CloudSource, real_data : String, t : station_replica::C
     return Err(err)
   }
   // (on the disk before it is named: a power cut never leaves an empty file taken for brought back)
-  if upkeep_sync((real_data + "/" + part_rel).as_cstr()) != 0 {
+  if (unsafe { upkeep_sync((real_data + "/" + part_rel).as_cstr()) }) != 0 {
     let _ = station_sys::unlink_under_nofollow(real_data, part_rel)
     return Err("cannot sync " + path)
   }

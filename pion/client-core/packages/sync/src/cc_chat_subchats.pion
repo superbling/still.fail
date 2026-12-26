@@ -8,6 +8,7 @@
 // its made session's once its station made it (`core/routing.ts` `OF_A_SESSION` `#madeTo`).
 
 import "base_codec"
+import "core_bus"
 import "i18n"
 import "present"
 import "protocol"
@@ -186,10 +187,10 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
   } else {
     self.chat_opened_entries(pst, parent, self.lang, words.length() > 0, places~, found_ids=Some(named_ids), source=Some(raw_opened))
   }
-  let entries : Array[(base_codec::Json, String, Option[base_codec::Json], Option[Int], Int, Bool)] = []
+  let entries : Array[(core_bus::TypedOpenedChat, String, Option[base_codec::Json], Option[Int], Int, Bool)] = []
   for e in opened {
     let at = self.membership.canonicalize(e.1, fallback_ws=self.workspace)
-    let session = j_str(e.0, "session")
+    let session = e.0.session
     let id = match e.2 { Some(row) => j_str(row, "id"); None => "" }
     let mut deleted = false
     for ov in self.local_outbox.overlays_at.values(at) {
@@ -222,7 +223,7 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
   let children : Array[(String, String)] = []
   for e in entries {
     let cur_ost = self.membership.canonicalize(e.1, fallback_ws=self.workspace)
-    let osk = j_str(e.0, "session")
+    let osk = e.0.session
     if osk.length() > 0 {
       children.push((cur_ost, osk))
     }
@@ -254,20 +255,29 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
       children.push((named_ost, osk))
     }
   }
-  self.subchats_deps.set(tkey, SubchatsDeps::{ canon_pst, pst_ws, pth, psess, children })
+  let before : Map[String, (core_bus::TypedOpenedChat, base_codec::Json)] = match self.subchats_deps.get(tkey) { Some(d) => d.shown; None => Map::new() }
+  let shown : Map[String, (core_bus::TypedOpenedChat, base_codec::Json)] = Map::new()
+  self.subchats_deps.set(tkey, SubchatsDeps::{ canon_pst, pst_ws, pth, psess, children, shown })
   if words.length() == 0 {
     self.subchats_watch(topic, [])
-    let items : Array[base_codec::Json] = []
-    for e in entries {
-      items.push(e.0)
+    let items : Array[core_bus::TypedOpenedChat] = []
+    for e in entries { items.push(e.0) }
+    let ordered = if all_places { items } else { present::opened_ordered(items) }
+    let json_items : Array[base_codec::Json] = []
+    for item in ordered {
+      // (an item kept as the very one it was keeps the very JSON made of it: a change of one child makes one)
+      let k = item.station + "\u{1}" + item.session
+      let made = match before.get(k) { Some((was, j)) if physical_equal(was, item) => j; _ => present::typed_to_json(item) }
+      shown.set(k, (item, made))
+      json_items.push(made)
     }
     if all_places {
       // Already shaped and ordered as OpenedChat. Keep that field order on the wire.
       return Some(protocol::CoreEvent::Value(id, base_codec::json_obj([
-        ("items", base_codec::json_arr(items)), ("words", base_codec::json_arr([])), ("reading", base_codec::json_bool(loading)),
+        ("items", base_codec::json_arr(json_items)), ("words", base_codec::json_arr([])), ("reading", base_codec::json_bool(loading)),
       ]), None))
     }
-    return value(present::opened_ordered(items), [], loading)
+    return value(json_items, [], loading)
   }
   let targets : Array[(String, Int)] = []
   let stations : Array[String] = []
@@ -371,20 +381,20 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
     }
     true
   }
-  // (each matched: its item, whether its title has the words, its place among them)
-  let matched : Array[(base_codec::Json, Bool, Int)] = []
+  // (each matched: its typed item, JSON, whether its title has the words, its place among them)
+  let matched : Array[(core_bus::TypedOpenedChat, base_codec::Json, Bool, Int)] = []
   for e in entries {
     let (item, at, row, thread, idx, titled) = e
     // (a chat no one named is shown a new chat's words, which no search finds it by)
-    let title_hit = titled && has_all(match present::cj_text(item, "title") { Some(t) => t; None => "" })
-    let state_text = present::cj_text(item, "stateText")
+    let title_hit = titled && has_all(item.title)
+    let state_text = item.state_text
     let state_hit = match state_text { Some(s) => has_all(s); None => false }
     let last_text = match row { Some(r) => present::cj_text(present::cj_at(r, "last"), "text"); None => None }
     let last_hit = match last_text { Some(s) => has_all(s); None => false }
     let local = match thread { Some(t) => local_hits.get(at + "\u{1}" + t.to_string()); None => None }
     let remote = match match thread { Some(t) => by_thread.get(at + "\u{1}" + t.to_string()); None => None } {
       Some(r) => Some(r)
-      None => by_session.get(at + "\u{1}" + (match present::cj_text(item, "session") { Some(s) => s; None => "" }))
+      None => by_session.get(at + "\u{1}" + item.session)
     }
     let body : Option[String] = match local {
       Some((_, _, text)) => Some(text)
@@ -396,10 +406,10 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
     if !title_hit && !state_hit && body.is_none() {
       continue
     }
-    let mut out = item
+    let mut out = present::typed_to_json(item)
     let explain : Option[String] = if title_hit {
       None
-    } else if state_hit && !present::cj_true(item, "archived") {
+    } else if state_hit && item.archived != Some(true) {
       None
     } else {
       match body {
@@ -417,14 +427,14 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
       }
       None => ()
     }
-    matched.push((out, title_hit, idx))
+    matched.push((item, out, title_hit, idx))
   }
   // (the titles' first, then by how each stands, the newest opened first: stable)
-  let rank = fn(m : (base_codec::Json, Bool, Int)) -> (Int, Int, Int) {
-    let (item, title_hit, idx) = m
+  let rank = fn(m : (core_bus::TypedOpenedChat, base_codec::Json, Bool, Int)) -> (Int, Int, Int) {
+    let (item, _, title_hit, idx) = m
     (if title_hit { 0 } else { 1 }, present::opened_rank(item), 0 - idx)
   }
-  let mut sorted : Array[(base_codec::Json, Bool, Int)] = []
+  let mut sorted : Array[(core_bus::TypedOpenedChat, base_codec::Json, Bool, Int)] = []
   for m in matched {
     let (a0, a1, a2) = rank(m)
     let mut i = sorted.length()
@@ -435,7 +445,7 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
       }
       i -= 1
     }
-    let next : Array[(base_codec::Json, Bool, Int)] = []
+    let next : Array[(core_bus::TypedOpenedChat, base_codec::Json, Bool, Int)] = []
     for j in 0..<i {
       next.push(sorted[j])
     }
@@ -447,7 +457,7 @@ fn ClientCore::evaluate_chat_subchats_topic(self : ClientCore, id : Int64, topic
   }
   let items : Array[base_codec::Json] = []
   for m in sorted {
-    items.push(m.0)
+    items.push(m.1)
   }
   value(items, words_json, reading)
 }
@@ -496,7 +506,7 @@ fn ClientCore::evaluate_chat_feedback_topic(self : ClientCore, id : Int64, topic
     self.lang,
     self.cloud_origin,
   )
-  Some(protocol::CoreEvent::Value(id, present::as_shaped("ChatFeedbackView", v), None))
+  Some(protocol::CoreEvent::View(id, core_bus::TypedView::ChatFeedback(v)))
 }
 
 /// `feedback.dismiss {workspace, id, reply}`: report `id`'s notice dismissed here up to the team's reply `reply`.
@@ -766,16 +776,16 @@ pub fn ClientCore::subchats_link_moved(self : ClientCore) -> Unit {
 // a pending local delete needs them. Keep both the requested and resolved ids live.
 fn ClientCore::subchats_placed(
   self : ClientCore, station : String, row : base_codec::Json, ids : Array[(String, String)],
-) -> Array[(base_codec::Json, String, Option[base_codec::Json], Option[Int], Int, Bool)] {
-  let items = self.chat_opened_cached(station, row, self.lang).0
+) -> Array[(core_bus::TypedOpenedChat, String, Option[base_codec::Json], Option[Int], Int, Bool)] {
+  let items = self.chat_opened_cached(station, row, self.lang)
   let (_, _, _, key) = self.opened_parent_keys(station, row, self.lang)
   let kept = self.opened_kept.entries.get(key)
-  let entries : Array[(base_codec::Json, String, Option[base_codec::Json], Option[Int], Int, Bool)] = []
+  let entries : Array[(core_bus::TypedOpenedChat, String, Option[base_codec::Json], Option[Int], Int, Bool)] = []
   let mut read = false
-  for i in 0..<items.length() {
-    let item = items[i]
-    let at = j_str(item, "station")
-    let session = j_str(item, "session")
+  for i in 0..<items.items.length() {
+    let item = items.items[i]
+    let at = item.station
+    let session = item.session
     let hit = match kept {
       Some(e) if physical_equal(e.items, items) => e.dep_targets.get(at + "\u{1}" + session).unwrap_or(None)
       _ => { read = true; None }
@@ -802,11 +812,11 @@ fn ClientCore::subchats_placed(
   if read {
     let facts : Map[String, (Option[base_codec::Json], Option[Int])] = Map::new()
     for e in self.chat_opened_entries(station, row, self.lang, false, found_ids=Some(ids)) {
-      facts.set(e.1 + "\u{1}" + j_str(e.0, "session"), (e.2, e.3))
+      facts.set(e.1 + "\u{1}" + e.0.session, (e.2, e.3))
     }
     for i in 0..<entries.length() {
       let e = entries[i]
-      match facts.get(e.1 + "\u{1}" + j_str(e.0, "session")) {
+      match facts.get(e.1 + "\u{1}" + e.0.session) {
         Some(f) => entries[i] = (e.0, e.1, f.0, f.1, i, false)
         None => ()
       }

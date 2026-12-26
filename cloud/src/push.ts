@@ -12,7 +12,7 @@ import type { Env } from "./env";
 import { APNS_MAX_BYTES, apnsActivity, apnsAlertJson, apnsKeys, apnsPushAny } from "./apns";
 import { activityTag, liveRegistration, type LiveChange } from "./liveActivity";
 import { fcmPushAny, serviceAccounts } from "./fcm";
-import { langOf, requestLang, type Lang } from "./i18n.ts";
+import { isLang, langOf, requestLang, type Lang } from "./i18n.ts";
 import { productOf } from "../../client/i18n/brand.ts";
 import { pushNoticeCode } from "./pushCode.ts";
 import { supersededBy } from "./pushProduct.ts";
@@ -60,6 +60,13 @@ const validApnsToken = (value: unknown): value is string => typeof value === "st
 /** Browsers give base64url keys, some with padding. */
 const unpadded = (value: unknown) => (typeof value === "string" ? value.replace(/=+$/, "") : value);
 
+function pushOrder(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const { run, off } = value as Record<string, unknown>;
+  return typeof run === "string" && /^[a-f0-9]{24}$/.test(run) && typeof off === "number" && Number.isSafeInteger(off) && off > 0
+    ? { run, off } : null;
+}
+
 /** POST /v1/push and DELETE /v1/push, for a signed-in account's session. */
 export async function registration(request: Request, env: Env, sub: string, sid: string): Promise<Response> {
   let input: Record<string, unknown>;
@@ -70,12 +77,41 @@ export async function registration(request: Request, env: Env, sub: string, sid:
     return reply({ error: "invalid_request" }, 400);
   }
   const dir = env.DIRECTORY.getByName("primary");
+  const order = pushOrder(input.pushOrder);
   if (request.method === "DELETE") {
-    if (validEndpoint(input.endpoint)) await dir.unregisterPush(sub, { endpoint: input.endpoint });
-    else if (input.kind !== "fcm" && validApnsToken(input.token)) await dir.unregisterPush(sub, { token: input.token.toLowerCase() });
-    else if (validToken(input.token)) await dir.unregisterPush(sub, { token: input.token });
+    if (validEndpoint(input.endpoint)) await dir.unregisterPush(sub, { endpoint: input.endpoint }, order);
+    else if (input.kind !== "fcm" && validApnsToken(input.token)) await dir.unregisterPush(sub, { token: input.token.toLowerCase() }, order);
+    else if (validToken(input.token)) await dir.unregisterPush(sub, { token: input.token }, order);
     else return reply({ error: "invalid_request" }, 400);
     return new Response(null, { status: 204 });
+  }
+  if (input.kind === "language") {
+    const kind = input.channel;
+    let address: string;
+    if (kind === "web" && validEndpoint(input.endpoint)) address = input.endpoint;
+    else if (kind === "fcm" && validToken(input.token)) address = input.token;
+    else if (kind === "apns" && validApnsToken(input.token)) address = input.token.toLowerCase();
+    else return reply({ error: "invalid_request" }, 400);
+    const { id, ticket, from, lang } = input;
+    try {
+      if (id === undefined && ticket === undefined && lang === undefined && from === undefined) {
+        return reply(await dir.pushLanguage(sub, sid, kind, address));
+      }
+      if (typeof id !== "string" || typeof ticket !== "string" || !ticket || typeof from !== "string" || !isLang(lang)) {
+        return reply({ error: "invalid_request" }, 400);
+      }
+      const updated = await dir.pushLanguage(sub, sid, kind, address, { id, ticket, from, lang });
+      if (!updated) return reply({ error: "push_changed" }, 409);
+      if (updated === "ticket_changed") return reply({ error: "push_ticket_changed" }, 409);
+      return "ticket" in updated ? reply(updated) : new Response(null, { status: 204 });
+    } catch (error) {
+      // The previous Directory can still be serving requests while the Worker rolls out.
+      if (error instanceof Error && (error instanceof TypeError || error.name === "TypeError") &&
+          (error.message.includes('does not implement the method "pushLanguage"') || error.message.includes("pushLanguage is not a function"))) {
+        return reply({ error: "push_unavailable" }, 503);
+      }
+      throw error;
+    }
   }
   if (input.kind === "liveactivity") {
     const reg = liveRegistration(input, clock.now());
@@ -109,7 +145,7 @@ export async function registration(request: Request, env: Env, sub: string, sid:
   const lang = typeof input.lang === "string" && input.lang ? langOf(input.lang) : requestLang(request);
   // What it shows of notices (its kinds, whether what was said), as its settings say: none said, all in full.
   // Which product's app it is: the one whose origin it asked on (a guest's: guests.ts `asOrigin`).
-  await dir.registerPush(sub, sid, device, lang, showsOf(input), productOf(env.PUBLIC_ORIGIN).id);
+  await dir.registerPush(sub, sid, device, lang, showsOf(input), productOf(env.PUBLIC_ORIGIN).id, order);
   return new Response(null, { status: 204 });
 }
 

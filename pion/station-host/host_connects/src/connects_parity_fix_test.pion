@@ -5,15 +5,14 @@ import "host_upkeep"
 import "station_ops"
 import "station_sys"
 
-fn cpf_make_handle(data : String, overviews_reply : String) -> (ConnectsHandle, host_runtime::Mailbox[ConnectsCmd]) {
-  let box_res : Result[host_runtime::Mailbox[ConnectsCmd], String] = host_runtime::Mailbox::new(8)
-  let box = match box_res { Ok(m) => m; Err(e) => panic(e) }
+// A handle whose connects (their id and kind) were told `said` by their links, as their workers tell them.
+fn cpf_make_handle(data : String, said : Array[(String, connects_proto::ConnectKind, Array[SocketEvent])]) -> ConnectsHandle {
   let browser_res : Result[host_runtime::Mailbox[BrowserCmd], String] = host_runtime::Mailbox::new(4)
   let browser = match browser_res { Ok(m) => m; Err(e) => panic(e) }
   let screen_views = ScreenViews::new()
   let simulator_types : Mutex[Map[String,SimDeviceType]] = Mutex::new(Map::new())
   let handle = ConnectsHandle::{
-    box,
+    links: Mutex::new(Map::new()),
     browser,
     browser_archives: Mutex::new(Map::new()),
     running_browsers: Mutex::new([]),
@@ -35,8 +34,12 @@ fn cpf_make_handle(data : String, overviews_reply : String) -> (ConnectsHandle, 
     stops: Mutex::new(None),
     people: PeopleNames::new(),
   }
-  let _ = overviews_reply
-  (handle, box)
+  for connect in said {
+    let (id, kind, events) = connect
+    handle.register_channel(id, kind, true, "fixture-token", "")
+    for ev in events { let _ = handle.apply_socket_event(id, ev) }
+  }
+  handle
 }
 
 fn cpf_find_by_id(xs : Array[base_codec::Json], id : String) -> base_codec::Json {
@@ -100,36 +103,14 @@ test "B3 F-11 F-12 F-15: build_connects_overview emits workerBind, feishu subobj
   ])
   debug_assert(station_sys::write_file_atomic(data + "/config.json", base_codec::json_stringify(cfg_json).to_bytes()), "write config.json")
 
-  let overviews_payload = base_codec::json_stringify(base_codec::json_arr([
-    base_codec::json_obj([("id", base_codec::json_str("sl-reconn")), ("status", base_codec::json_str("Reconnecting")), ("connected", base_codec::json_bool(false)), ("botUserId", base_codec::json_str("U_BOT_1")), ("lastError", base_codec::json_str("socket reset"))]),
-    base_codec::json_obj([("id", base_codec::json_str("sl-start")), ("status", base_codec::json_str("Starting")), ("connected", base_codec::json_bool(false))]),
-    base_codec::json_obj([("id", base_codec::json_str("fs-1")), ("status", base_codec::json_str("Error")), ("connected", base_codec::json_bool(false)), ("lastError", base_codec::json_str("invalid secret"))]),
-  ]))
-
-  let (handle, box) = cpf_make_handle(data, overviews_payload)
-  let done_ch : Channel[String] = Channel::new(1)
-  scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit {
-      while true {
-        match box.recv_timeout(5000L) {
-          Ok(Some(ConnectsCmd::ListOverviews(reply_ch))) => {
-            let _ = reply_ch.send(overviews_payload)
-          }
-          _ => break
-        }
-      }
-    })
-    let items = build_connects_overview(w, data, handle, Map::new())
-    box.stop()
-    handle.browser.stop()
-    let _ = done_ch.send(base_codec::json_stringify(base_codec::json_arr(items)))
-  })
-  box.release(w)
+  let handle = cpf_make_handle(data, [
+    ("sl-reconn", connects_proto::ConnectKind::Slack, [SocketEvent::Opened("U_BOT_1"), SocketEvent::Closed("socket reset")]),
+    ("sl-start", connects_proto::ConnectKind::Slack, []),
+    ("fs-1", connects_proto::ConnectKind::Feishu, [SocketEvent::AuthFailed("invalid secret")]),
+  ])
+  let items = build_connects_overview(w, data, handle, Map::new())
+  handle.browser.stop()
   handle.browser.release(w)
-  let items = match done_ch.recv() {
-    Some(raw) => match base_codec::json_parse(raw) { Ok(base_codec::Json::Arr(xs)) => xs; _ => panic("bad overview arr") }
-    None => panic("no overview items")
-  }
 
   // F-11: Comma workerBind serialized when set, null when unset, omitted on non-Comma
   let cm_wb = cpf_find_by_id(items, "cm-with-wb")
@@ -330,11 +311,6 @@ test "B3 review P2-6 & P2-7: F-15 first-connect error vs post-connect reconnecti
     ])),
   ])
   debug_assert(station_sys::write_file_atomic(data + "/config.json", base_codec::json_stringify(cfg_json).to_bytes()), "write config")
-  let overviews_payload = base_codec::json_stringify(base_codec::json_arr([
-    base_codec::json_obj([("id", base_codec::json_str("sl-first-fail")), ("status", base_codec::json_str("Reconnecting")), ("connected", base_codec::json_bool(false)), ("botUserId", base_codec::json_str("")), ("lastError", base_codec::json_str("dns failed"))]),
-    base_codec::json_obj([("id", base_codec::json_str("sl-reconn-null")), ("status", base_codec::json_str("Reconnecting")), ("connected", base_codec::json_bool(false)), ("botUserId", base_codec::json_str("U_BOT_2"))]),
-    base_codec::json_obj([("id", base_codec::json_str("fs-live-team")), ("status", base_codec::json_str("Connected")), ("connected", base_codec::json_bool(true)), ("botUserId", base_codec::json_str("ou_bot"))]),
-  ]))
   // Wave 2 Item 6 (F-12): populate Feishu live team via real `/open-apis/tenant/v2/tenant/query` endpoint.
   let t_listener = tcp_listen(w, "127.0.0.1", 0)
   debug_assert(t_listener >= 0, "bind tenant stub")
@@ -375,23 +351,13 @@ test "B3 review P2-6 & P2-7: F-15 first-connect error vs post-connect reconnecti
   debug_assert(feishu_live_team_of(data, "fs-live-team", "cli_live", "lark") == "", "Wave3 P1: different domain must not inherit live team")
   debug_assert(feishu_live_team_of(data2, "fs-live-team", "cli_live", "feishu") == "", "Wave3 P1: different data dir must not inherit live team")
 
-  let (handle, box) = cpf_make_handle(data, overviews_payload)
-  let done_ch : Channel[String] = Channel::new(1)
-  scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit {
-      while true {
-        match box.recv_timeout(5000L) {
-          Ok(Some(ConnectsCmd::ListOverviews(reply_ch))) => { let _ = reply_ch.send(overviews_payload) }
-          _ => break
-        }
-      }
-    })
-    let items = build_connects_overview(w, data, handle, Map::new())
-    box.stop()
-    handle.browser.stop()
-    let _ = done_ch.send(base_codec::json_stringify(base_codec::json_arr(items)))
-  })
-  box.release(w)
+  let handle = cpf_make_handle(data, [
+    ("sl-first-fail", connects_proto::ConnectKind::Slack, [SocketEvent::TransientError("dns failed")]),
+    ("sl-reconn-null", connects_proto::ConnectKind::Slack, [SocketEvent::Opened("U_BOT_2"), SocketEvent::Closed("")]),
+    ("fs-live-team", connects_proto::ConnectKind::Feishu, [SocketEvent::Opened("ou_bot")]),
+  ])
+  let items = build_connects_overview(w, data, handle, Map::new())
+  handle.browser.stop()
   handle.browser.release(w)
 
   // Wave 4 P2-1 (a) & (b): stale worker A late write & late exit cannot overwrite or clear newer worker B (rebind + reconnect)
@@ -410,10 +376,6 @@ test "B3 review P2-6 & P2-7: F-15 first-connect error vs post-connect reconnecti
   debug_assert(feishu_live_team_of(data, "fs-live-team", "cli_new", "feishu") == "Fresh Reconn Org", "Wave4 P2-1: run_c team preserved")
   debug_assert(feishu_live_team_release(data, "fs-live-team", run_c), "Wave4 P2-1: active owner run_c release succeeds")
   debug_assert(feishu_live_team_of(data, "fs-live-team", "cli_new", "feishu") == "", "Wave4 P2-1: released owner clears live team")
-  let items = match done_ch.recv() {
-    Some(raw) => match base_codec::json_parse(raw) { Ok(base_codec::Json::Arr(xs)) => xs; _ => panic("bad arr") }
-    None => panic("no items")
-  }
 
   // First-connect failure without botUserId -> state="error" + error="dns failed", NO lastError (Node connections.ts:135)
   let c1 = base_codec::json_get(cpf_find_by_id(items, "sl-first-fail"), "connection").unwrap_or(base_codec::json_null())

@@ -72,6 +72,7 @@ function loadBundle(): Promise<DeleteBundle> {
           loader: "ts",
         },
         bundle: true,
+        loader: { ".html": "text" },
         write: false,
         platform: "node",
         format: "esm",

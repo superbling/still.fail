@@ -549,10 +549,37 @@ pub fn chat_end_state(view : core_bus::TypedChatView, row : base_codec::Json, la
 /// its mark, its tone (for no viewer in particular), its row's second line and what leads it, its last line cut to
 /// `OPENED_LAST_MOST` characters and its agents (`listedAgent`). Read as its leader reads it: not unread.
 pub fn opened_state(row : base_codec::Json, lang : String) -> OpenedState {
-  op_state(row, lang, false)
+  let (agents, state, tone, line) = op_row_line_and_tone(row, lang, None)
+  let last = match base_codec::json_get(row, "last") {
+    Some(raw) if op_obj(raw) => {
+      let fields : Array[(String, base_codec::Json)] = []
+      match base_codec::json_get(raw, "seq") {
+        Some(seq) => fields.push(("seq", seq))
+        None => ()
+      }
+      fields.push(("preview", base_codec::json_str(op_last_preview(raw, lang, None))))
+      Some(base_codec::json_obj(fields))
+    }
+    _ => None
+  }
+  let listed : Array[base_codec::Json] = []
+  for a in agents { listed.push(listed_agent(a, lang)) }
+  let (text, lead) = match line { Some((t, l)) => (Some(t), l); None => (None, None) }
+  OpenedState::{
+    mark: state,
+    tone,
+    text,
+    lead: match lead { Some(l) => Some(l.kind); None => None },
+    lead_text: match lead { Some(l) => l.text; None => None },
+    rest: match lead { Some(l) => Some(l.rest); None => None },
+    last,
+    agents: listed,
+  }
 }
 
-fn op_state(row : base_codec::Json, lang : String, shaped : Bool, ctx : Option[OpenedItemCtx] = None) -> OpenedState {
+fn op_row_line_and_tone(
+  row : base_codec::Json, lang : String, ctx : Option[OpenedItemCtx],
+) -> (Array[base_codec::Json], Option[String], Option[String], Option[(String, Option[OpLead])]) {
   let agents = hw_arr(row, "agents")
   let raw_agents = session_state::raw_sessions(agents)
   let stood = op_stood(raw_agents)
@@ -566,37 +593,16 @@ fn op_state(row : base_codec::Json, lang : String, shaped : Bool, ctx : Option[O
     let asks = op_asks(row)
     (op_row_state_line(row, raw_agents, stood, asks, lang, opened=true, ctx=ctx), op_row_tone(asks, state, false))
   }
-  let last = match base_codec::json_get(row, "last") {
-    Some(raw) if op_obj(raw) => {
-      let text = views::plain_text_preview(hw_s(raw, "text"), lang=lang)
-      let cut = if cp_len(text) > OPENED_LAST_MOST { cp_head(text, OPENED_LAST_MOST) + "…" } else { text }
-      let fields : Array[(String, base_codec::Json)] = []
-      match base_codec::json_get(raw, "seq") {
-        Some(seq) => fields.push(("seq", seq))
-        None => ()
-      }
-      fields.push(("preview", base_codec::json_str(if cut.length() == 0 { match ctx { Some(c) => c.file_label; None => i18n::tr(lang, "core-views.file") } } else { cut })))
-      Some(base_codec::json_obj(fields))
-    }
-    _ => None
-  }
-  let listed : Array[base_codec::Json] = []
-  for i in 0..<agents.length() {
-    listed.push(if shaped { op_shaped_agent_in(agents[i], lang, ctx) } else { listed_agent(agents[i], lang) })
-  }
-  let (text, lead) = match line {
-    Some((t, l)) => (Some(t), l)
-    None => (None, None)
-  }
-  OpenedState::{
-    mark: state,
-    tone,
-    text,
-    lead: match lead { Some(l) => Some(l.kind); None => None },
-    lead_text: match lead { Some(l) => l.text; None => None },
-    rest: match lead { Some(l) => Some(l.rest); None => None },
-    last,
-    agents: listed,
+  (agents, state, tone, line)
+}
+
+fn op_last_preview(raw : base_codec::Json, lang : String, ctx : Option[OpenedItemCtx]) -> String {
+  let text = views::plain_text_preview(hw_s(raw, "text"), lang=lang)
+  let cut = if cp_len(text) > OPENED_LAST_MOST { cp_head(text, OPENED_LAST_MOST) + "…" } else { text }
+  if cut.length() == 0 {
+    match ctx { Some(c) => c.file_label; None => i18n::tr(lang, "core-views.file") }
+  } else {
+    cut
   }
 }
 
@@ -663,33 +669,33 @@ fn op_runtime_kind(word : String) -> Bool {
   }
 }
 
-fn op_shaped_agent(a : base_codec::Json, lang : String) -> base_codec::Json {
+fn op_i64_num(t : Double) -> Option[Int64] {
+  if t == t && t - t == 0.0 && t == t.floor() && t >= -9007199254740991.0 && t <= 9007199254740991.0 { Some(t.to_int64()) } else { None }
+}
+
+fn op_shaped_agent(a : base_codec::Json, lang : String) -> Option[core_bus::TypedChatRowAgent] {
   let runtime = match hw_str(a, "runtime") {
     Some(r) if op_runtime_kind(r) => r
-    _ => return base_codec::Json::Null
+    _ => return None
   }
   let model = hw_str(a, "model")
-  let fields : Array[(String, base_codec::Json)] = [
-    ("runtime", base_codec::json_str(runtime)),
-    ("agentText", base_codec::json_str(agent_label(model, hw_str(a, "effort"), lang))),
-  ]
-  match model {
+  let maker = match model {
     Some(id) if id.length() > 0 => match views::maker_of_model(id, lang=lang) {
-      Some((mid, _)) => fields.push(("maker", base_codec::json_obj([("id", base_codec::json_str(mid))])))
-      None => ()
+      Some((mid, _)) => Some(core_bus::TypedMaker::{ id: mid })
+      None => None
     }
-    _ => ()
+    _ => None
   }
-  base_codec::json_obj(fields)
+  Some(core_bus::TypedChatRowAgent::{ runtime, agent_text: agent_label(model, hw_str(a, "effort"), lang), maker })
 }
 
 /// `op_shaped_agent`, made once a `(runtime, model, effort)` for all of a list's rows where `ctx` holds them (the value
 /// is never changed after: every row shares it).
-fn op_shaped_agent_in(a : base_codec::Json, lang : String, ctx : Option[OpenedItemCtx]) -> base_codec::Json {
+fn op_shaped_agent_in(a : base_codec::Json, lang : String, ctx : Option[OpenedItemCtx]) -> Option[core_bus::TypedChatRowAgent] {
   let c = match ctx { Some(c) if c.lang == lang => c; _ => return op_shaped_agent(a, lang) }
   let runtime = match hw_str(a, "runtime") {
     Some(r) if op_runtime_kind(r) => r
-    _ => return base_codec::Json::Null
+    _ => return None
   }
   // (each part said with its length first: no model or effort, whatever it holds, reads as another's)
   let part = fn(v : Option[String]) -> String { match v { Some(x) => x.length().to_string() + ":" + x; None => "-" } }
@@ -731,7 +737,7 @@ pub struct OpenedItemCtx {
   done_label : String
   decision_empty_word : String
   // (`op_shaped_agent` of each `(runtime, model, effort)`, in `lang`: the same for every row)
-  shaped_agents : Map[String, base_codec::Json]
+  shaped_agents : Map[String, Option[core_bus::TypedChatRowAgent]]
 }
 
 pub fn OpenedItemCtx::of(lang : String) -> OpenedItemCtx {
@@ -748,30 +754,51 @@ pub fn OpenedItemCtx::of(lang : String) -> OpenedItemCtx {
 
 /// Only fields derived from the slim record. The opener, place and columns can change independently.
 pub struct OpenedRowView {
-  state : OpenedState
-  since : Option[Double]
+  agents : Option[core_bus::Rows[core_bus::TypedChatRowAgent]]
+  mark : Option[String]
+  tone : Option[String]
+  state_text : Option[String]
+  state_lead : Option[String]
+  state_lead_text : Option[String]
+  state_rest : Option[String]
+  last : Option[core_bus::TypedChatRowMessage]
+  since : Option[Int64]
   row_title : Option[String]
-  valid_shaped : Bool
 }
 
 pub fn opened_row_view(row : base_codec::Json, ctx : OpenedItemCtx) -> OpenedRowView {
-  op_view(row, ctx.lang, true, Some(ctx))
+  op_view(row, ctx.lang, Some(ctx))
 }
 
-fn op_view(row : base_codec::Json, lang : String, shaped : Bool, ctx : Option[OpenedItemCtx]) -> OpenedRowView {
-  let state = op_state(row, lang, shaped, ctx=ctx)
-  let since = opened_since(row)
-  let valid_shaped = if shaped {
-    let mut valid = match state.mark { Some(m) => op_badge(m); None => true }
-    match state.lead { Some(l) => if !op_state_lead(l) { valid = false }; None => () }
-    match state.last { Some(l) => if !sh_kind_fits(hw_at(l, "seq"), SH_KIND_I64) { valid = false }; None => () }
-    match since { Some(t) => if !sh_kind_fits(base_codec::json_num(t), SH_KIND_I64) { valid = false }; None => () }
-    for a in state.agents {
-      if !op_obj(a) { valid = false }
+fn op_view(row : base_codec::Json, lang : String, ctx : Option[OpenedItemCtx]) -> OpenedRowView {
+  let (raw_agents, state, tone, line) = op_row_line_and_tone(row, lang, ctx)
+  let agents : Option[core_bus::Rows[core_bus::TypedChatRowAgent]] = if raw_agents.length() == 0 {
+    None
+  } else {
+    let out : Array[core_bus::TypedChatRowAgent] = []
+    for a in raw_agents {
+      if op_shaped_agent_in(a, lang, ctx) is Some(ta) { out.push(ta) }
     }
-    valid
-  } else { false }
-  OpenedRowView::{ state, since, row_title: views::chat_title_candidate(hw_str(row, "title")), valid_shaped }
+    Some(core_bus::Rows::of(out))
+  }
+  let mark = match state { Some(m) if op_badge(m) => Some(m); _ => None }
+  let (state_text, state_lead, state_lead_text, state_rest) = match line {
+    Some((t, Some(l))) if op_state_lead(l.kind) => (Some(t), Some(l.kind), l.text, Some(l.rest))
+    Some((t, _)) => (Some(t), None, None, None)
+    None => (None, None, None, None)
+  }
+  let last = match base_codec::json_get(row, "last") {
+    Some(raw) if op_obj(raw) => match base_codec::json_get(raw, "seq") {
+      Some(s) => match views::tv_i64_of(s) {
+        Some(seq) => Some(core_bus::TypedChatRowMessage::{ seq, by: None, preview: op_last_preview(raw, lang, ctx) })
+        None => None
+      }
+      None => None
+    }
+    _ => None
+  }
+  let since = match opened_since(row) { Some(t) => op_i64_num(t); None => None }
+  OpenedRowView::{ agents, mark, tone, state_text, state_lead, state_lead_text, state_rest, last, since, row_title: views::chat_title_candidate(hw_str(row, "title")) }
 }
 
 pub fn opened_item(
@@ -781,8 +808,8 @@ pub fn opened_item(
   found : Option[OpenedFound],
   place : Option[OpenedPlace],
   lang : String,
-) -> base_codec::Json {
-  op_item(o, at, session, found, place, lang, false, None, None).0
+) -> core_bus::TypedOpenedChat {
+  op_item(o, at, session, found, place, lang, None, None).0
 }
 
 pub fn opened_item_shaped(
@@ -792,15 +819,15 @@ pub fn opened_item_shaped(
   found : Option[OpenedFound],
   place : Option[OpenedPlace],
   lang : String,
-) -> (base_codec::Json, Int) {
-  op_item(o, at, session, found, place, lang, true, None, None)
+) -> (core_bus::TypedOpenedChat, Int) {
+  op_item(o, at, session, found, place, lang, None, None)
 }
 
 pub fn opened_item_shaped_ctx(
   o : base_codec::Json, at : String, session : String, found : Option[OpenedFound],
   place : Option[OpenedPlace], ctx : OpenedItemCtx, cached : Option[OpenedRowView],
-) -> (base_codec::Json, Int) {
-  op_item(o, at, session, found, place, ctx.lang, true, Some(ctx), cached)
+) -> (core_bus::TypedOpenedChat, Int) {
+  op_item(o, at, session, found, place, ctx.lang, Some(ctx), cached)
 }
 
 fn op_item(
@@ -810,123 +837,43 @@ fn op_item(
   found : Option[OpenedFound],
   place : Option[OpenedPlace],
   lang : String,
-  shaped : Bool,
   ctx : Option[OpenedItemCtx],
   cached : Option[OpenedRowView],
-) -> (base_codec::Json, Int) {
+) -> (core_bus::TypedOpenedChat, Int) {
   let row = match found {
     Some(f) => f.row
     None => None
   }
   let projected = match row {
-    Some(r) if op_obj(r) => match cached { Some(_) => cached; None => Some(op_view(r, lang, shaped, ctx)) }
+    Some(r) if op_obj(r) => match cached { Some(_) => cached; None => Some(op_view(r, lang, ctx)) }
     _ => None
   }
   let title = match op_title(o, found, match projected { Some(v) => v.row_title; None => None }) {
     Some(t) => t
     None => match ctx { Some(c) => c.untitled; None => views::chat_untitled(lang) }
   }
-  let out : Array[(String, base_codec::Json)] = [
-    ("station", base_codec::json_str(at)),
-    ("session", base_codec::json_str(session)),
-    ("title", base_codec::json_str(title)),
-  ]
-  match place {
-    Some(p) => {
-      out.push(("stationName", base_codec::json_str(p.name)))
-      match p.emoji {
-        Some(e) if p.several && e.length() > 0 => out.push(("stationEmoji", base_codec::json_str(e)))
-        _ => ()
-      }
-      match p.icon {
-        Some(i) if p.several && i.length() > 0 => out.push(("stationIcon", base_codec::json_str(i)))
-        _ => ()
-      }
-    }
-    None => ()
+  let station_name = match place { Some(p) => Some(p.name); None => None }
+  let station_emoji = match place { Some(p) if p.several => match p.emoji { Some(e) if e.length() > 0 => Some(e); _ => None }; _ => None }
+  let station_icon = match place { Some(p) if p.several => match p.icon { Some(i) if i.length() > 0 => Some(i); _ => None }; _ => None }
+  let is_archived = match found { Some(f) => f.archived; None => hw_is(o, "archived", true) }
+  let archived = if is_archived { Some(true) } else { None }
+  let note = if is_archived { Some(match ctx { Some(c) => c.archived_note; None => i18n::tr(lang, "core-views.search.archived") }) } else { None }
+  let led = if hw_is(o, "led", true) { Some(true) } else { None }
+  let (agents, mark, tone, state_text, state_lead, state_lead_text, state_rest, last, since, rank) = match projected {
+    Some(v) => (v.agents, v.mark, v.tone, v.state_text, v.state_lead, v.state_lead_text, v.state_rest, v.last, v.since, if is_archived { 4 } else { op_rank(v.mark, v.state_lead) })
+    None => (None, None, None, None, None, None, None, None, None, if is_archived { 4 } else { 3 })
   }
-  let mut since : Option[Double] = None
-  let mut rank = 3
-  match projected {
-    Some(view) => {
-      let state = view.state
-      since = view.since
-      if shaped {
-        let valid = view.valid_shaped
-        if !valid { return opened_shaped(opened_item(o, at, session, found, place, lang)) }
-        rank = op_rank(state.mark, state.lead)
-        if state.agents.length() > 0 {
-          out.push(("agents", base_codec::json_arr(state.agents)))
-        }
-      }
-      match state.mark {
-        Some(m) => out.push(("mark", base_codec::json_str(m)))
-        None => ()
-      }
-      match state.tone {
-        Some(t) => out.push(("tone", base_codec::json_str(t)))
-        None => ()
-      }
-      match state.text {
-        Some(t) => {
-          out.push(("stateText", base_codec::json_str(t)))
-          match state.lead {
-            Some(l) => {
-              out.push(("stateLead", base_codec::json_str(l)))
-              match state.lead_text {
-                Some(lt) => out.push(("stateLeadText", base_codec::json_str(lt)))
-                None => ()
-              }
-              match state.rest {
-                Some(rest) => out.push(("stateRest", base_codec::json_str(rest)))
-                None => ()
-              }
-            }
-            None => ()
-          }
-        }
-        None => ()
-      }
-      match state.last {
-        Some(l) => out.push(("last", l))
-        None => ()
-      }
-      if !shaped && state.agents.length() > 0 {
-        out.push(("agents", base_codec::json_arr(state.agents)))
-      }
-      // (for its leader to oversee it: since when its turn under way runs)
-      match since {
-        Some(t) if !shaped => out.push(("since", base_codec::json_num(t)))
-        _ => ()
-      }
-    }
-    _ => ()
-  }
-  let is_archived = match found {
-    Some(f) => f.archived
-    None => hw_is(o, "archived", true)
-  }
-  if is_archived {
-    rank = 4
-    out.push(("archived", base_codec::json_bool(true)))
-    out.push(("note", base_codec::json_str(match ctx { Some(c) => c.archived_note; None => i18n::tr(lang, "core-views.search.archived") })))
-  }
-  if hw_is(o, "led", true) {
-    out.push(("led", base_codec::json_bool(true)))
-  }
-  match since {
-    Some(t) if shaped => out.push(("since", base_codec::json_num(t)))
-    _ => ()
-  }
-  (base_codec::json_obj(out), rank)
+  (core_bus::TypedOpenedChat::{
+    station: at, session, title, station_name, station_emoji, station_icon,
+    agents, mark, tone, state_text, state_lead, state_lead_text, state_rest,
+    last, archived, note, led, since,
+  }, rank)
 }
 
 /// `#openedRank`: failed, then need/decision/block, then at work or waiting on its own work, then ended, then archived.
-pub fn opened_rank(item : base_codec::Json) -> Int {
-  if hw_is(item, "archived", true) {
-    return 4
-  }
-  op_rank(hw_str(item, "mark"), hw_str(item, "stateLead"))
+pub fn opened_rank(item : core_bus::TypedOpenedChat) -> Int {
+  if item.archived == Some(true) { return 4 }
+  op_rank(item.mark, item.state_lead)
 }
 
 fn op_rank(mark : Option[String], lead : Option[String]) -> Int {
@@ -942,18 +889,13 @@ fn op_rank(mark : Option[String], lead : Option[String]) -> Int {
   3
 }
 
-/// Shape a single opened item as `OpenedChat` and compute its priority rank once for cached incremental ordering.
-pub fn opened_shaped(item : base_codec::Json) -> (base_codec::Json, Int) {
-  (as_shaped("OpenedChat", item), opened_rank(item))
-}
-
 /// Order already-shaped `OpenedChat` items using precomputed ranks (0..4, descending index within each rank) in O(N).
-pub fn opened_ordered_ranked(items : Array[base_codec::Json], ranks : Array[Int]) -> Array[base_codec::Json] {
-  let b0 : Array[base_codec::Json] = []
-  let b1 : Array[base_codec::Json] = []
-  let b2 : Array[base_codec::Json] = []
-  let b3 : Array[base_codec::Json] = []
-  let b4 : Array[base_codec::Json] = []
+pub fn opened_ordered_ranked(items : Array[core_bus::TypedOpenedChat], ranks : Array[Int]) -> Array[core_bus::TypedOpenedChat] {
+  let b0 : Array[core_bus::TypedOpenedChat] = []
+  let b1 : Array[core_bus::TypedOpenedChat] = []
+  let b2 : Array[core_bus::TypedOpenedChat] = []
+  let b3 : Array[core_bus::TypedOpenedChat] = []
+  let b4 : Array[core_bus::TypedOpenedChat] = []
   let mut i = items.length() - 1
   while i >= 0 {
     let shaped = items[i]
@@ -971,7 +913,7 @@ pub fn opened_ordered_ranked(items : Array[base_codec::Json], ranks : Array[Int]
     }
     i -= 1
   }
-  let out : Array[base_codec::Json] = []
+  let out : Array[core_bus::TypedOpenedChat] = []
   for x in b0 { out.push(x) }
   for x in b1 { out.push(x) }
   for x in b2 { out.push(x) }
@@ -982,37 +924,10 @@ pub fn opened_ordered_ranked(items : Array[base_codec::Json], ranks : Array[Int]
 
 /// `#opened`: the items in their order (by rank, the one opened last first within a rank), each shaped as
 /// `OpenedChat`. O(N) 5-bucket counting order (ranks 0..4, descending index within each rank).
-pub fn opened_ordered(items : Array[base_codec::Json]) -> Array[base_codec::Json] {
-  let b0 : Array[base_codec::Json] = []
-  let b1 : Array[base_codec::Json] = []
-  let b2 : Array[base_codec::Json] = []
-  let b3 : Array[base_codec::Json] = []
-  let b4 : Array[base_codec::Json] = []
-  let mut i = items.length() - 1
-  while i >= 0 {
-    let item = items[i]
-    let shaped = as_shaped("OpenedChat", item)
-    let r = opened_rank(item)
-    if r == 0 {
-      b0.push(shaped)
-    } else if r == 1 {
-      b1.push(shaped)
-    } else if r == 2 {
-      b2.push(shaped)
-    } else if r == 3 {
-      b3.push(shaped)
-    } else {
-      b4.push(shaped)
-    }
-    i -= 1
-  }
-  let out : Array[base_codec::Json] = []
-  for x in b0 { out.push(x) }
-  for x in b1 { out.push(x) }
-  for x in b2 { out.push(x) }
-  for x in b3 { out.push(x) }
-  for x in b4 { out.push(x) }
-  out
+pub fn opened_ordered(items : Array[core_bus::TypedOpenedChat]) -> Array[core_bus::TypedOpenedChat] {
+  let ranks : Array[Int] = Array::with_capacity(items.length())
+  for item in items { ranks.push(opened_rank(item)) }
+  opened_ordered_ranked(items, ranks)
 }
 
 /// Since when a chat a chat's agent opened has had a turn under way (`present.ts` `openedSince`): the earliest start of

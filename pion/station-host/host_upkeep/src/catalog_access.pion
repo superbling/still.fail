@@ -16,6 +16,7 @@ pub struct CatalogPending {
 pub struct CatalogReplay {
   pub sync : (station_replica::FencePin,CatalogPending,Bool) -> Result[Unit,String]
   pub stage : (CatalogPending) -> Unit
+  pub clear_deferred : (String,Int64,CatalogPending) -> Result[Bool,String]
   pub observe : (Array[station_replica::S3Tombstone]) -> Result[Unit,String]
   pub submit : () -> Result[Unit,String]
 }
@@ -71,6 +72,8 @@ struct CatalogLockOpStats {
   mut window_start_ms : Int64
   mut count : Int
   mut max_ms : Int64
+  mut over_5s : Int
+  mut over_30s : Int
   mut write_idx : Int
   samples : Array[Int64]
 }
@@ -97,11 +100,15 @@ fn catalog_lock_stats_drain_entry(op_word : String, s : CatalogLockOpStats, now 
   " p50_ms=" + p50.to_string() +
   " p95_ms=" + p95.to_string() +
   " p99_ms=" + p99.to_string() +
-  " max_ms=" + s.max_ms.to_string()
+  " max_ms=" + s.max_ms.to_string() +
+  " over_5s=" + s.over_5s.to_string() +
+  " over_30s=" + s.over_30s.to_string()
   s.has_start = false
   s.window_start_ms = 0L
   s.count = 0
   s.max_ms = 0L
+  s.over_5s = 0
+  s.over_30s = 0
   s.write_idx = 0
   s.samples.clear()
   msg
@@ -114,7 +121,7 @@ fn catalog_lock_stats_record(op : String, held_ms : Int64, now : Int64, window_m
       Some(existing) => existing
       None => {
         let created = CatalogLockOpStats::{
-          has_start: false, window_start_ms: 0L, count: 0, max_ms: 0L, write_idx: 0, samples: [],
+          has_start: false, window_start_ms: 0L, count: 0, max_ms: 0L, over_5s: 0, over_30s: 0, write_idx: 0, samples: [],
         }
         m.set(op_word, created)
         created
@@ -127,6 +134,8 @@ fn catalog_lock_stats_record(op : String, held_ms : Int64, now : Int64, window_m
     let h = if held_ms < 0L { 0L } else { held_ms }
     s.count += 1
     if h > s.max_ms { s.max_ms = h }
+    if h >= 5000L { s.over_5s += 1 }
+    if h >= 30000L { s.over_30s += 1 }
     if s.samples.length() < catalog_lock_stats_max_samples {
       s.samples.push(h)
     } else {
@@ -183,25 +192,17 @@ struct CatalogCommitStats {
   mut dirty_pages : Int
   mut pw_hit : Int
   mut pw_miss : Int
+  mut pw_root : String
   mut fence_ms : Int64
   mut delete_ms : Int64
+  mut flush_delete_ms : Int64
 }
-
 fn CatalogCommitStats::new() -> CatalogCommitStats {
-  CatalogCommitStats::{
-    precheck: "none", scan_a_ms: 0L, flush_bundles_ms: 0L, mark_pack_ms: 0L, prelist: "none",
-    commit_ms: 0L, write_pages_ms: 0L, dirty_pages: 0, pw_hit: 0, pw_miss: 0, fence_ms: 0L, delete_ms: 0L,
-  }
+  CatalogCommitStats::{ precheck: "none", scan_a_ms: 0L, flush_bundles_ms: 0L, mark_pack_ms: 0L, prelist: "none", commit_ms: 0L, write_pages_ms: 0L, dirty_pages: 0, pw_hit: 0, pw_miss: 0, pw_root: "none", fence_ms: 0L, delete_ms: 0L, flush_delete_ms: 0L }
 }
-
 fn Catalog::commit_detail(self : Catalog) -> String {
   let s = self.last_stats
-  "commit_ms=" + s.commit_ms.to_string() + " precheck=" + s.precheck +
-  " scan_a_ms=" + s.scan_a_ms.to_string() + " flush_bundles_ms=" + s.flush_bundles_ms.to_string() +
-  " mark_pack_ms=" + s.mark_pack_ms.to_string() + " write_pages_ms=" + s.write_pages_ms.to_string() +
-  " dirty_pages=" + s.dirty_pages.to_string() + " pw_hit=" + s.pw_hit.to_string() +
-  " pw_miss=" + s.pw_miss.to_string() + " fence_ms=" + s.fence_ms.to_string() +
-  " delete_ms=" + s.delete_ms.to_string()
+  "commit_ms=" + s.commit_ms.to_string() + " precheck=" + s.precheck + " scan_a_ms=" + s.scan_a_ms.to_string() + " flush_bundles_ms=" + s.flush_bundles_ms.to_string() + " mark_pack_ms=" + s.mark_pack_ms.to_string() + " write_pages_ms=" + s.write_pages_ms.to_string() + " dirty_pages=" + s.dirty_pages.to_string() + " pw_hit=" + s.pw_hit.to_string() + " pw_miss=" + s.pw_miss.to_string() + " pw_root=" + s.pw_root + " fence_ms=" + s.fence_ms.to_string() + " delete_ms=" + s.delete_ms.to_string() + " flush_delete_ms=" + s.flush_delete_ms.to_string()
 }
 let catalog_wait_cancelled : String = "Backup catalog wait cancelled"
 
@@ -532,9 +533,9 @@ fn update_pending(t : sql_db::Db, target : station_replica::NormalizedS3Target, 
   Ok(())
 }
 
-fn save_catalog_pin(db : sql_db::Db, domain : String, expected : Option[station_replica::FencePin], pin : station_replica::FencePin,
+fn save_catalog_pin_tx(db : sql_db::Db, domain : String, expected : Option[station_replica::FencePin], pin : station_replica::FencePin,
   clear : Bool, ws : String, origin : String, target : station_replica::NormalizedS3Target, pending : Option[CatalogPending]) -> Result[Unit, String] {
-  let res = catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
     let current = read_catalog_pin(t, domain, delete_target_scope(target), ws, origin)?
     let valid = match (current, expected) {
       (None, None) => true
@@ -560,6 +561,16 @@ fn save_catalog_pin(db : sql_db::Db, domain : String, expected : Option[station_
     if let Some(flag) = pending { update_pending(t,target,ws,origin,flag)? }
     Ok(())
   }))
+}
+
+fn save_catalog_pin(db : sql_db::Db, domain : String, expected : Option[station_replica::FencePin], pin : station_replica::FencePin,
+  clear : Bool, ws : String, origin : String, target : station_replica::NormalizedS3Target, pending : Option[CatalogPending]) -> Result[Unit, String] {
+  let fk = catalog_fence_key(target, ws, origin)
+  let res = CATALOG_PENDING_EPOCH.with_lock(fn(m) {
+    let tx_res = save_catalog_pin_tx(db, domain, expected, pin, clear, ws, origin, target, pending)
+    if tx_res.is_ok() { m.set(fk, m.get(fk).unwrap_or(0L) + 1L) }
+    tx_res
+  })
   if res.is_ok() {
     if clear { catalog_clear_archive_pin_chain(target, ws, origin) }
     catalog_note_mod(target, ws, origin)
@@ -696,6 +707,15 @@ fn submit_catalog_matches(db : sql_db::Db, ws : String, fence : station_replica:
   Ok(())
 }
 
+fn sync_pending_tx(db : sql_db::Db, domain : String, expected : Option[station_replica::FencePin], pin : station_replica::FencePin,
+  ws : String, origin : String, target : station_replica::NormalizedS3Target, flag : CatalogPending, reserve : Bool) -> Result[Unit, String] {
+  catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    let current = read_catalog_pin(t,domain,delete_target_scope(target),ws,origin)?
+    if !same_catalog_pin(expected,Some(pin)) || !same_catalog_pin(current,Some(pin)) { return Err(sql_db::sql_error(1,"The backup pin changed. Open the catalog again.")) }
+    update_pending(t,target,ws,origin,flag,reserve=reserve)
+  }))
+}
+
 pub fn catalog_access(db : sql_db::Db, target : station_replica::NormalizedS3Target, ws : String, origin : String,
   owner : String, formerly : Array[String], backup : () -> station_replica::NormalizedBackupConfig) -> Result[CatalogAccess, String] {
   let fence = local_fence(target, ws, origin)?
@@ -722,13 +742,15 @@ pub fn catalog_access(db : sql_db::Db, target : station_replica::NormalizedS3Tar
       let mut tags : Option[Map[String,CatalogSession]] = None
       CatalogReplay::{
         stage: fn(flag) { pending = Some(flag) },
+        clear_deferred: fn(hash,epoch,flag) { clear_deferred_pending_if_pin(db,target,ws,origin,hash,epoch,flag) },
         sync: fn(pin,flag,reserve) {
           check()?
-          catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
-            let current = read_catalog_pin(t,domain,delete_target_scope(target),ws,origin)?
-            if !same_catalog_pin(expected,Some(pin)) || !same_catalog_pin(current,Some(pin)) { return Err(sql_db::sql_error(1,"The backup pin changed. Open the catalog again.")) }
-            update_pending(t,target,ws,origin,flag,reserve=reserve)
-          }))
+          let fk = catalog_fence_key(target, ws, origin)
+          CATALOG_PENDING_EPOCH.with_lock(fn(m) {
+            let tx_res = sync_pending_tx(db,domain,expected,pin,ws,origin,target,flag,reserve)
+            if tx_res.is_ok() { m.set(fk, m.get(fk).unwrap_or(0L) + 1L) }
+            tx_res
+          })
         },
         observe: fn(events : Array[station_replica::S3Tombstone]) -> Result[Unit,String] {
           let index = match tags {

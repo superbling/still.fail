@@ -763,32 +763,40 @@ $zip = Join-Path $tmp 'stillfail.zip'
 if ($env:STILLFAIL_ARCHIVE -and $env:STILLFAIL_ARCHIVE -match '[\\\\/]stillfail-handed-[0-9a-f]+[\\\\/]stillfail\\.zip$') {
   Move-Item -LiteralPath $env:STILLFAIL_ARCHIVE $zip
   Remove-Item -Recurse -Force (Split-Path -Parent $env:STILLFAIL_ARCHIVE) -ErrorAction SilentlyContinue
-} elseif ($env:STILLFAIL_RELEASE_BUILD -match '\\A[0-9]+\\z' -and $env:STILLFAIL_RELEASE_SHA256 -match '\\A[0-9a-fA-F]{64}\\z') {
-  # A station updating itself names its build too: that build's own archive, kept under a name no later release takes
-  # (station/archive/…, scripts/release-deltas.ts), not the channel's name, which a release put out meanwhile holds by
-  # then. Not kept (404: pruned, a cloud from before): the channel's name, as before. (\\z, not $: $ also matches
-  # before a final newline, which would end up in the path.)
-  $own = "station/archive/$channel/$($env:STILLFAIL_RELEASE_BUILD)-$($env:STILLFAIL_RELEASE_SHA256.ToLowerInvariant())-$platform.zip"
-  try {
-    Download "$origin/releases/$own" $zip
-  } catch {
-    $status = $null
-    try { $status = [int]$_.Exception.Response.StatusCode } catch {}
-    if ($status -ne 404) { throw }
-    Download "$origin/releases/$release" $zip
-  }
 } else {
   try {
-    Download "$origin/releases/$release" $zip
+    if ($env:STILLFAIL_RELEASE_BUILD -match '\\A[0-9]+\\z' -and $env:STILLFAIL_RELEASE_SHA256 -match '\\A[0-9a-fA-F]{64}\\z') {
+      # A station updating itself names its build too: that build's own archive, kept under a name no later release takes
+      # (station/archive/…, scripts/release-deltas.ts), not the channel's name, which a release put out meanwhile holds by
+      # then. Not kept (404: pruned, a cloud from before): the channel's name, as before. (\\z, not $: $ also matches
+      # before a final newline, which would end up in the path.)
+      $own = "station/archive/$channel/$($env:STILLFAIL_RELEASE_BUILD)-$($env:STILLFAIL_RELEASE_SHA256.ToLowerInvariant())-$platform.zip"
+      try {
+        Download "$origin/releases/$own" $zip
+      } catch {
+        $status = $null
+        try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+        if ($status -ne 404) { throw }
+        Download "$origin/releases/$release" $zip
+      }
+    } else {
+      try {
+        Download "$origin/releases/$release" $zip
+      } catch {
+        $status = $null
+        try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+        # (Windows on ARM64's release not yet on this channel, as until its first stable: x64's, which that machine runs,
+        # in its place. Never for a station updating itself: it names the build it installs.)
+        if ($status -ne 404 -or $platform -ne 'win32-arm64' -or $env:STILLFAIL_RELEASE_SHA256) { throw }
+        $arch = 'AMD64'; $platform = 'win32-x64'; $nodeArch = 'x64'; $wantMachine = 0x8664
+        $release = $release -replace 'win32-arm64', 'win32-x64'
+        Download "$origin/releases/$release" $zip
+      }
+    }
   } catch {
-    $status = $null
-    try { $status = [int]$_.Exception.Response.StatusCode } catch {}
-    # (Windows on ARM64's release not yet on this channel, as until its first stable: x64's, which that machine runs,
-    # in its place. Never for a station updating itself: it names the build it installs.)
-    if ($status -ne 404 -or $platform -ne 'win32-arm64' -or $env:STILLFAIL_RELEASE_SHA256) { throw }
-    $arch = 'AMD64'; $platform = 'win32-x64'; $nodeArch = 'x64'; $wantMachine = 0x8664
-    $release = $release -replace 'win32-arm64', 'win32-x64'
-    Download "$origin/releases/$release" $zip
+    # (the error's own words first, then what to do)
+    [Console]::Error.WriteLine($_.Exception.Message)
+    Fail (__SAY(cloud.install.downloadFailed, origin=$origin))
   }
 }
 # A station updating itself says what the release must hash to, as its signed words say (station/src/updates/signed.ts):

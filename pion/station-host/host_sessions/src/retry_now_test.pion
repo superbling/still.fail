@@ -74,7 +74,7 @@ fn rn_clear(w : World, db : sql_db::Db, owner : TurnOwner) -> Unit {
 
 // Whether the station tries s1 again by itself.
 fn rn_own_try(owner : TurnOwner) -> Bool {
-  owner.waiting.contains("s1") || net_redeliver_held(owner, "s1") || borrow_retry_delay_ms(owner, 0L) >= 0L
+  owner.waiting.contains("s1") || borrow_retry_delay_ms(owner, 0L) >= 0L
 }
 
 // How often the station tried s1 again by itself, its model not reached or full, its allowance not there (`tries`: as if
@@ -106,7 +106,7 @@ fn rn_fill(owner : TurnOwner) -> Running {
 // s1's own try came due, its account full by its lender's own count: a place is asked for there.
 fn rn_placed(db : sql_db::Db, owner : TurnOwner) -> Unit {
   let _ = owner.waiting.remove("s1")
-  owner.borrow.slot_asking.set("s1", (BPR_PROFILE, Channel::new(1)))
+  owner.borrow.slot_asking.set("s1", (BPR_PROFILE, host_runtime::WaitChan::new(1)))
   keep_auto(owner, "s1", BPR_PROFILE, WaitingWake(ma_row(db, "SELECT * FROM turns WHERE id='t-s1'"), 30L))
 }
 
@@ -262,7 +262,7 @@ test "retry now: a press that gives what is held and begins no turn leaves the s
       let said = rn_press(w, s, engine, db, owner, rn_notice(db))
       // (a turn that waits for its allowance is pressed as one that ended: told why at once)
       debug_assert(said == (if how == "store" && why == "allowance" { "500 disk full" } else { "" }) && bpr_launched(told).length() == 0 && !owner.active.contains("s1"), at + ": none begun: " + said)
-      debug_assert(owner.waiting["s1"].due_mono_ms == 30000L && !net_redeliver_held(owner, "s1") && borrow_retry_delay_ms(owner, 0L) == -1L, at + ": one try of its own to come")
+      debug_assert(owner.waiting["s1"].due_mono_ms == 30000L && borrow_retry_delay_ms(owner, 0L) == -1L, at + ": one try of its own to come")
       if how == "store" { rn_store_mended(db) }
       br_ready(owner)
       clock.advance(30000L)
@@ -342,7 +342,7 @@ test "retry now: at a full account the press queues what is held, and the queue'
     let full = rn_press(w, s, engine, db, owner, rn_notice(db))
     jno_must_run(db, "DROP TRIGGER rn_let", [])
     debug_assert(full == "500 disk full" && owner.failover.cap_queue.is_queued("s1"), "refused: not written: " + full)
-    owner.failover.held_runners.set("s1", HeldRunner::{ id: "left", who: None, at: 0L, due: owner.mono_ms(), wait: HELD_FIRST_MS, asked: false, away: false })
+    owner.failover.held_runners.set("s1", HeldRunner::{ id: "left", who: None, at: 0L, due: owner.mono_ms(), wait: HELD_FIRST_MS, asked: false, away: false, look: None, gone: false })
     let busy = rn_press(w, s, engine, db, owner, rn_notice(db))
     let _ = owner.failover.held_runners.remove("s1")
     debug_assert(busy == "409 session is busy" && owner.failover.cap_queue.is_queued("s1") && cap_admitted(db, "s1") == "", "refused: at work: " + busy)
@@ -597,7 +597,7 @@ test "retry now: what a turn given up on left takes the place of no turn that go
         jno_must_run(db, "UPDATE turns SET detail='limit: spent',declared=NULL WHERE id='t-s1'", [])
         abandon_waiting(owner, "s1")
         rn_other_account(db, owner)
-        owner.borrow.slot_asking.set("s1", (BPR_PROFILE, Channel::new(1)))
+        owner.borrow.slot_asking.set("s1", (BPR_PROFILE, host_runtime::WaitChan::new(1)))
         debug_assert(reassign_session(w, s, engine, db, owner, "s1", rn_notice(db)).is_ok() && fo_session_profile(db, "s1") == "alt" && !rn_place(owner), at + ": moved, no place asked for where it was")
       }
       rn_took_up(w, s, engine, db, owner, told, read, at)
@@ -651,19 +651,19 @@ test "retry now: the station's own try is to come again where no turn begins as 
         rn_waits(db, owner, "network: " + rn_unreached())
         owner.failover.turn_ends.starts.set("s1", KeptStart::{ turn: "t-s1", kind: "nudge", prompt: "say how the job went" })
       } else { rn_hold(w, s, engine, db, owner, why) }
-      let due = fn() -> Unit {
+      let due = fn(s : Scope) -> Unit {
         clock.advance(30000L)
         fire_due_waiting(w, s, engine, db, owner, clock.now_mono())
       }
       if how == "store" { rn_store_full(db) }
       for time in ["once", "twice"] {
         if how == "store" { br_ready(owner) }
-        due()
+        due(s)
         debug_assert(bpr_launched(told).length() == 0 && !owner.active.contains("s1") && rn_own_try(owner), at + ", " + time + ": to come again")
       }
       if how == "store" { rn_store_mended(db) }
       br_ready(owner)
-      due()
+      due(s)
       if how == "login" && why == "allowance" {
         // (its place is let go of as what it holds is given: its login is asked for once more, and it starts as that comes)
         br_ready(owner)
@@ -737,7 +737,7 @@ test "retry now: what a turn given up on may have read is given by the press too
       debug_assert(owner.notices.push(db, "s1", "the late job ended", owner.wall_ms(w)) is Ok(true), how + ": told")
       let started : Array[String] = []
       let deliver = fn(why : String) -> Unit {
-        debug_assert(pt_deliver(db, owner, "s1", [], started, owner.wall_ms(w)).is_ok() && started.length() == 1, how + ": " + why + ": " + started.join("|"))
+        debug_assert(pt_deliver(w, db, owner, "s1", [], started, owner.wall_ms(w)).is_ok() && started.length() == 1, how + ": " + why + ": " + started.join("|"))
       }
       deliver("the notice starts a turn")
       debug_assert(started[0].contains("the late job ended") && !started[0].contains("add this too"), how + ": alone: " + started[0])

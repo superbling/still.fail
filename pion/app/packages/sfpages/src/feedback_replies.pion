@@ -1,6 +1,6 @@
 import "codec"
 import "collections"
-import "settings"
+import "core_bus"
 import "sf"
 import "sfbase"
 import "signals"
@@ -17,30 +17,27 @@ import "view"
 
 ///|
 /// The reports of chat `r` the team replied on, newest first, as the core has them now.
-fn feedback_reports(src : sfbase::Source, r : sfbase::ChatRef) -> Array[codec::Json] {
-  settings::items(src.topic("chatFeedback", sfbase::chat_params(r)).get().value, "reports")
+fn feedback_reports(src : sfbase::Source, r : sfbase::ChatRef) -> Array[core_bus::TypedChatFeedbackReport] {
+  match sfbase::chat_feedback_of(src.topic("chatFeedback", sfbase::chat_params(r)).get().value) { Some(v) => v.reports.items.to_array(); Option::None => [] }
 }
 
 ///|
 /// The latest reply's id on `report`: `latestId` from the core, or its last team reply's id.
-fn report_latest_id(report : codec::Json) -> String {
-  let given = settings::text(Some(report), "latestId")
-  if given != "" {
-    return given
+fn report_latest_id(report : core_bus::TypedChatFeedbackReport) -> String {
+  if report.latest_id != "" { return report.latest_id }
+  let mut last = ""
+  for x in report.replies.items {
+    if x.from == "team" { last = x.id }
   }
-  let team = collections::arr_filter(settings::items(Some(report), "replies"), fn(x) { settings::text(Some(x), "from") == "team" })
-  if team.length() > 0 { settings::text(Some(team[team.length() - 1]), "id") } else { "" }
+  last
 }
 
 ///|
 /// Whether `report`'s notice has been dismissed up to its latest reply (`chatFeedback` or `feedback_dismissed`).
-fn report_dismissed(report : codec::Json) -> Bool {
-  if settings::flag(Some(report), "dismissed") {
-    return true
-  }
-  let id = settings::text(Some(report), "id")
+fn report_dismissed(report : core_bus::TypedChatFeedbackReport) -> Bool {
+  if report.dismissed { return true }
   let latest_id = report_latest_id(report)
-  latest_id != "" && feedback_dismissed.get(id) == Some(latest_id)
+  latest_id != "" && feedback_dismissed.get(report.id) == Some(latest_id)
 }
 
 ///|
@@ -79,12 +76,9 @@ fn feedback_doing(id : String) -> String {
 
 ///|
 /// The report `id` of chat `r` as the core has it now (None once it is not).
-fn feedback_report(src : sfbase::Source, r : sfbase::ChatRef, id : String) -> Option[codec::Json] {
-  let reps = feedback_reports(src, r)
-  for let mut i = 0; i < reps.length(); i = i + 1 {
-    if settings::text(Some(reps[i]), "id") == id {
-      return Some(reps[i])
-    }
+fn feedback_report(src : sfbase::Source, r : sfbase::ChatRef, id : String) -> Option[core_bus::TypedChatFeedbackReport] {
+  for f in feedback_reports(src, r) {
+    if f.id == id { return Some(f) }
   }
   Option::None
 }
@@ -95,10 +89,7 @@ fn feedback_report(src : sfbase::Source, r : sfbase::ChatRef, id : String) -> Op
 pub fn open_feedback(src : sfbase::Source, r : sfbase::ChatRef, id : String) -> Unit {
   let report = fn() { feedback_report(src, r, id) }
   let first = report()
-  let summary = match first {
-    Some(f) => settings::text(Some(f), "label") + " · " + settings::text(Some(f), "title")
-    Option::None => ""
-  }
+  let summary = match first { Some(f) => f.label + " · " + f.title; Option::None => "" }
   sf::panel_nodes(sf::t("web-main.feedback.detailTitle"), fn(v, close) {
     if summary != "" {
       sf::dialog_facts_card_node(v, [("", summary)], loc="src/sfpages/feedback_replies.pion@stillfail")
@@ -110,23 +101,22 @@ pub fn open_feedback(src : sfbase::Source, r : sfbase::ChatRef, id : String) -> 
 ///|
 /// The replies of report `report`, oldest first, in node `v` (the panel's body's): who and when over what they said;
 /// the team's with 交给 agent, which quotes it into chat `r`'s draft and closes the panel (`close`).
-fn feedback_body(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, report : () -> Option[codec::Json], close : () -> Unit) -> Unit {
+fn feedback_body(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, report : () -> Option[core_bus::TypedChatFeedbackReport], close : () -> Unit) -> Unit {
   v.box(fn(list) {
     // (in from a sheet's edges as its words are: a dialog's body has its own)
     sf::style_node(list, fn() { feedback_list().then(sf::panel_words_in_node(list)) }, loc="src/sfpages/feedback_replies.pion@stillfail")
-    list.each(fn() { settings::items(report(), "replies") }, fn(x) { settings::text(Some(x), "id") }, fn(row, x) {
-      let said = fn(k : String) { settings::text(Some(x.get()), k) }
+    list.each(fn() { match report() { Some(rep) => rep.replies.items.to_array(); Option::None => [] } }, fn(x) { x.id }, fn(row, x) {
       // (whose it is, as it was made: a reply never changes hands)
-      let team = settings::text(Some(x.untracked()), "from") == "team"
+      let team = x.untracked().from == "team"
       row.box(fn(item) {
         sf::style_node(item, fn() { if team { feedback_team() } else { feedback_reply() } }, loc="src/sfpages/feedback_replies.pion@stillfail")
         item.box(fn(head) {
           sf::style_node(head, fn() { feedback_head() }, in_row=true, loc="src/sfpages/feedback_replies.pion@stillfail")
-          sf::words_node(head, fn() { said("who") }, fn() { if team { feedback_who_team } else { feedback_who } }, loc="src/sfpages/feedback_replies.pion@stillfail") |> ignore
-          sf::words_node(head, fn() { said("when") }, fn() { feedback_when }, loc="src/sfpages/feedback_replies.pion@stillfail") |> ignore
+          sf::words_node(head, fn() { x.get().who }, fn() { if team { feedback_who_team } else { feedback_who } }, loc="src/sfpages/feedback_replies.pion@stillfail") |> ignore
+          sf::words_node(head, fn() { x.get().when }, fn() { feedback_when }, loc="src/sfpages/feedback_replies.pion@stillfail") |> ignore
         }, loc="src/sfpages/feedback_replies.pion@stillfail")
         |> ignore
-        sf::words_node(item, fn() { said("text") }, fn() { feedback_text }, loc="src/sfpages/feedback_replies.pion@stillfail") |> ignore
+        sf::words_node(item, fn() { x.get().text }, fn() { feedback_text }, loc="src/sfpages/feedback_replies.pion@stillfail") |> ignore
         if team {
           item.box(fn(acts) {
             sf::style_node(acts, fn() { feedback_acts() }, in_row=true, loc="src/sfpages/feedback_replies.pion@stillfail")
@@ -148,15 +138,16 @@ fn feedback_body(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, repo
 ///|
 /// The team's reply `x` on report `report` into chat `r`'s draft as a quote (as a passage of a message is), headed with
 /// whose it is and on what: the agent reads it only once the person sends it.
-fn feedback_hand_on(src : sfbase::Source, r : sfbase::ChatRef, report : Option[codec::Json], x : codec::Json) -> Unit {
-  let author = settings::text(Some(x), "who") + " · " + settings::text(report, "label")
-  sfbase::writing_quote(src, sfbase::writing(src, r.station + ":" + r.session), codec::Json::Object(collections::ordered_map_from_array([("author", codec::Json::String(author)), ("text", codec::Json::String(settings::text(Some(x), "text")))])))
+fn feedback_hand_on(src : sfbase::Source, r : sfbase::ChatRef, report : Option[core_bus::TypedChatFeedbackReport], x : core_bus::TypedChatFeedbackReply) -> Unit {
+  let label = match report { Some(f) => f.label; Option::None => "" }
+  let author = x.who + " · " + label
+  sfbase::writing_quote(src, sfbase::writing(src, r.station + ":" + r.session), codec::Json::Object(collections::ordered_map_from_array([("author", codec::Json::String(author)), ("text", codec::Json::String(x.text))])))
 }
 
 ///|
 /// The field to answer the team in and 回复, turning while it goes, in node `v` (the panel's foot's). Sent as the
 /// person, its field emptied once it is there.
-fn feedback_foot(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, id : String, report : () -> Option[codec::Json]) -> Unit {
+fn feedback_foot(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, id : String, report : () -> Option[core_bus::TypedChatFeedbackReport]) -> Unit {
   ignore(r)
   let f = feedback_field(id)
   let words = signals::signal(f.text())
@@ -168,8 +159,8 @@ fn feedback_foot(v : view::View, src : sfbase::Source, r : sfbase::ChatRef, id :
       sf::button_node(acts, fn() { sf::t("web-main.feedback.send") }, fn() {
         let said = f.text().trim()
         guard said != "" else { return }
-        let r0 = report()
-        let params : codec::Json = codec::Json::Object(collections::ordered_map_from_array([("account", codec::Json::String(settings::text(r0, "account"))), ("workspace", codec::Json::String(settings::text(r0, "workspace"))), ("id", codec::Json::String(id)), ("text", codec::Json::String(said))]))
+        let (account, workspace) = match report() { Some(rep) => (rep.account, rep.workspace); Option::None => ("", "") }
+        let params : codec::Json = codec::Json::Object(collections::ordered_map_from_array([("account", codec::Json::String(account)), ("workspace", codec::Json::String(workspace)), ("id", codec::Json::String(id)), ("text", codec::Json::String(said))]))
         sfbase::act(src, sf::t("web-main.feedback.sending"), feedback_doing(id), "workspace.feedbackReply", params, ok=fn(_) {
           f.set("")
           words.set("")

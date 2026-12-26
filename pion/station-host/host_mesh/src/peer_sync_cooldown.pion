@@ -6,10 +6,12 @@
 
 let NOT_CONNECTED_ERR : String = "the other station did not answer: its connection timed out"
 let SYNC_OFFLINE_COOLDOWN_MS : Int64 = 30000L
+let SYNC_OFFLINE_MAX_COOLDOWN_MS : Int64 = 600000L
 
 // The requests stations send each other only to keep what they hold level, asked again on their own timers: what alone
-// waits out `SYNC_OFFLINE_COOLDOWN_MS` after a dial to its station timed out (peer.ts `BACKGROUND_SYNC_METHODS`, the
-// same list). Never a request a person or a task waits on, nor one with a retry gate of its own.
+// waits out `SYNC_OFFLINE_COOLDOWN_MS` (backed off on consecutive timeouts up to `SYNC_OFFLINE_MAX_COOLDOWN_MS`) after
+// a dial to its station timed out (peer.ts `BACKGROUND_SYNC_METHODS`, the same list). Never a request a person or a
+// task waits on, nor one with a retry gate of its own.
 let BACKGROUND_SYNC_METHODS : ImmArray[String] = [
   "wsRecords.digest", "wsRecords.get", "wsRecords.put",
   "stationMarks.get", "stationMarks.put",
@@ -28,9 +30,33 @@ pub fn is_background_sync_method(method : String) -> Bool {
   false
 }
 
-// A dial to `peer` timed out: background syncs wait out the cooldown before dialing it again.
+/// Exponential cooldown for consecutive dial timeouts to the same peer: 30s -> 60s -> 120s -> 240s -> 480s -> 600s.
+pub fn sync_offline_backoff_ms(strikes : Int) -> Int64 {
+  let mut wait = SYNC_OFFLINE_COOLDOWN_MS
+  let mut n = 1
+  while n < strikes && wait < SYNC_OFFLINE_MAX_COOLDOWN_MS {
+    wait = wait * 2L
+    if wait > SYNC_OFFLINE_MAX_COOLDOWN_MS { wait = SYNC_OFFLINE_MAX_COOLDOWN_MS }
+    n += 1
+  }
+  wait
+}
+
+// A dial to `peer` timed out: background syncs wait out an exponentially backed-off cooldown before dialing it again.
 fn Plane::sync_offline_note(self : Plane, peer : String, now : Int64) -> Unit {
-  self.net.pool.sync_offline_until.set(peer, now + SYNC_OFFLINE_COOLDOWN_MS)
+  // Concurrent waiters timing out on the same dial do not double-increment the backoff streak.
+  match self.net.pool.sync_offline_until.get(peer) {
+    Some(u) if u > now => return
+    _ => ()
+  }
+  let strikes = self.net.pool.sync_offline_strikes.get(peer).unwrap_or(0) + 1
+  self.net.pool.sync_offline_strikes.set(peer, strikes)
+  self.net.pool.sync_offline_until.set(peer, now + sync_offline_backoff_ms(strikes))
+}
+
+fn Plane::sync_offline_clear(self : Plane, peer : String) -> Unit {
+  let _ = self.net.pool.sync_offline_until.remove(peer)
+  let _ = self.net.pool.sync_offline_strikes.remove(peer)
 }
 
 // Whether anything goes to `peer` now: a pooled connection kept to it, or a dial (pooled, or a request's own) or a

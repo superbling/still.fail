@@ -170,7 +170,7 @@ CLOUDS = {
         "container_names": {"stillfail-relay-relay": "ember-relay-relay"},
         # its name where still.fail's stands alone in the static sites' pages (client/i18n/brand.ts says it for the rest)
         "name": "monoid",
-        # who runs it, where still.fail's legal pages say their operator (web/public's data-operator; website/build.mjs
+        # who runs it, where still.fail's legal pages say their operator (web/public's data-operator; shared/legal.ts
         # MONOID_OPERATOR, the same words)
         "operator": {"zh": "在美国特拉华州注册成立的公司 AFK AI, Inc.", "en": "AFK AI, Inc., a Delaware corporation"},
         "dropped": ["3720.org"],

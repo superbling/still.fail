@@ -9,6 +9,7 @@ import "base_codec"
 import "host_http"
 import "host_runtime"
 import "host_shim"
+import "host_upkeep"
 import "js_json"
 import "pieces"
 import "sql_db"
@@ -17,9 +18,9 @@ import "station_jobs"
 import "station_sys"
 
 fn dgc_attach_runner(socket : String, pid : Int) -> (Int, Int, AgentIo) {
-  let fd = host_runner_connect(socket.as_cstr(), pid)
+  let fd = unsafe { host_runner_connect(socket.as_cstr(), pid) }
   debug_assert(fd >= 0, "connect stillfail-runner")
-  let eh = host_runner_exit_handle(fd)
+  let eh = unsafe { host_runner_exit_handle(fd) }
   rl_send(fd, RunnerCommand::{ op: "attach", signal: None, group: None }.to_json() + "\n")
   let parts = pieces::Pieces::new()
   let q : Array[String] = []
@@ -33,15 +34,15 @@ fn dgc_attach_runner(socket : String, pid : Int) -> (Int, Int, AgentIo) {
     },
     read: fn() -> Result[AgentOutput, String] {
       if q.length() == 0 {
-        let buf = ptr_alloc(65536L)
-        let n = host_runner_read_timeout(fd, buf, 65536L, 20L)
+        let buf = unsafe { ptr_alloc(65536L) }
+        let n = unsafe { host_runner_read_timeout(fd, buf, 65536L, 20L) }
         if n > 0L {
           let chunk = Bytes::new(n.to_int())
-          for i in 0..<n.to_int() { chunk[i] = ptr_read_u8(buf, i.to_int64()) as Byte }
-          ptr_free(buf)
+          for i in 0..<n.to_int() { chunk[i] = unsafe { ptr_read_u8(buf, i.to_int64()) } as Byte }
+          unsafe { ptr_free(buf) }
           for line in parts.lines(chunk) { q.push(line.to_string()) }
         } else {
-          ptr_free(buf)
+          unsafe { ptr_free(buf) }
           if n == 0L || n == -2L { return Ok(Closed) }
           return Ok(Idle)
         }
@@ -78,14 +79,14 @@ fn dgc_attach_runner(socket : String, pid : Int) -> (Int, Int, AgentIo) {
 fn dgc_leave_runner(fd : Int, eh : Int) -> Unit {
   rl_send(fd, RunnerCommand::{ op: "leave", signal: None, group: None }.to_json() + "\n")
   rl_drain_leave_eof(fd, host_shim::now_ms() + 5000L)
-  let _ = close(fd)
-  if eh >= 0 { let _ = close(eh) }
+  let _ = unsafe { close(fd) }
+  if eh >= 0 { let _ = unsafe { close(eh) } }
 }
 
 fn dgc_close_runner(fd : Int, eh : Int, pid : Int) -> Unit {
   rl_send(fd, RunnerCommand::{ op: "signal", signal: Some("KILL"), group: Some(true) }.to_json() + "\n" + RunnerCommand::{ op: "done", signal: None, group: None }.to_json() + "\n")
-  host_runner_wait_exit(eh)
-  let _ = close(fd)
+  unsafe { host_runner_wait_exit(eh) }
+  let _ = unsafe { close(fd) }
   debug_assert(wait_pid_exited(pid, 3000L).is_ok(), "stillfail-runner pid exited")
 }
 
@@ -294,7 +295,7 @@ test "parity(devin): live stillfail-runner session/cancel keeps PID, preserves l
   let r_h = acp_exchange(None, p_h, spec, rdl_prompt_json("hold"), in_h, h_proc_stop, stop_grace_ms=20L)
   debug_assert(r_h == Err("agent stopped"), "hung Devin turn escalates after stop_grace_ms")
   dgc_close_runner(h_fd, h_eh, ready_h.runner)
-  debug_assert(station_sys::proc_kill_is_esrch(station_sys::proc_kill(ready_h.runner, station_sys::SIG_PROBE, false)), "hung runner PID is ESRCH")
+  debug_assert(host_upkeep::process_over(ready_h.runner), "hung runner is over")
 
   // Actor stop_session_at: 1st stop cancels turn token only; 2nd stop cancels warm slot token.
   let db = afb_open_db(dir + "/stillfail.db")
@@ -401,7 +402,7 @@ test "parity(devin): real stillfail-runner stopping-turn handover preserves abor
   owner.stopping.set("k-ho", "t-ho")
   owner.active.set("k-ho", Running::{ queue: steer_queue(), progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "p-dv", prompt: "", steerable: true, input: sb, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0, stop: s2_turn_stop, turn: "t-ho", thread_id: 0L, trigger_ts: "", opening: false, direct_ack: 0, compact: false })
   let stopped_branch : Array[Bool] = [false]
-  let _ = actor_handle_ended_with(None, None, eng, db, owner, "k-ho", "t-ho", None, dir, host_shim::wall_ms(), clock_monotonic_us() / 1000L, on_stopping=fn(_ : Running) -> Unit {
+  let _ = actor_handle_ended_with(None, None, eng, db, owner, "k-ho", "t-ho", None, dir, host_shim::wall_ms(), clock_monotonic_us() / 1000L, on_stopping=fn(_ : Option[Scope], _ : Running) -> Unit {
     stopped_branch[0] = true
     let _ = eng.store("endTurn", [base_codec::json_str("t-ho"), base_codec::json_str("aborted"), base_codec::json_str("other: stopped"), base_codec::json_null(), base_codec::json_null()])
     let _ = eng.store("setRunning", [base_codec::json_str("k-ho"), base_codec::json_bool(false)])

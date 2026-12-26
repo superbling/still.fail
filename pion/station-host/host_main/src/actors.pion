@@ -50,14 +50,14 @@ fn with_actors(w : World, data : String, app : String, assets : String, id : Str
       Err(e) => Err(e)
       Ok(h) => {
         if assets != "" {
-          let _ = host_upkeep::start_monitor(fn(ready) {
+          let _ = host_upkeep::start_monitor(s, fn(s, ready) {
             spawn(s, fn() -> Unit {
               let patrol = colab_reap_patrol(data, assets, fn(e : String) -> Unit { io_eprintln(w, "colab reap: " + e) })
               h.run_colab_patrol(w, data, patrol, ready)
             })
           })
         }
-        let dev_cfg = host_devices::DevicesConfig::{ db_path: path, home_workspace: home_ws, self_pid: getpid() }
+        let dev_cfg = host_devices::DevicesConfig::{ db_path: path, home_workspace: home_ws, self_pid: unsafe { getpid() } }
         match host_devices::DevicesService::start(w, s, dev_cfg, host_runtime::CancelToken::new(), external_card_outbox=true) {
           Err(e) => {
             h.stop()
@@ -84,4 +84,26 @@ fn with_actors(w : World, data : String, app : String, assets : String, id : Str
   })
   match dev_handle { Some(d) => d.release(w); None => () }
   result.recv().unwrap_or(Err("host stopped before serving"))
+}
+
+// `with_actors` for a body that starts threads in the caller's `loose` scope (which a closure passed into `with_actors`
+// cannot capture): the actors run on a thread of their own scope while `use` runs here with `loose`, and stop once `use`
+// returns.
+fn with_actors_in(w : World, loose : Scope, data : String, app : String, assets : String, id : String, stop : host_runtime::CancelToken, handover : AtomicInt, use : (Scope, Actors) -> Unit, previous_gone : Bool = true, vault_settled : Bool = true) -> Result[Unit,String] {
+  let opened : Channel[Actors] = Channel::new(1)
+  let over : Channel[Unit] = Channel::new(1)
+  let ended : Channel[Result[Unit,String]] = Channel::new(1)
+  scope(w, fn(outer : Scope) -> Unit {
+    spawn(outer, fn() -> Unit {
+      let ran = with_actors(w, data, app, assets, id, stop, handover, fn(actors : Actors) -> Unit {
+        let _ = opened.send(move actors)
+        let _ = over.recv()
+      }, previous_gone=previous_gone, vault_settled=vault_settled)
+      opened.close()
+      let _ = ended.send(ran)
+    })
+    if let Some(actors) = opened.recv() { use(loose, move actors) }
+    over.close()
+  })
+  ended.recv().unwrap_or(Err("host stopped before serving"))
 }

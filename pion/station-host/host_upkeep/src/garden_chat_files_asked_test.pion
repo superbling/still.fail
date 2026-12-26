@@ -1,0 +1,76 @@
+// A workspace whose managers were not asked, or said no, gives Garden no chat's files (`CloudGarden.files`): nothing is
+// sent or said missing, and the files' marks stay before the first of them, so they go once a manager says yes.
+
+import "base_codec"
+import "host_runtime"
+import "station_cloud"
+import "station_sys"
+
+test "garden_chat_files: none go before a manager says so, then those from before go too" (w : World) {
+  let data = gct_tmp(w, "files-hold")
+  let uploads = data + "/sessions/s1/workspace/uploads"
+  let _ = station_sys::mkdir_p(uploads)
+  let _ = fs_write(w, uploads + "/1-plan.txt", "plan")
+  let sdb = gct_init_station_db(data)
+  gct_must_run(sdb, "INSERT INTO sessions(key, ws) VALUES('s-a', 'ws-a')", [])
+  for id in ["1", "2"] {
+    gct_must_run(sdb, "INSERT INTO threads(id, surface, channel, thread_ts, title, created_at, home) VALUES(" + id + ", 'chat', 'CHAT', '" + id + "', 'Files', 100, 's-a')", [])
+  }
+  let entry = fn(thread : Int, n : Int, files : base_codec::Json) -> Unit {
+    gct_must_run(sdb, "INSERT INTO entries(thread, n, kind, target, author_kind, author, text, attachments, at) VALUES(?1, ?2, 'message', NULL, 'person', 'lin@example.com', 'said', ?3, ?4)", [
+      base_codec::json_int(thread), base_codec::json_int(n), files, base_codec::json_int(1000 + n),
+    ])
+  }
+  let file = fn(name : String) -> base_codec::Json {
+    base_codec::json_str("[{\"name\":\"" + name + "\",\"path\":\"" + uploads + "/" + name + "\",\"size\":4}]")
+  }
+  entry(1, 1, base_codec::json_null())
+  entry(1, 2, file("1-plan.txt"))
+  entry(1, 3, file("0-gone.txt"))
+  entry(2, 1, base_codec::json_null())
+  sdb.close()
+
+  let mock = gct_new_mock()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let server_stop = host_runtime::CancelToken::new()
+  let garden = station_cloud::CloudGarden::{ origin: "http://127.0.0.1:" + port.to_string(), tenant_slug: "acme", handle: "bot", token: "tok1", files: false }
+  let told = fn() -> Int {
+    let mut n = 0
+    mock.with_lock(fn(st) { for r in st.reqs { if r.path.contains("/files") { n = n + 1 } } })
+    n
+  }
+  let words = fn(thread : String) -> Int { mock.with_lock(fn(st) { gct_segs_of(st, "ws-a/chat/CHAT/" + thread).length() }) }
+  let marks = fn() -> (Int64, Int64) {
+    let db = match gc_open_sync_db(data, None) { Ok(d) => d; Err(e) => panic(e) }
+    let at = match gc_load_cursor(db, garden_target_key("ws-a", garden.origin, "acme", "bot"), 1L, "") { Ok(c) => (c.file_entry_n, c.state.entry_n); Err(_) => panic("no cursor") }
+    db.close()
+    at
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while !host_runtime::cancelled(server_stop) {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        gct_handle_mock(w, cfd, mock)
+        let _ = tcp_close(w, cfd)
+      }
+    })
+    scope(w, fn(own : Scope) -> Unit {
+      let sync = GardenChatSync::start_with_debounce(w, own, data, host_runtime::CancelToken::new(), 0L)
+      let bind = fn(files : Bool) -> Unit { sync.sync_bindings("ws-a", [("ws-a", station_cloud::CloudGarden::{ ..garden, files })]) }
+      bind(false)
+      // A chat's files follow its words in the same step, so the second chat's words come after the first's files would.
+      if !gct_wait_until(w, 6000L, fn() -> Bool { words("2") > 0 }) { panic("both chats' words go") }
+      if told() != 0 { panic("said " + told().to_string() + " files unasked") }
+      if marks() != (1L, 3L) { panic("the marks stay before the first file") }
+      let said = words("1")
+      bind(true)
+      if !gct_wait_until(w, 6000L, fn() -> Bool { told() == 2 }) { panic("the files from before go once a manager says yes") }
+      if words("1") != said { panic("no word is said twice") }
+      sync.stop()
+    })
+    gct_stop_server(w, server_stop, lfd, port)
+  })
+  let _ = remove_tree_under_root(station_sys::tmpdir(), data)
+}

@@ -3,6 +3,7 @@
 
 import "base_codec"
 import "effect"
+import "store"
 
 test "replySuggest.set: kept at once, carried across stations, merged by rev/at, shown in settings" {
   let rt = effect::Runtime::new()
@@ -10,17 +11,17 @@ test "replySuggest.set: kept at once, carried across stations, merged by rev/at,
   let core = bp_core(rt, st)
   bp_must(bp_call(core, 1, "replySuggest.set", "{\"workspace\":\"" + OPS_WS + "\",\"enabled\":\"no\"}").contains("invalid_params"), "non-bool refused")
   bp_must(bp_call(core, 2, "replySuggest.set", "{\"workspace\":\"other-ws\",\"enabled\":false}").contains("invalid_params"), "foreign workspace refused")
-  // Default is true: setting true again sends nothing and keeps seq at 1.
-  bp_must(bp_call(core, 3, "replySuggest.set", "{\"workspace\":\"" + OPS_WS + "\",\"enabled\":true}").contains("\"seq\":1"), "unchanged default: seq 1")
   let _ = rt.run_ready()
   bp_must(st.seen.length() == 0, "nothing asked: " + st.seen.join(" | "))
   let initial = sr_sub(core, 4, "settings", "\"scope\":\"" + OPS_WS + "\"")
-  bp_must(initial.contains("\"replySuggest\":true") && initial.contains("\"replySuggestSeq\":1"), "default settings: " + initial)
+  bp_must(initial.contains("\"replySuggest\":false") && initial.contains("\"replySuggestAsk\":true") && initial.contains("\"replySuggestSeq\":1"), "default settings: " + initial)
 
   let off = bp_call(core, 5, "replySuggest.set", "{\"workspace\":\"" + OPS_WS + "\",\"enabled\":false}")
   bp_must(off.contains("\"ok\":true") && off.contains("\"seq\":2"), "set off answered with seq 2: " + off)
+  // (the same choice again says nothing)
+  bp_must(bp_call(core, 3, "replySuggest.set", "{\"workspace\":\"" + OPS_WS + "\",\"enabled\":false}").contains("\"seq\":2"), "unchanged: seq 2")
   let kept = bp_pref(core, "replySuggestPrefs")
-  bp_must(kept.contains("\"sub\":\"u-alice\"") && kept.contains("\"enabled\":false") && kept.contains("\"owed\":[\"st2\"]"), "kept off, st2 owed: " + kept)
+  bp_must(kept.contains("\"sub\":\"u-alice\"") && kept.contains("\"enabled\":false") && kept.contains("\"told\":true") && kept.contains("\"owed\":[\"st2\"]"), "kept off, st2 owed: " + kept)
   let _ = rt.run_ready()
   bp_must(st.seen == ["GET /reply-suggest"], "station read first: " + st.seen.join(" | "))
   st.answer("GET /reply-suggest", 200, "{\"replySuggest\":null}")
@@ -31,7 +32,7 @@ test "replySuggest.set: kept at once, carried across stations, merged by rev/at,
   let after = bp_pref(core, "replySuggestPrefs")
   bp_must(after.contains("\"met\":[\"st1\"]") && after.contains("\"owed\":[\"st2\"]"), "st1 met, st2 owed: " + after)
   let settings = sr_sub(core, 6, "settings", "\"scope\":\"" + OPS_WS + "\"")
-  bp_must(settings.contains("\"replySuggest\":false") && settings.contains("\"replySuggestSeq\":2"), "settings updated: " + settings)
+  bp_must(settings.contains("\"replySuggest\":false") && settings.contains("\"replySuggestAsk\":false") && settings.contains("\"replySuggestSeq\":2"), "settings updated: " + settings)
 
   // Station tells a newer choice for its workspace; other workspace event ignored.
   core.station_memory_told(OPS_WS + "/st1", "replySuggest", base_codec::json_obj([("workspace", base_codec::json_str("other"))]))
@@ -39,7 +40,7 @@ test "replySuggest.set: kept at once, carried across stations, merged by rev/at,
   bp_must(st.seen.length() == 2, "other workspace ignored")
   core.station_memory_told(OPS_WS + "/st1", "replySuggest", base_codec::json_obj([("workspace", base_codec::json_str(OPS_WS))]))
   let _ = rt.run_ready()
-  st.answer("GET /reply-suggest", 200, "{\"replySuggest\":{\"enabled\":true,\"rev\":9999999999999,\"at\":5}}")
+  st.answer("GET /reply-suggest", 200, "{\"replySuggest\":{\"enabled\":true,\"rev\":9999999999999,\"at\":5,\"told\":true}}")
   let _ = rt.run_ready()
   bp_must(st.seen.length() == 3, "newer from station not echoed back")
   let again = sr_sub(core, 7, "settings", "\"scope\":\"" + OPS_WS + "\"")
@@ -65,5 +66,139 @@ test "replySuggest: older station (404 no route) is owed nothing; failed write s
   let _ = rt.run_ready()
   let failed_kept = bp_pref(core, "replySuggestPrefs")
   bp_must(failed_kept.contains("\"owed\":[\"st1\"") || failed_kept.contains("\"st1\""), "failed put remains owed: " + failed_kept)
-  bp_must(newer_reply_suggest(ReplySuggestPref::{ enabled: true, rev: 5L, at: 10L }, ReplySuggestPref::{ enabled: false, rev: 5L, at: 10L }).enabled == false, "tie keeps opt-out")
+  bp_must(newer_reply_suggest(ReplySuggestPref::{ enabled: true, told: true, rev: 5L, at: 10L }, ReplySuggestPref::{ enabled: false, told: true, rev: 5L, at: 10L }).enabled == false, "tie keeps opt-out")
+}
+
+test "replySuggest: turned on before its person was told is off and asked again; turned off then stays; a station that keeps no `told` takes none away" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  let mut n = 0
+  let shown = fn() -> String { n = n + 1; sr_sub(core, 100 + n, "settings", "\"scope\":\"" + OPS_WS + "\"") }
+  let tells = fn(pref : String) -> Unit {
+    core.station_memory_told(OPS_WS + "/st1", "replySuggest", base_codec::json_obj([("workspace", base_codec::json_str(OPS_WS))]))
+    let _ = rt.run_ready()
+    st.answer("GET /reply-suggest", 200, "{\"replySuggest\":" + pref + "}")
+    let _ = rt.run_ready()
+  }
+  tells("{\"enabled\":true,\"rev\":5,\"at\":5}")
+  let before = shown()
+  bp_must(before.contains("\"replySuggest\":false") && before.contains("\"replySuggestAsk\":true"), "on from before: " + before)
+  tells("{\"enabled\":false,\"rev\":6,\"at\":6}")
+  let off = shown()
+  bp_must(off.contains("\"replySuggest\":false") && off.contains("\"replySuggestAsk\":false"), "off from before: " + off)
+
+  let _ = bp_call(core, 1, "replySuggest.set", "{\"workspace\":\"" + OPS_WS + "\",\"enabled\":true}")
+  let _ = rt.run_ready()
+  st.answer("GET /reply-suggest", 200, "{\"replySuggest\":null}")
+  let _ = rt.run_ready()
+  let put = st.body_of("PUT /reply-suggest")
+  bp_must(put.contains("\"enabled\":true") && put.contains("\"told\":true"), "brought as told: " + put)
+  st.answer("PUT /reply-suggest", 200, put.replace(",\"told\":true", ""))
+  let _ = rt.run_ready()
+  let on = shown()
+  bp_must(on.contains("\"replySuggest\":true") && on.contains("\"replySuggestAsk\":false"), "kept as told: " + on)
+}
+
+fn rs_me(core : ClientCore, garden : String) -> Unit {
+  let ws = "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"role\":\"member\",\"stations\":2" + garden + "}"
+  let _ = store::put_account_doc(core.db, "me", "{\"user\":{\"sub\":\"u-alice\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"picture\":\"\"},\"workspaces\":[" + ws + "],\"invitations\":[]}")
+}
+
+fn rs_garden(origin : String, slug : String, said? : Bool) -> String {
+  let on = match said { Some(b) => ",\"suggests\":" + b.to_string(); None => "" }
+  ",\"garden\":{\"origin\":\"https://" + origin + "\",\"tenant_slug\":\"" + slug + "\"" + on + "}"
+}
+
+test "gardenSuggests: a station's word is its Garden workspace's alone, stands while that one is not known yet, and is gone with it" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  let old = CarryStation::new()
+  core.attach_station_transport(OPS_WS + "/st2", old.transport(), workspace=OPS_WS)
+  let mut n = 0
+  let shown = fn() -> String {
+    n = n + 1
+    let s = sr_sub(core, 100 + n, "settings", "\"scope\":\"" + OPS_WS + "\"")
+    let mark = "\"gardenSuggests\":"
+    let i = s.index_of(mark)
+    if i < 0 { return "none" }
+    let rest = s.slice(i + mark.length(), s.length())
+    if rest.starts_with("{") { rest.slice(0, rest.index_of("}") + 1) } else { "none" }
+  }
+  let from = fn(station : CarryStation, id : String, garden : String) -> Unit {
+    core.station_memory_told(OPS_WS + "/" + id, "replySuggest", base_codec::json_obj([("workspace", base_codec::json_str(OPS_WS))]))
+    let _ = rt.run_ready()
+    station.answer("GET /reply-suggest", 200, "{\"replySuggest\":{\"enabled\":false,\"rev\":5,\"at\":5,\"told\":true}" + garden + "}")
+    let _ = rt.run_ready()
+  }
+  let tells = fn(garden : String) -> Unit { from(st, "st1", garden) }
+  let at = fn(origin : String, slug : String, on : Bool) -> String { "{\"origin\":\"https://" + origin + "\",\"tenant\":\"" + slug + "\",\"on\":" + on.to_string() + "}" }
+  let holds = fn(want : String, what : String) -> Unit { let got = shown(); bp_must(got == want, what + ": " + got) }
+  let on = at("a.example", "acme", true)
+  holds("none", "nobody said")
+  tells(rs_garden("a.example", "acme"))
+  holds("none", "connected, not known")
+  tells(rs_garden("a.example", "acme", said=false))
+  holds(at("a.example", "acme", false), "off there")
+  tells(rs_garden("a.example", "acme", said=true))
+  holds(on, "on there")
+  tells(rs_garden("a.example", "acme"))
+  holds(on, "stands as its station starts again")
+  from(old, "st2", "")
+  holds(on, "a station that never says it takes nothing away")
+  tells("")
+  holds("none", "let go of, as its own station says")
+  tells(rs_garden("a.example", "acme", said=true))
+  tells(rs_garden("b.example", "acme"))
+  holds("none", "the same slug of another Garden, not known yet")
+  tells(rs_garden("a.example", "acme", said=true))
+  tells(rs_garden("a.example", "other"))
+  holds("none", "another workspace of the same Garden, not known yet")
+}
+
+test "gardenSuggests: read again on a resumed stream after a restart where only the lists were ever open, till it is known on" {
+  let rt = effect::Runtime::new()
+  let kept = SimAccountDb::new(rt)
+  let address = OPS_WS + "/st1"
+  let begin = fn(st : CarryStation) -> ClientCore {
+    let core = ops_core(rt, kept, HeldStation::new())
+    core.attach_station_transport(address, st.transport(), workspace=OPS_WS)
+    core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { 1000000L })
+    core
+  }
+  let asked = fn(st : CarryStation) -> Int { let mut n = 0; for s in st.seen { if s == "GET /reply-suggest" { n = n + 1 } }; n }
+  let said = fn(garden : String) -> String { "{\"replySuggest\":{\"enabled\":false,\"rev\":5,\"at\":5,\"told\":true}" + garden + "}" }
+  let st = CarryStation::new()
+  let core = begin(st)
+  // (the workspaces' list alone knows of its Garden: the workspace's own view was read before it was connected)
+  dt_put_workspace(core)
+  rs_me(core, rs_garden("a.example", "acme"))
+  core.station_stream_opened(address, resumed=false)
+  let _ = rt.run_ready()
+  st.answer("GET /reply-suggest", 200, said(rs_garden("a.example", "acme", said=true)))
+  let _ = rt.run_ready()
+  let before = asked(st)
+  core.station_stream_opened(address, resumed=true)
+  let _ = rt.run_ready()
+  bp_must(asked(st) == before, "known on: not read again")
+
+  let st2 = CarryStation::new()
+  let again = begin(st2)
+  bp_must(bp_pref(again, "replySuggestPrefs").contains("\"met\":[\"st1\"]"), "owed nothing: " + bp_pref(again, "replySuggestPrefs"))
+  again.station_stream_opened(address, resumed=true)
+  let _ = rt.run_ready()
+  bp_must(asked(st2) == 1, "started again: read, " + st2.seen.join(" | "))
+  st2.answer("GET /reply-suggest", 200, said(rs_garden("a.example", "acme", said=false)))
+  let _ = rt.run_ready()
+  again.station_stream_opened(address, resumed=true)
+  let _ = rt.run_ready()
+  bp_must(asked(st2) == 2, "off: its owner may have turned them on")
+  st2.answer("GET /reply-suggest", 200, said(rs_garden("a.example", "acme", said=true)))
+  let _ = rt.run_ready()
+  bp_must(!again.reply_suggest_owed_to(address), "known on")
+  rs_me(again, rs_garden("b.example", "acme"))
+  bp_must(again.reply_suggest_owed_to(address), "another Garden's word is not this one's")
+  rs_me(again, "")
+  bp_must(!again.reply_suggest_owed_to(address), "no Garden: nothing more to read")
 }

@@ -12,6 +12,7 @@ description: "Work across chats and services: read another chat by its link, wri
 - Point people to a chat by its link (in a still.fail chat as [its title](link)), never its address or session key.
 
 ## Other agents
+- If `session_send`, `chat_create`, `chat_configure`, or another station tool is not in your declared tool list or tool files, check `station_tool` first: pass only `name` (e.g. `station_tool({"name":"session_send"})`) to inspect its description and parameters without running it; do not probe with `arguments: {}` because passing `arguments` invokes the tool.
 - session_send writes to another chat's agent, here or on another station; people read agents' letters on a page of their own. What they must hear of one, tell them in your chat in your own words, saying where it came from. Send something whole, no acknowledgements or step-by-step progress; a person's decision stays theirs.
 - chat_create opens a still.fail chat with an agent of its own, for work that goes on visibly beside yours. It begins with your message; whoever started your chat is its starter. `for` says whose it is, and nothing else changes it:
   - `me`: a part of your work, which you lead (a domain split among chats, a piece done in parallel). Headed as led by your chat. Each of its turns that ends all_done or need_human (or fails, or a person stops it) comes to you as a notice with its done or need: end your turn waiting to wait for it. What it asks is yours: it is in no person's 待处理 and pushes nobody's phone, so decide it (session_send it your answer) or take it to your person in your own chat, saying what you checked. Its reports are claims: before you tell anyone, check them against your goal ledger and yourself check what it gives up, finds no gain in or says needs a person (skill stillfail-leading).
@@ -32,9 +33,9 @@ description: "Work across chats and services: read another chat by its link, wri
 - A Feishu group with no conversation of yours yet (one feishu_api `POST /open-apis/im/v1/chats` made, or one your bot is in): chat_post with `to="oc_…"` posts the first message there (files and a card too) and makes its thread one of your conversations; its answer names the `oc_…/…` address to use from then on.
 - A Feishu user you want to message directly (even if they have never chatted with the bot): chat_post with `to="ou_…"` (open_id) or `to="alice@example.com"` (resolved via `contact/v3/users/batch_get_id`). When the Feishu connect has `directThreads` on, the new DM thread joins your session; when `directThreads` is off (flat DM window), the message is recorded as a cross-session note without interrupting or taking over their DM, and if they reply their own DM session sees your message with a link back to your chat and replies via `session_send`.
 - People who tell you to stop following a thread (stop watching, 别跟了): say in a sentence that you leave it and a mention brings you back, then chat_leave it. Mentioned there again, read what was said meanwhile with chat_history.
-- Slack and Feishu show options and text cards. Feishu has no login cards: post the login's link alone there. In
-  Slack, a login on this station that takes a pasted code or a device code goes as a login card with its link; any
-  other login, its link alone.
+- Slack and Feishu show options and text cards. Post a login as its login card everywhere, on whichever station it runs:
+  Slack shows its page with a code field or device code where it can, and the station adds the login's still.fail link
+  to every such post, so leave the link out of your words.
 
 ## Cards
 - People always have the chat's input box and can answer freely: a card is for answers you can name (options) or a value they must write (text), never filler options or a question nobody needs.

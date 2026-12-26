@@ -1,0 +1,73 @@
+// The threads reading the sockets a plugin's driver opened (`station_wire`'s `reader`), one a socket. A driver opens a
+// socket deep in an op, where no `Scope` can reach, so it hands the socket's handle to one thread (`LinkReaders::run`)
+// that starts the reader in the scope of `with_link_readers`. That thread knows nothing of the driver.
+
+import "host_native"
+import "host_runtime"
+
+/// Where the sockets' readers hand what they read: the driver's inbox.
+pub enum LinkInbox {
+  Connect(ConnectInbox)
+  Chat(ConnectInbox)
+  Stt(SttInbox)
+}
+
+fn LinkInbox::sink(self : LinkInbox) -> LinkSink {
+  match self {
+    LinkInbox::Connect(i) => i.connect_sink()
+    LinkInbox::Chat(i) => i.sink()
+    LinkInbox::Stt(i) => i.sink()
+  }
+}
+
+// A socket just opened: its id, its handle, and what came after the upgrade's answer.
+struct OpenedLink {
+  conn : Int64
+  h : Int64
+  first : String
+}
+
+/// Sockets on their way to their readers.
+pub struct LinkReaders {
+  opened : host_runtime::BoundedChan[OpenedLink]
+  inbox : LinkInbox
+}
+
+// One op opens at most one socket a step, `HOST_STEPS_MOST` steps, each after a dial and an upgrade over the network,
+// while the thread taking them only starts a thread: so many wait only where it did not run for a whole op.
+let LINKS_WAITING_MOST : Int = 16
+
+fn LinkReaders::new(inbox : LinkInbox) -> LinkReaders {
+  LinkReaders::{ opened: host_runtime::BoundedChan::new(LINKS_WAITING_MOST), inbox }
+}
+
+/// Socket `conn` (handle `h`) given to a reader, never waiting. Where none can take it (no room, or the readers ended)
+/// it is closed here and the driver told as of any connection that dropped.
+pub fn LinkReaders::hand(self : LinkReaders, conn : Int64, h : Int64, first : String, close : (Int64) -> Unit = fn(h : Int64) -> Unit { host_native::sock_close(h) }) -> Unit {
+  if self.opened.try_send(OpenedLink::{ conn, h, first }) {
+    return
+  }
+  close(h)
+  (self.inbox.sink().dropped)(conn, "the station has no reader for the connection")
+}
+
+// Starts each socket's reader in `s` until the sockets' channel closed and those left in it have one too (each ends at
+// once: the driver closed its socket, and `wake` was told).
+fn LinkReaders::run(self : LinkReaders, s : Scope, wake : Int) -> Unit {
+  while let Some(link) = self.opened.recv() {
+    let inbox = self.inbox
+    let (conn, h, first) = (link.conn, link.h, link.first)
+    spawn(s, fn() -> Unit { read_link(inbox.sink(), conn, h, wake, first) })
+  }
+}
+
+/// Runs `drive` on this thread, its sockets read on threads of their own into `inbox`. `drive` ends with `wake`'s token
+/// cancelled, which ends every reader; however it ends, the readers have ended as this returns, so `wake` may go.
+pub fn with_link_readers(w : World, inbox : LinkInbox, wake : Int, drive : (LinkReaders) -> Unit) -> Unit {
+  let readers = LinkReaders::new(inbox)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { readers.run(s, wake) })
+    drive(readers)
+    readers.opened.close()
+  })
+}

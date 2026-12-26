@@ -3631,12 +3631,14 @@ test("W2-E': a MoonBit front (`stillfail-reader --builder mesh`) left running is
 
   // The front a launcher before Pion-only fronts left: the MoonBit reader (a stand-in under its release name) as
   // `--builder mesh` on this data directory's socket, named by run/front.pid, its launcher gone.
-  // (it keeps its arguments, as the reader did: the launcher knows a front by them, not by front.pid alone)
+  // (it keeps its arguments, as the reader did: the launcher knows a front by them, not by front.pid alone; and it waits
+  // on its input, in the shell itself: a `sleep` it started would outlive its kill by up to a second, left running after
+  // this file's tests)
   const oldProgram = join(appDir, "station", "stillfail-reader");
-  writeFileSync(oldProgram, "#!/bin/sh\n# --builder mesh --socket S --shell-dir D\nprintf '{\"listening\":\"%s\",\"streams\":8}\\n' \"$4\"\nwhile :; do sleep 1; done\n");
+  writeFileSync(oldProgram, "#!/bin/sh\n# --builder mesh --socket S --shell-dir D\nprintf '{\"listening\":\"%s\",\"streams\":8}\\n' \"$4\"\nread -r _\n");
   chmodSync(oldProgram, 0o755);
   const old = spawn(oldProgram, ["--builder", "mesh", "--socket", join(dataDir, "run", "front.sock"), "--shell-dir", join(dataDir, "run", "front")], {
-    stdio: ["ignore", "ignore", "ignore"],
+    stdio: ["pipe", "ignore", "ignore"],
   });
   children.push(old);
   const oldPid = old.pid!;

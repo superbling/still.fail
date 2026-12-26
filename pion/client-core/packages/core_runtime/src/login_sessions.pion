@@ -240,7 +240,7 @@ fn login_sessions_me_first(sess : RuntimeSession, sub : String, sign_in : String
           None => if sub == sess.core.membership.effective_sub() {
             me
           } else {
-            match login_sessions_keep(sess, sub, "me", base_codec::json_stringify(me), Some(pion_core_wall_now_ms())) {
+            match login_sessions_keep(sess, sub, "me", base_codec::json_stringify(me), Some(unsafe { pion_core_wall_now_ms() })) {
               sql::SqlResult::Ok(_) => ()
               sql::SqlResult::Err(e) => {
                 ls.out = false
@@ -302,7 +302,7 @@ fn login_sessions_ask(sess : RuntimeSession, sub : String, sign_in : String, ls 
             }
             _ => base_codec::json_arr([])
           }
-          match login_sessions_keep(sess, sub, "login_sessions", base_codec::json_stringify(sessions), Some(pion_core_wall_now_ms())) {
+          match login_sessions_keep(sess, sub, "login_sessions", base_codec::json_stringify(sessions), Some(unsafe { pion_core_wall_now_ms() })) {
             sql::SqlResult::Ok(_) => ls.refused = None
             // (what was read could not be kept: said in place of an older refusal, and read again as it is shown)
             sql::SqlResult::Err(e) => {
@@ -491,31 +491,87 @@ fn keep_runtime_workspace_owners(sess : RuntimeSession) -> Map[String, String] {
 /// `device/choice` read again where it could not be read at start (`#choiceHydrated`): taken as the host reads it
 /// now, the owners written back once it is; one still unread left so, nothing written over it.
 fn try_hydrate_device_choice(sess : RuntimeSession) -> Unit {
-  if sess.core.device_choice_read() || sess.choice_hydrating || sess.stopped {
+  let slots = sess.slots
+  let dev = slot_dev(sess)
+  if dev.stopped || slots.choice_hydrating {
     return
   }
-  sess.choice_hydrating = true
-  let _ = sess.sh.rt.fork_quiet_named("choice:storage.get", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    read_storage_json_state_k(sess.sh, "device/choice", fn(r : sync::HostStorageRead) -> Unit {
-      sess.choice_hydrating = false
-      if !sess.stopped && !sess.core.device_choice_read() {
-        let read = match r {
-          sync::HostStorageRead::Found(doc) => {
-            sess.core.set_device_choice(doc)
-            true
+  let mut any_unread = false
+  for s in all_slots(dev) {
+    if !s.stopped && !s.core.device_choice_read() {
+      any_unread = true
+      break
+    }
+  }
+  if !any_unread {
+    return
+  }
+  slots.choice_hydrating = true
+  let _ = dev.sh.rt.fork_quiet_named("choice:storage.get", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_storage_json_state_k(dev.sh, "device/choice", fn(r : sync::HostStorageRead) -> Unit {
+      let live_dev = match slots.primary {
+        Some(p) if !p.stopped => Some(p)
+        _ => {
+          let mut found : Option[RuntimeSession] = None
+          for s in slots.others {
+            if !s.stopped {
+              found = Some(s)
+              break
+            }
           }
-          sync::HostStorageRead::Absent => {
-            sess.core.set_device_choice(base_codec::json_obj([]))
-            true
+          match found {
+            Some(s) => Some(s)
+            None => if !dev.stopped { Some(dev) } else { None }
           }
-          _ => false
         }
-        if read {
-          recover_account_credentials(sess)
-          let sub = sess.core.membership.effective_sub()
-          let _ = sess.core.replay_pending_me(sub, session_now(sess, sub).unwrap_or(""))
-          let _ = keep_runtime_workspace_owners(sess)
+      }
+      let mut hydrated_any = false
+      match live_dev {
+        Some(cur_dev) => {
+          let loaded = match r {
+            sync::HostStorageRead::Found(doc) => Some(doc)
+            sync::HostStorageRead::Absent => Some(base_codec::json_obj([]))
+            _ => None
+          }
+          match loaded {
+            Some(doc) => {
+              let hydrated : Array[RuntimeSession] = []
+              let mut current = cur_dev.core.device_choice_doc().unwrap_or(doc)
+              for s in all_slots(cur_dev) {
+                if !s.stopped && !s.core.device_choice_read() {
+                  s.core.set_device_choice(current)
+                  match s.core.device_choice_doc() {
+                    Some(merged) => current = merged
+                    None => ()
+                  }
+                  hydrated.push(s)
+                }
+              }
+              if hydrated.length() > 0 {
+                hydrated_any = true
+                for s in all_slots(cur_dev) {
+                  if !s.stopped {
+                    s.core.adopt_device_choice(current)
+                  }
+                }
+                recover_account_credentials(cur_dev)
+                for s in hydrated {
+                  if !s.stopped {
+                    let sub = s.core.membership.effective_sub()
+                    let _ = s.core.replay_pending_me(sub, session_now(s, sub).unwrap_or(""))
+                  }
+                }
+                let _ = keep_runtime_workspace_owners(cur_dev)
+              }
+            }
+            None => ()
+          }
+          slots.choice_hydrating = false
+          if hydrated_any {
+            slots_changed(cur_dev)
+          }
         }
+        None => slots.choice_hydrating = false
       }
       fk(effect::Exit::Succeeded(()))
     })

@@ -2,6 +2,7 @@ import "base_codec"
 import "host_mesh"
 import "host_native"
 import "host_upkeep"
+import "job_runs"
 import "sql_db"
 import "station_ops"
 import "station_store"
@@ -60,6 +61,13 @@ fn stopped_opener_state(db : sql_db::Db, key : String, turn : String) -> (String
 // the chat says its opener was not told.
 let OPENER_COMPACT_FAILED : String = "compact_failed"
 
+// What the opener of a chat is told where a turn it was told had failed goes on after all (stop_lookback.pion): its record
+// says that the chat is at work.
+let OPENER_GOES_ON : String = "goes_on"
+
+// What an opener's record of a chat says of `state`.
+fn opened_state(state : String) -> String { if state == OPENER_GOES_ON { "running" } else { state } }
+
 // A compaction ends no turn, and what goes wrong in a chat an agent leads is pushed to no person (readops_chats
 // `said_notices`): one that failed is told its leader alone (`tell_opener_flow`), who may have started it (chat_configure's `context`).
 fn compact_failed_told(owner : TurnOwner, key : String, run : String, error : String) -> Unit {
@@ -99,6 +107,7 @@ fn opener_notice_text(title : String, link : String, state : String, words : Str
     "need_human" => if led { "asks you"+said+". It is yours to decide (session_send it your answer), or to take to your person in your own chat, with what you checked; no person was asked" } else { "needs a person"+said+". They are asked there; help if you can, or wait" }
     "failed" => "stopped with an error"+said
     "stopped" => "was stopped by a person"
+    "goes_on" => "goes on by itself: its station had restarted, which was the error you were told of. Nothing is asked of you"
     "compact_failed" => "goes on as it was, but its context could not be compacted"+said
     _ => "ended its turn all_done"+said
   }
@@ -166,7 +175,7 @@ fn deliver_local_opener(
   }
   // (its opener's row says whether a chat it leads is still at work: store.ts `setOpenedState` tells the opener)
   if note.state != OPENER_COMPACT_FAILED {
-    match db.run_opened_view_child("UPDATE opened_chats SET state=?1 WHERE child_station='' AND child=?2",[base_codec::json_str(note.state),base_codec::json_str(note.child)],note.child,true) {
+    match db.run_opened_view_child("UPDATE opened_chats SET state=?1 WHERE child_station='' AND child=?2",[base_codec::json_str(opened_state(note.state)),base_codec::json_str(note.child)],note.child,true) {
       Ok(n) if n > 0 => match on_rows { Some(tell) => tell([comma_session_row(note.parent)]); None => () }
       _ => ()
     }
@@ -225,19 +234,23 @@ fn opener_remote_check(note : OpenerNotice, hops : Int) -> Option[String] {
   None
 }
 
+// `turn` of chat `child` ended as `state`, kept with its end already, or kept now (what is no end of a turn, or is told
+// apart from it).
 fn Remoting::tell_opener(self : Remoting, turn : String, child : String, state : String, words : String) -> Unit {
+  let id = job_runs::opener_owed_id(turn,state)
+  match job_runs::opener_owe(owed_rows(self.db,child),"",child,job_runs::opener_owed_json(id,state,words,remote_now())) {
+    Err(e) => io_eprintln(self.world(),"what the leader of " + child + " is told is kept in memory alone: " + e.message)
+    Ok(_) => ()
+  }
+  for o in self.owed_of(child) { if job_runs::opener_owed_id_of(o) == id { self.send_owed(child); return } }
+  // (a store that could not keep it: told once, from memory)
   let cloud = self.cloud_state()
   let home = field(cloud,"workspace")
-  let own = field(cloud,"station")
-  let ws_hint = match self.db.first("SELECT COALESCE(ws,?2) ws FROM sessions WHERE key=?1",[base_codec::json_str(child),base_codec::json_str(home)]) {
-    Ok(Some(r)) => text_column(r,"ws")
-    _ => home
-  }
   tell_opener_flow(
     self.db,
     home,
-    own,
-    peer_chat_link(cloud,ws_hint,child),
+    field(cloud,"station"),
+    self.chat_link(cloud,home,child),
     child,
     state,
     words,
@@ -258,20 +271,27 @@ fn Remoting::tell_local_opener(self : Remoting, turn : String, note : OpenerNoti
   )
 }
 
+// `id`: what the leader's station knows it by however often it is asked; one from before passes over it.
+fn opener_request(on : Remoting, note : OpenerNotice, id : Option[String], carried : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  let came_from : Array[base_codec::Json] = []
+  for st in opener_came_from(on.db,on.data,note.own,note.child) { came_from.push(base_codec::json_str(st)) }
+  let fields = [
+    ("method",base_codec::json_str("session.notice")),("session",base_codec::json_str(note.child)),("to",base_codec::json_str(note.parent)),
+    ("state",base_codec::json_str(note.state)),("words",nullable_text(note.words)),("title",base_codec::json_str(note.title)),
+    ("link",nullable_text(note.link)),
+    ("cameFrom",base_codec::json_arr(came_from)),
+  ]
+  match id { Some(i) => fields.push(("id",base_codec::json_str(i))); None => () }
+  for f in carried { fields.push(f) }
+  base_codec::json_obj(fields)
+}
+
 fn Remoting::tell_opener_on(self : Remoting, turn : String, note : OpenerNotice, station : String, hops : Int) -> Unit {
   match opener_remote_check(note,hops) {
     Some(err) => { self.opener_not_told(turn,note.child,err); return }
     None => ()
   }
   let plane = match self.plane { Some(p) => p; None => { self.opener_not_told(turn,note.child,"this station is not on the mesh"); return } }
-  let came_from : Array[base_codec::Json] = []
-  for st in opener_came_from(self.db,self.data,note.own,note.child) { came_from.push(base_codec::json_str(st)) }
-  let request = base_codec::json_obj([
-    ("method",base_codec::json_str("session.notice")),("session",base_codec::json_str(note.child)),("to",base_codec::json_str(note.parent)),
-    ("state",base_codec::json_str(note.state)),("words",nullable_text(note.words)),("title",base_codec::json_str(note.title)),
-    ("link",nullable_text(note.link)),
-    ("cameFrom",base_codec::json_arr(came_from)),
-  ])
   let reply = self.pending(fn(result : Result[host_mesh::PeerAnswer,String]) -> Unit {
     match result {
       Ok(answer) => {
@@ -281,7 +301,7 @@ fn Remoting::tell_opener_on(self : Remoting, turn : String, note : OpenerNotice,
       Err(e) => self.opener_not_told(turn,note.child,e)
     }
   })
-  let _ = plane.try_enqueue_ask_to(Some(note.workspace),station,request,None,reply)
+  let _ = plane.try_enqueue_ask_to(Some(note.workspace),station,opener_request(self,note,None,[]),None,reply)
 }
 
 fn Remoting::follow_opener(self : Remoting, turn : String, note : OpenerNotice, was : String, moved : String, hops : Int) -> Unit {

@@ -466,7 +466,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     writeUnreachedLog();
     process.exit(3);
   }
-  if (m.method === 'initialize') reply(m.id, { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }, { id: 'oauth-business' }, { id: 'gemini-api-key' }, { id: 'agent-platform' }], agentCapabilities: { loadSession: true, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } }, agentInfo: { name: 'Antigravity ACP Server', version: '1.4.12' } });
+  if (m.method === 'initialize') reply(m.id, { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }, { id: 'oauth-business' }, { id: 'gemini-api-key' }, { id: 'agent-platform' }], agentCapabilities: { loadSession: true, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } }, agentInfo: { name: 'Antigravity ACP Server', version: process.env.FAKE_AGY_VERSION ?? '1.4.12' } });
   else if (m.method === 'authenticate') reply(m.id, {});
   else if ((m.method === 'session/new' || m.method === 'session/load') && process.env.FAKE_AGY_UNREACHED) {
     writeUnreachedLog();

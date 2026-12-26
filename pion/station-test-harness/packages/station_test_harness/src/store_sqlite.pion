@@ -1720,12 +1720,12 @@ fn fb109_opened(child_station : String, child : String, parent_station : String,
 }
 
 fn fb109_rows(db : sql_db::Db) -> String {
-  match db.all("SELECT child_station, child, parent_station, parent FROM opened_chats ORDER BY child_station, child", []) {
+  match db.all("SELECT child_station, child, parent_station, parent, owed FROM opened_chats ORDER BY child_station, child", []) {
     Ok(rows) => {
       let sb = StringBuilder::new()
       for i in 0..<rows.length() {
         let r = rows[i]
-        sb.write_string(row_str(r, "child_station", "") + "|" + row_str(r, "child", "") + "|" + row_str(r, "parent_station", "") + "|" + row_str(r, "parent", "") + ";")
+        sb.write_string(row_str(r, "child_station", "") + "|" + row_str(r, "child", "") + "|" + row_str(r, "parent_station", "") + "|" + row_str(r, "parent", "") + row_str(r, "owed", "") + ";")
       }
       sb.to_string()
     }
@@ -1736,7 +1736,8 @@ fn fb109_rows(db : sql_db::Db) -> String {
 /// FB-109 (1:1 with `station/test/chat-handover-opener.test.ts`): `opened_chats` rows of a chat handed here from
 /// st-a, as this station (st-b) names each station: a leader that comes, the chats it leads where they are (its own
 /// row of a chat led on st-b the chat's own row here, now naming its leader here); a led chat that comes to its
-/// leader's station, one row of it; and an aborted import puts back what it changed.
+/// leader's station, one row of it, which owes the leader here what that row did (what st-a's owes is st-a's to tell);
+/// and an aborted import puts back what it changed.
 fn test_fb109_opened_chats_import(db_path : String) -> Result[Unit, String] {
   let dst = match station_store::Store::open(db_path, wait_ms=2000, now_ms=1000.to_int64()) {
     Ok(s) => s
@@ -1744,6 +1745,8 @@ fn test_fb109_opened_chats_import(db_path : String) -> Result[Unit, String] {
   }
   // Here: chat c-here led from st-a's c-lead; c-kid's row of the leader here (it was opened on st-a).
   let seed = [fb109_opened("", "chat:c-here", "st-a", "chat:c-lead"), fb109_opened("st-a", "chat:c-kid", "", "chat:c-boss")]
+  let owes = fn(id : String) -> String { "[{\"id\":\"" + id + "\",\"parent\":\"chat:c-boss\"}]" }
+  seed[1].set("owed", base_codec::json_str(owes("t1:all_done")))
   for i in 0..<seed.length() {
     match station_store::insert_row_tolerant(dst.db, "opened_chats", seed[i]) { Ok(_) => (), Err(e) => { dst.close(); return Err(e.message) } }
   }
@@ -1759,17 +1762,19 @@ fn test_fb109_opened_chats_import(db_path : String) -> Result[Unit, String] {
     Ok((_, s1)) => s1
     Err(e) => { dst.close(); return Err(e.message) }
   }
-  let want1 = "|chat:c-here||chat:c-lead;st-a|chat:c-kid||chat:c-boss;st-a|chat:c-stays||chat:c-lead;st-c|chat:c-far||chat:c-lead;"
+  let want1 = "|chat:c-here||chat:c-lead;st-a|chat:c-kid||chat:c-boss" + owes("t1:all_done") + ";st-a|chat:c-stays||chat:c-lead;st-c|chat:c-far||chat:c-lead;"
   let got1 = fb109_rows(dst.db)
   if got1 != want1 { dst.close(); return Err("leader come: " + got1) }
   // A led chat, c-kid, comes from st-a to its leader's station.
   let st2 = st1.clone()
   st2.session_befores.push(("chat:c-kid", None))
-  let st3 = match station_store::import_rows_tx(dst.db, st2, "opened_chats", [fb109_opened("", "chat:c-kid", "st-b", "chat:c-boss")]) {
+  let kid = fb109_opened("", "chat:c-kid", "st-b", "chat:c-boss")
+  kid.set("owed", base_codec::json_str(owes("t0:all_done")))
+  let st3 = match station_store::import_rows_tx(dst.db, st2, "opened_chats", [kid]) {
     Ok((_, s3)) => s3
     Err(e) => { dst.close(); return Err(e.message) }
   }
-  let want2 = "|chat:c-here||chat:c-lead;|chat:c-kid||chat:c-boss;st-a|chat:c-stays||chat:c-lead;st-c|chat:c-far||chat:c-lead;"
+  let want2 = "|chat:c-here||chat:c-lead;|chat:c-kid||chat:c-boss" + owes("t1:all_done") + ";st-a|chat:c-stays||chat:c-lead;st-c|chat:c-far||chat:c-lead;"
   let got2 = fb109_rows(dst.db)
   if got2 != want2 { dst.close(); return Err("led chat come: " + got2) }
   match dst.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { station_store::drop_import_in_tx(t, st3) }) {

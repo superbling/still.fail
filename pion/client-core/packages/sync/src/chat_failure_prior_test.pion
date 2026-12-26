@@ -1,0 +1,136 @@
+// A dismissal belongs to the stopped turn, even when a different agent now sets the chat's badge.
+import "base_codec"
+import "present"
+
+fn cfn_with_other(core : ClientCore, other : String, inbox : Bool, reverse : Bool) -> base_codec::Json {
+  let first = cfn_agent("k", 1, 3000)
+  let key = DL_ST + "/c8@3000"
+  cfn_seed(core, 1, first)
+  if inbox { imt_ok(core, 2, "prefs.set", "{\"experimental\":{\"inbox\":true}}") }
+  let page = cfn_open(core, 1)
+  cfn_check(page, key, false)
+  let _ = ops_frames(core)
+  cfn_write(core, 3, inbox, key)
+  cfn_check(b6a_follow(page, ops_frames(core), 1), key, true)
+  let _ = psr_wire(core, "{\"id\":1,\"unsubscribe\":true}")
+  dns_ok(core.db.flush_soon())
+  cfn_seed(core, 2, if reverse { other + "," + first } else { first + "," + other })
+  cfn_entry(core, 1)
+  cfn_open(core, 4)
+}
+
+fn cfn_prior(page : base_codec::Json, session : String = "k") -> base_codec::Json {
+  let messages = present::cj_arr(page, "messages")
+  imt_must(messages.length() == 2, "both notices stay")
+  let first = present::cj_at(messages[0], "notice")
+  imt_must(cj_string(first, "againSession") == Some(session) && cj_string(first, "detail") == Some("connection reset"), "original action and detail")
+  first
+}
+
+fn cfn_still_dismissed(page : base_codec::Json) -> Unit {
+  cfn_check_turn(cfn_prior(page), "k", DL_ST + "/c8@3000", true)
+}
+
+fn cfn_undo(core : ClientCore, id : Int, key : String) -> Unit {
+  imt_ok(core, id, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"fail:" + key + "\",\"undo\":true}")
+}
+
+fn cfn_new_failure(inbox : Bool, reverse : Bool) -> Unit {
+  let core = cfn_core()
+  let page = cfn_with_other(core, cfn_agent("other", 2, 5000), inbox, reverse)
+  let current = present::cj_at(cfn_notice(page), "standing")
+  let next = DL_ST + "/c8@5000"
+  imt_must(cj_string(current, "failure") == Some(next) && base_codec::json_get(current, "dismissed").is_none() &&
+    ig_marks(core).contains(next), "new failure stays actionable: " + b6a_json(current))
+  cfn_still_dismissed(page)
+  let _ = ops_frames(core)
+  if inbox {
+    cfn_undo(core, 5, DL_ST + "/c8@3000")
+    let restored = b6a_follow(page, ops_frames(core), 4)
+    cfn_check_turn(cfn_prior(restored), "k", DL_ST + "/c8@3000", false)
+    imt_must(base_codec::json_eq(cfn_notice(page), cfn_notice(restored)) && ig_marks(core).contains(next), "undo changed the new failure")
+  } else {
+    // Legacy preferences append the new key without losing the earlier one.
+    cfn_write(core, 5, false, next)
+    let both = b6a_follow(page, ops_frames(core), 4)
+    cfn_still_dismissed(both)
+    let newer = present::cj_at(cfn_notice(both), "standing")
+    imt_must(cj_string(newer, "failure") == Some(next) && base_codec::json_get(newer, "dismissed") is Some(base_codec::Json::Bool(true)) &&
+      !ig_marks(core).contains(next), "both dismissals must stand")
+  }
+}
+
+test "chat failure notice: prior prefs dismissal, newer agent last" { cfn_new_failure(false, false) }
+test "chat failure notice: prior prefs dismissal, newer agent first" { cfn_new_failure(false, true) }
+test "chat failure notice: prior inbox dismissal, newer agent last" { cfn_new_failure(true, false) }
+test "chat failure notice: prior inbox dismissal, newer agent first" { cfn_new_failure(true, true) }
+
+fn cfn_active_other(other : String, status : String, retry : Bool = false) -> Unit {
+  let core = cfn_core()
+  let page = cfn_with_other(core, other, true, false)
+  let agents = present::cj_arr(page, "agents")
+  imt_must(agents.length() == 2 && cj_string(agents[1], "status") == Some(status), "other agent: " + status)
+  if retry { cfn_absent(cfn_notice(page), "retry") }
+  cfn_still_dismissed(page)
+  let _ = ops_frames(core)
+  let key = DL_ST + "/c8@3000"
+  cfn_undo(core, 5, key)
+  let restored = b6a_follow(page, ops_frames(core), 4)
+  cfn_check_turn(cfn_prior(restored), "k", key, false)
+  imt_must(base_codec::json_eq(cfn_notice(page), cfn_notice(restored)), "undo changed the active agent")
+  cfn_write(core, 6, true, key)
+  let again = b6a_follow(restored, ops_frames(core), 4)
+  cfn_still_dismissed(again)
+  imt_must(base_codec::json_eq(cfn_notice(page), cfn_notice(again)), "dismissal changed the active agent")
+}
+
+test "chat failure notice: prior dismissal while another agent runs" {
+  cfn_active_other(cfn_agent("other", 2, 5000, more=",\"process\":\"running\""), "running")
+}
+
+test "chat failure notice: prior dismissal while another agent waits to retry" {
+  cfn_active_other(cfn_agent("other", 2, 5000).replace("\"kind\":", "\"ending\":\"waiting\",\"kind\":"), "running", retry=true)
+}
+
+test "chat failure notice: prior dismissal while another agent needs a decision" {
+  cfn_active_other(cfn_agent("other", 2, 5000, outcome="completed", detail="").replace("\"kind\":", "\"ending\":\"need_help\",\"kind\":"), "block")
+}
+
+test "chat failure notice: prior dismissal cannot hide an ambiguous, interrupted or stale turn" {
+  let first = cfn_agent("k", 1, 3000)
+  let interrupted = cfn_agent("k", 1, 3000, outcome="aborted", detail="other: cut off by restart")
+  for pair in [
+    (first + "," + cfn_agent("tie", 3, 3000), first),
+    (interrupted, interrupted),
+    (cfn_agent("k", 1, 4000), first),
+    (cfn_agent("k", 3, 3000), first),
+    (cfn_agent("k", 1, 3000, outcome="completed", detail=""), first),
+    (cfn_agent("k", 1, 3000, detail="rate_limit: pause"), first),
+  ] {
+    let core = cfn_core()
+    cfn_seed(core, 2, pair.0 + "," + cfn_agent("other", 2, 5000))
+    cfn_entry(core, 1)
+    mt_run(core.db, "INSERT INTO session (station, key, listed, ord, summary) VALUES (?, 'k', 1, 0, ?)", params=[base_codec::json_str(DL_ST), base_codec::json_str(pair.1)])
+    cfn_write(core, 3, false, DL_ST + "/c8@3000")
+    let messages = present::cj_arr(cfn_open(core, 4), "messages")
+    imt_must(messages.length() == 2, "both notices stay")
+    cfn_absent(present::cj_at(messages[0], "notice"), "stopped")
+  }
+}
+
+test "chat failure notice: a tie in either summary blocks only the shared time" {
+  let first = cfn_agent("k", 1, 3000)
+  for times in [(3000, 5000), (5000, 3000), (5000, 7000), (7000, 5000)] {
+    let core = cfn_core()
+    cfn_seed(core, 2, first + "," + cfn_agent("other", 2, times.0))
+    cfn_entry(core, 1)
+    mt_run(core.db, "INSERT INTO session (station, key, listed, ord, summary) VALUES (?, 'other', 1, 1, ?)", params=[base_codec::json_str(DL_ST), base_codec::json_str(cfn_agent("other", 2, times.1))])
+    let page = cfn_open(core, 1)
+    cfn_absent(cfn_notice(page), "stopped")
+    if times.0 == 3000 || times.1 == 3000 {
+      cfn_absent(cfn_prior(page), "stopped")
+    } else {
+      cfn_check_turn(cfn_prior(page), "k", DL_ST + "/c8@3000", false)
+    }
+  }
+}

@@ -1,0 +1,429 @@
+// Round 3 regression tests for `provider.runtime` `http_sse` driver, effects, stream handling, and Rust template:
+// - P1-2: non-fatal frame errors in chunk & EOF tail do not kill the turn or close the session
+// - P1-3: `abort_stop` / `env.stop` / `hard_stop` close active stream without invoking `OP_RUNTIME_STREAM_EOF`
+// - P2 #1: `turn.ended` defers `end_turn_cancel()` until the end of `perform_all`
+// - P2 #2: `on_dispatch` fires after `begin_fetch` succeeds and before response headers arrive
+// - P2 #3: error EOFs count toward `stream_reopen_limit`, back off interruptibly, and 0-byte error EOF returns `Ok(false)`
+// - P2 #4: `OP_RUNTIME_CLOSE` rejects `RuntimeHttpStreamOpen`, `OP_RUNTIME_CANCEL` does not extend to 60s,
+//          and slow stream open does not starve a subsequent `SetTimer` in the same batch
+// - P2 #6: pure user Stop interrupts an `HttpRequest` inside `OP_RUNTIME_STREAM_EOF`
+// - P2 #5 & #7: `runtime_rust_demo.wasm` `ndjson` preserves literal `\t` and 0-event clean EOF emits `empty_stream`
+
+import "host_runtime"
+import "plugin_proto" as proto
+import "station_sys"
+
+test "runtime_http_sse_r3: P1-2 non-fatal frame errors keep chunk and tail alive" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let done = "{\"status\":\"done\"}"
+  let open_ok = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"p12\"}}],\"state\":\"\"}"
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+  let frame_err = "{\"status\":\"error\",\"code\":\"bad_frame\",\"message\":\"one bad frame\"}"
+  let wasm = rt_dispatch_wasm(
+    [
+      (proto::OP_RUNTIME_OPEN, open_ok),
+      (proto::OP_RUNTIME_TURN_START, open_stream),
+      (proto::OP_RUNTIME_CHUNK_BATCH, frame_err),
+      (proto::OP_RUNTIME_STREAM_EOF, done),
+    ],
+    done,
+  )
+  let closed : Array[Int] = []
+  let net = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(
+        200,
+        [proto::Header::{ name: "content-type", value: "text/event-stream" }],
+        [
+          StreamStep::Chunk("event: text.delta\ndata: {\"text\":\"bad-mid\"}\n\n"),
+          StreamStep::Chunk("event: text.delta\ndata: {\"text\":\"bad-tail\"}"),
+          StreamStep::Eof,
+        ],
+        closed,
+      ))
+    },
+  }
+  let id = "monoid.example.r3-p12"
+  let (d, _, s) = open_sse_session("r3-p12", id, rt_manifest_with_transport(wasm, id, "http_sse"), wasm, net, c, [], [])
+  match s.turn_start("t1", "go") { Ok(_) => (); Err(e) => panic("p1-2 turn_start: " + e) }
+  ck(s.poll_stream(50) == Ok(true), "p1-2 mid-chunk non-fatal error returned Ok(true)")
+  ck(!s.is_closed() && s.has_active_stream(), "p1-2 session and stream stayed alive after mid-chunk error")
+  ck(s.poll_stream(50) == Ok(true), "p1-2 tail chunk delivered")
+  ck(s.poll_stream(50) == Ok(true), "p1-2 EOF tail non-fatal error continued EOF cleanly")
+  ck(!s.is_closed() && !s.has_active_stream() && closed.length() == 1, "p1-2 session stayed open after EOF tail error")
+  let _ = s.close()
+  set_station_alpha_for_test(None)
+  remove_tree(d)
+}
+
+test "runtime_http_sse_r3: P1-3 abort_stop/env.stop/hard_stop skip STREAM_EOF while turn_stop invokes it" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let done = "{\"status\":\"done\"}"
+  let open_ok = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"p13\"}}],\"state\":\"\"}"
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+  let eof_emit = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"error\",\"code\":\"saw_eof\",\"message\":\"eof\"}}],\"state\":\"\"}"
+  let wasm = rt_dispatch_wasm(
+    [
+      (proto::OP_RUNTIME_OPEN, open_ok),
+      (proto::OP_RUNTIME_TURN_START, open_stream),
+      (proto::OP_RUNTIME_STREAM_EOF, eof_emit),
+    ],
+    done,
+  )
+  for mode in ["abort_stop", "env_stop", "hard_stop", "turn_stop"] {
+    let closed : Array[Int] = []
+    let net = Net::{
+      via: fn(_u) { "" },
+      resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+      send: fn(_ask, _ms) {
+        Ok(scripted_stream_answer(
+          200,
+          [proto::Header::{ name: "content-type", value: "text/event-stream" }],
+          [StreamStep::Err("nothing more came within 20 ms")],
+          closed,
+        ))
+      },
+    }
+    let hard_stop = host_runtime::CancelToken::new()
+    let env_stop = host_runtime::CancelToken::new()
+    let abort_stop = host_runtime::CancelToken::new()
+    let turn_tok = host_runtime::CancelToken::new()
+    let events : Array[proto::Json] = []
+    let id = "monoid.example.r3-p13"
+    let (d, _, s) = open_sse_session(
+      "r3-p13-" + mode,
+      id,
+      rt_manifest_with_transport(wasm, id, "http_sse"),
+      wasm,
+      net,
+      c,
+      [],
+      events,
+      hard_stop=Some(hard_stop),
+      env_stop=Some(env_stop),
+    )
+    match s.turn_start("t1", "go", turn_stop=Some(turn_tok), abort_stop=Some(abort_stop)) { Ok(_) => (); Err(e) => panic(mode + " turn_start: " + e) }
+    let inv0 = s.invoke_count
+    if mode == "abort_stop" {
+      host_runtime::cancel(abort_stop)
+    } else if mode == "env_stop" {
+      host_runtime::cancel(env_stop)
+    } else if mode == "hard_stop" {
+      host_runtime::cancel(hard_stop)
+    } else {
+      host_runtime::cancel(turn_tok)
+    }
+    let pr = s.poll_stream(50)
+    if mode == "turn_stop" {
+      ck(pr == Ok(true), "pure turn_stop returned Ok(true)")
+      ck(s.invoke_count == inv0 + 1 && find_event(events, "error").is_some(), "pure turn_stop invoked OP_RUNTIME_STREAM_EOF")
+    } else {
+      ck(pr == Ok(false), mode + " returned Ok(false)")
+      ck(s.invoke_count == inv0 && find_event(events, "error") is None, mode + " skipped OP_RUNTIME_STREAM_EOF")
+    }
+    ck(!s.has_active_stream() && closed.length() == 1, mode + " closed active stream")
+    let _ = s.close()
+    remove_tree(d)
+  }
+  set_station_alpha_for_test(None)
+}
+
+test "runtime_http_sse_r3: P2 #1 deferred end_turn_cancel, P2 #2 on_dispatch timing, and P2 #6 EOF HttpRequest stop" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let done = "{\"status\":\"done\"}"
+  let open_ok = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"p21\"}}],\"state\":\"\"}"
+
+  // P2 #1: turn.ended followed by HttpRequest in same effects batch keeps wake fd alive until batch completes.
+  let end_then_http = "{\"status\":\"pending\",\"effects\":[" +
+  "{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t1\",\"stopReason\":\"end_turn\"}}," +
+  "{\"id\":2,\"kind\":\"http\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/final\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}" +
+  "],\"state\":\"after\"}"
+  let w21 = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, end_then_http)], done)
+  let seen_wakes : Array[Int] = []
+  let wake_during_http : Array[Int] = []
+  let s_box : Array[Option[RuntimeSession]] = [None]
+  let base_net21 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      match s_box[0] {
+        Some(ss) => wake_during_http.push(ss.turn_wake)
+        None => ()
+      }
+      Ok(scripted_stream_answer(200, [], [StreamStep::Chunk("{}"), StreamStep::Eof], []))
+    },
+  }
+  let (d1, _, s1) = open_sse_session(
+    "r3-p2-1",
+    "monoid.example.r3-p21",
+    rt_manifest_with_transport(w21, "monoid.example.r3-p21", "http_sse"),
+    w21,
+    base_net21,
+    c,
+    [],
+    [],
+    net_for_wake=Some(fn(wake : Int) {
+      seen_wakes.push(wake)
+      Ok(base_net21)
+    }),
+  )
+  s_box[0] = Some(s1)
+  match s1.turn_start("t1", "go", turn_stop=Some(host_runtime::CancelToken::new())) { Ok(_) => (); Err(e) => panic("p2-1 turn_start: " + e) }
+  ck(wake_during_http.length() == 1 && wake_during_http[0] >= 0 && wake_during_http[0] == seen_wakes[seen_wakes.length() - 1], "P2 #1 wake stayed alive during same-batch HttpRequest")
+  ck(s1.turn_wake < 0 && !s1.turn_cancel_end_pending, "P2 #1 wake detached after batch completed")
+  let _ = s1.close()
+  remove_tree(d1)
+
+  // P2 #2: on_dispatch fires after begin_fetch returns Ok(f), BEFORE head() resolves, and NOT on DNS failure.
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+  let w22 = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, open_stream)], done)
+  let dispatched = [false]
+  let saw_dispatch_in_head = [false]
+  let net22_ok = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(HttpAnswer::{
+        head: fn(_ms) {
+          saw_dispatch_in_head[0] = dispatched[0]
+          Ok(HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] })
+        },
+        read: fn(_ms) { Ok(None) },
+        read_poll: fn(_ms) { Ok(None) },
+        close: fn() { () },
+      })
+    },
+  }
+  let (d2a, _, s2a) = open_sse_session("r3-p2-2a", "monoid.example.r3-p22", rt_manifest_with_transport(w22, "monoid.example.r3-p22", "http_sse"), w22, net22_ok, c, [], [])
+  ck(s2a.turn_start("t1", "go", on_dispatch=Some(fn() { dispatched[0] = true })) is Ok(_), "p2-2 ok turn_start")
+  ck(saw_dispatch_in_head[0], "P2 #2 on_dispatch fired before head() resolved")
+  let _ = s2a.close()
+  remove_tree(d2a)
+
+  let dispatched_dns = [false]
+  let net22_dns = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Err("dns failed") },
+    send: fn(_ask, _ms) { panic("send should not run on dns error") },
+  }
+  let (d2b, _, s2b) = open_sse_session("r3-p2-2b", "monoid.example.r3-p22", rt_manifest_with_transport(w22, "monoid.example.r3-p22", "http_sse"), w22, net22_dns, c, [], [])
+  let _ = s2b.turn_start("t1", "go", on_dispatch=Some(fn() { dispatched_dns[0] = true }))
+  ck(!dispatched_dns[0], "P2 #2 on_dispatch did NOT fire on DNS failure")
+  let _ = s2b.close()
+  remove_tree(d2b)
+
+  // P2 #6: pure user Stop interrupts an HttpRequest inside OP_RUNTIME_STREAM_EOF via turn_stop_tok().
+  let eof_http = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"http\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/eof-log\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"eof\"}"
+  let w26 = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_STREAM_EOF, eof_http)], done)
+  let used_turn_net = [false]
+  let eof_waited_ms = [-1L]
+  let stop26 = host_runtime::CancelToken::new()
+  let net26_env = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(ask, _ms) {
+      if ask.url.ends_with("/eof-log") {
+        used_turn_net[0] = false
+        Ok(scripted_stream_answer(200, [], [StreamStep::Chunk("{}"), StreamStep::Eof], []))
+      } else {
+        Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], [StreamStep::Eof], []))
+      }
+    },
+  }
+  let (d26, _, s26) = open_sse_session(
+    "r3-p2-6",
+    "monoid.example.r3-p26",
+    rt_manifest_with_transport(w26, "monoid.example.r3-p26", "http_sse"),
+    w26,
+    net26_env,
+    c,
+    [],
+    [],
+    net_for_wake=Some(fn(_wake : Int) {
+      Ok(Net::{
+        via: fn(_u) { "" },
+        resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+        send: fn(ask, _ms) {
+          if ask.url.ends_with("/eof-log") {
+            used_turn_net[0] = true
+            let t0 = clock_monotonic_us() / 1000L
+            scope(w, fn(sc : Scope) {
+              spawn(sc, fn() {
+                let _ = host_runtime::CancelToken::new().wait_ms(40L)
+                host_runtime::cancel(stop26)
+              })
+              let _ = stop26.wait_ms(3000L)
+            })
+            eof_waited_ms[0] = clock_monotonic_us() / 1000L - t0
+            Err("stopped")
+          } else {
+            Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], [StreamStep::Eof], []))
+          }
+        },
+      })
+    }),
+  )
+  ck(s26.turn_start("t1", "go", turn_stop=Some(stop26)) is Ok(_), "p2-6 turn_start")
+  let _ = s26.poll_stream(50)
+  ck(used_turn_net[0] && eof_waited_ms[0] >= 0L && eof_waited_ms[0] < 500L, "P2 #6 EOF HttpRequest ran on turn_net and woke on user Stop in " + eof_waited_ms[0].to_string() + "ms")
+  let _ = s26.close()
+  set_station_alpha_for_test(None)
+  remove_tree(d26)
+}
+
+test "runtime_http_sse_r3: P2 #3 error EOF reopen limit/backoff/0-byte, P2 #4 CLOSE/CANCEL/SetTimer, P2 #5/#7 Rust ndjson" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let done = "{\"status\":\"done\"}"
+  let open_ok = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"p23\"}}],\"state\":\"\"}"
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+
+  // P2 #3a: 0-byte error EOF returns Ok(false).
+  let w_noop = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_STREAM_EOF, done)], done)
+  let net_zero = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], [StreamStep::Err("connection reset")], []))
+    },
+  }
+  let (d3a, _, s3a) = open_sse_session("r3-p2-3a", "monoid.example.r3-p23a", rt_manifest_with_transport(w_noop, "monoid.example.r3-p23a", "http_sse"), w_noop, net_zero, c, [], [])
+  match s3a.turn_start("t1", "go") { Ok(_) => (); Err(e) => panic("p2-3a turn_start: " + e) }
+  ck(s3a.poll_stream(50) == Ok(false), "P2 #3a 0-byte error EOF returned Ok(false)")
+  let _ = s3a.close()
+  remove_tree(d3a)
+
+  // P2 #3b: Error EOF loop triggers stream_reopen_limit after MAX_STREAM_REOPENS_PER_TURN reopens with backoff.
+  let w_loop = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_STREAM_EOF, open_stream)], done)
+  let mut reqs3b = 0
+  let net_loop = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      reqs3b = reqs3b + 1
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], [StreamStep::Err("reset")], []))
+    },
+  }
+  let (d3b, _, s3b) = open_sse_session("r3-p2-3b", "monoid.example.r3-p23b", rt_manifest_with_transport(w_loop, "monoid.example.r3-p23b", "http_sse"), w_loop, net_loop, c, [], [])
+  ck(s3b.turn_start("t1", "go") is Ok(_), "p2-3b turn_start")
+  let t0_3b = clock_monotonic_us() / 1000L
+  let mut hit_lim = false
+  for _ in 0..<(MAX_STREAM_REOPENS_PER_TURN + 3) {
+    match s3b.poll_stream(50) {
+      Ok(saw) => ck(!saw, "P2 #3b 0-byte error EOF returned Ok(false)")
+      Err(e) => {
+        hit_lim = e.contains("stream_reopen_limit")
+        break
+      }
+    }
+  }
+  let took_3b = clock_monotonic_us() / 1000L - t0_3b
+  ck(hit_lim && reqs3b == MAX_STREAM_REOPENS_PER_TURN + 1 && took_3b >= 3000L, "P2 #3b error EOF reopen limit + backoff, reqs=" + reqs3b.to_string() + " took=" + took_3b.to_string() + "ms")
+  let _ = s3b.close()
+  remove_tree(d3b)
+
+  // P2 #4a: OP_RUNTIME_CLOSE rejects RuntimeHttpStreamOpen with "closed"; OP_RUNTIME_CANCEL does not extend to 60s.
+  let w_24 = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_CANCEL, open_stream), (proto::OP_RUNTIME_CLOSE, open_stream)], done)
+  let cancel_head_ms : Array[Int] = []
+  let close_sent = [false]
+  let is_closing = [false]
+  let net24 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      if is_closing[0] {
+        close_sent[0] = true
+      }
+      Ok(HttpAnswer::{
+        head: fn(ms) {
+          cancel_head_ms.push(ms)
+          Ok(HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] })
+        },
+        read: fn(_ms) { Ok(None) },
+        read_poll: fn(_ms) { Ok(None) },
+        close: fn() { () },
+      })
+    },
+  }
+  let (d4a, _, s4a) = open_sse_session("r3-p2-4a", "monoid.example.r3-p24a", rt_manifest_with_transport(w_24, "monoid.example.r3-p24a", "http_sse"), w_24, net24, c, [], [])
+  ck(s4a.cancel("t1", reason="stop") is Ok(_), "p2-4a cancel ok")
+  ck(cancel_head_ms.length() == 1 && cancel_head_ms[0] <= STOP_BUDGET_MS.to_int(), "P2 #4a CANCEL did not extend head_timeout_ms past STOP_BUDGET_MS, got " + (if cancel_head_ms.length() > 0 { cancel_head_ms[0].to_string() } else { "none" }))
+  is_closing[0] = true
+  ck(s4a.close() is Ok(_) && !close_sent[0], "P2 #4a CLOSE rejected RuntimeHttpStreamOpen without calling Net.send")
+  remove_tree(d4a)
+
+  // P2 #4b: Slow stream open (>15s on TestClock) followed by SetTimer in the same batch succeeds.
+  let open_then_timer = "{\"status\":\"pending\",\"effects\":[" +
+  "{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}," +
+  "{\"id\":2,\"kind\":\"timer\",\"delayMs\":100}" +
+  "],\"state\":\"after\"}"
+  let w_4b = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, open_then_timer)], done)
+  let c4b = TestClock::{ now: SSE_EPOCH }
+  let net4b = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(HttpAnswer::{
+        head: fn(_ms) {
+          c4b.now = c4b.now + 20000L
+          Ok(HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] })
+        },
+        read: fn(_ms) { Ok(None) },
+        read_poll: fn(_ms) { Ok(None) },
+        close: fn() { () },
+      })
+    },
+  }
+  let (d4b, _, s4b) = open_sse_session("r3-p2-4b", "monoid.example.r3-p24b", rt_manifest_with_transport(w_4b, "monoid.example.r3-p24b", "http_sse"), w_4b, net4b, c4b, [], [])
+  ck(s4b.turn_start("t1", "go") is Ok(_), "p2-4b slow open + timer turn_start")
+  ck(s4b.next_due() >= SSE_EPOCH + 20100L, "P2 #4b SetTimer armed after 20s stream open, due=" + s4b.next_due().to_string())
+  let _ = s4b.close()
+  remove_tree(d4b)
+
+  // P2 #5 & #7: runtime_rust_demo.wasm with ndjson framing preserves literal \t and 0-event clean EOF emits empty_stream.
+  let rw = rust_wasm()
+  let nd_id = "monoid.example.r3-rust-nd"
+  let net_tab = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [], [StreamStep::Chunk("{\"type\":\"text_delta\",\t\"text\":\"rust-tab-ok\"}\n"), StreamStep::Eof], []))
+    },
+  }
+  let ev_tab : Array[proto::Json] = []
+  let cfg_nd = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key")), ("framing", proto::js("ndjson"))])
+  let (d5a, _, s5a) = open_sse_session("r3-rust-tab", nd_id, sse_manifest_with_framing(rw, "ndjson", nd_id), rw, net_tab, c, [], ev_tab, plugin_config=Some(cfg_nd))
+  ck(s5a.turn_start("t1", "go") is Ok(_), "rust ndjson tab turn_start")
+  let mut p5 = 0
+  while s5a.has_active_stream() && p5 < 6 { p5 = p5 + 1; let _ = s5a.poll_stream(50) }
+  match find_event(ev_tab, "text_delta") {
+    Some(e) => ck(proto::jstr_or(e, "text", "") == "rust-tab-ok", "P2 #7 Rust ndjson preserved literal tab")
+    None => panic("P2 #7 missing text_delta for Rust ndjson literal tab")
+  }
+  let _ = s5a.close()
+  remove_tree(d5a)
+
+  let net_empty = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [], [StreamStep::Eof], []))
+    },
+  }
+  let ev_empty : Array[proto::Json] = []
+  let (d5b, _, s5b) = open_sse_session("r3-rust-empty", nd_id, sse_manifest_with_framing(rw, "ndjson", nd_id), rw, net_empty, c, [], ev_empty, plugin_config=Some(cfg_nd))
+  ck(s5b.turn_start("t1", "go") is Ok(_), "rust ndjson empty turn_start")
+  let _ = s5b.poll_stream(50)
+  match (find_event(ev_empty, "error"), find_event(ev_empty, "turn.ended")) {
+    (Some(e), Some(te)) => ck(proto::jstr_or(e, "code", "") == "empty_stream" && proto::jstr_or(te, "stopReason", "") == "error", "P2 #5 Rust 0-event EOF emitted empty_stream + error")
+    _ => panic("P2 #5 missing empty_stream or turn.ended error")
+  }
+  let _ = s5b.close()
+  set_station_alpha_for_test(None)
+  remove_tree(d5b)
+}

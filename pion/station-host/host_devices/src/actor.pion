@@ -159,7 +159,7 @@ pub fn DevicesService::share_phone(
   let reply : Channel[Result[SharePhoneResult, String]] = Channel::new(1)
   let cmd = DeviceCommand::SharePhone(conn_fd, phone_key, owner_email, owner_name, workspace, transport_host, transport_port, reply)
   if !self.mailbox.send(cmd) {
-    let _ = close(conn_fd)
+    let _ = unsafe { close(conn_fd) }
     return Err("devices actor stopped")
   }
   reply.recv().unwrap_or(Err("devices actor stopped"))
@@ -553,7 +553,7 @@ fn reject_command(w : World, cmd : DeviceCommand, reason : String) -> Unit {
     DeviceCommand::FinishDisplayOpen(_, _, _, _, res, _, _, reply) => {
       match res {
         Ok(p) => {
-          if p.drain_handle != 0L { hd_sock_drain_stop(p.drain_handle) }
+          if p.drain_handle != 0L { unsafe { hd_sock_drain_stop(p.drain_handle) } }
           host_runtime::cancel(p.child_stop)
         }
         Err(_) => ()
@@ -686,8 +686,9 @@ fn run_devices_actor(
   if store.card_outcome_heads_count().unwrap_or(0) > 0 { store.flush_card_outbox(event_subs, now_ms_fn()) }
   let _ = ready.send(Ok(()))
   scope(w, fn(s : Scope) -> Unit {
-    install_async_rig_release(s, mailbox, store, rig_reqs, now_ms_fn)
-    let phone_displays = make_actor_phone_displays(w, s, cfg, store, event_subs, mailbox, token)
+    let starts : Array[(Scope) -> Unit] = []
+    install_async_rig_release(starts, mailbox, store, rig_reqs, now_ms_fn)
+    let phone_displays = make_actor_phone_displays(w, starts, cfg, store, event_subs, mailbox, token)
     let mut has_active_tunnels = false
     let live = DevicesLive::new()
     let idle = StoreIdle::new(now_ms_fn())
@@ -725,8 +726,9 @@ fn run_devices_actor(
                 None => break
                 Some(cmd) => {
                   next_id = next_id + 1L
-                  handle_command(w, s, cfg, store, mailbox, token, phones, retired_phones, tcp_asked, product, doors, grant_server_pids, grant_servers, phone_displays, sends, rigs, rig_tunnels, rig_mod, rig_reqs, event_subs, next_id, cmd, now_ms_override=Some(now_ms_fn()))
+                  handle_command(w, s, starts, cfg, store, mailbox, token, phones, retired_phones, tcp_asked, product, doors, grant_server_pids, grant_servers, phone_displays, sends, rigs, rig_tunnels, rig_mod, rig_reqs, event_subs, next_id, cmd, now_ms_override=Some(now_ms_fn()))
                   live.tell(phones.length(), retired_phones.length(), doors.length(), sends.length(), rig_tunnels.length(), event_subs.length() - 1)
+                  run_starts(s, starts)
                 }
               }
             }
@@ -738,7 +740,7 @@ fn run_devices_actor(
       let t_ms = now_ms_fn()
       match rig_mod.grants.deadline() { Some(at) if at <= t_ms => rig_mod.grants.tick(); _ => () }
       if rig_tunnels.length() > 0 { let _ = sweep_expired_rig_tunnels(rigs, rig_tunnels, t_ms / 1000L) }
-      handle_rig_carry_tick_with(store, rig_reqs, t_ms, spawn_rig_outbox_dispatch(s, mailbox))
+      handle_rig_carry_tick_with(store, rig_reqs, t_ms, spawn_rig_outbox_dispatch(starts, mailbox))
       rig_cloud_revoke_tick_with(store, rigs, rig_mod, rig_reqs.cloud_revokes, t_ms, fn(f) { rig_cloud_send_frame(store, f) })
       rig_freshness_tick_with(rigs, rig_tunnels, rig_mod, rig_reqs.cloud_revokes, event_subs, t_ms, fn(f) { rig_cloud_send_frame(store, f) })
       match rig_reqs.cloud_revokes.last_db_err {
@@ -753,6 +755,7 @@ fn run_devices_actor(
       phone_displays.idle(t_ms)
       phones_told.tell(store, phones, event_subs, t_ms)
       idle.step(store, next_id != before || has_active_tunnels, event_subs, t_ms)
+      run_starts(s, starts)
     }
     live.forget()
     mailbox.stop()
@@ -766,6 +769,7 @@ fn run_devices_actor(
     for k in phones.keys() { match phones.get(k) { Some(ph) => { host_runtime::cancel(ph.token); host_runtime::cancel(ph.link.probe_token); if !ph.link.state_wake_released { ph.state_wake.stop() }; match ph.reverse_handoff { Some(ch) => ch.close(); None => () } }; None => () } }
     for k in doors.keys() { match doors.get(k) { Some(d) => { host_runtime::cancel(d.token); match d.adb_door_token { Some(t) => host_runtime::cancel(t); None => () }; for ct in d.tunnel_tokens { host_runtime::cancel(ct) }; for ct in d.internal_tokens { host_runtime::cancel(ct) } }; None => () } }
     phone_displays.close_all()
+    run_starts(s, starts)
     grant_servers.close()
     for k in sends.keys() { match sends.get(k) { Some(st) => host_runtime::cancel(st.token); None => () } }
     for k in rig_tunnels.keys() { match rig_tunnels.get(k) { Some(t) => host_runtime::cancel(t.token); None => () } }

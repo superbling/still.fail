@@ -96,7 +96,8 @@ fn Remoting::settings_route(self : Remoting, w : World, owner : TurnOwner, pool 
   match (ask.method,path) {
     ("GET","/workspace-settings") | ("PUT","/workspace-settings") => SettingsAnswered(workspace_settings(self.db,self.events,a))
     ("GET","/progress") | ("PUT","/progress") => SettingsAnswered(progress_prefs(self.db,self.events,a))
-    ("GET","/reply-suggest") | ("PUT","/reply-suggest") => SettingsAnswered(reply_suggest_prefs(self.db,self.events,a))
+    ("GET","/reply-suggest") => SettingsAnswered(self.reply_suggest_read(reply_suggest_prefs(self.db,self.events,a),a.viewer.workspace))
+    ("PUT","/reply-suggest") => SettingsAnswered(reply_suggest_prefs(self.db,self.events,a))
     ("GET","/inbox-state") | ("PUT","/inbox-state") => SettingsAnswered(inbox_state_route(self.db,self.events,a,owner.wall_ms(w),aside=fn(session : String) { cloud_notify_chat_seen(w,self.db,owner,session,0L,a.viewer.email) },self_station=fn() { self_station_id(w,owner.data) }))
     ("PUT","/network/settings") => SettingsAnswered(network_settings(w,owner,self.plane,a))
     ("PUT","/agent-env") => SettingsAnswered(agent_env_put(w,owner,a))
@@ -234,6 +235,8 @@ fn progress_prefs(db : sql_db::Db, events : MemberEvents, ask : SettingsAsk) -> 
 
 struct ReplySuggestPrefs {
   enabled : Bool
+  // They chose it having read what goes to Garden and on to a model: without it, on is not on (member_suggest.pion).
+  told : Bool
   rev : Int64
   at : Int64
 }
@@ -242,20 +245,23 @@ fn reply_suggest_of(j : base_codec::Json) -> Result[ReplySuggestPrefs,String] {
   if !js_object(j) { return Err("replySuggest: {enabled, rev, at}") }
   let enabled = match base_codec::json_get(j,"enabled") { Some(Bool(b)) => b; _ => return Err("replySuggest: enabled is a boolean") }
   match (safe_count(base_codec::json_get(j,"rev"),1L),safe_count(base_codec::json_get(j,"at"),0L)) {
-    (Some(rev),Some(at)) => Ok(ReplySuggestPrefs::{enabled:enabled,rev:rev,at:at})
+    (Some(rev),Some(at)) => Ok(ReplySuggestPrefs::{enabled:enabled,told:base_codec::json_get(j,"told") is Some(Bool(true)),rev:rev,at:at})
     _ => Err("replySuggest: rev and at are whole numbers")
   }
 }
 
 fn reply_suggest_json(p : ReplySuggestPrefs) -> base_codec::Json {
-  base_codec::json_obj([("enabled",base_codec::json_bool(p.enabled)),("rev",base_codec::json_int64(p.rev)),("at",base_codec::json_int64(p.at))])
+  let fields = [("enabled",base_codec::json_bool(p.enabled)),("rev",base_codec::json_int64(p.rev)),("at",base_codec::json_int64(p.at))]
+  if p.told { fields.push(("told",base_codec::json_bool(true))) }
+  base_codec::json_obj(fields)
 }
 
 fn newer_reply_suggest(a : ReplySuggestPrefs, b : ReplySuggestPrefs) -> ReplySuggestPrefs {
   if a.rev != b.rev { return if a.rev > b.rev { a } else { b } }
   if a.at != b.at { return if a.at > b.at { a } else { b } }
   if a.enabled != b.enabled { return if !a.enabled { a } else { b } }
-  a
+  // (one choice, a station from before `told` having kept it without)
+  if b.told { b } else { a }
 }
 
 fn reply_suggest_prefs(db : sql_db::Db, events : MemberEvents, ask : SettingsAsk) -> host_http::Reply {
@@ -421,7 +427,7 @@ fn context_view(cfg : base_codec::Json) -> base_codec::Json {
     ("afreshWhenCold",base_codec::json_bool(prop(cfg,"afreshWhenCold") is Bool(true))),
     ("afreshAbove",match prop(cfg,"afreshAbove") { Num(n,r) if n >= 0.0 && n == n && n - n == 0.0 => base_codec::Json::Num(n,r); _ => base_codec::json_int(1) }),
     ("agyColdAfterHour",base_codec::json_bool(prop(cfg,"agyColdAfterHour") is Bool(true))),
-    ("resumeAfterCrash",base_codec::json_bool(prop(cfg,"resumeAfterCrash") is Bool(true))),
+    ("resumeAfterCrash",base_codec::json_bool(resumes_after_crash(cfg))),
     ("afreshAfterCompactions",base_codec::json_int(afresh_after_compactions_of(prop(cfg,"afreshAfterCompactions")))),
   ])
 }
@@ -445,7 +451,7 @@ fn context_settings(w : World, owner : TurnOwner, ask : SettingsAsk) -> host_htt
     match on { Some(Bool(true)) => base_codec::json_obj_set(fields,"afreshWhenCold",base_codec::json_bool(true)); Some(_) => fields_drop(fields,"afreshWhenCold"); None => () }
     match above { Some(Num(n,r)) => if n == 1.0 { fields_drop(fields,"afreshAbove") } else { base_codec::json_obj_set(fields,"afreshAbove",base_codec::Json::Num(n,r)) }; _ => () }
     match agy { Some(Bool(true)) => base_codec::json_obj_set(fields,"agyColdAfterHour",base_codec::json_bool(true)); Some(_) => fields_drop(fields,"agyColdAfterHour"); None => () }
-    match resume { Some(Bool(true)) => base_codec::json_obj_set(fields,"resumeAfterCrash",base_codec::json_bool(true)); Some(_) => fields_drop(fields,"resumeAfterCrash"); None => () }
+    match resume { Some(Bool(false)) => base_codec::json_obj_set(fields,"resumeAfterCrash",base_codec::json_bool(false)); Some(_) => fields_drop(fields,"resumeAfterCrash"); None => () }
     match after_compactions { Some(Num(n,_)) => if n == DEFAULT_AFRESH_AFTER_COMPACTIONS.to_double() { fields_drop(fields,"afreshAfterCompactions") } else { base_codec::json_obj_set(fields,"afreshAfterCompactions",base_codec::json_int(n.to_int())) }; _ => () }
   }) { Err(e) => return said(400,e); Ok(_) => () }
   overview_changed(owner)

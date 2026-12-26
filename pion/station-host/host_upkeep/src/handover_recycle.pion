@@ -73,7 +73,7 @@ fn shown_done(meta : base_codec::Json, here : Array[String], newer : Array[Strin
 // historical `shown`/`done`/`recycled`/`dropped` records are kept on disk (handover-bounded.test.ts).
 pub struct HandInIndex {
   mut loaded : Bool
-  coming : Map[String, Array[String]]
+  coming : Map[String, ImmArray[String]]
   shown_by_key : Map[String, Array[String]]
   // Active `coming` or `shown` handovers: id -> (origin, ws), for O(1) SpoolGate init & incremental updates.
   taking : Map[String, (String, String)]
@@ -90,19 +90,19 @@ pub fn HandInIndex::new() -> HandInIndex {
 pub fn HandInIndex::is_coming(self : HandInIndex, key : String) -> Bool {
   if !self.loaded { return true }
   for id in self.coming.keys() {
-    if self.coming[id].contains(key) { return true }
+    for k in self.coming[id] { if k == key { return true } }
   }
   false
 }
 
-fn hand_in_index_add_shown(shown_by_key : Map[String, Array[String]], id : String, keys : Array[String]) -> Unit {
+fn hand_in_index_add_shown(shown_by_key : Map[String, Array[String]], id : String, keys : ImmArray[String]) -> Unit {
   for k in keys {
     let arr = match shown_by_key.get(k) { Some(xs) => xs; None => { let a : Array[String] = []; shown_by_key.set(k, a); a } }
     if !arr.contains(id) { arr.push(id) }
   }
 }
 
-fn hand_in_index_remove_shown(shown_by_key : Map[String, Array[String]], id : String, keys : Array[String]) -> Unit {
+fn hand_in_index_remove_shown(shown_by_key : Map[String, Array[String]], id : String, keys : ImmArray[String]) -> Unit {
   for k in keys {
     match shown_by_key.get(k) {
       Some(xs) => {
@@ -131,10 +131,10 @@ fn HandIns::ensure_indexed(self : HandIns, w : World) -> Unit {
             let origin = jstr(m, "origin")
             let ws = jstr(m, "ws")
             if step == "coming" {
-              idx.coming.set(id, strs(jget(m, "keys")))
+              idx.coming.set(id, strs(jget(m, "keys")).take_imm())
               idx.taking.set(id, (origin, ws))
             } else if step == "shown" {
-              hand_in_index_add_shown(idx.shown_by_key, id, strs(jget(m, "keys")))
+              hand_in_index_add_shown(idx.shown_by_key, id, strs(jget(m, "keys")).take_imm())
               idx.taking.set(id, (origin, ws))
             }
           }
@@ -160,7 +160,7 @@ fn HandIns::has_coming_conflict(self : HandIns, w : World, id : String, keys : A
   })
 }
 
-fn HandIns::note_coming(self : HandIns, id : String, origin : String, ws : String, keys : Array[String]) -> Unit {
+fn HandIns::note_coming(self : HandIns, id : String, origin : String, ws : String, keys : ImmArray[String]) -> Unit {
   self.in_index.with_lock(fn(idx) {
     idx.coming.set(id, keys)
     idx.taking.set(id, (origin, ws))
@@ -168,7 +168,7 @@ fn HandIns::note_coming(self : HandIns, id : String, origin : String, ws : Strin
   })
 }
 
-fn HandIns::note_shown(self : HandIns, id : String, origin : String, ws : String, keys : Array[String], done : Bool) -> Unit {
+fn HandIns::note_shown(self : HandIns, id : String, origin : String, ws : String, keys : ImmArray[String], done : Bool) -> Unit {
   self.in_index.with_lock(fn(idx) {
     let _ = idx.coming.remove(id)
     if done {
@@ -182,7 +182,7 @@ fn HandIns::note_shown(self : HandIns, id : String, origin : String, ws : String
   })
 }
 
-fn HandIns::note_ended(self : HandIns, id : String, origin : String, ws : String, keys : Array[String]) -> Unit {
+fn HandIns::note_ended(self : HandIns, id : String, origin : String, ws : String, keys : ImmArray[String]) -> Unit {
   self.in_index.with_lock(fn(idx) {
     let _ = idx.coming.remove(id)
     hand_in_index_remove_shown(idx.shown_by_key, id, keys)
@@ -250,7 +250,7 @@ fn HandIns::recycle_one_shown(self : HandIns, w : World, id : String, meta : bas
   match r {
     Ok(true) => match save_meta(self.data, id, with_step(meta, "recycled")) {
       Err(e) => { io_eprintln(w, "handover: " + id + " not let go: " + e); false }
-      Ok(_) => { self.note_ended(id, jstr(meta, "origin"), jstr(meta, "ws"), keys); true }
+      Ok(_) => { self.note_ended(id, jstr(meta, "origin"), jstr(meta, "ws"), keys.to_imm()); true }
     }
     Ok(false) => false
     Err(e) => { io_eprintln(w, "handover: " + id + " not let go: " + e); false }
@@ -285,7 +285,7 @@ fn HandIns::recycle_for_keys(self : HandIns, w : World, newer : Array[String]) -
 fn HandIns::settle_and_index(self : HandIns, w : World) -> Unit {
   let dir = handover_dir(self.data) + "/in"
   if !fs_mkdir_p(w, dir) { return }
-  let kept_shown : Array[(String, String, String, Array[String])] = []
+  let kept_shown : Array[(String, String, String, ImmArray[String])] = []
   let mut reads = 0
   let slot = RecycleDb::{ db: None }
   for name in fs_list_dir(w, dir) {
@@ -300,7 +300,7 @@ fn HandIns::settle_and_index(self : HandIns, w : World) -> Unit {
           match self.drop(w, id, m) { Err(e) => io_eprintln(w, "handover: " + id + " not dropped: " + e); Ok(_) => () }
         } else if step == "shown" {
           if !self.recycle_one_shown(w, id, m, [], slot) {
-            kept_shown.push((id, jstr(m, "origin"), jstr(m, "ws"), strs(jget(m, "keys"))))
+            kept_shown.push((id, jstr(m, "origin"), jstr(m, "ws"), strs(jget(m, "keys")).take_imm()))
           }
         }
       }

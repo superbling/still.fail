@@ -4,6 +4,7 @@
 // Before a turn: `preturn_prepare_turn`. At a turn's rate limit: `handle_turn_ended_failover_with`, the turn held here
 // (`HandoffParkedRun`) until the handoff's end says whether it goes on here on the key.
 import "base_codec"
+import "readops_chats"
 import "sql_db"
 
 struct HandoffParkedRun {
@@ -16,16 +17,24 @@ struct HandoffParkedRun {
 
 /// Whether session `key` has any active managed job, watch, port-bound exited service, or running/paused schedule
 /// on this station. Automatic cross-station handoff must not move such sessions (manual `switch_station` /
-/// `station_move` remain unaffected).
+/// `station_move` remain unaffected). Asked on the sessions actor: every job the session ever had is read only where its
+/// active ones are not all kept apart yet (`session_up_jobs_ready`).
 fn handoff_session_has_active_jobs(db : sql_db::Db, key : String) -> Bool {
   if key == "" { return false }
-  match db.first(
-    "SELECT 1 FROM jobs WHERE session_key = ?1 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL) OR (kind = 'schedule' AND state = 'paused')) LIMIT 1",
-    [base_codec::json_str(key)],
-  ) {
-    Ok(Some(_)) => true
-    _ => false
+  let k = base_codec::json_str(key)
+  // (running, or exited with a port; then paused schedules: one statement, both read as of one moment)
+  if readops_chats::session_up_jobs_ready(db, k) is Ok(true) {
+    if let Ok(row) = db.first(
+      "SELECT 1 FROM session_up_job_rows WHERE session = ?1 UNION ALL SELECT 1 FROM jobs INDEXED BY jobs_schedule_paused WHERE session_key = ?1 AND kind = 'schedule' AND state = 'paused' LIMIT 1",
+      [k],
+    ) {
+      return row.is_some()
+    }
   }
+  db.first(
+    "SELECT 1 FROM jobs WHERE session_key = ?1 AND (state = 'running' OR (state = 'exited' AND port IS NOT NULL) OR (kind = 'schedule' AND state = 'paused')) LIMIT 1",
+    [k],
+  ) is Ok(Some(_))
 }
 
 /// Whether session `row` may be handed to another station by itself (spent subscriptions): a pool to do it, not pinned
@@ -35,9 +44,10 @@ fn handoff_session_eligible(db : sql_db::Db, owner : TurnOwner, row : Map[String
   let key = text_column(row, "key")
   // (one in a monoid.link room would be out of it there: only its person moves it)
   if owner.link.inside(key) { return false }
+  // (what memory alone tells first: the store is asked only of a session nothing else keeps here)
+  if owner.failover.handoff_pool.is_none() || pinned || parse_session_profiles(row).length() > 0 { return false }
   if handoff_session_has_active_jobs(db, key) { return false }
   let conn = text_column(row, "connect")
-  if owner.failover.handoff_pool.is_none() || pinned || parse_session_profiles(row).length() > 0 { return false }
   let ws = {
     let w = text_column(row, "ws")
     if w != "" { w } else { failover_home_ws(None, owner.data).unwrap_or("") }

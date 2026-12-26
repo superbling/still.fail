@@ -1,12 +1,7 @@
 // Three-phase unlocked planning, object staging, and CAS commit merge for `live_publish`.
-// Phase 1A (`op="live_publish_plan"`) acquires a short `with_catalog_write_lock` only to open
-// the initial catalog snapshot and record `(mod_seq, sweep_seq)`. Phase 1B (`live_publish_plan.pion`
-// and `live_run_stage` here) runs head checks, inventory (`LIST`/`HEAD`/`open_pack`), file reads,
-// compression, sealing, log checks, and immutable PUTs outside the write lock; rare v1 legacy heads
-// re-enter `op="live_publish_legacy"`. Phase 2 (`op="live_publish_commit"`) checks mod/sweep epochs,
-// skips leaf reads whose content-addressed page hash is unchanged, verifies contended dependencies
-// without bulk `LIST`/`HEAD`/`verify_small`, guards against `Catalog::sweep` and `cat.previous`,
-// and commits the head.
+// Phase 1A opens the catalog snapshot and records `(mod_seq, sweep_seq)`; Phase 1B runs
+// head checks, inventory, log uploads, attachment recovery, and legacy reuse verification
+// unlocked; Phase 2 verifies contended deps and legacy reuse bindings with zero S3 I/O.
 import "crypto"
 import "host_runtime"
 import "station_replica"
@@ -69,6 +64,7 @@ struct LiveStagedPass {
   verified_logs : Map[String, Bool]
   uploaded_paths : Array[String]
   present : Map[String, Bool]
+  newly_written : Map[String, Bool]
   meta : Map[String, station_replica::FileMeta]
   mut attachment_budget : Int
   mut staged_bytes : Int64
@@ -100,6 +96,7 @@ fn LiveStagedPass::new(view : LiveView) -> Result[LiveStagedPass, String] {
     verified_logs: Map::new(),
     uploaded_paths: [],
     present: Map::new(),
+    newly_written: Map::new(),
     meta: Map::new(),
     attachment_budget: 8388608,
     staged_bytes: 0L,
@@ -109,28 +106,6 @@ fn LiveStagedPass::new(view : LiveView) -> Result[LiveStagedPass, String] {
     files_left: false,
     logs_left: false,
   })
-}
-
-fn LiveCarry::clear(self : LiveCarry) -> Unit {
-  self.cas.clear()
-  self.bundle_entries.clear()
-  self.bundles.clear()
-  self.logs.clear()
-  self.swept = false
-}
-
-fn LiveCarry::drop_paths(self : LiveCarry, paths : Array[String]) -> Unit {
-  let dropped : Map[String, Bool] = Map::new()
-  for p in paths { dropped.set(p, true) }
-  let drop_cas : Array[String] = []
-  for k in self.cas.keys() { if dropped.contains(self.cas[k].path) { drop_cas.push(k) } }
-  for k in drop_cas { let _ = self.cas.remove(k) }
-  let drop_bundles : Array[LiveStagedBundle] = []
-  for k in self.bundles.keys() { if dropped.contains(self.bundles[k].path) { drop_bundles.push(self.bundles[k]) } }
-  for b in drop_bundles { live_drop_carry_bundle(self, b) }
-  let drop_logs : Array[String] = []
-  for k in self.logs.keys() { if dropped.contains(self.logs[k].path) { drop_logs.push(k) } }
-  for k in drop_logs { let _ = self.logs.remove(k) }
 }
 
 fn LiveStagedPass::allocate(self : LiveStagedPass, kind : String) -> String {
@@ -180,7 +155,8 @@ fn LiveStagedPass::attachment_loader(self : LiveStagedPass, path : String, meta 
 
 fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : String, hash : String,
   bytes : Bytes, attachment : Bool, pack_chunks : Bool,
-  resolve : Option[() -> Result[Option[String], String]]) -> Result[station_replica::FileMeta, String] {
+  resolve : Option[() -> Result[Option[String], String]],
+  on_chunk_miss : (String, String, String, String) -> Unit = fn(_, _, _, _) {}) -> Result[station_replica::FileMeta, String] {
   let (meta, body) = if attachment { cas_pack(bytes) } else { (live_raw_meta(hash, bytes.length().to_int64()), bytes) }
   if meta.orig_sha256 != hash { return Err("Live attachment changed") }
   let stored = meta.stored_sha256
@@ -191,6 +167,7 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
       self.cas_by_stored.set(stored, c)
       self.cas_order.push(c)
     }
+    self.newly_written.set(stored, true)
     self.present.set(stored, true)
     return Ok(meta)
   }
@@ -199,12 +176,13 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
       self.bundles_seen.set(b.path, true)
       self.bundles.push(b)
     }
+    self.newly_written.set(stored, true)
     self.present.set(stored, true)
     return Ok(meta)
   }
   if (attachment || pack_chunks) && station_replica::bundle_eligible(bytes.length()) {
     let load = match resolve {
-      Some(again) if !attachment => live_chunk_loader(path, stored, bytes.length(), again)
+      Some(again) if !attachment => live_chunk_loader(path, stored, bytes.length(), again, on_chunk_miss=on_chunk_miss)
       Some(again) => {
         let first = self.attachment_loader(path, meta, body)
         fn() -> Result[Bytes, String] {
@@ -213,9 +191,9 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
             Err(_) => match again()? {
               Some(p) => match cas_attachment_load(p, meta, None, fn() { Ok(()) })() {
                 Ok(b) => Ok(b)
-                Err(_) => Err("Missing local transcript chunk")
+                Err(_) => s3_missing_chunk_bytes(on_chunk_miss, "reload_err", hash, "read_err", p)
               }
-              None => Err("Missing local transcript chunk")
+              None => s3_missing_chunk_bytes(on_chunk_miss, "reload_none", hash, "", path)
             }
           }
         }
@@ -242,6 +220,7 @@ fn LiveStagedPass::send_file(self : LiveStagedPass, carry : LiveCarry, path : St
     self.cas_order.push(staged)
     carry.cas.set(stored, staged)
   }
+  self.newly_written.set(stored, true)
   self.sent += 1
   self.present.set(stored, true)
   Ok(meta)
@@ -308,7 +287,7 @@ fn LiveStagedPass::upload_logs(self : LiveStagedPass, level : S3Level, data : St
   let mut log_bytes = 0L
   for i in 0..<head.batches.length() {
     if host_runtime::cancelled(level.stop) { return Err(S3_STOPPED) }
-    if plan.steps && logs_sent > 0 && (self.staged_bytes + log_bytes >= step_staged || clock_monotonic_us() >= step_at) {
+    if logs_sent > 0 && (self.staged_bytes + log_bytes >= step_staged || clock_monotonic_us() >= step_at) {
       self.stepped = true
       self.logs_left = true
       break
@@ -352,6 +331,7 @@ struct LivePlan {
   view : LiveView
   base : Option[LiveHead]
   heads : Map[String, LiveHead]
+  legacy : Array[LiveHead]
   current : Option[LiveHead]
   single : Bool
   inv : LiveInventory
@@ -383,7 +363,7 @@ struct LivePlan {
 
 fn live_run_stage(level : S3Level, data : String, head : station_replica::Head,
   tf : Map[String, Int64], plan : LivePlan, sources : (Array[String]) -> Result[Map[String, String], String],
-  carry : LiveCarry, step_ms : Int64, step_staged : Int64, prefetched_logs : Option[Map[String, Bytes]] = None) -> Result[LiveStagedPass, String] {
+  carry : LiveCarry, step_ms : Int64, step_staged : Int64, prefetched_logs : Option[Map[String, Bytes]] = None, on_chunk_miss : (String, String, String, String) -> Unit = fn(_, _, _, _) {}) -> Result[LiveStagedPass, String] {
   let stager = LiveStagedPass::new(plan.view)?
   for h in plan.inv.present.keys() { stager.present.set(h, true) }
   let paths : Map[String, String] = Map::new()
@@ -445,24 +425,26 @@ fn live_run_stage(level : S3Level, data : String, head : station_replica::Head,
     }
     if !attachment && stager.present.contains(hash) { continue }
     let path = paths.get(hash).unwrap_or("")
-    let mut found = if path == "" { None } else { match s3_step("files", fn() { s3_file_bytes(path, hash) }) { Ok(v) => v; Err(e) => return Err(e.why) } }
+    let mut used = path
+    let mut miss_r = ""
+    let mut reloaded = false
+    let mut found = if path == "" { None } else { match s3_step("files", fn() { s3_try_read_chunk(path, hash) }) { Ok((v, r)) => { miss_r = r; v }; Err(e) => return Err(e.why) } }
     if found is None && chunk && path != "" {
+      reloaded = true
       match sources([hash])?.get(hash) {
-        Some(again) => found = match s3_step("files", fn() { s3_file_bytes(again, hash) }) { Ok(v) => v; Err(e) => return Err(e.why) }
-        None => ()
+        Some(again) => { used = again; found = match s3_step("files", fn() { s3_try_read_chunk(again, hash) }) { Ok((v, r)) => { miss_r = r; v }; Err(e) => return Err(e.why) } }
+        None => miss_r = ""
       }
     }
     match found {
-      Some(b) if chunk && b.length().to_int64() != tf[hash] => return Err("Missing local transcript chunk")
+      Some(b) if chunk && b.length().to_int64() != tf[hash] => return s3_missing_chunk(on_chunk_miss, "size_mismatch", hash, "size_changed", used)
       Some(b) => {
         let again = fn() -> Result[Option[String], String] { Ok(sources([hash])?.get(hash)) }
-        let m = s3_step("pack", fn() {
-          stager.send_file(carry, path, hash, b, attachment, small >= 2, if chunk { Some(again) } else { None })
-        })?
+        let m = s3_step("pack", fn() { stager.send_file(carry, path, hash, b, attachment, small >= 2, if chunk { Some(again) } else { None }, on_chunk_miss=on_chunk_miss) })?
         if attachment { stager.meta.set(hash, m) }
       }
-      None if tf.contains(hash) => return Err("Missing local transcript chunk")
-      None => stager.missing += 1
+      None if tf.contains(hash) => return s3_missing_chunk(on_chunk_miss, if path == "" { "source_none" } else if reloaded && (miss_r == "hash_changed" || miss_r == "origin_not_file") { "reload_err" } else { "reload_none" }, hash, miss_r, used)
+      None => live_stage_missing_attachment(plan, stager, carry, hash, head.files[hash])?
     }
   }
   if plan.hot && stager.missing > 0 { return Ok(stager) }
@@ -480,7 +462,8 @@ fn live_run_stage(level : S3Level, data : String, head : station_replica::Head,
 }
 
 fn live_adopt_cas(cat : Catalog, inv : LiveInventory, c : LiveStagedCas, contended : Bool,
-  swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool]) -> Result[Bool, String] {
+  swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool],
+  adopted_new : Option[Map[String, Bool]] = None) -> Result[Bool, String] {
   if prev_set.contains(c.path) {
     let _ = carry.cas.remove(c.stored)
     return Ok(false)
@@ -512,12 +495,15 @@ fn live_adopt_cas(cat : Catalog, inv : LiveInventory, c : LiveStagedCas, contend
   cat.allocated.set(c.path, true)
   cat.uploaded(c.path, c.proof)?
   cat.set("c:" + c.stored, Some(c.path))?
+  if let Some(m) = adopted_new { m.set(c.stored, true) }
   inv.present.set(c.stored, true)
   Ok(true)
 }
 
 fn live_adopt_bundle(cat : Catalog, inv : LiveInventory, b : LiveStagedBundle, contended : Bool,
-  swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool]) -> Result[Bool, String] {
+  swept : Bool, now_ms : Int64, carry : LiveCarry, prev_set : Map[String, Bool],
+  checked_broken : Option[Map[String, Bool]] = None,
+  adopted_new : Option[Map[String, Bool]] = None) -> Result[Bool, String] {
   if prev_set.contains(b.path) {
     live_drop_carry_bundle(carry, b)
     return Ok(false)
@@ -532,7 +518,8 @@ fn live_adopt_bundle(cat : Catalog, inv : LiveInventory, b : LiveStagedBundle, c
   for stored in b.entries {
     match cat.get("c:" + stored)? {
       Some(prior) if prior == "b:s:" + stored => {
-        if live_small_prior_ok(cat, inv, stored, prior, contended, prev_set)? { inv.present.set(stored, true); continue }
+        let pre_broken = !inv.present.contains(stored) && match checked_broken { Some(m) => m.contains(stored); None => false }
+        if !pre_broken && live_small_prior_ok(cat, inv, stored, prior, contended, prev_set)? { inv.present.set(stored, true); continue }
         cat.forget_small(stored)?
         adopt.push(stored)
       }
@@ -551,6 +538,7 @@ fn live_adopt_bundle(cat : Catalog, inv : LiveInventory, b : LiveStagedBundle, c
     for stored in adopt {
       cat.set("b:s:" + stored, Some(b.locator))?
       cat.set("c:" + stored, Some("b:s:" + stored))?
+      if let Some(m) = adopted_new { m.set(stored, true) }
       inv.present.set(stored, true)
     }
   }
@@ -574,8 +562,12 @@ fn live_commit_pass(
   retained_logs : Option[Map[String, LiveStagedLog]] = None,
   prewrite : Option[LivePrewrite] = None,
   allow_contended_retry : Bool = false,
+  legacy_reuse_check : Option[LegacyReuseCheck] = None,
 ) -> Result[LiveCommitOutcome, String] {
   let t_enter = clock_monotonic_us() / 1000L
+  let mut t_seg = t_enter
+  let mut seg_kind = 1
+  let mut sweep_acc = 0L
   let mut head_started = false
   let res = fn() -> Result[LiveCommitOutcome, String] {
     let gen = head.gen
@@ -593,34 +585,30 @@ fn live_commit_pass(
     let mut inv = plan.inv
     let mut meta = plan.meta
     if let Some(cs) = commit_stats { cs.contended = contended; cs.cat = Some(cat) }
-    if round_swept && (plan.verified_cas.length() > 0 || plan.verified_small.length() > 0 || plan.existing.length() > 0 || stager.verified_logs.length() > 0) {
+    let has_legacy_reuse = match legacy_reuse_check { Some(c) => c.entries.length() > 0; None => false }
+    if round_swept && (plan.verified_cas.length() > 0 || plan.verified_small.length() > 0 || plan.existing.length() > 0 || stager.verified_logs.length() > 0 || has_legacy_reuse) {
       return Ok(Retry(true))
     }
     let mut prev_set : Map[String, Bool] = Map::new()
     if contended {
-      match live_reopen_contended(level, head, seen, open_catalog, plan, prewrite, commit_stats, allow_contended_retry=allow_contended_retry)? {
-        Some((c, v, hs, sg, cur)) => { cat = c; view = v; heads = hs; single = sg; current = cur }
-        None => return Ok(Retry(true))
-      }
+      seg_kind = 0
+      let rr = live_reopen_contended(level, head, seen, open_catalog, plan, prewrite, commit_stats, allow_contended_retry=allow_contended_retry)
+      t_seg = live_cs_lap(commit_stats, 0, t_seg); seg_kind = -1
+      let reopened = rr?
+      match reopened { Some((c, v, hs, sg, cur)) => { cat = c; view = v; heads = hs; single = sg; current = cur }; None => return Ok(Retry(true)) }
       prev_set = Map::new()
       for p in cat.previous { prev_set.set(p, true) }
-      match live_verify_contended_deps(cat, view, heads, head, originals, light, tf, plan, stager.meta, prev_set, proven)? {
-        Some((checked_inv, checked_meta)) => {
-          inv = checked_inv
-          meta = checked_meta
-        }
-        None => return Ok(Retry(true))
-      }
+      seg_kind = 1
+      let dr = live_verify_contended_deps(cat, view, heads, head, originals, light, tf, plan, stager.meta, prev_set, proven)
+      t_seg = live_cs_lap(commit_stats, 1, t_seg); seg_kind = -1
+      let deps = dr?
+      match deps { Some((checked_inv, checked_meta)) => { inv = checked_inv; meta = checked_meta }; None => return Ok(Retry(true)) }
     } else {
-      match prewrite {
-        Some(pw) => match pw.snap {
-          Some(sp) => { cat.seed_unchanged_leaves(sp); cat.seed_packs(sp) }
-          None => ()
-        }
-        None => ()
-      }
+      match prewrite { Some(pw) => match pw.snap { Some(sp) => { cat.seed_unchanged_leaves(sp); cat.seed_packs(sp, prioritize=true) }; None => () }; None => () }
       for p in cat.previous { prev_set.set(p, true) }
+      t_seg = live_cs_lap(commit_stats, 1, t_seg)
     }
+    seg_kind = 2
     if plan.hot && stager.missing > 0 {
       if stager.uploaded_paths.length() > 0 {
         // Fail-closed: invalidate uploaded paths from carry and retained_logs BEFORE issuing DELETE,
@@ -639,11 +627,13 @@ fn live_commit_pass(
       return Ok(Stepped)
     }
     let now_ms = cat.client.catalog_time()
+    let adopted_new : Map[String, Bool] = Map::new()
     for c in stager.cas_order {
-      if !live_adopt_cas(cat, inv, c, contended, obj_swept, now_ms, carry, prev_set)? { return Ok(Retry(false)) }
+      if !live_adopt_cas(cat, inv, c, contended, obj_swept, now_ms, carry, prev_set, adopted_new=Some(adopted_new))? { return Ok(Retry(false)) }
     }
+    let pre_broken = live_precheck_adopt_small_priors(cat, inv, stager.bundles, contended, prev_set)?
     for b in stager.bundles {
-      if !live_adopt_bundle(cat, inv, b, contended, obj_swept, now_ms, carry, prev_set)? { return Ok(Retry(false)) }
+      if !live_adopt_bundle(cat, inv, b, contended, obj_swept, now_ms, carry, prev_set, checked_broken=Some(pre_broken), adopted_new=Some(adopted_new))? { return Ok(Retry(false)) }
     }
     for hash in stager.meta.keys() {
       let m = stager.meta[hash]
@@ -671,6 +661,9 @@ fn live_commit_pass(
       Some(pw) => Some(catalog_filter_prewritten(cat, pw.leaves, pw_now, swept=round_swept))
       None => None
     }
+    let pw_head_valid = match prewrite { Some(pw) => catalog_filter_prewritten_head(cat, pw.head, pw_now, swept=round_swept); None => None }
+    let pw_root_valid = match prewrite { Some(pw) => catalog_filter_prewritten_root(cat, pw.root, pw_now, swept=round_swept); None => None }
+    let commit_now = if !contended && pw_root_valid.is_some() { match prewrite { Some(pw) => pw.flush_now_ms; None => -1L } } else { -1L }
     let on_adopt = fn(path : String) -> Unit {
       if let Some(pw) = prewrite { pw.adopted_paths.push(path) }
     }
@@ -678,11 +671,11 @@ fn live_commit_pass(
       Some(old) if stager.stepped && !old.head.partial => {
         if stager.sent > 0 || stager.cas_order.length() > 0 || stager.bundles.length() > 0 {
           let (claimed, claims) = live_claimed(old, head, tf, meta, inv.present)
-          let t_head0 = clock_monotonic_us() / 1000L
+          let t_head0 = live_cs_lap(commit_stats, 2, t_seg)
           head_started = true
           if let Some(cs) = commit_stats { cs.pre_head_ms = t_head0 - t_enter }
           cat.unpublished = Some([])
-          let pub_res = s3_step("head", fn() { view.publish(heads, claimed, claims, false, logs=old.logs, keep_ledger=true, settled=settled, prewritten=pw_valid, on_adopt_prewritten=on_adopt) })
+          let pub_res = s3_step("head", fn() { view.publish(heads, claimed, claims, false, logs=old.logs, keep_ledger=true, settled=settled, prewritten=pw_valid, on_adopt_prewritten=on_adopt, defer_delete=true, prewritten_head=pw_head_valid, prewritten_root=pw_root_valid, commit_now=commit_now) })
           if let Some(cs) = commit_stats { cs.head_ms = clock_monotonic_us() / 1000L - t_head0 }
           if pub_res.is_err() { live_note_publish_err(cat, prewrite) }
           cat.unpublished = None
@@ -696,6 +689,9 @@ fn live_commit_pass(
       }
       _ => ()
     }
+    if plan.legacy.length() > 0 && !live_verify_contended_legacy_reuse(cat, plan, adopted_new, meta, legacy_reuse_check, contended, prev_set)? { return Ok(Retry(true)) }
+    t_seg = live_cs_lap(commit_stats, 2, t_seg)
+    seg_kind = 3
     let transcripts : Map[String, Int64] = Map::new()
     for hash in tf.keys() { if inv.present.contains(hash) || meta.contains(hash) { transcripts.set(hash, tf[hash]) } }
     let wire = station_replica::Head::{ ..head, transcript_files: Some(transcripts), transcript_manifest: None, partial: head.partial || plan.partial || stager.stepped }
@@ -734,10 +730,11 @@ fn live_commit_pass(
         }
         match stager.logs_by_batch.get(batch) {
           Some(l) => {
-            if prev_set.contains(l.path) || !live_sweep_check_object(cat, l.path, l.uploaded_at_ms, obj_swept, now_ms)? {
-              let _ = carry.logs.remove(batch)
-              return Ok(Retry(false))
-            }
+            if prev_set.contains(l.path) { let _ = carry.logs.remove(batch); return Ok(Retry(false)) }
+            let t_sw = clock_monotonic_us() / 1000L
+            let sw_res = live_sweep_check_object(cat, l.path, l.uploaded_at_ms, obj_swept, now_ms)
+            sweep_acc += clock_monotonic_us() / 1000L - t_sw
+            if !sw_res? { let _ = carry.logs.remove(batch); return Ok(Retry(false)) }
             if prior_objects.contains(l.path) { return Err("Duplicate S3 log key") }
             logs.set(batch, l.path)
             continue
@@ -750,15 +747,12 @@ fn live_commit_pass(
         Some(k) => logs.set(batch, k)
         None => match stager.logs_by_batch.get(batch) {
           Some(l) => {
-            if prev_set.contains(l.path) {
-              let _ = carry.logs.remove(batch)
-              return Ok(Retry(false))
-            }
+            if prev_set.contains(l.path) { let _ = carry.logs.remove(batch); return Ok(Retry(false)) }
             if obj_swept || now_ms - l.uploaded_at_ms >= LIVE_SWEEP_VERIFY_MS || now_ms < l.uploaded_at_ms {
-              if !live_sweep_check_object(cat, l.path, l.uploaded_at_ms, obj_swept, now_ms)? {
-                let _ = carry.logs.remove(batch)
-                return Ok(Retry(false))
-              }
+              let t_sw = clock_monotonic_us() / 1000L
+              let sw_res = live_sweep_check_object(cat, l.path, l.uploaded_at_ms, obj_swept, now_ms)
+              sweep_acc += clock_monotonic_us() / 1000L - t_sw
+              if !sw_res? { let _ = carry.logs.remove(batch); return Ok(Retry(false)) }
             }
             logs.set(batch, l.path)
           }
@@ -766,11 +760,12 @@ fn live_commit_pass(
         }
       }
     }
+    live_cs_finish_logs(commit_stats, t_seg, sweep_acc); seg_kind = -1
     let t_head0 = clock_monotonic_us() / 1000L
     head_started = true
     if let Some(cs) = commit_stats { cs.pre_head_ms = t_head0 - t_enter }
     cat.unpublished = Some([])
-    let pub_res = s3_step("head", fn() { view.publish(heads, wire, meta, retire_older, logs=logs, settled=settled, archive_releases=archive_releases, prewritten=pw_valid, on_adopt_prewritten=on_adopt) })
+    let pub_res = s3_step("head", fn() { view.publish(heads, wire, meta, retire_older, logs=logs, settled=settled, archive_releases=archive_releases, prewritten=pw_valid, on_adopt_prewritten=on_adopt, defer_delete=true, prewritten_head=pw_head_valid, prewritten_root=pw_root_valid, commit_now=commit_now) })
     if let Some(cs) = commit_stats { cs.head_ms = clock_monotonic_us() / 1000L - t_head0 }
     if pub_res.is_err() { live_note_publish_err(cat, prewrite) }
     cat.unpublished = None
@@ -782,8 +777,6 @@ fn live_commit_pass(
     }
     Ok(Committed(LivePass::{ cat: cat, heads: heads, missing: stager.missing, partial: plan.partial || stager.stepped, single: single, wire_partial: wire.partial }))
   }()
-  if !head_started {
-    if let Some(cs) = commit_stats { cs.pre_head_ms = clock_monotonic_us() / 1000L - t_enter }
-  }
+  if !head_started { live_cs_settle_exit(commit_stats, seg_kind, t_enter, t_seg, sweep_acc) }
   res
 }

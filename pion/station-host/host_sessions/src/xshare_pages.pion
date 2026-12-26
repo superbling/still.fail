@@ -520,11 +520,11 @@ fn XShares::answered_from(self : XShares, session : String, grant : String) -> U
 
 // ── what other threads ask (each waits for its answer at most a few seconds: the actor never waits on them) ──
 
-fn xs_wait[T](ch : Channel[T], ms : Int64, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Option[T] { match host_runtime::wait_until(ch, stop, ms) { Got(v) => Some(v); _ => None } }
+fn xs_wait[T : Send](ch : host_runtime::WaitChan[T], ms : Int64, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> Option[T] { match ch.recv_until(stop, ms) { Got(v) => Some(v); _ => None } }
 
 // A request to `station` as it goes, and the workspace to ask it in (None: as the caller would).
 pub fn XshareHandle::address(self : XshareHandle, station : String, request : base_codec::Json, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> (base_codec::Json, Option[String]) {
-  let done : Channel[(String, String)] = Channel::new(1)
+  let done : host_runtime::WaitChan[(String, String)] = host_runtime::WaitChan::new(1)
   if !self.input.send(XAddress(station, base_codec::json_stringify(request), done)) { return (request, None) }
   match xs_wait(done, 5000L, stop~) {
     Some((raw, ws)) if ws != "" => (match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => request }, Some(ws))
@@ -558,7 +558,7 @@ fn XshareHandle::sending(self : XshareHandle, as_ws : String, station : String, 
   let none = field(addressed, "method") != "session.message" || session == "" || to_ws == "" || (ws.is_none() && to_ws == as_ws)
   let sending = XshareSending::{ session, grant: if none { "" } else { to_ws + "/" + station }, unheard: false }
   if !none {
-    let written : Channel[Bool] = Channel::new(1)
+    let written : host_runtime::WaitChan[Bool] = host_runtime::WaitChan::new(1)
     if self.input.send(XSending(session, sending.grant, written)) { let _ = xs_wait(written, 5000L, stop~) }
   }
   (addressed, ws.unwrap_or(as_ws), sending)
@@ -567,7 +567,7 @@ fn XshareHandle::sending(self : XshareHandle, as_ws : String, station : String, 
 fn XshareHandle::sent(self : XshareHandle, sending : XshareSending, took : Bool, stop~ : host_runtime::CancelToken) -> Unit {
   if sending.grant == "" { return }
   // (the grant on disk before the send is said to have gone: index.ts `send` awaits `keepGrant`)
-  let kept : Channel[Bool] = Channel::new(1)
+  let kept : host_runtime::WaitChan[Bool] = host_runtime::WaitChan::new(1)
   if self.input.send(XSent(sending.session, sending.grant, took || sending.unheard, kept)) { let _ = xs_wait(kept, 5000L, stop~) }
 }
 
@@ -590,10 +590,10 @@ pub fn XshareHandle::borrowed(self : XshareHandle, as_ws : String) -> Array[base
 
 // A page's request answered as `(status, body)`, waited for no longer than `stop`.
 pub fn XshareHandle::page(self : XshareHandle, page : XPage, stop~ : host_runtime::CancelToken = host_runtime::CancelToken::new()) -> (Int, String) {
-  let done : Channel[(Int, String)] = Channel::new(1)
+  let done : host_runtime::WaitChan[(Int, String)] = host_runtime::WaitChan::new(1)
   let left = fn(unsure : Bool) -> (Int, String) { let r = stopping_refusal(unsure); (r.status, r.body) }
   if host_runtime::cancelled(stop) || !self.input.send(XPageAsk(page, done)) { return left(false) }
-  match host_runtime::wait_until(done, stop, 10000L) { Got(r) => r; Closed | Stopped => left(true); Late => xs_said(503, "the station is busy; try again shortly") }
+  match done.recv_until(stop, 10000L) { Got(r) => r; Closed | Stopped => left(true); Late => xs_said(503, "the station is busy; try again shortly") }
 }
 
 // The page's request a member's is (api/routes/xshare.ts' two routes), if it is one.

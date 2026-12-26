@@ -1315,9 +1315,10 @@ test "production(broker): empty-S3-cred Broker target seals, evicts, restores, r
       local_change_head: "",
       local_change_tries: 0,
       local_change_streak: 0,
-      step_yields: 0,
+      step_yields: 0, pin_ticket: S3PinTicket::NotSent,
       retained_logs: Map::new(),
       verified_packs: LiveVerifiedPacks::new(),
+      conditions_checked: Map::new(),
     }
     let s3_bk = S3Backup::{
       drained: Channel::new(1),
@@ -1330,9 +1331,11 @@ test "production(broker): empty-S3-cred Broker target seals, evicts, restores, r
       closed: AtomicInt::new(0),
       history: CopyHistory::load(rig.root),
       retry_gate: RetryGate::load(rig.root, 1000L),
+      pending_unpins: Mutex::new([]),
+      refresh_log_state: Mutex::new(Map::new()),
     }
     let exports : host_runtime::BoundedChan[ExportAsk] = host_runtime::BoundedChan::new(1)
-    s3_bk.sync(None, rig.root, exports, host_runtime::CancelToken::new(), head, target, s3_state, "slot", 0.0, station_replica::Pace::new(), send=Some(poison_send))
+    s3_bk.sync(None, rig.root, exports, host_runtime::CancelToken::new(), head, target, s3_state, "slot", 0.0, UploadPace::new(), send=Some(poison_send))
     let s3_err = s3_bk.status.with_lock(fn(m) { match m.get("slot") { Some(st) => st.error.unwrap_or(""); None => "" } })
     bpw_assert(s3_err.contains("Broker"), "S3Backup::sync(None) legacy v1 fails closed for broker: got " + s3_err)
 
@@ -1452,7 +1455,7 @@ test "production(broker): live backup sync, incremental append, restore, retire_
     let s3_bk = S3Backup::{
       drained: Channel::new(1),
       pending: Mutex::new([]),
-      running: Mutex::new([stop]),
+      running: running_with(stop),
       status: Mutex::new(Map::new()),
       plane: None,
       wake: Channel::new(1),
@@ -1460,6 +1463,8 @@ test "production(broker): live backup sync, incremental append, restore, retire_
       closed: AtomicInt::new(0),
       history: CopyHistory::load(rig.root),
       retry_gate: RetryGate::load(rig.root, wall_now),
+      pending_unpins: Mutex::new([]),
+      refresh_log_state: Mutex::new(Map::new()),
     }
     let files_map : Map[String, Int64] = Map::new()
     files_map.set(att_hash, att_bytes.length().to_int64())
@@ -1492,13 +1497,13 @@ test "production(broker): live backup sync, incremental append, restore, retire_
     // On a brand-new origin, the first sync claims the fence (bumping export_watermark)
     // and requests refresh(-1L) with zero retry_gate backoff; the refreshed sync publishes.
     let mut refreshed_a = false
-    s3_bk.sync(Some(w), rig.root, exports, stop, head1, target, state_a, slot_a, 0.0, station_replica::Pace::new(), stamp=stamp0,
+    s3_bk.sync(Some(w), rig.root, exports, stop, head1, target, state_a, slot_a, 0.0, UploadPace::new(), stamp=stamp0,
       refresh=fn(after : Int64) { if after == -1L { refreshed_a = true } })
     bpw_assert(refreshed_a, "initial brand-new fence claim requests refresh(-1L)")
     bpw_assert(state_a.tries == 0 && state_a.again == -1L && state_a.reason == "", "no backoff after initial refresh")
     let stamp1 = bpw_ok(live_stamp(rig.db, ws, target, origin_a, backup_fn), "live_stamp 1")
     bpw_assert(stamp1 != stamp0, "fence claim bumped live_stamp")
-    s3_bk.sync(Some(w), rig.root, exports, stop, head1, target, state_a, slot_a, 0.0, station_replica::Pace::new(), stamp=stamp1)
+    s3_bk.sync(Some(w), rig.root, exports, stop, head1, target, state_a, slot_a, 0.0, UploadPace::new(), stamp=stamp1)
     let err1 = s3_bk.status.with_lock(fn(m) { match m.get(slot_a) { Some(st) => st.error; None => None } })
     bpw_assert(err1.is_none(), "initial sync status error must be None, got: " + err1.unwrap_or(""))
     bpw_assert(state_a.tries == 0, "initial tries == 0")
@@ -1538,7 +1543,7 @@ test "production(broker): live backup sync, incremental append, restore, retire_
       bytes: (batch1_bytes.length() + batch2_bytes.length()).to_int64(),
     }
     let target_unnamed = station_replica::NormalizedS3Target::{ ..target, name: "" }
-    s3_bk.sync(Some(w), rig.root, exports, stop, head2, target_unnamed, state_a, slot_a, 0.0, station_replica::Pace::new(), stamp=stamp1)
+    s3_bk.sync(Some(w), rig.root, exports, stop, head2, target_unnamed, state_a, slot_a, 0.0, UploadPace::new(), stamp=stamp1)
     let err2 = s3_bk.status.with_lock(fn(m) { match m.get(slot_a) { Some(st) => st.error; None => None } })
     bpw_assert(err2.is_none(), "incremental sync status error must be None, got: " + err2.unwrap_or(""))
     let hist2 = s3_bk.history.list(w,ws, 10, fn(is_s3 : Bool, id : String) { if is_s3 { s3_target_name(w, rig.root, ws, id) } else { id } })
@@ -1614,11 +1619,11 @@ test "production(broker): live backup sync, incremental append, restore, retire_
     let state_b = s3_keeping_new(s3_bk.retry_gate, ws, target, "live-b", wall_now, clock_monotonic_us() / 1000L)
     let stamp_b0 = bpw_ok(live_stamp(rig.db, ws, target, origin_b, backup_fn), "live_stamp b0")
     let mut refreshed_b = false
-    s3_bk.sync(Some(w), rig.root, exports, stop, head_b, target, state_b, slot_a, 0.0, station_replica::Pace::new(), stamp=stamp_b0,
+    s3_bk.sync(Some(w), rig.root, exports, stop, head_b, target, state_b, slot_a, 0.0, UploadPace::new(), stamp=stamp_b0,
       refresh=fn(after : Int64) { if after == -1L { refreshed_b = true } })
     let stamp_b = if refreshed_b { bpw_ok(live_stamp(rig.db, ws, target, origin_b, backup_fn), "live_stamp b") } else { stamp_b0 }
     if refreshed_b {
-      s3_bk.sync(Some(w), rig.root, exports, stop, head_b, target, state_b, slot_a, 0.0, station_replica::Pace::new(), stamp=stamp_b)
+      s3_bk.sync(Some(w), rig.root, exports, stop, head_b, target, state_b, slot_a, 0.0, UploadPace::new(), stamp=stamp_b)
     }
     bpw_assert(state_b.tries == 0 && state_b.again == -1L && state_b.reason == "", "successor sync succeeded")
     bpw_assert(station_sys::read_file_strict(rig.root + "/replica/former-live-retired").is_ok(), "former-live-retired marker written")
@@ -2172,7 +2177,7 @@ test "production(broker): live backup restores 20 MiB raw and 16 MiB SFB1-bounda
     let s3_bk = S3Backup::{
       drained: Channel::new(1),
       pending: Mutex::new([]),
-      running: Mutex::new([stop]),
+      running: running_with(stop),
       status: Mutex::new(Map::new()),
       plane: None,
       wake: Channel::new(1),
@@ -2180,16 +2185,18 @@ test "production(broker): live backup restores 20 MiB raw and 16 MiB SFB1-bounda
       closed: AtomicInt::new(0),
       history: CopyHistory::load(rig.root),
       retry_gate: RetryGate::load(rig.root, start_wall),
+      pending_unpins: Mutex::new([]),
+      refresh_log_state: Mutex::new(Map::new()),
     }
     let slot = ws + "\n" + target.id
     let state = s3_keeping_new(s3_bk.retry_gate, ws, target, "large-1", start_wall, clock_monotonic_us() / 1000L)
     let stamp0 = bpw_ok(live_stamp(rig.db, ws, target, origin, backup_fn), "live_stamp 0")
     let mut refreshed = false
-    s3_bk.sync(Some(w), rig.root, exports, stop, head, target, state, slot, 0.0, station_replica::Pace::new(), stamp=stamp0,
+    s3_bk.sync(Some(w), rig.root, exports, stop, head, target, state, slot, 0.0, UploadPace::new(), stamp=stamp0,
       refresh=fn(after : Int64) { if after == -1L { refreshed = true } })
     bpw_assert(refreshed, "initial empty fence triggers refresh(-1L)")
     let stamp1 = bpw_ok(live_stamp(rig.db, ws, target, origin, backup_fn), "live_stamp 1")
-    s3_bk.sync(Some(w), rig.root, exports, stop, head, target, state, slot, 0.0, station_replica::Pace::new(), stamp=stamp1)
+    s3_bk.sync(Some(w), rig.root, exports, stop, head, target, state, slot, 0.0, UploadPace::new(), stamp=stamp1)
     let sync_err = s3_bk.status.with_lock(fn(m) { match m.get(slot) { Some(st) => st.error; None => None } })
     bpw_assert(sync_err.is_none(), "large attachment sync error must be None, got: " + sync_err.unwrap_or(""))
     bpw_assert(state.done == head_said(head), "large attachment sync completed")
@@ -2268,4 +2275,11 @@ test "production(broker): live backup restores 20 MiB raw and 16 MiB SFB1-bounda
     ca_cleanup(rig.root)
     broker.close(w)
   })
+}
+
+/// The list of what runs, holding `stop` (put in under its own lock).
+fn running_with(stop : host_runtime::CancelToken) -> Mutex[Array[host_runtime::CancelToken]] {
+  let running : Mutex[Array[host_runtime::CancelToken]] = Mutex::new([])
+  running.with_lock(fn(a) { a.push(stop) })
+  running
 }

@@ -1,0 +1,96 @@
+import "base_codec"
+import "sql_db"
+import "station_sys"
+
+// A turn stops of the station cut off again and again goes on three times in a row, then a person is left to
+// (stop_resumes.pion).
+
+fn srs_must(cond : Bool, what : String) -> Unit { if !cond { panic("stop resumes: " + what) } }
+
+fn srs_run(r : CrsRig, sql : String) -> Unit { jno_must_run(r.db, sql, []) }
+
+// The next process after a stop (`by_stop`), else a crash: whether `c-1` goes on by itself. Its turn that goes on, `turn`,
+// is then under way.
+fn srs_restart(w : World, r : CrsRig, turn : String, by_stop~ : Bool = true) -> Bool {
+  r.clock.advance(1000L)
+  let went : Array[String] = []
+  adopt_cut_off_turns_with_bare(
+    w, r.engine, r.db, r.owner, Map::new(), false, r.clock.now_wall(),
+    fn(key : String, _turn : String, _tid : Int64) -> Unit { went.push(key) },
+    fn(_key : String, _turn : String) -> Unit {},
+    fn(why : String) -> Unit { panic(why) },
+    crash_resume=true, by_stop~,
+  )
+  if went.length() == 0 { return false }
+  srs_under_way(r, turn, "resume")
+  true
+}
+
+// The restart of an update: every turn cut off goes on.
+fn srs_update(w : World, r : CrsRig, turn : String) -> Unit {
+  r.clock.advance(1000L)
+  adopt_cut_off_turns_with_bare(w, r.engine, r.db, r.owner, Map::new(), true, r.clock.now_wall(), fn(_ : String, _ : String, _ : Int64) -> Unit {}, fn(_ : String, _ : String) -> Unit { panic("left to a person") }, fn(why : String) -> Unit { panic(why) })
+  srs_under_way(r, turn, "resume")
+}
+
+fn srs_under_way(r : CrsRig, turn : String, kind : String) -> Unit {
+  r.clock.advance(10L)
+  jno_must_run(r.db, "INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES(?1,'c-1',1,?2,?3)", [base_codec::json_str(turn), base_codec::json_str(kind), sql_db::int64_to_json(r.clock.now_wall())])
+  srs_run(r, "UPDATE sessions SET running=1 WHERE key='c-1'")
+}
+
+test "stop resumes: three stops in a row are gone on after, the fourth is left to a person" (w : World) {
+  station_sys::set_world(w)
+  let r = crs_rig("stop-row", 1)
+  for i in 1..<4 { srs_must(srs_restart(w, r, "g-" + i.to_string()), "stop " + i.to_string() + " went on") }
+  srs_must(!srs_restart(w, r, "g-4"), "the fourth waits for a person")
+  r.engine.close()
+}
+
+test "stop resumes: an update between neither counts nor starts the count anew" (w : World) {
+  station_sys::set_world(w)
+  let r = crs_rig("stop-update", 1)
+  srs_must(srs_restart(w, r, "g-1"), "first")
+  srs_update(w, r, "u-1")
+  srs_must(srs_restart(w, r, "g-2"), "second")
+  srs_update(w, r, "u-2")
+  srs_must(srs_restart(w, r, "g-3"), "third")
+  srs_update(w, r, "u-3")
+  srs_must(!srs_restart(w, r, "g-4"), "the fourth waits for a person")
+  r.engine.close()
+}
+
+test "stop resumes: a turn that completed starts the count anew" (w : World) {
+  station_sys::set_world(w)
+  let r = crs_rig("stop-done", 1)
+  for i in 1..<4 { srs_must(srs_restart(w, r, "g-" + i.to_string()), "stop " + i.to_string()) }
+  srs_run(r, "UPDATE turns SET ended_at=started_at+5,outcome='completed',declared='waiting' WHERE id='g-3'")
+  srs_under_way(r, "m-1", "wait")
+  for i in 4..<7 { srs_must(srs_restart(w, r, "g-" + i.to_string()), "stop " + i.to_string()) }
+  srs_must(!srs_restart(w, r, "g-7"), "three more, then a person")
+  r.engine.close()
+}
+
+test "stop resumes: a person's message starts the count anew, an agent's letter does not" (w : World) {
+  station_sys::set_world(w)
+  let r = crs_rig("stop-person", 1)
+  for i in 1..<4 { srs_must(srs_restart(w, r, "g-" + i.to_string()), "stop " + i.to_string()) }
+  r.clock.advance(5L)
+  let say = fn(n : Int, kind : String) -> Unit {
+    jno_must_run(r.db, "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message',?2,'x','hi',?3)", [base_codec::json_int(n), base_codec::json_str(kind), sql_db::int64_to_json(r.clock.now_wall())])
+  }
+  say(901, "agent")
+  srs_must(stop_resumes_of(r.db, "c-1") is Ok(3), "an agent's word counts for nothing")
+  say(902, "person")
+  srs_must(stop_resumes_of(r.db, "c-1") is Ok(0), "a person's does")
+  srs_must(srs_restart(w, r, "g-4"), "goes on again")
+  r.engine.close()
+}
+
+test "stop resumes: a crash in a turn gone on with is left to a person, stops counted or not" (w : World) {
+  station_sys::set_world(w)
+  let r = crs_rig("stop-crash", 1)
+  srs_must(srs_restart(w, r, "g-1"), "a stop")
+  srs_must(!srs_restart(w, r, "g-2", by_stop=false), "then a crash")
+  r.engine.close()
+}

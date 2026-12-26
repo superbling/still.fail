@@ -76,7 +76,7 @@ fn s3_multipart_pace_case(w : World, endpoint : String) -> Result[Unit, String] 
 
   // 3. Paced PUT over real HTTP: 65536 * 5 + 7 bytes at 8.0 Mbps (1,000,000 B/s).
   // Burst allows 250ms = 250,000 bytes; remaining 77,687 bytes must wait ~77.7ms.
-  let pace = station_replica::Pace::new()
+  let pace = host_upkeep::UploadPace::new()
   let paced_client = station_replica::S3Client::new(
     target,
     fn() -> Int64 { clock_now_ms(w) },
@@ -116,7 +116,7 @@ fn s3_multipart_pace_case(w : World, endpoint : String) -> Result[Unit, String] 
   let paced_now_ms = fn() -> Double {
     (clock_monotonic_us() / 1000L + clock_offset_ms.load().to_int64()).to_double()
   }
-  let ledbat_pace = station_replica::Pace::new()
+  let ledbat_pace = host_upkeep::UploadPace::new()
   let ledbat_client = station_replica::S3Client::new(
     target,
     fn() -> Int64 { clock_now_ms(w) },
@@ -129,13 +129,18 @@ fn s3_multipart_pace_case(w : World, endpoint : String) -> Result[Unit, String] 
     Err(_) => return Err("s3 LEDBAT baseline PUT over HTTP failed")
   }
   let elapsed_base = clock_monotonic_us() / 1000L - t_base0
-  if !ledbat_pace.bases.contains("peer-k") {
+  if !ledbat_pace.state.with_lock(fn(pace) { pace.bases.contains("peer-k") }) {
     return Err("s3 LEDBAT PUT did not sample PlaneInbox connection-layer peer RTT")
   }
   if elapsed_base <= elapsed + 100L {
     return Err("s3 LEDBAT baseline PUT did not slow below uncontested ceiling: base=" + elapsed_base.to_string() + "ms uncontested=" + elapsed.to_string() + "ms")
   }
-  let rate_before = ledbat_pace.rate(station_replica::bytes_per_second(8.0), paced_now_ms(), rtt_sampler())
+  let rate_now = fn() -> Double {
+    let at = paced_now_ms()
+    let rtts = rtt_sampler()
+    ledbat_pace.state.with_lock(fn(pace) { pace.rate(station_replica::bytes_per_second(8.0), at, rtts) })
+  }
+  let rate_before = rate_now()
   // Spike uplink RTT to 250ms (230ms queueing delay > TARGET_MS=60ms) and advance virtual clock past ADJUST_MS (250ms) with zero sleep.
   plane.peer_rtts.said(1L, "peer-k", "", 250.0)
   let _ = clock_offset_ms.fetch_add(2050)
@@ -147,7 +152,7 @@ fn s3_multipart_pace_case(w : World, endpoint : String) -> Result[Unit, String] 
     Err(_) => return Err("s3 LEDBAT high-RTT PUT over HTTP failed")
   }
   let elapsed_high = clock_monotonic_us() / 1000L - t_high0
-  let rate_after = ledbat_pace.rate(station_replica::bytes_per_second(8.0), paced_now_ms(), rtt_sampler())
+  let rate_after = rate_now()
   if !(rate_after < rate_before) {
     return Err("s3 LEDBAT did not back off under high peer RTT: before=" + rate_before.to_string() + " after=" + rate_after.to_string())
   }

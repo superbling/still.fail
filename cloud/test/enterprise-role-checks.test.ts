@@ -50,6 +50,7 @@ function makeFixture(
     revoke(workspace: string, kind: string, id: string) {
       revoked.push([workspace, kind, id]);
     },
+    enqueueHubKickTx: () => false,
     delivered: async () => {},
     forgetMailRetry() {},
     betaTold() {},
@@ -137,7 +138,7 @@ test("acceptInvitation passes role to checkAdmits and enforces checkMemberRoleCh
   assert.ok(f.db.one("SELECT id FROM invitations WHERE id = 'inv_member_2'"));
 });
 
-test("acceptById passes role to checkAdmits and enforces checkMemberRoleChange on promotions", (t) => {
+test("acceptById passes role to checkAdmits and enforces checkMemberRoleChange on promotions", async (t) => {
   const admits: Array<[string, string[], string[], Role | undefined]> = [];
   const roleChanges: Array<[string, string, Role]> = [];
   const writable: string[] = [];
@@ -173,7 +174,7 @@ test("acceptById passes role to checkAdmits and enforces checkMemberRoleChange o
   );
 
   // New guest refused for admin invite by id; invite preserved.
-  assert.throws(
+  await assert.rejects(
     () => f.members.acceptById("sub_guest", "guest@example.test", "inv_admin"),
     (err: unknown) => err instanceof DirectoryError && err.status === 403 && err.code === "guest_role_forbidden",
   );
@@ -181,11 +182,11 @@ test("acceptById passes role to checkAdmits and enforces checkMemberRoleChange o
   assert.ok(f.db.one("SELECT id FROM invitations WHERE id = 'inv_admin'"));
 
   // Guest joins via member invite by id.
-  f.members.acceptById("sub_guest", "guest@example.test", "inv_member");
+  await f.members.acceptById("sub_guest", "guest@example.test", "inv_member");
   assert.equal(f.db.one("SELECT role FROM members WHERE workspace = 'ws' AND sub = 'sub_guest'")?.role, "member");
 
   // Existing member refused promotion via admin invite by id; invite preserved and role unchanged.
-  assert.throws(
+  await assert.rejects(
     () => f.members.acceptById("sub_guest", "guest@example.test", "inv_admin"),
     (err: unknown) => err instanceof DirectoryError && err.status === 403 && err.code === "guest_role_forbidden",
   );
@@ -198,7 +199,7 @@ test("acceptById passes role to checkAdmits and enforces checkMemberRoleChange o
     "INSERT INTO invitations (id, workspace, token_hash, role, email, created_by, expires_at) VALUES ('inv_owner_member', 'ws', 'h3', 'member', 'owner@example.test', 'sub_owner', ?)",
     now + 3600,
   );
-  f.members.acceptById("sub_owner", "owner@example.test", "inv_owner_member");
+  await f.members.acceptById("sub_owner", "owner@example.test", "inv_owner_member");
   assert.deepEqual(writable, ["ws"]);
   assert.equal(f.db.one("SELECT id FROM invitations WHERE id = 'inv_owner_member'"), undefined);
 });

@@ -42,7 +42,7 @@ fn LoginChild::write_stdin(self : LoginChild, text : String) -> Bool {
     Pty(h, _) => {
       let b = text.to_bytes()
       if b.length() == 0 { return true }
-      hs_login_pty_write(h, bytes_data_ptr(b), b.length()) != 0
+      unsafe { hs_login_pty_write(h, bytes_data_ptr(b), b.length()) } != 0
     }
     Pipe(c) => c.write_stdin(text.replace("\r", "\n").to_bytes())
   }
@@ -50,7 +50,7 @@ fn LoginChild::write_stdin(self : LoginChild, text : String) -> Bool {
 
 fn LoginChild::ack_output(self : LoginChild, n : Int) -> Unit {
   match self {
-    Pty(h, _) => hs_login_pty_ack_output(h, n)
+    Pty(h, _) => unsafe { hs_login_pty_ack_output(h, n) }
     Pipe(_) => ()
   }
 }
@@ -58,7 +58,7 @@ fn LoginChild::ack_output(self : LoginChild, n : Int) -> Unit {
 fn LoginChild::echo(self : LoginChild) -> Option[Bool] {
   match self {
     Pty(h, _) => {
-      let r = hs_login_pty_echo(h)
+      let r = unsafe { hs_login_pty_echo(h) }
       if r == 1 { Some(true) } else if r == 0 { Some(false) } else { None }
     }
     Pipe(_) => None
@@ -67,21 +67,21 @@ fn LoginChild::echo(self : LoginChild) -> Option[Bool] {
 
 fn LoginChild::secret_helper_active(self : LoginChild) -> Bool {
   match self {
-    Pty(h, _) => hs_login_pty_secret_helper(h) != 0
+    Pty(h, _) => unsafe { hs_login_pty_secret_helper(h) } != 0
     Pipe(_) => false
   }
 }
 
 fn LoginChild::kill(self : LoginChild, sig : Int, group : Bool) -> Int {
   match self {
-    Pty(h, _) => hs_login_pty_kill(h, sig)
+    Pty(h, _) => unsafe { hs_login_pty_kill(h, sig) }
     Pipe(c) => c.kill(sig, group)
   }
 }
 
 fn LoginChild::close(self : LoginChild) -> Bool {
   match self {
-    Pty(h, _) => { hs_login_pty_close(h); true }
+    Pty(h, _) => { unsafe { hs_login_pty_close(h) }; true }
     Pipe(c) => c.close()
   }
 }
@@ -96,7 +96,7 @@ fn spawn_login_child(
   let args_b = station_sys::encode_nul_list(args)
   let env_b = station_sys::encode_nul_list(env)
   let err_buf = Bytes::new(256)
-  let h = hs_login_pty_spawn(
+  let h = unsafe { hs_login_pty_spawn(
     event,
     program.as_cstr(),
     if args_b.length() > 0 { bytes_data_ptr(args_b) } else { ptr_null() },
@@ -108,9 +108,9 @@ fn spawn_login_child(
     40,
     bytes_data_ptr(err_buf),
     err_buf.length(),
-  )
+  ) }
   if h != 0L {
-    return Ok(LoginChild::Pty(h, hs_login_pty_pid(h)))
+    return Ok(LoginChild::Pty(h, unsafe { hs_login_pty_pid(h) }))
   }
   let mut err_len = 0
   while err_len < err_buf.length() && err_buf[err_len].to_int() != 0 { err_len += 1 }
@@ -138,14 +138,18 @@ fn spawn_login_child(
 // What station_devices refuses a login's request for, as Node says it (logins/index.ts), in `lang` ("" the station's);
 // what Node says otherwise, as it is.
 fn login_said(data : String, lang : String, why : String) -> String {
-  let key = match why {
-    "no such login" => "station.machineLogin.unknown"
-    "only a failed login can be started again" => "station.machineLogin.notAgain"
-    "this login has ended" | "login has ended" => "station.machineLogin.ended"
-    "bad command" => "station.machineLogin.badCommand"
-    _ => return why
-  }
+  let key = match login_refusal_key(why) { Some(k) => k; None => return why }
   if lang == "" { login_i18n(data, key, []) } else { host_upkeep::words_for(lang).tr(key, []) }
+}
+
+fn login_refusal_key(why : String) -> Option[String] {
+  match why {
+    "no such login" => Some("station.machineLogin.unknown")
+    "only a failed login can be started again" => Some("station.machineLogin.notAgain")
+    "this login has ended" | "login has ended" => Some("station.machineLogin.ended")
+    "bad command" => Some("station.machineLogin.badCommand")
+    _ => None
+  }
 }
 
 fn login_i18n(data : String, key : String, vars : Array[(String, String)]) -> String {
@@ -178,8 +182,13 @@ fn strip_login_card_page(card : base_codec::Json) -> base_codec::Json {
   }
 }
 
+fn login_card_with_page(card : base_codec::Json, page : station_devices::SlackLoginPage) -> String {
+  base_codec::json_stringify(with_key(card, "page", page.to_json()))
+}
+
 // Builds a display-only Slack login card copy with `page` attached via `station_devices::slack_page`
-// ONLY for local-station, same-workspace logins (`station/src/sessions/conversations.ts:421`).
+// ONLY for local-station, same-workspace logins (`station/src/sessions/conversations.ts:421`); another station's is asked
+// of it as the post goes out (`login_page_ask`).
 // The original `card_raw` persisted to SQLite `entries.card` is NEVER mutated.
 fn slack_login_card_display(
   logins : Option[Logins],
@@ -200,29 +209,56 @@ fn slack_login_card_display(
   let inws = station_devices::InWorkspace::{ workspace: want_ws, home: want_ws == "" || want_ws == home_ws }
   let view = match lg.manager.get_for(lid, Some(inws)) { Some(v) => v; None => return None }
   let sp = match station_devices::slack_page(view) { Some(p) => p; None => return None }
-  let p_fields : Array[(String, base_codec::Json)] = [
-    ("url", base_codec::json_str(sp.url)),
-    ("domain", base_codec::json_str(sp.domain)),
-    ("paste", base_codec::json_bool(sp.paste)),
-  ]
-  match sp.code {
-    Some(c) if c != "" => p_fields.push(("code", base_codec::json_str(c)))
-    _ => ()
-  }
-  match card {
-    Obj(fs) => {
-      let out : Array[(String, base_codec::Json)] = []
-      for kv in fs { out.push(kv) }
-      out.push(("page", base_codec::json_obj(p_fields)))
-      Some(base_codec::json_stringify(base_codec::json_obj(out)))
-    }
-    _ => None
-  }
+  Some(login_card_with_page(card, sp))
 }
 
 fn is_local_login_card(card : base_codec::Json, own_station : String) -> Bool {
   let st = sfield(card, "station")
   sfield(card, "type") == "login" && sfield(card, "login") != "" && (st == "" || st == own_station)
+}
+
+// The login card of a post, if it has one.
+fn post_login_card(job : ConnectPostJob) -> Option[base_codec::Json] {
+  match job.card_raw {
+    Some(raw) => match base_codec::json_parse(raw) { Ok(card) if field(card, "type") == "login" => Some(card); _ => None }
+    None => None
+  }
+}
+
+// How long a post waits for the page of its login on another station; without it, it goes with the login's link alone.
+let LOGIN_PAGE_WAIT_MS : Int64 = 10000L
+
+// What is asked before a Slack post of a login on another station goes out: the station and the request for the login's
+// page as it is now (`login.page`). Its address and device code are held by this post alone: never the agent's, kept here
+// or told ahead, where they would go stale and a station away would have them wait in the Hub's mailbox.
+fn login_page_ask(w : World, job : ConnectPostJob) -> Option[(String, base_codec::Json)] {
+  if !job.is_slack || job.slack_card_raw.is_some() { return None }
+  let card = post_login_card(job)?
+  let station = field(card, "station").trim()
+  if station == "" || station == field(cloud_json_for(Some(w), job.data).unwrap_or(base_codec::json_null()), "station") { return None }
+  Some((station, base_codec::json_obj([
+    ("method", base_codec::json_str("login.page")), ("workspace", base_codec::json_str(job.want_ws)),
+    ("login", base_codec::json_str(field(card, "login").trim())),
+  ])))
+}
+
+// A post to a connect as it goes out: a login card always goes with the login's still.fail link in its words, so whoever
+// is asked can open it whatever its platform, and whatever station or Hub posts it, shows of the card. Slack is given the
+// card only with a page to show (`page`: what the login's station answered): with none its field asks for a code nothing
+// says is wanted. The post kept in the store is as its agent wrote it. Comma shows the card itself.
+fn login_shown(w : World, job : ConnectPostJob, page~ : base_codec::Json = base_codec::json_null()) -> ConnectPostJob {
+  let card = match post_login_card(job) { Some(c) if !job.is_comma => c; _ => return job }
+  let cloud = cloud_json_for(Some(w), job.data).unwrap_or(base_codec::json_null())
+  let text = match login_link(cloud, optional(job.want_ws), field(card, "station").trim(), field(card, "login").trim()) {
+    Some(link) if !job.text.contains(link) => if job.text.trim() == "" { link } else { job.text + "\n\n" + link }
+    _ => job.text
+  }
+  if !job.is_slack { return ConnectPostJob::{ ..job, text } }
+  let shown = match (job.slack_card_raw, station_devices::slack_page_said(page)) {
+    (None, Some(p)) => Some(login_card_with_page(card, p))
+    (here, _) => here
+  }
+  ConnectPostJob::{ ..job, text, card_raw: shown, slack_card_raw: shown }
 }
 
 fn login_flush_and_say(remoting : Remoting, login_id : String) -> Result[Unit, String] {

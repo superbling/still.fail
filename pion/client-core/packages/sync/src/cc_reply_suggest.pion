@@ -3,19 +3,33 @@
 // "replySuggestPrefs")`: `{sub, replySuggest, owed, met}`), the newest of them theirs; `replySuggest.set` kept here at
 // once and carried to every station of every workspace of theirs (`GET` / `PUT /reply-suggest`, the newer kept, what a
 // station lacks brought), as a station's stream opens, as it tells `replySuggest` of its own workspace and as it changes
-// here. Never on a timer. The `settings` topic reads it (`replySuggest`, `replySuggestSeq`).
+// here. Never on a timer. The `settings` topic reads it (`replySuggest`, `replySuggestAsk`, `replySuggestSeq`).
+//
+// A choice counts as on only where its person had read what is sent for suggestions (`told`): every way to
+// `replySuggest.set` says it beside the button. One turned on before that was said is asked again; one turned off stays.
+//
+// A station answers beside the choice whether its workspace's Garden offers suggestions at all, held in memory
+// (`gardenSuggests`) so nobody is asked for what they would not get:
+//   `garden: {origin, tenant_slug, suggests}`  what that Garden workspace says
+//   `garden: {origin, tenant_slug}`            connected, not known yet (it was just started): what was said of the very
+//                                              same one stands, of another goes
+//   no `garden`                                it has none, or is a station from before: only what that station said
+//                                              itself goes, since one that never says it cannot tell it is gone
+// Read as the choice is, and as a stream goes on while it is not known to be on.
 
 import "base_codec"
 import "i18n"
 import "present"
 import "protocol"
 import "store"
+import "views"
 
 let REPLY_SUGGEST_PREF : String = "replySuggestPrefs"
 
 /// A choice as kept and carried (`ReplySuggestPref`).
 struct ReplySuggestPref {
   enabled : Bool
+  told : Bool
   rev : Int64
   at : Int64
 }
@@ -30,7 +44,7 @@ fn reply_suggest_of(raw : base_codec::Json) -> Result[ReplySuggestPref, String] 
     _ => return Err("replySuggest: enabled is a boolean")
   }
   match (progress_count(base_codec::json_get(raw, "rev"), 1L), progress_count(base_codec::json_get(raw, "at"), 0L)) {
-    (Some(rev), Some(at)) => Ok(ReplySuggestPref::{ enabled, rev, at })
+    (Some(rev), Some(at)) => Ok(ReplySuggestPref::{ enabled, told: base_codec::json_get(raw, "told") is Some(base_codec::Json::Bool(true)), rev, at })
     _ => Err("replySuggest: rev and at are whole numbers")
   }
 }
@@ -46,14 +60,17 @@ fn reply_suggest_said(raw : Option[base_codec::Json]) -> Option[ReplySuggestPref
 }
 
 fn reply_suggest_json(p : ReplySuggestPref) -> base_codec::Json {
-  base_codec::json_obj([
+  let fields = [
     ("enabled", base_codec::json_bool(p.enabled)),
     ("rev", base_codec::json_int64(p.rev)),
     ("at", base_codec::json_int64(p.at)),
-  ])
+  ]
+  if p.told { fields.push(("told", base_codec::json_bool(true))) }
+  base_codec::json_obj(fields)
 }
 
-/// Higher `rev`, then later `at`, then opt-out (`enabled == false`) on an exact tie.
+/// Higher `rev`, then later `at`, then opt-out (`enabled == false`) on an exact tie; one choice kept with and without
+/// `told` (a station from before it) was told.
 fn newer_reply_suggest(a : ReplySuggestPref, b : ReplySuggestPref) -> ReplySuggestPref {
   if a.rev != b.rev {
     return if a.rev > b.rev { a } else { b }
@@ -64,11 +81,11 @@ fn newer_reply_suggest(a : ReplySuggestPref, b : ReplySuggestPref) -> ReplySugge
   if a.enabled != b.enabled {
     return if !a.enabled { a } else { b }
   }
-  a
+  if b.told { b } else { a }
 }
 
 fn reply_suggest_same(a : ReplySuggestPref, b : ReplySuggestPref) -> Bool {
-  a.enabled == b.enabled && a.rev == b.rev && a.at == b.at
+  a.enabled == b.enabled && a.told == b.told && a.rev == b.rev && a.at == b.at
 }
 
 fn ClientCore::reply_suggest_held(self : ClientCore, ws : String, sub : String) -> (Option[ReplySuggestPref], Array[String], Array[String]) {
@@ -134,16 +151,18 @@ fn ClientCore::reply_suggest_now_read(self : ClientCore, sub : String) -> Result
   Ok(out)
 }
 
-/// Whether reply suggestions are enabled for the viewer of `ws` (default `true`), and this run's publication sequence.
-pub fn ClientCore::reply_suggest_shown(self : ClientCore, ws : String) -> (Bool, Int64) {
-  let p = match self.progress_who(ws) {
-    Some(sub) => self.reply_suggest_now(sub)
-    None => None
+/// Whether the viewer of `ws` turned reply suggestions on, whether they are yet to be asked, and this run's publication
+/// sequence.
+pub fn ClientCore::reply_suggest_shown(self : ClientCore, ws : String) -> (Bool, Bool, Int64) {
+  let (on, ask) = match self.progress_who(ws) {
+    Some(sub) => match self.reply_suggest_now_read(sub) {
+      Ok(Some(p)) => (p.enabled && p.told, p.enabled && !p.told)
+      Ok(None) => (false, true)
+      Err(_) => (false, false)
+    }
+    None => (false, false)
   }
-  match p {
-    Some(x) => (x.enabled, self.reply_suggest_seq)
-    None => (true, self.reply_suggest_seq)
-  }
+  (on, ask, self.reply_suggest_seq)
 }
 
 fn ClientCore::reply_suggest_mark(self : ClientCore, ws : String, sub : String, id : String, owed? : Bool, met? : Bool) -> Unit {
@@ -179,13 +198,70 @@ fn ClientCore::reply_suggest_take(self : ClientCore, sub : String, given : Reply
   Ok(())
 }
 
+/// Whether a Garden workspace offers suggestions, and which station said so (its address).
+struct GardenSaid {
+  origin : String
+  tenant : String
+  on : Bool
+  by : String
+}
+
+/// What workspace `ws`'s Garden offers, as a station last said (`gardenSuggests`): which Garden workspace said it (one
+/// connected in its place has not), and whether suggestions are on there; null where none said.
+fn ClientCore::garden_suggests_shown(self : ClientCore, ws : String) -> base_codec::Json {
+  match self.garden_suggests.get(ws) {
+    Some(g) => base_codec::json_obj([("origin", base_codec::json_str(g.origin)), ("tenant", base_codec::json_str(g.tenant)), ("on", base_codec::json_bool(g.on))])
+    None => base_codec::json_null()
+  }
+}
+
+/// What station `by` answered of `ws`'s Garden, beside the choice (the head of this file).
+fn ClientCore::garden_suggests_take(self : ClientCore, ws : String, by : String, said : base_codec::Json) -> Unit {
+  let was = self.garden_suggests.get(ws)
+  let garden = base_codec::json_get(said, "garden")
+  let origin = match garden { Some(g) => j_str(g, "origin"); None => "" }
+  let tenant = match garden { Some(g) => j_str(g, "tenant_slug"); None => "" }
+  let on = match garden { Some(g) => base_codec::json_get(g, "suggests"); None => None }
+  let next = if origin == "" || tenant == "" {
+    match was { Some(w) if w.by != by => was; _ => None }
+  } else if on is Some(base_codec::Json::Bool(suggests)) {
+    Some(GardenSaid::{ origin, tenant, on: suggests, by })
+  } else {
+    match was { Some(w) if w.origin == origin && w.tenant == tenant => was; _ => None }
+  }
+  let before = base_codec::json_stringify(self.garden_suggests_shown(ws))
+  match next {
+    Some(n) => self.garden_suggests.set(ws, n)
+    None => { let _ = self.garden_suggests.remove(ws) }
+  }
+  if base_codec::json_stringify(self.garden_suggests_shown(ws)) != before { self.device_touch("settings") }
+}
+
+/// Whether `ws` has a Garden of which it is not known here that it offers suggestions: its owner may have turned them on
+/// since, which nothing tells. Its Garden is the workspaces' list's, which the lists' pages ask by: the workspace's own
+/// page may never have been opened here.
+fn ClientCore::garden_suggests_unsure(self : ClientCore, ws : String) -> Bool {
+  let list = match self.own_workspaces_value() { Some(v) => v; None => return false }
+  for a in list.accounts.to_array() {
+    for row in a.workspaces.to_array() {
+      if row.id != ws { continue }
+      return match (row.garden, self.garden_suggests.get(ws)) {
+        (Some(g), Some(said)) => !said.on || said.origin != g.origin || said.tenant != g.tenant_slug
+        (Some(_), None) => true
+        _ => false
+      }
+    }
+  }
+  false
+}
+
 fn ClientCore::reply_suggest_owed_to(self : ClientCore, address : String) -> Bool {
   let ws = choose_scope_of(address)
   match self.progress_who(ws) {
     Some(sub) => {
       let (_, owed, met) = self.reply_suggest_held(ws, sub)
       let id = present::choose_station_id(address)
-      owed.contains(id) || !met.contains(id)
+      owed.contains(id) || !met.contains(id) || self.garden_suggests_unsure(ws)
     }
     None => false
   }
@@ -209,6 +285,7 @@ fn ClientCore::reply_suggest_carry(self : ClientCore, address : String) -> Unit 
         let none = stars_from_before(status, said) || status == 403
         self.reply_suggest_mark(ws, sub, id, owed=!none, met?=if none { Some(true) } else { None })
       } else {
+        self.garden_suggests_take(ws, address, said)
         let there = reply_suggest_said(base_codec::json_get(said, "replySuggest"))
         match there {
           Some(t) => { let _ = self.reply_suggest_take(sub, t, Some(address)) }
@@ -264,15 +341,15 @@ fn ClientCore::call_reply_suggest_set(self : ClientCore, id : Int64, params : ba
     Ok(w) => w
     Err(why) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: why }))
   }
-  let prev_on = match was { Some(w) => w.enabled; None => true }
   let enabled = param_bool(p, "enabled")
   let at = self.choose_now()
   let rev = match was {
     Some(w) => if w.rev + 1L > at { w.rev + 1L } else { at }
     None => if at > 1L { at } else { 1L }
   }
-  if enabled != prev_on {
-    match self.reply_suggest_take(sub, ReplySuggestPref::{ enabled, rev, at }, None) {
+  let same = match was { Some(w) => w.told && w.enabled == enabled; None => false }
+  if !same {
+    match self.reply_suggest_take(sub, ReplySuggestPref::{ enabled, told: true, rev, at }, None) {
       Ok(_) => ()
       Err(why) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: why }))
     }

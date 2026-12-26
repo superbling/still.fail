@@ -1,31 +1,45 @@
-// What the plugin asks of the person's station, as the core is asked it, and what comes back.
-
-import "codec"
+// Existing sessions can still be read. Neither the worker nor the page starts a station room.
+import "hostapi"
 import "link_ui"
+import "sfapp"
+import "sfbase"
+import "sffixture"
+import "ui"
 
-fn sat_must(ok : Bool, msg : String) -> Unit {
-  if !ok { panic("sflink_native station ask test failed: " + msg) }
+test "monoid.link: previous chats have no bridge to open a station room" {
+  if make_embedded_host(owner="sub-lin").link_station is Some(_) { panic("the worker can ask a station for a room") }
 }
 
-fn sat_json(text : String) -> codec::Json {
-  match codec::parse_json(text) { Ok(j) => j, Err(_) => panic("not JSON: " + text) }
-}
-
-test "each ask names its workspace and request, and carries only what it is for" {
-  let room = link_ui::StationRoom::{ request: "req-0001", inviter: true, task: "Plan the trip", inviter_name: "Lin", again: false }
-  let made = station_params(link_ui::StationAsk::Prepare(room), "ws1").stringify()
-  sat_must(made == "{\"workspace\":\"ws1\",\"action\":\"prepare\",\"request\":\"req-0001\",\"role\":\"inviter\",\"task\":\"Plan the trip\",\"inviterName\":\"Lin\",\"again\":false}", made)
-  let entered = station_params(link_ui::StationAsk::Enter("req-0001", "invite-1"), "ws1").stringify()
-  sat_must(entered == "{\"workspace\":\"ws1\",\"action\":\"enter\",\"request\":\"req-0001\",\"token\":\"invite-1\"}", entered)
-  let gone = station_params(link_ui::StationAsk::Cancel("req-0001"), "ws1").stringify()
-  sat_must(gone == "{\"workspace\":\"ws1\",\"action\":\"cancel\",\"request\":\"req-0001\"}", gone)
-}
-
-test "a station's answer goes back as it is, and what reached none is no answer" {
-  let refused = station_answered(Ok(sat_json("{\"status\":400,\"body\":{\"errorCode\":{\"key\":\"station.refused.link.quota\",\"args\":{\"name\":\"Claude\"}}},\"ai\":\"Claude Code\"}")))
-  sat_must(refused.status == 400 && refused.ai == "Claude Code" && refused.body == "{\"errorCode\":{\"key\":\"station.refused.link.quota\",\"args\":{\"name\":\"Claude\"}}}", refused.body)
-  let lost = station_answered(Ok(sat_json("{\"status\":0,\"body\":null,\"ai\":\"Claude Code\"}")))
-  sat_must(lost.status == 0 && lost.body == "", "no answer has no body")
-  let core = station_answered(Err(sat_json("{\"code\":\"forbidden\"}")))
-  sat_must(core.status == 0 && core.body == "" && core.ai == "", "a refusal of the core's own reached no station")
+test "monoid.link: bring my AI copies its invitation once on a computer and a phone" {
+  for platform in [0, 3, 5, 1, 2] {
+    sfapp::new_run()
+    let mobile = platform == 1 || platform == 2
+    let src = sffixture::fixture("home")
+    let snapshot = link_ui::demo_no_ai_snapshot()
+    let asks : Array[(String, Bool)] = []
+    let words = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_example\nMONOID_LINK_INVITE"
+    let worker = ui::Worker::inline(fn(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
+      match cmd {
+        link_ui::Cmd::BringMyAi(id, elsewhere) => {
+          asks.push((id, elsewhere))
+          if elsewhere { emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere("", words, "link-1", snapshot.now_ms + 86400000L))) }
+        }
+        _ => ()
+      }
+    })
+    let t = ui::Tester::tree(fn(root) {
+      let frame = sfbase::MonoidLinkFrame::{ ..ida_frame(), is_mobile: mobile }
+      let host = hosted_in(make_embedded_host(), src, frame)
+      link_ui::mount_link_plugin(root, host, worker, is_mobile=mobile, initial_snapshot=snapshot, open_new_chat=sfbase::monoid_link_new)
+    }, w=if mobile { 390.0 } else { 1060.0 }, h=740.0, platform=platform)
+    hostapi::host().share = fn(_, _, _, _) { panic("an AI invitation went to the share sheet") }
+    t.run_for(700.0)
+    let before = t.clipboard_writes()
+    t.click(.Button, label="叫上我的 AI")
+    t.run_for(500.0)
+    spp_must(asks == [("ch-billing", true)], "one invitation in the open chat, platform \{platform}")
+    spp_must(t.clipboard_writes() == before + 1 && t.clipboard() == link_ui::say_copy_ai_prompt(words), "the words to send my AI, platform \{platform}")
+    worker.close()
+    t.dispose()
+  }
 }

@@ -28,6 +28,10 @@ pub let MAX_TRANSCRIPT_SEGMENT : Int64 = 1000000L
 /// spelled in base64 inside a `multipart/form-data` body, in one answer (`MAX_RESULT_BYTES`) and one request
 /// (`MAX_HTTP_BODY`). A longer recording is cancelled, never cut.
 pub let MAX_STT_BATCH_AUDIO : Int = 655360
+/// Bounds on `provider.runtime` effects (`runtime_io_write`, `runtime_emit`, and restored >32 KiB blobs).
+pub let MAX_RUNTIME_IO_BYTES : Int = 1048576
+pub let MAX_RUNTIME_EMIT_BYTES : Int = 1048576
+pub let MAX_RUNTIME_RESTORED_BYTES : Int = 4194304
 
 /// Address prefixes of the host's own conversations, which no external channel may resemble.
 pub let RESERVED_THREAD_PREFIXES : ImmArray[String] = [
@@ -145,6 +149,146 @@ pub fn opens_sockets(m : Manifest, c : OpClass) -> Bool {
   }
 }
 
+fn is_runtime_event_type(t : String) -> Bool {
+  t == "session.ready" || t == "text_delta" || t == "thinking_delta" || t == "tool_call" || t == "tool_result" ||
+  t == "permission_request" || t == "usage" || t == "turn.ended" || t == "error"
+}
+
+fn has_json_str(ev : Json, key : String) -> Bool {
+  match jget(ev, key) {
+    Some(Json::Str(_)) => true
+    _ => false
+  }
+}
+
+fn has_json_int(ev : Json, key : String) -> Bool {
+  match jget(ev, key) {
+    Some(Json::Int(_)) => true
+    _ => false
+  }
+}
+
+fn has_json_id(ev : Json, key : String) -> Bool {
+  match jget(ev, key) {
+    Some(Json::Str(_)) | Some(Json::Int(_)) => true
+    _ => false
+  }
+}
+
+fn check_runtime_event_with_max(ev : Json, max_bytes : Int) -> Result[Unit, PolicyError] {
+  match ev {
+    Json::Obj(_) => ()
+    _ => return Err(policy_err("runtime_event", "a runtime event must be a JSON object"))
+  }
+  let t = match jstr(ev, "type") {
+    Some(t) if is_runtime_event_type(t) => t
+    Some(t) => return Err(policy_err("runtime_event", "unknown runtime event type `" + t + "`"))
+    None => return Err(policy_err("runtime_event", "a runtime event must have a string `type`"))
+  }
+  let ok_fields = if t == "session.ready" {
+    has_json_str(ev, "runtimeSessionId")
+  } else if t == "text_delta" || t == "thinking_delta" {
+    has_json_str(ev, "text")
+  } else if t == "tool_call" {
+    has_json_str(ev, "callId") && has_json_str(ev, "name")
+  } else if t == "tool_result" {
+    has_json_str(ev, "callId")
+  } else if t == "permission_request" {
+    has_json_id(ev, "requestId") && has_json_str(ev, "outcome")
+  } else if t == "usage" {
+    has_json_int(ev, "inputTokens") || has_json_int(ev, "outputTokens") || has_json_int(ev, "cachedReadTokens") ||
+    has_json_int(ev, "cachedWriteTokens") || has_json_int(ev, "totalTokens") || has_json_int(ev, "used") ||
+    has_json_int(ev, "size")
+  } else if t == "turn.ended" {
+    has_json_str(ev, "turnId") && has_json_str(ev, "stopReason")
+  } else {
+    has_json_str(ev, "message")
+  }
+  if !ok_fields {
+    return Err(policy_err("runtime_event", "runtime event `" + t + "` is missing required fields"))
+  }
+  if json_text(ev).length() > max_bytes {
+    return Err(policy_err("runtime_event_too_large", "runtime events are at most " + max_bytes.to_string() + " bytes"))
+  }
+  Ok(())
+}
+
+/// Validates a normalized `monoid-runtime-v1` event before host-side blob placeholder restoration.
+pub fn check_runtime_event(ev : Json) -> Result[Unit, PolicyError] {
+  check_runtime_event_with_max(ev, MAX_RUNTIME_EMIT_BYTES)
+}
+
+/// Validates a normalized `monoid-runtime-v1` event after host-side blob placeholder restoration (up to 4 MiB).
+pub fn check_runtime_event_restored(ev : Json) -> Result[Unit, PolicyError] {
+  check_runtime_event_with_max(ev, MAX_RUNTIME_RESTORED_BYTES)
+}
+
+/// Whether `m` declares `provider.runtime` with transport `t` (`"stdio"` or `"http_sse"`).
+pub fn runtime_has_transport(m : Manifest, t : String) -> Bool {
+  match m.contributes.runtime {
+    Some(rt) => m.contributes.provider == Some("runtime") && rt.transports.contains(t)
+    None => false
+  }
+}
+
+fn check_http_request(
+  m : Manifest,
+  c : OpClass,
+  method : String,
+  url : String,
+  headers : Array[Header],
+  body : String,
+  secret_ref : String,
+  enc : String,
+  opts : NetOpts,
+) -> Result[Unit, PolicyError] {
+  let mok = method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE" ||
+  method == "HEAD"
+  if !mok {
+    return Err(policy_err("http_method", "method `" + method + "` is not allowed"))
+  }
+  if enc == BODY_BASE64 {
+    // (the bytes the request carries are held to the same bound as a text body)
+    match b64_decoded_len(body) {
+      Some(n) =>
+      if n > MAX_HTTP_BODY {
+        return Err(policy_err("http_body", "request bodies are at most " + MAX_HTTP_BODY.to_string() + " bytes"))
+      }
+      None => return Err(policy_err("http_body", "a `base64` body must be standard base64"))
+    }
+  } else if enc != BODY_UTF8 {
+    return Err(policy_err("http_body", "a body's encoding is `utf8` or `base64`"))
+  } else if body.length() > MAX_HTTP_BODY {
+    return Err(policy_err("http_body", "request bodies are at most " + MAX_HTTP_BODY.to_string() + " bytes"))
+  }
+  for h in headers {
+    if !is_header_token(h.name) || is_forbidden_inject_header(h.name) {
+      return Err(policy_err("http_header", "header `" + h.name + "` may not be set by a plugin"))
+    }
+    for i in 0..<h.value.length() {
+      let b = h.value.code_unit_at(i) & 0xFF
+      if b == 10 || b == 13 || b == 0 {
+        return Err(policy_err("http_header", "header values may not hold CR, LF or NUL"))
+      }
+    }
+  }
+  let u = check_outbound_with(m, NetKind::Http, url, opts)?
+  match secret_plan(m, secret_ref, u)? {
+    Some(plan) => {
+      if (c == OpClass::Ui) != signin_of(m, secret_ref).is_some() {
+        return Err(policy_err("secret_surface", "a person's sign-in goes with their view's requests alone, and nothing else with those"))
+      }
+      for h in headers {
+        if ascii_lower(h.name) == ascii_lower(plan.header) {
+          return Err(policy_err("secret_header_collision", "the plugin may not set `" + plan.header + "`, which carries its secret"))
+        }
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
 /// Checks effect `e`, asked for while serving an operation of class `c`, against manifest `m`.
 /// KV quotas are checked here per entry; a host holding the store checks the total with
 /// `check_kv_op` as it applies a put.
@@ -160,55 +304,28 @@ pub fn check_effect_with(m : Manifest, c : OpClass, e : Effect, opts : NetOpts) 
   }
   match e {
     Effect::HttpRequest(_, method, url, headers, body, secret_ref, enc) => {
-      let mok = method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE" ||
-      method == "HEAD"
-      if !mok {
-        return Err(policy_err("http_method", "method `" + method + "` is not allowed"))
+      if c == OpClass::Runtime && m.capabilities.http.outbound.length() == 0 {
+        return Err(policy_err("effect_forbidden", "a runtime operation needs granted `capabilities.http` for HTTP requests"))
       }
-      if enc == BODY_BASE64 {
-        // (the bytes the request carries are held to the same bound as a text body)
-        match b64_decoded_len(body) {
-          Some(n) =>
-          if n > MAX_HTTP_BODY {
-            return Err(policy_err("http_body", "request bodies are at most " + MAX_HTTP_BODY.to_string() + " bytes"))
-          }
-          None => return Err(policy_err("http_body", "a `base64` body must be standard base64"))
-        }
-      } else if enc != BODY_UTF8 {
-        return Err(policy_err("http_body", "a body's encoding is `utf8` or `base64`"))
-      } else if body.length() > MAX_HTTP_BODY {
-        return Err(policy_err("http_body", "request bodies are at most " + MAX_HTTP_BODY.to_string() + " bytes"))
+      check_http_request(m, c, method, url, headers, body, secret_ref, enc, opts)
+    }
+    Effect::RuntimeHttpStreamOpen(_, method, url, headers, body, secret_ref, enc) => {
+      if c != OpClass::Runtime || !runtime_has_transport(m, "http_sse") || m.capabilities.http.outbound.length() == 0 {
+        return Err(policy_err("effect_forbidden", "runtime HTTP streams require a `provider.runtime` plugin declaring `http_sse` and granted `capabilities.http`"))
       }
-      for h in headers {
-        if !is_header_token(h.name) || is_forbidden_inject_header(h.name) {
-          return Err(policy_err("http_header", "header `" + h.name + "` may not be set by a plugin"))
-        }
-        for i in 0..<h.value.length() {
-          let b = h.value.code_unit_at(i) & 0xFF
-          if b == 10 || b == 13 || b == 0 {
-            return Err(policy_err("http_header", "header values may not hold CR, LF or NUL"))
-          }
-        }
-      }
-      let u = check_outbound_with(m, NetKind::Http, url, opts)?
-      match secret_plan(m, secret_ref, u)? {
-        Some(plan) => {
-          if (c == OpClass::Ui) != signin_of(m, secret_ref).is_some() {
-            return Err(policy_err("secret_surface", "a person's sign-in goes with their view's requests alone, and nothing else with those"))
-          }
-          for h in headers {
-            if ascii_lower(h.name) == ascii_lower(plan.header) {
-              return Err(policy_err("secret_header_collision", "the plugin may not set `" + plan.header + "`, which carries its secret"))
-            }
-          }
-        }
-        None => ()
-      }
+      check_http_request(m, c, method, url, headers, body, secret_ref, enc, opts)
+    }
+    Effect::RuntimeHttpStreamClose(_, stream) =>
+    if c != OpClass::Runtime || !runtime_has_transport(m, "http_sse") {
+      Err(policy_err("effect_forbidden", "runtime HTTP stream close requires a `provider.runtime` plugin declaring `http_sse`"))
+    } else if stream <= 0L {
+      Err(policy_err("runtime_stream", "a runtime stream handle must be positive"))
+    } else {
       Ok(())
     }
     Effect::WsConnect(_, url, secret_ref) => {
       if !opens_sockets(m, c) {
-        return Err(policy_err("effect_forbidden", "only connect, chat and speech-to-text plugins open WebSockets"))
+        return Err(policy_err("effect_forbidden", "only connect, chat, and speech-to-text plugins open WebSockets"))
       }
       let u = check_outbound_with(m, NetKind::Ws, url, opts)?
       let _ = secret_plan(m, secret_ref, u)?
@@ -243,6 +360,7 @@ pub fn check_effect_with(m : Manifest, c : OpClass, e : Effect, opts : NetOpts) 
     } else {
       Ok(())
     }
+    Effect::WsClose(_, _) => Ok(())
     Effect::EmitTranscript(_, segment, text, _) =>
     if m.contributes.provider != Some("stt") {
       Err(policy_err("effect_forbidden", "only speech-to-text providers say transcripts"))
@@ -252,6 +370,20 @@ pub fn check_effect_with(m : Manifest, c : OpClass, e : Effect, opts : NetOpts) 
       Err(policy_err("transcript", "a transcript's text is UTF-8 of at most " + MAX_TRANSCRIPT_TEXT.to_string() + " bytes"))
     } else {
       Ok(())
+    }
+    Effect::RuntimeIoWrite(_, data) =>
+    if c != OpClass::Runtime || !runtime_has_transport(m, "stdio") {
+      Err(policy_err("effect_forbidden", "runtime_io_write requires a `provider.runtime` plugin declaring `stdio`"))
+    } else if !bounded_utf8(data, MAX_RUNTIME_IO_BYTES, false) {
+      Err(policy_err("runtime_io", "a runtime frame is 1.." + MAX_RUNTIME_IO_BYTES.to_string() + " bytes of UTF-8"))
+    } else {
+      Ok(())
+    }
+    Effect::RuntimeEmit(_, ev) =>
+    if m.contributes.provider != Some("runtime") {
+      Err(policy_err("effect_forbidden", "only runtime providers emit runtime events"))
+    } else {
+      check_runtime_event(ev)
     }
     Effect::KvGet(_, k) => check_kv_op(m, 0L, k, 0)
     Effect::KvPut(_, k, v) => check_kv_op(m, 0L, k, v.length())
@@ -582,6 +714,14 @@ pub fn result_echoes_secret(secrets : Array[String], r : AsyncResult) -> Bool {
       if echoes_secret(secrets, body) {
         return true
       }
+      for h in hs {
+        if echoes_secret(secrets, h.name) || echoes_secret(secrets, h.value) {
+          return true
+        }
+      }
+      false
+    }
+    AsyncResult::RuntimeHttpStreamOpened(_, _, _, hs) => {
       for h in hs {
         if echoes_secret(secrets, h.name) || echoes_secret(secrets, h.value) {
           return true

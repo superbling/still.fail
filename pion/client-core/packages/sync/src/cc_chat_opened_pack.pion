@@ -3,6 +3,7 @@
 import "base_codec"
 import "core_bus"
 import "i18n"
+import "json"
 import "present"
 import "sql"
 import "store"
@@ -160,10 +161,11 @@ fn OpenedPackPending::flush_limit(self : OpenedPackPending, db : sql::Sql, limit
     let delta = entry.pack_persisted && entry.pack_updated_at > 0L && entry.pack_edges_len <= entry.asked.length() && store::opened_pack_at(db, p.key) == entry.pack_updated_at
     let short : Array[base_codec::Json] = []
     let addresses : Array[base_codec::Json] = []
-    let items : Array[base_codec::Json] = []
+    let items_sb = StringBuilder::new()
+    items_sb.write_char('[')
     let short_id = pack_index(short)
     let address_id = pack_index(addresses)
-    let encode = pack_items(entry, p.key, true)
+    let encode = pack_encode_items(entry, p.key)
     let prefix : Array[base_codec::Json] = []
     for sig in entry.raw_prefix {
       let row = [short_id(sig.0), pack_text(sig.1), base_codec::json_str(sig.2)]
@@ -188,8 +190,8 @@ fn OpenedPackPending::flush_limit(self : OpenedPackPending, db : sql::Sql, limit
         Some(Some(_)) => base_codec::json_int(if archived { 2 } else { 1 })
         _ => base_codec::json_int(0)
       })
-      let item = entry.items_by_idx[idx]
-      items.push(encode(idx, target_archived, item).unwrap_or(item))
+      if idx > 0 { items_sb.write_char(',') }
+      items_sb.write_string(encode(idx, target_archived, entry.items_by_idx[idx]))
       if !seen.contains(tk) && (!delta || idx >= entry.pack_edges_len || entry.pack_dirty.contains(tk) || stale.contains(tk)) {
         seen.set(tk, true)
         // A newer named row cannot vouch for the item captured before its write.
@@ -200,7 +202,10 @@ fn OpenedPackPending::flush_limit(self : OpenedPackPending, db : sql::Sql, limit
     for rank in entry.ranks_by_idx { ranks.push(base_codec::json_int(rank)) }
     let fields = [p.key[0], p.key[1], p.key[2], p.key[3]]
     fields.push(base_codec::json_str(p.signature))
-    for a in [[base_codec::json_arr(short), base_codec::json_arr(prefix)], [base_codec::json_arr(addresses), base_codec::json_arr(asked)], targets, items, ranks] { fields.push(base_codec::json_str(pack_array(a))) }
+    for a in [[base_codec::json_arr(short), base_codec::json_arr(prefix)], [base_codec::json_arr(addresses), base_codec::json_arr(asked)], targets] { fields.push(base_codec::json_str(pack_array(a))) }
+    items_sb.write_char(']')
+    fields.push(base_codec::json_str(items_sb.to_string()))
+    fields.push(base_codec::json_str(pack_array(ranks)))
     match store::opened_pack_put(db, fields, pack_array(edges), full_edges=!delta, in_soon~) {
       sql::SqlResult::Ok(_) => {
         entry.pack_persisted = true
@@ -227,57 +232,121 @@ fn pack_index(dict : Array[base_codec::Json]) -> (String) -> base_codec::Json {
   }
 }
 
-// Both directions use op_item's ordered fields. Keep any other shape verbatim.
-fn pack_items(entry : OpenedKeptEntry, key : Array[base_codec::Json], encode : Bool) -> (Int, Option[Bool], base_codec::Json) -> Option[base_codec::Json] {
+struct PackMeta {
+  meta : Array[(String, Bool, Bool)]
+  places : Map[String, (Option[String], Option[String], Option[String])]
+  note : String
+}
+
+fn pack_meta(entry : OpenedKeptEntry, key : Array[base_codec::Json]) -> PackMeta {
   let meta : Array[(String, Bool, Bool)] = []
   for sig in entry.raw_prefix { if sig.1.is_some() { meta.push((sig.2, sig.3, sig.4)) } }
-  let cache : Map[String, (base_codec::Json, Array[(String, base_codec::Json)])] = Map::new()
+  let places : Map[String, (Option[String], Option[String], Option[String])] = Map::new()
   let lang = match key[2] { base_codec::Json::Str(s) => s; _ => "" }
-  let note = base_codec::json_str(i18n::tr(lang, "core-views.search.archived"))
+  let note = i18n::tr(lang, "core-views.search.archived")
   for at in entry.dep_stations.keys() {
-    let fs : Array[(String, base_codec::Json)] = []
-    cache.set(at, (base_codec::json_str(at), fs))
-    let p = match entry.places.get(at) { Some(Some(v)) => v; _ => continue }
-    fs.push(("stationName", base_codec::json_str(p.name)))
-    match p.emoji { Some(s) if p.several && s.length() > 0 => fs.push(("stationEmoji", base_codec::json_str(s))); _ => () }
-    match p.icon { Some(s) if p.several && s.length() > 0 => fs.push(("stationIcon", base_codec::json_str(s))); _ => () }
+    let p = match entry.places.get(at) { Some(Some(v)) => v; _ => { places.set(at, (None, None, None)); continue } }
+    let emoji = match p.emoji { Some(s) if p.several && s.length() > 0 => Some(s); _ => None }
+    let icon = match p.icon { Some(s) if p.several && s.length() > 0 => Some(s); _ => None }
+    places.set(at, (Some(p.name), emoji, icon))
   }
-  let yes = base_codec::json_bool(true)
-  fn(i : Int, target_archived : Option[Bool], item : base_codec::Json) -> Option[base_codec::Json] {
-    if meta.length() != entry.asked.length() { return Some(item) }
+  PackMeta::{ meta, places, note }
+}
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct OpenedPackMid {
+  agents : Option[core_bus::Rows[core_bus::TypedChatRowAgent]]
+  mark : Option[String]
+  tone : Option[String]
+  state_text : Option[String]
+  state_lead : Option[String]
+  state_lead_text : Option[String]
+  state_rest : Option[String]
+  last : Option[core_bus::TypedChatRowMessage]
+  since : Option[Int64]
+}
+
+// Both directions use TypedOpenedChat's ordered fields directly as JSON text without base_codec::Json round-trips.
+fn pack_encode_items(entry : OpenedKeptEntry, key : Array[base_codec::Json]) -> (Int, Option[Bool], core_bus::TypedOpenedChat) -> String {
+  let pm = pack_meta(entry, key)
+  fn(i : Int, target_archived : Option[Bool], item : core_bus::TypedOpenedChat) -> String {
+    if pm.meta.length() != entry.asked.length() { return core_bus::strip_null_fields(json::to_string(item)) }
     let (_, at, req) = entry.asked[i]
-    let (station, place) = match cache.get(at) { Some(v) => v; None => return None }
-    let (raw, led, raw_archived) = meta[i]
-    let archived = match target_archived { Some(b) => b; None => raw_archived }
-    let mut mid : Array[(String, base_codec::Json)] = []
-    let title = match item {
-      base_codec::Json::Obj(fs) if encode && fs.length() >= 3 => match fs[2] { ("title", base_codec::Json::Str(t)) => t; _ => return Some(item) }
-      base_codec::Json::Obj(_) => return Some(item)
-      base_codec::Json::Num(n, _) if n == 0.0 => raw
-      base_codec::Json::Str(t) => t
-      base_codec::Json::Arr(a) if a.length() == 2 => {
-        mid = match a[1] { base_codec::Json::Obj(fs) => fs; _ => return None }
-        match a[0] { base_codec::Json::Null => raw; base_codec::Json::Str(t) => t; _ => return None }
-      }
-      _ => return None
+    let (raw, led, raw_archived) = pm.meta[i]
+    let archived = target_archived.unwrap_or(raw_archived)
+    let (p_name, p_emoji, p_icon) = pm.places.get(at).unwrap_or((None, None, None))
+    let (exp_arch, exp_note, exp_led) = (if archived { Some(true) } else { None }, if archived { Some(pm.note) } else { None }, if led { Some(true) } else { None })
+    if item.station != at || item.session != req || item.station_name != p_name || item.station_emoji != p_emoji ||
+    item.station_icon != p_icon || item.archived != exp_arch || item.note != exp_note || item.led != exp_led ||
+    // (`since` comes last: only where neither `archived` nor `led` stands before it is it in the middle)
+    (item.since.is_some() && (archived || led)) {
+      return core_bus::strip_null_fields(json::to_string(item))
     }
-    let out = [("station", station), ("session", base_codec::json_str(req)), ("title", base_codec::json_str(title))]
-    for f in place { out.push(f) }
-    let start = out.length()
-    for f in mid { out.push(f) }
-    if archived { out.push(("archived", yes)); out.push(("note", note)) }
-    if led { out.push(("led", yes)) }
-    if !encode { return Some(base_codec::json_obj(out)) }
-    let fs = match item { base_codec::Json::Obj(a) if a.length() >= out.length() => a; _ => return Some(item) }
-    let extra = fs.length() - out.length()
-    for j in 0..<out.length() {
-      let f = fs[if j < start { j } else { j + extra }]
-      if f.0 != out[j].0 || !base_codec::json_eq(f.1, out[j].1) { return Some(item) }
+    let (sb, same_title) = (StringBuilder::new(), item.title == raw)
+    if item.agents.is_none() && item.mark.is_none() && item.tone.is_none() && item.state_text.is_none() &&
+    item.state_lead.is_none() && item.state_lead_text.is_none() && item.state_rest.is_none() && item.last.is_none() && item.since.is_none() {
+      if same_title { return "0" }
+      json::write_json_string(sb, item.title)
+      return sb.to_string()
     }
-    if extra == 0 { return Some(if title == raw { base_codec::json_int(0) } else { out[2].1 }) }
-    for j in start..<(start + extra) { mid.push(fs[j]) }
-    Some(base_codec::json_arr([if title == raw { base_codec::json_null() } else { out[2].1 }, base_codec::json_obj(mid)]))
+    let mid = OpenedPackMid::{
+      agents: item.agents, mark: item.mark, tone: item.tone, state_text: item.state_text,
+      state_lead: item.state_lead, state_lead_text: item.state_lead_text, state_rest: item.state_rest, last: item.last, since: item.since,
+    }
+    sb.write_char('[')
+    if same_title { sb.write_string("null") } else { json::write_json_string(sb, item.title) }
+    sb.write_char(',')
+    sb.write_string(core_bus::strip_null_fields(json::to_string(mid)))
+    sb.write_char(']')
+    sb.to_string()
   }
+}
+
+fn pack_read_items(entry : OpenedKeptEntry, key : Array[base_codec::Json], raw_items : String, arch : Array[Option[Bool]]) -> Option[Array[core_bus::TypedOpenedChat]] {
+  let (pm, r) = (pack_meta(entry, key), json::reader(raw_items))
+  match r.begin_array() { Ok(_) => (); Err(_) => return None }
+  let (out, meta_ok) : (Array[core_bus::TypedOpenedChat], Bool) = ([], pm.meta.length() == entry.asked.length())
+  while match r.next_element() { Ok(more) => more; Err(_) => return None } {
+    let i = out.length()
+    if i >= arch.length() { return None }
+    let kind = match r.peek() { Ok(k) => k; Err(_) => return None }
+    let item = match (meta_ok, kind) {
+      (_, json::ValueKind::Object) => match core_bus::TypedOpenedChat::read_json(r) { Ok(v) => v; Err(_) => return None }
+      (false, _) => return None
+      (true, _) => {
+        let (_, at, req) = entry.asked[i]
+        let (raw, led, raw_archived) = pm.meta[i]
+        let archived = arch[i].unwrap_or(raw_archived)
+        let (p_name, p_emoji, p_icon) = pm.places.get(at).unwrap_or((None, None, None))
+        let (exp_arch, exp_note, exp_led) = (if archived { Some(true) } else { None }, if archived { Some(pm.note) } else { None }, if led { Some(true) } else { None })
+        let (title, mid) = match kind {
+          json::ValueKind::Number => match r.read_int_in(0L, 0L, "Int") { Ok(_) => (raw, None); Err(_) => return None }
+          json::ValueKind::String => match r.read_string() { Ok(t) => (t, None); Err(_) => return None }
+          json::ValueKind::Array => {
+            match r.begin_array() { Ok(_) => (); Err(_) => return None }
+            if !match r.next_element() { Ok(b) => b; Err(_) => return None } { return None }
+            let t = if r.take_null() { raw } else { match r.read_string() { Ok(s) => s; Err(_) => return None } }
+            if !match r.next_element() { Ok(b) => b; Err(_) => return None } { return None }
+            match r.peek() { Ok(json::ValueKind::Object) => (); _ => return None }
+            let m = match OpenedPackMid::read_json(r) { Ok(v) => v; Err(_) => return None }
+            match r.end_array(2) { Ok(_) => (); Err(_) => return None }
+            (t, Some(m))
+          }
+          _ => return None
+        }
+        let m = mid.unwrap_or(OpenedPackMid::{ agents: None, mark: None, tone: None, state_text: None, state_lead: None, state_lead_text: None, state_rest: None, last: None, since: None })
+        core_bus::TypedOpenedChat::{
+          station: at, session: req, title, station_name: p_name, station_emoji: p_emoji, station_icon: p_icon,
+          agents: m.agents, mark: m.mark, tone: m.tone, state_text: m.state_text,
+          state_lead: m.state_lead, state_lead_text: m.state_lead_text, state_rest: m.state_rest,
+          last: m.last, archived: exp_arch, note: exp_note, led: exp_led, since: m.since,
+        }
+      }
+    }
+    out.push(item)
+  }
+  match json::finish(r, Ok(())) { Ok(_) if out.length() == arch.length() => Some(out); _ => None }
 }
 
 fn pack_dict(a : Array[base_codec::Json]) -> (Option[Array[base_codec::Json]], Array[base_codec::Json]) {
@@ -344,16 +413,15 @@ fn ClientCore::read_opened_pack(
     id: 0L, station, parent_key, opened_gen: self.db.table_generation("chat_opened") + store::chat_opened_delta_gen(self.db), raw_prefix: prev, chat_gen, moved_gen, workspace_gen,
     dirty: false, from_pack: true, dep_stations: stations, dep_station_auth: [], dep_targets: NamedFacts::new(),
     asked, places: Map::new(), items_by_idx: [], ranks_by_idx: [], dirty_targets: dirty,
-    items: [], items_json: base_codec::json_null(), typed_rows: None,
+    items: core_bus::Rows::of([]),
   }
   if self.pack_signature(entry, true) != Some(sql::col_text(row, 0)) { return None }
   let targets = match pack_parse(row, 3) { Some(a) => a; None => return None }
-  let items = match pack_parse(row, 4) { Some(a) => a; None => return None }
   let ranks = match pack_parse(row, 5) { Some(a) => a; None => return None }
-  if targets.length() != asked.length() || items.length() != asked.length() || ranks.length() != asked.length() { return None }
+  if targets.length() != asked.length() || ranks.length() != asked.length() { return None }
   let readable : Map[String, Bool] = Map::new()
   for auth in entry.dep_station_auth { readable.set(auth.0, auth.1) }
-  let decode = pack_items(entry, key, false)
+  let arch : Array[Option[Bool]] = []
   for i in 0..<asked.length() {
     let (_, at, req) = asked[i]
     let tk = at + "\u{1}" + req
@@ -375,11 +443,15 @@ fn ClientCore::read_opened_pack(
       let hit = match target { Some((id, _)) => Some(store::ChatNamed::{ id, archived, marked: false, json: None, title: None, thread: None, mine: false, creator: None }); None => None }
       entry.dep_targets.set(self.drawn_named_seq, tk, hit)
     }
-    match decode(i, target_archived, items[i]) { Some(item) => entry.items_by_idx.push(item); None => return None }
+    arch.push(target_archived)
     match ranks[i] {
       base_codec::Json::Num(n, _) if n >= 0.0 && n <= 4.0 && n == n.to_int().to_double() => entry.ranks_by_idx.push(n.to_int())
       _ => return None
     }
+  }
+  match pack_read_items(entry, key, sql::col_text(row, 4), arch) {
+    Some(items) => { for item in items { entry.items_by_idx.push(item) } }
+    None => return None
   }
   Some(entry)
 }
@@ -421,29 +493,9 @@ pub fn ClientCore::with_opened(
     if for_sub && active { self.schedule_chat_opened_check(station, row) }
     return result
   }
-  let (opened, opened_json) = self.chat_opened_cached(station, row, lang, draw=draw)
+  let opened = self.chat_opened_cached(station, row, lang, draw=draw)
   if for_sub && active { self.schedule_chat_opened_check(station, row) }
-  if opened.length() == 0 { return related }
-  let text = i18n::tr(lang, "core-views.opened", args=[("n", opened.length().to_string())])
-  let (_, _, _, parent_key) = self.opened_parent_keys(station, row, lang)
-  let entry_opt = if parent_key.length() > 0 { self.opened_kept.entries.get(parent_key) } else { None }
-  let typed_opened = match entry_opt {
-    Some(e) => match e.typed_rows {
-      Some((cached_j, rows)) if physical_equal(cached_j, opened_json) => rows
-      _ => {
-        let rows = decode_typed_opened(opened_json)
-        e.typed_rows = Some((opened_json, rows))
-        rows
-      }
-    }
-    None => decode_typed_opened(opened_json)
-  }
-  core_bus::TypedChatView::{ ..related, opened: typed_opened, opened_text: Some(text) }
-}
-
-fn decode_typed_opened(opened_json : base_codec::Json) -> core_bus::Rows[core_bus::TypedOpenedChat] {
-  match opened_json {
-    base_codec::Json::Arr(xs) => views::tv_decode_rows(xs)
-    _ => core_bus::Rows::of([])
-  }
+  if opened.items.length() == 0 { return related }
+  let text = i18n::tr(lang, "core-views.opened", args=[("n", opened.items.length().to_string())])
+  core_bus::TypedChatView::{ ..related, opened, opened_text: Some(text) }
 }

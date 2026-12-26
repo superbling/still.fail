@@ -50,6 +50,11 @@ struct BorrowedRecovery {
   // FB-44: profiles whose login was revoked after a refusal, mapped to the `quota.checkedAt` threshold
   // that a newer host/local reading must strictly exceed (or `0L` for local) before `ok` is accepted again.
   auth_revoked : Map[String, Int64]
+  // FB-279: profiles whose login was revoked after a real turn auth refusal (as opposed to a
+  // quota probe `signed_out` alone). Background/routine `check=ok` + `quota=ok` must not clear this
+  // or flip `check` back to `ok`; only real recovery (re-login / `told_anew` / credential update,
+  // a real turn succeeding, or an explicit user check/quota) clears it.
+  turn_auth_revoked : Map[String, Int64]
   // FB-44: borrowed profiles marked unavailable because their host could not lend (`markBorrowUnavailable`),
   // cleared once the host answers again.
   borrow_failed : Map[String, Bool]
@@ -69,6 +74,7 @@ fn BorrowedRecovery::new() -> BorrowedRecovery {
     lanes: Map::new(),
     in_flight_host: Map::new(),
     auth_revoked: Map::new(),
+    turn_auth_revoked: Map::new(),
     borrow_failed: Map::new(),
     recheck_prior: Map::new(),
     local_recheck: Map::new(),
@@ -104,6 +110,7 @@ fn ProfileDoor::submit_ask_job_with_id(self : ProfileDoor, req : PendingHostAsk)
     box: self.box,
     share: self.share,
     ask: token,
+    ws: match req.ask { Some(a) => a.viewer.workspace; None => "" },
   }))
   if !ok {
     if token > 0L { let _ = self.asks.remove(token) }
@@ -299,6 +306,7 @@ fn ProfileDoor::apply_host_said_core(
   coalesce~ : Bool = false,
   now_mono~ : Int64 = 0L,
   background~ : Bool = false,
+  told_anew~ : Bool = false,
 ) -> Result[(Bool, base_codec::Json), (Int, String)] {
   self.release_borrowed_host_slot(token)
   let _ = self.tokens.borrowed.lent_gate.rechecking_borrowed.remove(id)
@@ -324,11 +332,11 @@ fn ProfileDoor::apply_host_said_core(
     return Err((502, why))
   }
   let said = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
-  self.keep_host_status(db, id, said, as_check, explicit, unrestrict, now_ms, prev_check, prev_quota, deferred, now_mono, background~)
+  self.keep_host_status(db, id, said, as_check, explicit, unrestrict, now_ms, prev_check, prev_quota, deferred, now_mono, background~, told_anew~)
 }
 
 // A placement has no RPC token. It cannot complete or release a concurrent host ask.
-fn ProfileDoor::apply_placed_status(self : ProfileDoor, db : sql_db::Db, id : String, text : String, now_ms : Int64) -> Bool {
+fn ProfileDoor::apply_placed_status(self : ProfileDoor, db : sql_db::Db, id : String, text : String, now_ms : Int64, told_anew~ : Bool = false) -> Bool {
   if text == "" { return false }
   let said = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return false }
   let has_check = prop(said, "check") is Obj(_)
@@ -338,7 +346,7 @@ fn ProfileDoor::apply_placed_status(self : ProfileDoor, db : sql_db::Db, id : St
   // A failed flush keeps the old row for retry. Do not let it overwrite a newer snapshot.
   if self.tokens.status_writes.rows.contains(id) { return false }
   let (prev_check, prev_quota) = status_of(db, id)
-  let saved = self.keep_host_status(db, id, said, true, false, false, now_ms, prev_check, prev_quota, false, 0L)
+  let saved = self.keep_host_status(db, id, said, true, false, false, now_ms, prev_check, prev_quota, false, 0L, background=!told_anew, told_anew~)
   saved.is_ok() && has_check && has_quota
 }
 
@@ -356,6 +364,7 @@ fn ProfileDoor::keep_host_status(
   deferred : Bool,
   now_mono : Int64,
   background~ : Bool = false,
+  told_anew~ : Bool = false,
 ) -> Result[(Bool, base_codec::Json), (Int, String)] {
   let raw_check = match prop(said, "check") { Obj(f) => Some(base_codec::json_obj(f)); _ => None }
   let raw_quota = match prop(said, "quota") { Obj(f) => Some(base_codec::json_obj(f)); _ => None }
@@ -366,12 +375,16 @@ fn ProfileDoor::keep_host_status(
       let inc_q_state = match raw_quota { Some(q) => field(q, "state"); None => "" }
       let inc_q_at = match raw_quota { Some(q) => match prop(q, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }; None => 0L }
       let quota_unanswered = prop(said, "quotaUnanswered") is Bool(true)
-      if inc_c_state == "ok" && !quota_unanswered && (inc_q_state == "ok" || inc_q_state == "unsupported") && inc_q_at > revoked_at {
+      let bg_turn_guard = self.tokens.borrowed.turn_auth_revoked.contains(id) && background && !explicit && !told_anew
+      if !bg_turn_guard && inc_c_state == "ok" && !quota_unanswered && (inc_q_state == "ok" || inc_q_state == "unsupported") && inc_q_at > revoked_at {
         let _ = self.tokens.borrowed.auth_revoked.remove(id)
-        self.login_cooldown.clear(id)
+        let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
+        if explicit || told_anew {
+          self.login_cooldown.clear(id)
+        }
         raw_check
       } else if inc_c_state == "ok" {
-        // Old host still answering cached `ok` (or `quotaUnanswered` while already revoked): keep `login` standing.
+        // Old host still answering cached `ok` (or `quotaUnanswered`, or routine background `ok` after a real turn refusal): keep `login` standing.
         None
       } else {
         raw_check
@@ -495,7 +508,7 @@ fn ProfileDoor::handle_host_said(
   } else {
     ""
   }
-  match self.apply_host_said_core(db, token, id, as_check, text, why, ask.is_some(), offline_detail, clock_now_ms(w), coalesce=ask.is_none(), now_mono=now_mono, background~) {
+  match self.apply_host_said_core(db, token, id, as_check, text, why, ask.is_some(), offline_detail, clock_now_ms(w), coalesce=ask.is_none(), now_mono=now_mono, background~, told_anew~) {
     Ok((changed, out)) => {
       answer_json(ask, out)
       if told_anew && codex_copy(self.data, id) { let _ = self.ask_lent_anew(db, id) }

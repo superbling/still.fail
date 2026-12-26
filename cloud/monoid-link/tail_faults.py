@@ -24,6 +24,13 @@ from typing import Callable, TextIO
 
 ALLOW_KEYS = ("at", "route", "category", "id", "version", "schema_from", "schema_to")
 VAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+CLIENT_4XX_KEYS = frozenset(("method", "path", "status", "code"))
+CLIENT_4XX_METHODS = frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "UNKNOWN"))
+CLIENT_4XX_PATH_RE = re.compile(r"^(?:unknown|(?:/[A-Za-z0-9_{}.*-]+){1,8})$")
+CLIENT_4XX_CODE_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
+LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{16,}")
+LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{24,}")
 ALLOWED_OUTCOMES = (
     "ok",
     "exception",
@@ -62,6 +69,44 @@ def _find_balanced_end(text: str) -> int | None:
     return None
 
 
+def _parse_client_4xx(parts: list[str]) -> tuple[str, str, int, str] | None:
+    if len(parts) != 5:
+        return None
+    kv: dict[str, str] = {}
+    for tok in parts[1:]:
+        if "=" not in tok:
+            return None
+        k, v = tok.split("=", 1)
+        if k not in CLIENT_4XX_KEYS or k in kv:
+            return None
+        kv[k] = v
+    if kv.keys() != CLIENT_4XX_KEYS:
+        return None
+    method = kv["method"]
+    path = kv["path"]
+    status_raw = kv["status"]
+    code = kv["code"]
+    if method not in CLIENT_4XX_METHODS:
+        return None
+    if not re.fullmatch(r"4\d\d", status_raw):
+        return None
+    if not CLIENT_4XX_CODE_RE.fullmatch(code):
+        return None
+    if not CLIENT_4XX_PATH_RE.fullmatch(path):
+        return None
+    if UUID_RE.search(path) or LONG_HEX_RE.search(path) or LONG_TOKEN_RE.search(path):
+        return None
+    return (method, path, int(status_raw), code)
+
+
+def is_client_4xx_alert(status: int, code: str) -> bool:
+    return (
+        (status == 426 and code == "cli_too_old")
+        or (status == 400 and code == "join_proof_invalid")
+        or status == 401
+    )
+
+
 class FaultTailFilter:
     """Incremental parser for pretty-printed, single-line, or chunked JSON tail streams."""
 
@@ -74,6 +119,7 @@ class FaultTailFilter:
         self.faults = 0
         self.recovered = 0
         self.outcomes: dict[str, int] = {}
+        self.client_errors: dict[tuple[str, str, int, str], int] = {}
 
     def feed_bytes(self, data: bytes, final: bool = False) -> None:
         self.feed_text(self._utf8.decode(data, final=final), final=final)
@@ -121,7 +167,14 @@ class FaultTailFilter:
                 if not isinstance(m, str):
                     continue
                 parts = m.split()
-                if not parts or parts[0] not in ("monoid_link_fault", "monoid_link_recovered"):
+                if not parts:
+                    continue
+                if parts[0] == "monoid_link_4xx":
+                    parsed = _parse_client_4xx(parts)
+                    if parsed is not None:
+                        self.client_errors[parsed] = self.client_errors.get(parsed, 0) + 1
+                    continue
+                if parts[0] not in ("monoid_link_fault", "monoid_link_recovered"):
                     continue
                 kind = parts[0]
                 kv: dict[str, str] = {}
@@ -137,13 +190,29 @@ class FaultTailFilter:
                 else:
                     self.recovered += 1
 
+    def client_4xx_lines(self) -> list[str]:
+        rows = sorted(
+            self.client_errors.items(),
+            key=lambda item: (-item[1], item[0][2], item[0][1], item[0][3], item[0][0]),
+        )
+        alerts = [
+            f"4xx_alert {m} {p} {s} {c} × {n}"
+            for (m, p, s, c), n in rows
+            if is_client_4xx_alert(s, c)
+        ]
+        summary = [f"4xx {m} {p} {s} {c} × {n}" for (m, p, s, c), n in rows]
+        return alerts + summary
+
     def summary_line(self, duration_s: int) -> str:
         order = (*ALLOWED_OUTCOMES, "unknown")
         items = [f"{k}:{self.outcomes[k]}" for k in order if self.outcomes.get(k, 0) > 0]
         outcome_str = ",".join(items) if items else "none"
+        total_4xx = sum(self.client_errors.values())
+        total_alerts = sum(n for (_, _, s, c), n in self.client_errors.items() if is_client_4xx_alert(s, c))
         return (
             f"summary duration_s={duration_s} events={self.events} "
-            f"faults={self.faults} recovered={self.recovered} outcomes={outcome_str}"
+            f"faults={self.faults} recovered={self.recovered} "
+            f"client_4xx={total_4xx} client_4xx_alerts={total_alerts} outcomes={outcome_str}"
         )
 
 
@@ -216,6 +285,8 @@ def run_tail(duration_s: int, wrangler_bin: str, worker_name: str, out: TextIO |
     if time.monotonic() < deadline and rc not in (0, -signal.SIGTERM, None):
         raise RuntimeError(f"wrangler tail exited early with status {rc}")
     print(flt.summary_line(duration_s), file=stream, flush=True)
+    for line in flt.client_4xx_lines():
+        print(line, file=stream, flush=True)
     return 0
 
 

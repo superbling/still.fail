@@ -1,0 +1,112 @@
+import "base_codec"
+import "core_bus"
+import "session_state"
+
+fn tas_must(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("tabs_and_stamp failed: " + msg) }
+}
+
+fn tas_parse(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad json: " + e)
+  }
+}
+
+fn tas_agent(key : String, job_ids : Array[String]) -> core_bus::TypedChatAgent {
+  let jobs : Array[base_codec::Json] = []
+  for id in job_ids {
+    jobs.push(base_codec::json_obj([
+      ("id", base_codec::json_str(id)),
+      ("name", base_codec::json_str("n-" + id)),
+      ("state", base_codec::json_str("running")),
+    ]))
+  }
+  let raw = session_state::raw_session(base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("runtime", base_codec::json_str("claude")),
+    ("jobs", base_codec::json_arr(jobs)),
+  ]))
+  chat_agent_shown(raw, None, ChatReads::none(), lang="en").typed
+}
+
+fn tas_stamp_obj(at : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([("s", base_codec::json_obj([
+    ("at", at),
+    ("ago", base_codec::json_str("1m")),
+    ("full", base_codec::json_str("12:00")),
+    ("until", base_codec::json_str("2m")),
+    ("past", base_codec::json_bool(true)),
+  ]))])
+}
+
+test "tv_stamp_map decodes valid stamps directly and rejects missing, wrong-type or non-finite fields" {
+  let ok = tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":123.5,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"2m\",\"past\":true},\"b\":{\"at\":100,\"ago\":\"now\",\"full\":\"12:01\",\"until\":\"\",\"past\":false,\"extra\":1}}")))
+  match ok {
+    Some(fields) => {
+      tas_must(fields.items.length() == 2, "2 entries")
+      tas_must(fields.items[0].key == "a" && fields.items[0].stamp == core_bus::TypedStamp::{ at: 123.5, ago: "1m", full: "12:00", until: "2m", past: true }, "entry a")
+      tas_must(fields.items[1].key == "b" && fields.items[1].stamp == core_bus::TypedStamp::{ at: 100.0, ago: "now", full: "12:01", until: "", past: false }, "entry b int at + extra")
+    }
+    None => panic("expected Some")
+  }
+  match tv_stamp_map(Some(tas_parse("{}"))) {
+    Some(fields) => tas_must(fields.items.length() == 0, "empty obj ok")
+    None => panic("expected empty Some")
+  }
+  tas_must(tv_stamp_map(None) is None, "None")
+  tas_must(tv_stamp_map(Some(tas_parse("[]"))) is None, "array")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":null}"))) is None, "null entry")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":\"bad\"}"))) is None, "string entry")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":[]}"))) is None, "array entry")
+  // Missing each required field.
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":true}}"))) is None, "missing at")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"full\":\"12:00\",\"until\":\"\",\"past\":true}}"))) is None, "missing ago")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"until\":\"\",\"past\":true}}"))) is None, "missing full")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":\"12:00\",\"past\":true}}"))) is None, "missing until")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\"}}"))) is None, "missing past")
+  // Wrong types (including null) for each required field.
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":\"1\",\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":true}}"))) is None, "str at")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":null,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":true}}"))) is None, "null at")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":true,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":true}}"))) is None, "bool at")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":1,\"full\":\"12:00\",\"until\":\"\",\"past\":true}}"))) is None, "num ago")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":null,\"until\":\"\",\"past\":true}}"))) is None, "null full")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":false,\"past\":true}}"))) is None, "bool until")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":1}}"))) is None, "num past")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":\"true\"}}"))) is None, "str past")
+  tas_must(tv_stamp_map(Some(tas_parse("{\"a\":{\"at\":1,\"ago\":\"1m\",\"full\":\"12:00\",\"until\":\"\",\"past\":null}}"))) is None, "null past")
+  // Non-finite numbers.
+  tas_must(tv_stamp_map(Some(tas_stamp_obj(base_codec::Json::Num(0.0 / 0.0, "")))) is None, "NaN at")
+  tas_must(tv_stamp_map(Some(tas_stamp_obj(base_codec::Json::Num(1.0 / 0.0, "")))) is None, "+Inf at")
+  tas_must(tv_stamp_map(Some(tas_stamp_obj(base_codec::Json::Num(-1.0 / 0.0, "")))) is None, "-Inf at")
+}
+
+test "tabs_of_typed filters open and closed tabs directly from TypedChatAgent rows" {
+  let agents = [tas_agent("sess-a", ["j1", "j2"]), tas_agent("sess-b", ["j2", "j3"])].take_imm()
+  let kept = tas_parse("{\"tabs\":[\"jobs\",\"sess-a\",\"sess-gone\",\"service:j3\",\"service:j9\"],\"active\":\"sess-gone\",\"closed\":[{\"tabs\":[\"sess-b\"],\"at\":1}]}")
+  let t1 = tabs_of_typed(Some(kept), agents, false, None)
+  tas_must(t1.open.to_array() == ["jobs", "sess-a", "service:j3"], "open filters by session keys and job ids")
+  tas_must(t1.shown == Some("jobs"), "active filtered out falls back to first open")
+  tas_must(t1.auto is None, "auto None when chosen")
+  tas_must(t1.can_reopen == Some(true), "can_reopen when closed has known unopened tab")
+
+  let kept_active = tas_parse("{\"tabs\":[\"jobs\",\"service:j2\"],\"active\":\"service:j2\",\"closed\":[{\"tabs\":[\"sess-gone\",\"service:j2\"],\"at\":1}]}")
+  let t2 = tabs_of_typed(Some(kept_active), agents, false, None)
+  tas_must(t2.shown == Some("service:j2"), "active kept when open")
+  tas_must(t2.can_reopen is None, "no reopen when closed tabs are unknown or already open")
+
+  let empty_agents : ImmArray[core_bus::TypedChatAgent] = [].take_imm()
+  let t3 = tabs_of_typed(Some(kept), empty_agents, false, None)
+  tas_must(t3.open.to_array() == ["jobs", "sess-a", "sess-gone", "service:j3", "service:j9"], "empty agents keeps all tabs")
+  tas_must(t3.shown == Some("sess-gone"), "empty agents keeps active")
+  tas_must(t3.can_reopen == Some(true), "empty agents allows reopen")
+
+  let t4 = tabs_of_typed(None, agents, true, Some("sess-a"))
+  tas_must(t4.open.to_array() == ["sess-a"] && t4.shown == Some("sess-a") && t4.auto == Some(true) && t4.can_reopen is None, "auto opens session when no_chat")
+
+  let t5 = tabs_of_typed(Some(tas_parse("[]")), agents, false, Some("sess-a"))
+  tas_must(t5.open.to_array() == [] && t5.shown is None && t5.auto is None && t5.can_reopen is None, "non-obj kept without auto yields empty")
+
+  let t6 = tabs_of_typed(Some(tas_parse("{\"tabs\":[\"sess-gone\"]}")), agents, false, None)
+  tas_must(t6.open.to_array() == [] && t6.shown is None && t6.auto is None && t6.can_reopen is None, "all filtered out yields None shown")
+}

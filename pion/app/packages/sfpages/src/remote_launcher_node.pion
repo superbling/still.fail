@@ -334,16 +334,18 @@ fn remote_connect_first(m : RemoteMachines, address : String) -> String {
 /// What else is on station `address`, a line each under its line, in their order, by their keys (remote_connect_item's):
 /// its browser, what runs there to take over (`runs`; without, the devices on it alone, always: 远程's list says the
 /// rest under 已打开), the phones that wait (remote_waiting_phones), a new terminal; never what its line opens itself
-/// (remote_connect_first). Followed.
+/// (remote_connect_first), so its browser and a new terminal are left out while which of them that is waits for its
+/// answer: no line under it goes as it answers. Followed.
 fn remote_connect_rest(m : RemoteMachines, address : String, runs : Bool) -> Array[String] {
   let first = remote_connect_first(m, address)
+  let told = first != "" || collections::arr_all(m.says(address), sfbase::cap_settled)
   let out : Array[String] = []
-  if first != "browser" && remote_can_browse(m.src, address) { out.push("browser") }
+  if told && first != "browser" && remote_can_browse(m.src, address) { out.push("browser") }
   for r in remote_connect_views(m, address) {
     if runs || r.kind == "simulator" { out.push("v/" + r.key) }
   }
   for p in remote_waiting_phones(m.src, address) { out.push(p.key) }
-  if first != "terminal" && remote_can_term(m.src, address) { out.push("terminal") }
+  if told && first != "terminal" && remote_can_term(m.src, address) { out.push("terminal") }
   out
 }
 
@@ -361,12 +363,13 @@ fn remote_connect_of(m : RemoteMachines, address : String, runs : Bool) -> Remot
 /// then `on_pick` where something was opened; with nothing to open or its station not heard yet, said so with what to do.
 fn remote_connect_press(m : RemoteMachines, address : String, runs : Bool, unfold : () -> Unit, on_pick : () -> Unit) -> Unit {
   match signals::untracked(fn() { remote_connect_of(m, address, runs) }) {
-    .ConnectOpens(what) => {
-      remote_connect_open(m.src, address, what)
-      on_pick()
-    }
+    .ConnectOpens(what) => if remote_connect_open(m.src, address, what) { on_pick() }
     .ConnectUnfolds => unfold()
-    .ConnectWaits => remote_wait_said(m.src, address)
+    // (by the first of its answers that has not come)
+    .ConnectWaits =>
+    if collections::arr_find_first(signals::untracked(fn() { m.says(address) }), fn(st) { !sfbase::cap_settled(st) }) is Some(st) {
+      sfbase::station_wait_said(m.src, address, st)
+    }
     .ConnectNone => sfbase::toast_later(signals::untracked(fn() { remote_connect_why(m, address) }))
   }
 }
@@ -399,16 +402,19 @@ fn remote_connect_end_words(m : RemoteMachines, address : String, how : RemoteCo
 
 ///|
 /// What station `address` opens as `what` ("desktop": its display; "terminal": a new terminal; else its browser), as it
-/// is now.
-fn remote_connect_open(src : sfbase::Source, address : String, what : String) -> Unit {
+/// is now. Whether it was opened.
+fn remote_connect_open(src : sfbase::Source, address : String, what : String) -> Bool {
   match what {
-    "desktop" =>
-    match signals::untracked(fn() { remote_station_desktop(src, address) }) {
-      Some(sc) => sfbase::open_screen(address, settings::text(Some(sc), "id"), Some(settings::text(Some(sc), "title")))
-      Option::None => ()
+    "desktop" => {
+      guard signals::untracked(fn() { remote_station_desktop(src, address) }) is Some(sc) else { return false }
+      sfbase::open_screen(address, settings::text(Some(sc), "id"), Some(settings::text(Some(sc), "title")))
+      true
     }
-    "terminal" => if signals::untracked(fn() { remote_can_term(src, address) }) { sfbase::open_terminal(address, "new", "", "") }
-    _ => remote_new_browser_view(src, address)
+    "terminal" => {
+      sfbase::open_terminal(address, "new", "", "")
+      true
+    }
+    _ => remote_browser_view(src, address)
   }
 }
 
@@ -608,13 +614,13 @@ fn remote_connect_machine_node(row : view::View, src : sfbase::Source, m : Remot
 
 ///|
 /// One of what is on a machine, as a line under the machine's says it: its mark, its words, how it stands beside them,
-/// whether an agent or a sign-in holds it; opened by `open`.
+/// whether an agent or a sign-in holds it; opened by `open`, which says whether it was.
 struct RemoteConnectItem {
   icon : () -> String
   words : () -> String
   note : () -> String
   lit : () -> Bool
-  open : () -> Unit
+  open : () -> Bool
 }
 
 ///|
@@ -635,10 +641,9 @@ fn remote_connect_item(m : RemoteMachines, address : String, k : String) -> Remo
         note: fn() { collections::opt_map_or(now(), "", fn(v) { if v.status != "" { v.status } else if v.id.starts_with("android:") { "" } else { sf::t("web-pages.remote.runningBadge") } }) },
         lit: fn() { collections::opt_map_or(now(), false, fn(v) { v.agent || v.lit }) },
         open: fn() {
-          match signals::untracked(now) {
-            Some(v) => remote_row_open(m.src, v)
-            Option::None => ()
-          }
+          guard signals::untracked(now) is Some(v) else { return false }
+          remote_row_open(m.src, v)
+          true
         },
       }
     }
@@ -654,7 +659,8 @@ fn remote_connect_waiting(m : RemoteMachines, address : String, k : String) -> O
 
 ///|
 /// What else is on station `address` (`rest`: remote_connect_rest), a line each under its line in `body` (open), as far
-/// in as its name; each pressed, opened, then `on_pick`; a phone plugged into it that waits said, never pressed.
+/// in as its name; each pressed, opened, then `on_pick` where it was; a phone plugged into it that waits said, never
+/// pressed.
 fn remote_connect_items_node(body : view::View, m : RemoteMachines, address : String, rest : () -> Array[String], inset : Double, corner : () -> Double, on_pick : () -> Unit) -> Unit {
   let t = fn() { sf::theme() }
   let finger = signals::untracked(remote_key_finger)
@@ -665,10 +671,7 @@ fn remote_connect_items_node(body : view::View, m : RemoteMachines, address : St
       return
     }
     let it = remote_connect_item(m, address, k)
-    sf::action_box_node(r, fn() { m.name_of(address) + " " + (it.words)() }, fn(_) {
-      (it.open)()
-      on_pick()
-    }, fn(l) {
+    sf::action_box_node(r, fn() { m.name_of(address) + " " + (it.words)() }, fn(_) { if (it.open)() { on_pick() } }, fn(l) {
       l
       .row(.Is(true), loc="src/sfpages/remote_launcher_node.pion@stillfail")
       .lines_up(.Is(Some(.Middle)), loc="src/sfpages/remote_launcher_node.pion@stillfail")

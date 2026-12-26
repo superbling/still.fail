@@ -6,7 +6,8 @@
 // environment's mode, the value hidden. A refusal and a spent grant are refused. (No plain library is made or approved
 // any more, by either core: `plainMode` is always false, client/core-ts/src/views/vault.ts.)
 //
-//   node station/side/vault-e2e.ts         (from a worktree with `pnpm run build` done in station/, the iroh dev relay
+//   node scripts/native.ts run station-pion -- node station/side/vault-e2e.ts
+//                                           (from a worktree with `pnpm run build` done in station/, the iroh dev relay
 //                                            on :3340; PORT, default 8887, and PORT+1..+4 free; curl on PATH)
 //
 // It prints a line per check and a table at the end, and exits 1 if any check failed. Real processes and a real relay:
@@ -18,8 +19,8 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, wri
 import { createServer } from "node:https";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { makeCa, makeLeaf, pem } from "../src/secret-run/x509.ts";
 import { stationProgram } from "../test/node-engine.ts";
+import { makeCa, makeLeaf, pem } from "../test/support/secret-run/x509.ts";
 // The core, as the desktop app runs it (still.fail's Pion core in a process of its own, e2e/pion-core-driver.ts):
 // imported by its path at run time (see lock-e2e.ts).
 const CORE = "../../e2e/pion-core-driver.ts";
@@ -102,7 +103,7 @@ async function startHost(): Promise<number> {
 
 // The station trusts the test host's CA as a machine would a real host's (Node's extra roots): the proxy checks the
 // host's certificate on the way out.
-const env = () => ({ ...process.env, PATH: `${join(ROOT, "station/test/fake")}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram, STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), FAKE_DUMP: join(WORK, "claude.dump"), NODE_EXTRA_CA_CERTS: hostCaFile });
+const env = () => ({ ...process.env, PATH: `${join(ROOT, "station/test/fake")}:${process.env.PATH}`, STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_MESH_NATIVE: native("mesh"), STILLFAIL_RUNNER: native("runner"), FAKE_DUMP: join(WORK, "claude.dump"), NODE_EXTRA_CA_CERTS: hostCaFile });
 type Station = { name: string; data: string; id: string };
 function makeStation(name: string, enroll: string[]): Station {
   const dir = join(WORK, name);
@@ -179,6 +180,9 @@ function agent() {
   };
 }
 
+/// What the station told the agent beside its chat, once a line of it says `re` (what the fake claude was given to read).
+const told = (re: RegExp) => until(async () => readFileSync(join(WORK, "claude.dump.stdin"), "utf8").split("\n").findLast((l) => re.test(l)), `the agent told ${re}`);
+
 function stopStations() {
   try {
     execFileSync("pkill", ["-f", `${WORK}/`], { stdio: "ignore" });
@@ -213,11 +217,12 @@ async function main() {
   say("the vault: set up (alice's own vault made with it, on the station), a token open to agents for localhost only");
   const setup = await until(async () => owner.call("vault.setup", { workspace: ws }).catch((e) => (console.log("  setup:", e.code, e.message), null)), "vault.setup", 50);
   const vaultId = setup.made;
-  const put = await owner.call("vault.putItem", {
+  // (refused `vault_unknown` until the core read the vault it made back from the station)
+  const put = await until(async () => owner.call("vault.putItem", {
     workspace: ws, vault: vaultId,
     plain: { kind: "token", name: "Test host", fields: { value: TOKEN }, domains: [], notes: "" },
     listing: { name: "Test host", kind: "token", modes: ["proxy", "env"], hosts: ["localhost"], env: "GH_TOKEN" },
-  });
+  }).catch((e) => (console.log("  putItem:", e.code, e.message), null)), "vault.putItem", 50);
   check("set up: 24 recovery words, a vault, an item", `words ${String(setup.words ?? "").split(" ").length}; vault ${JSON.stringify(vaultId).slice(0, 40)}; item ${put.id}`, String(setup.words ?? "").split(" ").length === 24 && typeof put.id === "string");
   const db = new DatabaseSync(join(A.data, "stillfail.db"), { readOnly: true });
   const stored = (db.prepare("SELECT body FROM vault_items").all() as { body: string }[]).map((r) => r.body).join("\n");
@@ -238,8 +243,9 @@ async function main() {
   const asking = tool("secret_use", { item: "Test host", reason: "e2e: call the test host", command });
   const request = await until(async () => (await owner.call("vault.state", { workspace: ws })).requests?.find((r: any) => r.vault !== "plain"), "the request reaches the owner");
   await owner.call("vault.approve", { workspace: ws, request: request.id, scope: "once" });
-  const granted = await asking;
-  check("secret_use: asked, approved in the app, granted", `${granted.text.slice(0, 120)}…; the core asked the person: ${JSON.stringify(owner.asked.slice(-1))}`, /Granted/.test(granted.text) && owner.asked.length > 0);
+  const asked = await asking;
+  await told(new RegExp(`Granted: [^\n]*${request.id}`));
+  check("secret_use: asked, approved in the app, the agent told it is granted", `${asked.text.slice(0, 120)}…; the core asked the person: ${JSON.stringify(owner.asked.slice(-1))}`, asked.text.includes(request.id) && owner.asked.length > 0);
   const ran = await tool("secret_run", { grant: request.id, command });
   const want = sha(`Bearer ${TOKEN}`);
   check("by proxy: the host got the token; the agent saw neither it nor more than the placeholder", ran.text.trim().replace(/\n/g, " | "), ran.text.includes(`authorization-sha256=${want}`) && !ran.text.includes(TOKEN));
@@ -254,6 +260,7 @@ async function main() {
   const request2 = await until(async () => (await owner.call("vault.state", { workspace: ws })).requests?.[0], "the second request");
   await owner.call("vault.approve", { workspace: ws, request: request2.id, scope: "once" });
   await asking2;
+  await told(new RegExp(`Granted: [^\n]*${request2.id}`));
   const shown = await tool("secret_run", { grant: request2.id, command: 'printf "%s\\n" "$GH_TOKEN"; printf "%s" "$GH_TOKEN" | base64' });
   check("by env: the value and its base64 come back hidden", shown.text.replace(/\n/g, " | "), !shown.text.includes(TOKEN) && (shown.text.match(/\[已隐藏\]/g) ?? []).length === 2);
 
@@ -261,12 +268,14 @@ async function main() {
   const asking3 = tool("secret_use", { item: "Test host", reason: "e2e: refused", command });
   const request3 = await until(async () => (await owner.call("vault.state", { workspace: ws })).requests?.[0], "the third request");
   await owner.call("vault.deny", { workspace: ws, request: request3.id });
-  const refused = await asking3;
+  await asking3;
+  const refused = await told(new RegExp(`${request3.id}[^\n]*was refused`));
   const after = await tool("secret_run", { grant: request3.id, command });
-  check("a refusal: told so; its id is no grant", `${refused.text.slice(0, 80)}; secret_run: ${after.text.slice(0, 80)}`, /refused/.test(refused.text) && after.error);
+  check("a refusal: told so; its id is no grant", `${/The request for [^\n]*was refused\./.exec(refused)?.[0]}; secret_run: ${after.text.slice(0, 80)}`, after.error);
 
-  const audit = db.prepare("SELECT kind, detail FROM vault_audit ORDER BY rowid").all() as { kind: string; detail: string }[];
-  check("what was done, recorded without the value", audit.map((a) => a.kind).join(", "), audit.some((a) => a.kind === "granted") && audit.some((a) => a.kind === "denied") && audit.some((a) => a.kind === "use") && !JSON.stringify(audit).includes(TOKEN));
+  const kept = db.prepare("SELECT id, status, body FROM vault_requests").all() as { id: string; status: string; body: string }[];
+  const as = (r: { id: string }) => kept.find((k) => k.id === r.id)?.status;
+  check("what was asked and decided, kept without the value", [request, request2, request3].map(as).join(", "), as(request) === "granted" && as(request2) === "granted" && as(request3) === "denied" && !JSON.stringify(kept).includes(TOKEN));
   db.close();
 
   say("summary");

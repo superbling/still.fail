@@ -3,6 +3,7 @@
 // `tabs` says of them (`tabsOf`) and what `chat.tabs.*` keeps after a change (`changed`).
 
 import "base_codec"
+import "core_bus"
 
 /// At most this many closed batches are kept for reopening (`CLOSED_MAX`).
 pub let TABS_CLOSED_MAX : Int = 8
@@ -221,7 +222,7 @@ struct TabsNow {
   can_reopen : Bool
 }
 
-fn ct_now(kept : Option[base_codec::Json], agents : Array[base_codec::Json], no_chat : Bool, session : Option[String]) -> TabsNow {
+fn ct_now(kept : Option[base_codec::Json], has_agents : Bool, histories : Array[String], jobs : Array[String], no_chat : Bool, session : Option[String]) -> TabsNow {
   let chosen = match ct_get(kept, "tabs") {
     Some(base_codec::Json::Arr(_)) => if ct_is_obj(kept) { Some(ct_strings(ct_get(kept, "tabs"))) } else { None }
     _ => None
@@ -234,10 +235,9 @@ fn ct_now(kept : Option[base_codec::Json], agents : Array[base_codec::Json], no_
       None => []
     }
   }
-  let (histories, jobs) = ct_has(agents)
   let open : Array[String] = []
   for k in tabs {
-    if agents.length() == 0 || ct_known(k, histories, jobs) {
+    if !has_agents || ct_known(k, histories, jobs) {
       open.push(k)
     }
   }
@@ -252,7 +252,7 @@ fn ct_now(kept : Option[base_codec::Json], agents : Array[base_codec::Json], no_
   let mut can_reopen = false
   for b in ct_closed_of(kept) {
     for k in b.tabs {
-      if (agents.length() == 0 || ct_known(k, histories, jobs)) && !open.contains(k) {
+      if (!has_agents || ct_known(k, histories, jobs)) && !open.contains(k) {
         can_reopen = true
       }
     }
@@ -270,20 +270,24 @@ fn ct_strs_json(xs : Array[String]) -> base_codec::Json {
 
 /// `tabsOf`: the tabs a chat shows of those kept (`kept`, prefs `chatTabs`), the one in front, whether its agent's
 /// history was opened by itself (`auto`) and whether closed tabs can be opened again.
-pub fn tabs_of(kept : Option[base_codec::Json], agents : Array[base_codec::Json], no_chat : Bool, session : Option[String]) -> base_codec::Json {
-  let now = ct_now(kept, agents, no_chat, session)
-  let out : Array[(String, base_codec::Json)] = [("open", ct_strs_json(now.open))]
-  match now.shown {
-    Some(s) => out.push(("shown", base_codec::json_str(s)))
-    None => ()
+pub fn tabs_of_typed(kept : Option[base_codec::Json], agents : ImmArray[core_bus::TypedChatAgent], no_chat : Bool, session : Option[String]) -> core_bus::TypedChatTabs {
+  let histories : Array[String] = []
+  let jobs : Array[String] = []
+  for a in agents {
+    let k = a.session.key
+    if !histories.contains(k) { histories.push(k) }
+    for j in a.jobs.items {
+      let id = j.id
+      if !jobs.contains(id) { jobs.push(id) }
+    }
   }
-  if now.auto {
-    out.push(("auto", base_codec::json_bool(true)))
+  let now = ct_now(kept, agents.length() > 0, histories, jobs, no_chat, session)
+  core_bus::TypedChatTabs::{
+    open: core_bus::Rows::of(now.open),
+    shown: now.shown,
+    auto: if now.auto { Some(true) } else { None },
+    can_reopen: if now.can_reopen { Some(true) } else { None },
   }
-  if now.can_reopen {
-    out.push(("canReopen", base_codec::json_bool(true)))
-  }
-  base_codec::json_obj(out)
 }
 
 /// A change of a chat's tabs (`Change`): its action, the tab, whether the client shows tabs opened by themselves, the
@@ -357,7 +361,8 @@ fn ct_cat(a : Array[String], b : Array[String]) -> Array[String] {
 
 /// `changed`: what is kept after a change, from what the chat shows; none when nothing changes.
 pub fn tabs_changed(kept : Option[base_codec::Json], agents : Array[base_codec::Json], no_chat : Bool, session : Option[String], change : TabsChange) -> Option[base_codec::Json] {
-  let now = ct_now(kept, agents, no_chat, session)
+  let (histories, jobs) = ct_has(agents)
+  let now = ct_now(kept, agents.length() > 0, histories, jobs, no_chat, session)
   let open = if now.auto && !change.auto { [] } else { now.open }
   let shown : Option[String] = if now.auto && !change.auto { None } else { now.shown }
   let active = match ct_get(kept, "active") {
@@ -365,7 +370,6 @@ pub fn tabs_changed(kept : Option[base_codec::Json], agents : Array[base_codec::
     _ => None
   }
   let prev_closed = ct_closed_of(kept)
-  let (histories, jobs) = ct_has(agents)
   let tab = match change.tab {
     Some(t) => t
     None => ""

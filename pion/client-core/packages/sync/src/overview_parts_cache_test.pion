@@ -1,0 +1,66 @@
+// Verifies `OverviewFullShown` reuses single-pass typed `archiving`, `updates`, and `copies`
+// across `full_shown_station_overview` and `full_overview_part_view` without extra decorations,
+// and rejects non-finite `archiving` inputs.
+
+import "base_codec"
+import "core_bus"
+import "present"
+
+fn opc_parse(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad json: " + e)
+  }
+}
+
+test "full_shown_station_overview and full_overview_part_view share typed archiving/updates/copies" {
+  let now = [MM_MINUTE + 1000L]
+  let core = mm_core(now)
+  let st = ch_st("st1")
+  let extra =
+  ",\"archiving\":{\"days\":5,\"slackDays\":14,\"canEdit\":true,\"reviewed\":true}" +
+  ",\"updates\":[{\"id\":\"station\",\"name\":\"old\",\"installed\":true,\"version\":\"0.9.0\",\"latest\":\"1.0.0\",\"newer\":true,\"updatable\":true,\"state\":\"idle\"}]" +
+  ",\"copies\":{\"to\":10,\"manage\":true,\"chats\":4,\"empty\":false,\"keepers\":[],\"offers\":[],\"taking\":[],\"formerly\":[],\"backup\":{\"mode\":\"manual\",\"stations\":[],\"acceptOthers\":false,\"peers\":[],\"s3\":[{\"id\":\"s1\",\"name\":\"R2\",\"endpoint\":\"https://r2.example.com\",\"region\":\"auto\",\"bucket\":\"b\",\"prefix\":\"\",\"forcePathStyle\":false,\"includeTranscripts\":false,\"to\":10,\"at\":null,\"error\":null,\"reason\":null}]}}"
+  let raw_str = mm_overview(extra)
+  let raw = opc_parse(raw_str)
+  let raw_full = present::cj_with(
+    present::cj_with(
+      present::cj_with(
+        present::cj_with(raw, "permissions", opc_parse("{\"grants\":[{\"grant\":\"capture\",\"state\":\"granted\"}],\"request\":true,\"screen\":false}")),
+        "elevation",
+        opc_parse("{\"on\":true,\"elevated\":true,\"canElevate\":true,\"manage\":true}"),
+      ),
+      "screenService",
+      opc_parse("{\"on\":false,\"running\":false,\"available\":true,\"canChange\":true,\"manage\":true}"),
+    ),
+    "processes",
+    opc_parse("[{\"pgid\":123,\"startedAt\":1795442300000,\"runtime\":\"claude\",\"label\":\"Work\",\"rssMb\":256},{\"pgid\":124,\"startedAt\":1795442300001,\"runtime\":\"nova\",\"label\":\"Unknown\",\"rssMb\":10}]"),
+  )
+  let c = core.station_clock()
+  let entry = core.full_overview_entry(st, raw_full, c)
+  let before = core.overview_cache.overviews_decorated
+  let ov_opt = full_shown_station_overview(entry)
+  ch_must(core.overview_cache.overviews_decorated == before, "station overview reuses cached entry")
+  guard ov_opt is Some(ov) else { panic("expected Some station overview") }
+  guard ov.archiving is Some(a) && a.days == 5.0 && a.slack_days == 14.0 else { panic("archiving mismatch") }
+  ch_must(ov.updates.length() == 1 && ov.updates.items[0].name == "Station", "updates station renamed")
+  guard ov.copies is Some(cp) && cp.backup is Some(cb) && cb.s3.length() == 1 else { panic("copies mismatch") }
+  ch_must(cb.s3.items[0].at is None && cb.s3.items[0].error is None && cb.s3.items[0].reason is None, "s3 nulls preserved")
+  ch_must(cb.s3.items[0].force_path_style == Some(false) && cb.s3.items[0].include_transcripts == Some(false), "s3 explicit false preserved")
+  guard ov.permissions is Some(perm) && perm.grants.length() == 1 && perm.can_request else { panic("permissions mismatch") }
+  guard ov.elevation is Some(elev) && elev.on && elev.can_change else { panic("elevation mismatch") }
+  guard ov.screen_service is Some(ss) && !ss.on && ss.can_change else { panic("screenService mismatch") }
+  ch_must(ov.processes.length() == 1 && ov.processes.items[0].runtime == "claude" && ov.processes_text.contains("2"), "processes filtered and text kept")
+
+  for part in ["archiving", "updates", "copies"] {
+    let got = core.full_overview_part_view(st, raw_full, part, c)
+    let want = present::readable_station_part_view(raw_full, part, c)
+    ch_must(got == want, "part parity: " + part)
+    ch_must(core.overview_cache.overviews_decorated == before, "part reused single decoration: " + part)
+  }
+
+  let nan = base_codec::Json::Num(0.0 / 0.0, "")
+  let bad_arch = present::cj_with(raw, "archiving", base_codec::json_obj([("days", nan), ("slackDays", base_codec::json_int(7)), ("canEdit", base_codec::json_bool(true))]))
+  ch_must(core.full_overview_part_view(st, bad_arch, "archiving", c) is None, "NaN archiving yields None part view")
+  ch_must(present::readable_station_part_view(bad_arch, "archiving", c) is None, "NaN archiving rejected by readable_station_part_view")
+}

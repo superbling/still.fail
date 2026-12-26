@@ -1,0 +1,101 @@
+// A map several threads read at once and none changes: what a cache publishes. The names are those the standard library
+// is to give its own (`Map::take_imm`, `ImmMap`), so this file goes once that ships.
+//
+// It is made of a `Map` whose rows it copies, in that map's order, into sequences any thread may read: no look at it
+// takes a lock, so readers never wait for each other. A place is found by open addressing: `slots`, a power of two long
+// and at least half empty, says where in `keys` and `vals` a key stands, or -1.
+
+/// What may name a row: its hash spreads over the low 24 bits, more places than a cache here has.
+pub trait ImmKey {
+  imm_hash(self : Self) -> Int
+}
+
+pub impl ImmKey for Int64 {
+  fn imm_hash(self : Int64) -> Int {
+    let h = (self ^ (self >> 32)) * -7046029254386353131L
+    ((h >> 40) & 0xffffffL).to_int()
+  }
+}
+
+pub impl ImmKey for String {
+  fn imm_hash(self : String) -> Int {
+    let n = self.length()
+    let mut h = n * 16777619 ^ -2128831035
+    let mut i = 0
+    // (four at a time: one at a time, a chat's key costs more to hash than to find)
+    while i + 4 <= n {
+      let four = self.code_unit_at(i) | (self.code_unit_at(i + 1) << 8) | (self.code_unit_at(i + 2) << 16) | (self.code_unit_at(i + 3) << 24)
+      h = (h ^ four) * -1640531527
+      h = h ^ (h >> 15)
+      i = i + 4
+    }
+    while i < n {
+      h = (h ^ self.code_unit_at(i)) * 16777619
+      i = i + 1
+    }
+    (h ^ (h >> 13)) & 0xffffff
+  }
+}
+
+pub struct ImmMap[K, V] {
+  slots : ImmArray[Int]
+  keys : ImmArray[K]
+  vals : ImmArray[V]
+}
+
+/// `m` published, as it is now: what is written to `m` later is not in it.
+pub fn take_imm[K : Send + Eq + ImmKey, V : Send](m : Map[K, V]) -> ImmMap[K, V] {
+  let n = m.length()
+  let mut size = 8
+  while size < n * 2 { size = size * 2 }
+  let slots : Array[Int] = Array::make(size, -1)
+  let keys : Array[K] = Array::with_capacity(n)
+  let vals : Array[V] = Array::with_capacity(n)
+  for k in m.keys() {
+    let mut at = k.imm_hash() & (size - 1)
+    while slots[at] >= 0 { at = (at + 1) & (size - 1) }
+    slots[at] = keys.length()
+    keys.push(k)
+    vals.push(m[k])
+  }
+  ImmMap::{ slots: slots.take_imm(), keys: keys.take_imm(), vals: vals.take_imm() }
+}
+
+/// A published map with nothing in it.
+pub fn empty[K : Send + Eq + ImmKey, V : Send]() -> ImmMap[K, V] { ImmMap::{ slots: [-1], keys: [], vals: [] } }
+
+/// Where `key` stands in `keys`, or -1.
+fn ImmMap::place[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V], key : K) -> Int {
+  let last = self.slots.length() - 1
+  let mut at = key.imm_hash() & last
+  let mut row = self.slots[at]
+  while row >= 0 && self.keys[row] != key {
+    at = (at + 1) & last
+    row = self.slots[at]
+  }
+  row
+}
+
+pub fn ImmMap::get[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V], key : K) -> Option[V] {
+  let row = self.place(key)
+  if row < 0 { None } else { Some(self.vals[row]) }
+}
+
+pub fn ImmMap::contains[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V], key : K) -> Bool { self.place(key) >= 0 }
+
+pub fn ImmMap::length[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V]) -> Int { self.keys.length() }
+
+/// The keys, in the order of the map it was made of.
+pub fn ImmMap::keys[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V]) -> ImmArray[K] { self.keys }
+
+/// `f` told each key and value, in that order.
+pub fn ImmMap::each[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V], f : (K, V) -> Unit) -> Unit {
+  for i in 0..<self.keys.length() { f(self.keys[i], self.vals[i]) }
+}
+
+/// A map of the caller's own, in the same order, to change and publish again.
+pub fn ImmMap::to_map[K : Send + Eq + ImmKey, V : Send](self : ImmMap[K, V]) -> Map[K, V] {
+  let out : Map[K, V] = Map::with_capacity(self.keys.length())
+  self.each(fn(k, v) { out.set(k, v) })
+  out
+}

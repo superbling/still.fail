@@ -9,7 +9,7 @@ builds it in a job without secrets, and deploys it in one that has the Cloudflar
   somebody tried.
 - `deploy` takes only what the manifest names, under the names allowed here, and writes the Wrangler config from CONFIG.
   The source chooses no Worker, host, binding or log: `check-source` stops the build when its config is not CONFIG. It
-  does not loosen its page either: PAGE_HEADERS are the deployed ones, word for word.
+  must serve the exact page headers pinned here for the build in the manifest.
 - After a deployment every file is read back and compared with the bundle. The page holds people's keys, so whatever
   is added to it on the way (Cloudflare can rewrite a page of a zone) would read their chats.
 """
@@ -67,12 +67,17 @@ CONFIG: dict[str, Any] = {
 # Keys that only a deployment needs: the source may leave them out.
 ONLY_HERE = {"workers_dev", "preview_urls", "no_bundle"}
 
-# What the source's Worker says with each page. Code from elsewhere on it would read people's chats.
+# Keep the previous policy for rollback during the switch to the standalone page.
+PREVIOUS_CSP = (
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; "
+    f"connect-src 'self' wss://{HOST}; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; "
+    "base-uri 'self'; frame-ancestors 'none'"
+)
 PAGE_HEADERS = {
     "content-security-policy": (
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; "
-        f"connect-src 'self' wss://{HOST}; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; "
-        "base-uri 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; style-src 'self'; "
+        f"connect-src 'self' wss://{HOST}; img-src 'self' data:; font-src 'none'; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
     ),
     "strict-transport-security": "max-age=31536000",
     # The secret of a link is after `#`, which no browser sends. The rest of the address stays here too.
@@ -140,6 +145,19 @@ def unpacked(data: bytes) -> bytes:
     return subprocess.run(["node", "-e", script], input=data, env=env, capture_output=True, check=False).stdout
 
 
+def page_headers(files: dict[str, bytes]) -> dict[str, str]:
+    """Pick one policy from the manifest-checked files, never from a live response."""
+    name = "content-security-policy"
+    static = re.findall(rb"^[ \t]*content-security-policy:[ \t]*([^\r\n]*)", files.get("site/_headers", b""), re.I | re.M)
+    if len(static) != 1 or static[0] not in (PAGE_HEADERS[name].encode(), PREVIOUS_CSP.encode()):
+        fail("expected exactly one approved content-security-policy in site/_headers")
+    # Wrangler bundles the Worker's header pairs as string literals.
+    worker = re.findall(rb'\[\s*"content-security-policy"\s*,\s*"([^"]*)"\s*\]', files["worker/index.js"], re.I)
+    if worker != static:
+        fail("the Worker does not say content-security-policy as in site/_headers")
+    return {**PAGE_HEADERS, name: static[0].decode("ascii")}
+
+
 def read_bundle(root: Path, expected_manifest: str = "") -> Bundle:
     files = files_under(root)
     raw = files.pop("manifest.json", None)
@@ -168,7 +186,7 @@ def read_bundle(root: Path, expected_manifest: str = "") -> Bundle:
         # Browsers get the packed file, and people read the plain one.
         if rel.endswith(".br") and unpacked(data) != files.get(rel.removesuffix(".br")):
             fail(f"not the plain file, packed: {rel}")
-    for name, value in PAGE_HEADERS.items():
+    for name, value in page_headers(files).items():
         if value.encode() not in files["worker/index.js"]:
             fail(f"the Worker does not say {name}: {value}")
     return Bundle(commit, sha256(raw), files)
@@ -284,6 +302,8 @@ ANSWERS = (
 
 
 def site_checks(files: dict[str, bytes]) -> list[Callable[[], None]]:
+    expected_headers = page_headers(files)
+
     def answers(path: str, expected: int) -> Callable[[], None]:
         def check() -> None:
             status, _, body = get(SITE + path)
@@ -300,8 +320,8 @@ def site_checks(files: dict[str, bytes]) -> list[Callable[[], None]]:
             got = headers.get("content-encoding") or "identity"
             if status != 200 or got != encoding or body != data:
                 raise Wrong(f"{path} ({encoding}) answered {status} with {len(body)} bytes ({got}) that are not {rel}")
-            if rel in ("index.html", "join.html"):
-                for name, value in PAGE_HEADERS.items():
+            if path in ("/", "/join"):
+                for name, value in expected_headers.items():
                     if headers.get_all(name) != [value]:
                         raise Wrong(f"{path} has {name}: {headers.get_all(name)}, not {value}")
 

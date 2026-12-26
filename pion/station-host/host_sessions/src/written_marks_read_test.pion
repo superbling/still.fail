@@ -69,7 +69,7 @@ test "written marks read: read while the store was busy, and the station killed,
   // (Codex and Vibe may say that they read it before they answer the write: killed in between, no receipt of it was told)
   for case in [("codex", true), ("vibe", true), ("claude", true), ("codex", false), ("vibe", false)] {
     let (runtime, answered) = case
-    let (dir, db, before, _, line) = wo_steered("read-" + runtime, runtime)
+    let (dir, db, before, _, line) = wo_steered(w, "read-" + runtime, runtime)
     let s = Stuck::{ bin: bin, data: dir, runners: station_drivers::runners_dir(dir, "/"), id: "read-" + runtime, gate: "" }
     debug_assert(station_sys::mkdir_p(s.runners))
     let link = wl_start_on(w, s, s.id, wmr_agent(runtime, s, answered))
@@ -89,18 +89,18 @@ test "written marks read: read while the store was busy, and the station killed,
     link.leave(w)
     rs_wait("its socket is let go", fn() -> Bool { host_upkeep::runner_connected(pid) == Some(false) })
     let again = match wmr_attached(w, s, pid) { Ok(l) => l; Err(e) => panic(e) }
-    let (next, run) = if runtime == "claude" { wm_next(dir, db) } else { wo_next(dir, db, runtime) }
+    let (next, run) = if runtime == "claude" { wm_next(w, dir, db) } else { wo_next(w, dir, db, runtime) }
     // Busy still as the next one is told: that is no reason to give it again, only to note it later.
     let log : Array[String] = []
     let _ = station_store::try_now_db(db, fn() -> Result[Bool, sql_db::SqlError] { Ok(written_marks_told(db, next, WS_KEY, "t", again.marks, 2350L, fn(why : String) -> Unit { log.push(why) })) })
     debug_assert(log.length() == 1 && in_flight(run) == 1, runtime + ": owed, and under way: " + log.join("; ") + " of " + again.marks)
     debug_assert(other.exec("ROLLBACK").is_ok())
     other.close()
-    debug_assert(pt_deliver(db, next, WS_KEY, [], [], 2360L).is_ok() && !wmr_writes(run), runtime + ": not written again")
+    debug_assert(pt_deliver(w, db, next, WS_KEY, [], [], 2360L).is_ok() && !wmr_writes(run), runtime + ": not written again")
     let _ = settle_owed_acks(None, db, next, next.mono_ms(), all=true)
     debug_assert(dreg_stamp_of(db, WS_KEY, false, "unread words") == 2350L && in_flight(run) == 0, runtime + ": delivered")
     debug_assert(db.exec("UPDATE turns SET declared='final' WHERE id='t'").is_ok())
-    debug_assert(ws_ends(dir, db, next).length() == 0, runtime + ": given again as its turn ended")
+    debug_assert(ws_ends(w, dir, db, next).length() == 0, runtime + ": given again as its turn ended")
     again.leave(w)
     rs_wait("ended", fn() -> Bool { s.end_hard().is_ok() })
     s.end()
@@ -199,7 +199,7 @@ let WMR_REPLIES : String = "{\"type\":\"stream_event\",\"event\":{\"type\":\"mes
 test "written marks read: a reply shows what the turn began with as read, and no steer written since" (w : World) {
   station_sys::set_world(w)
   for asks in [false, true] {
-    let (dir, db, before, _, steer) = wo_steered("read-begun", "claude")
+    let (dir, db, before, _, steer) = wo_steered(w, "read-begun", "claude")
     // (delivered as it was written, but the store was busy then)
     dreg_insert_incoming(db, WS_KEY, false, 101, "opening words", 2005L)
     let n = match db.first("SELECT d.thread, d.n FROM deliveries d JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE e.text='opening words'", []) { Ok(Some(r)) => InputMark::{ letter: false, thread: sql_db::row_val(r, "thread"), n: sql_db::row_val(r, "n") }; _ => panic("no opening") }
@@ -207,13 +207,16 @@ test "written marks read: a reply shows what the turn began with as read, and no
     let says = if asks { [WMR_REPLIES, "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"}"] } else { [WMR_REPLIES] }
     let marks = wmr_begun(w, opening, steer, says)
     let _ = before
-    let (next, run) = wm_next(dir, db)
+    let (next, run) = wm_next(w, dir, db)
     let _ = written_marks_told(db, next, WS_KEY, "t", marks, 2350L, wm_log)
     debug_assert(dreg_stamp_of(db, WS_KEY, false, "opening words") == 2350L, "read: " + marks)
     debug_assert(dreg_stamp_of(db, WS_KEY, false, "unread words") == (if asks { 2350L } else { -1L }), "read only once it asked its model again: " + marks)
-    debug_assert(in_flight(run) == (if asks { 0 } else { 1 }) && pt_deliver(db, next, WS_KEY, [], [], 2360L).is_ok() && !wmr_writes(run), "not written again while its process holds it")
+    let mut waits = ""
+    for t in taken_of(wm_taken(run)).unwrap_or([]) { if t.seq > 0 { waits = waits + t.id } }
+    debug_assert(waits == (if asks { "" } else { wm_kept(db).0 }), "its thread waits for the one never read alone: " + marks)
+    debug_assert(in_flight(run) == (if asks { 0 } else { 1 }) && pt_deliver(w, db, next, WS_KEY, [], [], 2360L).is_ok() && !wmr_writes(run), "not written again while its process holds it")
     debug_assert(db.exec("UPDATE turns SET declared='final' WHERE id='t'").is_ok())
-    let started = ws_ends(dir, db, next)
+    let started = ws_ends(w, dir, db, next)
     debug_assert(started.length() == (if asks { 0 } else { 1 }) && !started.join("").contains("opening words"), "what began the turn is given once")
     if !asks { debug_assert(started[0].contains("unread words"), "a steer never read is given again") }
     ws_close(dir, db)

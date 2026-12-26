@@ -13,65 +13,101 @@ test "loose parts: the second they get is counted from when they were told to st
 test "loose parts: all ended, nothing is left and the scope is joined" (w : World) {
   let t = host_mesh::ShutdownTracker::new(prefix="loose")
   let ended = AtomicInt::new(0)
-  let mut left = false
-  with_loose(w, fn() -> Array[String] { t.still_running() }, fn(loose : LooseParts) -> Unit {
-    let stop : Channel[Unit] = Channel::new(1)
-    for _ in 0..<3 {
-      spawn(loose.parts, fn() -> Unit { t.enter("part"); let _ = stop.recv(); let _ = ended.fetch_add(1); t.leave("part") })
-    }
-    stop.close()
-    loose.told()
-  }, fn(_names : Array[String], _ms : Int64) -> Unit { left = true })
-  debug_assert(!left && ended.load() == 3, "each joined: " + ended.load().to_string())
+  let left = AtomicInt::new(0)
+  let overdue : Channel[(ImmArray[String], Int64)] = Channel::new(1)
+  scope(w, fn(obs : Scope) -> Unit {
+    spawn(obs, fn() -> Unit { if overdue.recv() is Some(_) { left.store(1) } })
+    with_loose_watch(w, t, fn(loose : Scope, loose_told : LooseTold) -> Unit {
+      let stop : Channel[Unit] = Channel::new(1)
+      for _ in 0..<3 {
+        spawn(loose, fn() -> Unit { t.enter("part"); let _ = stop.recv(); let _ = ended.fetch_add(1); t.leave("part") })
+      }
+      stop.close()
+      loose_told.told()
+    }, overdue)
+  })
+  debug_assert(left.load() == 0 && ended.load() == 3, "each joined: " + ended.load().to_string())
 }
 
 test "loose parts: ended while the others were joined for longer than their second, none is taken for one that hangs" (w : World) {
   let t = host_mesh::ShutdownTracker::new(prefix="loose")
-  let mut left = false
-  with_loose(w, fn() -> Array[String] { t.still_running() }, fn(loose : LooseParts) -> Unit {
-    let ended : Channel[Unit] = Channel::new(1)
-    spawn(loose.parts, fn() -> Unit { t.enter("part"); t.leave("part"); ended.close() })
-    let _ = ended.recv()
-    // (told to stop long before now)
-    let _ = loose.told_us.lock()
-    loose.told_us.set(1L)
-    loose.told_us.unlock()
-  }, fn(_names : Array[String], _ms : Int64) -> Unit { left = true })
-  debug_assert(!left, "its scope's end waited for")
+  let left = AtomicInt::new(0)
+  let overdue : Channel[(ImmArray[String], Int64)] = Channel::new(1)
+  scope(w, fn(obs : Scope) -> Unit {
+    spawn(obs, fn() -> Unit { if overdue.recv() is Some(_) { left.store(1) } })
+    with_loose_watch(w, t, fn(loose : Scope, loose_told : LooseTold) -> Unit {
+      let ended : Channel[Unit] = Channel::new(1)
+      spawn(loose, fn() -> Unit { t.enter("part"); t.leave("part"); ended.close() })
+      let _ = ended.recv()
+      // (told to stop long before now)
+      let _ = loose_told.told_us.lock()
+      loose_told.told_us.set(1L)
+      loose_told.told_us.unlock()
+    }, overdue)
+  })
+  debug_assert(left.load() == 0, "its scope's end waited for")
 }
 
 test "loose parts: one that hangs is left by its name, and only once `body` is over" (w : World) {
   let t = host_mesh::ShutdownTracker::new(prefix="loose")
   let hang : Channel[Unit] = Channel::new(1)
-  let said : Array[String] = []
-  let mut over = false
-  let mut ms = -1L
-  with_loose(w, fn() -> Array[String] { t.still_running() }, fn(loose : LooseParts) -> Unit {
-    let up : Channel[Unit] = Channel::new(1)
-    spawn(loose.parts, fn() -> Unit { t.enter("hangs"); up.close(); let _ = hang.recv(); t.leave("hangs") })
-    let _ = up.recv()
-    loose.told()
-    over = true
-  }, fn(names : Array[String], elapsed : Int64) -> Unit {
-    debug_assert(over, "the parts that must end were joined first")
-    for n in names { said.push(n) }
-    ms = elapsed
-    // (production ends the process here; the test lets it go)
-    hang.close()
-  }, most_ms=30L)
-  debug_assert(said == ["hangs"], "named: " + said.join(","))
-  debug_assert(ms >= 30L, "not before its time: " + ms.to_string())
+  let over = AtomicInt::new(0)
+  let said : Mutex[Array[String]] = Mutex::new([])
+  let ms : Mutex[Int64] = Mutex::new(-1L)
+  let overdue : Channel[(ImmArray[String], Int64)] = Channel::new(1)
+  scope(w, fn(obs : Scope) -> Unit {
+    spawn(obs, fn() -> Unit {
+      match overdue.recv() {
+        Some((names, elapsed)) => {
+          debug_assert(over.load() == 1, "the parts that must end were joined first")
+          said.with_lock(fn(s) { for n in names { s.push(n) } })
+          let _ = ms.lock()
+          ms.set(elapsed)
+          ms.unlock()
+          // (production ends the process here; the test lets it go)
+          hang.close()
+        }
+        None => ()
+      }
+    })
+    with_loose_watch(w, t, fn(loose : Scope, loose_told : LooseTold) -> Unit {
+      let up : Channel[Unit] = Channel::new(1)
+      spawn(loose, fn() -> Unit { t.enter("hangs"); up.close(); let _ = hang.recv(); t.leave("hangs") })
+      let _ = up.recv()
+      loose_told.told()
+      over.store(1)
+    }, overdue, most_ms=30L)
+  })
+  let got : Array[String] = []
+  said.with_lock(fn(s) { for n in s { got.push(n) } })
+  let got_ms = ms.lock()
+  ms.unlock()
+  debug_assert(got == ["hangs"], "named: " + got.join(","))
+  debug_assert(got_ms >= 30L, "not before its time: " + got_ms.to_string())
 }
 
 test "loose parts: a part being joined may still start one, which is waited for too" (w : World) {
   let t = host_mesh::ShutdownTracker::new(prefix="loose")
   let ran = AtomicInt::new(0)
-  let mut left = false
-  with_loose(w, fn() -> Array[String] { t.still_running() }, fn(loose : LooseParts) -> Unit {
-    scope(w, fn(owners : Scope) -> Unit {
-      loose.told()
-      spawn(owners, fn() -> Unit { spawn(loose.parts, fn() -> Unit { t.enter("late"); ran.store(1); t.leave("late") }) })
-    })
-  }, fn(_names : Array[String], _ms : Int64) -> Unit { left = true })
-  debug_assert(!left && ran.load() == 1, "it ran and was joined")
+  let left = AtomicInt::new(0)
+  let overdue : Channel[(ImmArray[String], Int64)] = Channel::new(1)
+  scope(w, fn(obs : Scope) -> Unit {
+    spawn(obs, fn() -> Unit { if overdue.recv() is Some(_) { left.store(1) } })
+    with_loose_watch(w, t, fn(loose : Scope, loose_told : LooseTold) -> Unit {
+      let late : Channel[Unit] = Channel::new(1)
+      spawn(loose, fn() -> Unit {
+        scope(w, fn(inner : Scope) -> Unit {
+          while late.recv() is Some(_) {
+            spawn(inner, fn() -> Unit { t.enter("late"); ran.store(1); t.leave("late") })
+          }
+        })
+      })
+      scope(w, fn(owners : Scope) -> Unit {
+        loose_told.told()
+        spawn(owners, fn() -> Unit { let _ = late.send(()) })
+      })
+      late.close()
+    }, overdue)
+  })
+  debug_assert(left.load() == 0 && ran.load() == 1, "it ran and was joined")
 }

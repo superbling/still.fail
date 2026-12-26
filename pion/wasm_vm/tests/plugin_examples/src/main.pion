@@ -96,8 +96,13 @@ fn Run::load(self : Run, name : String, manifest : proto::Manifest) -> Guest {
     Ok(b) => b
     Err(e) => panic(e)
   }
+  let base_cfg = if manifest.contributes.provider == Some("runtime") {
+    wasm_vm::WasmConfig::sandbox_16mib()
+  } else {
+    wasm_vm::WasmConfig::sandbox_4mib()
+  }
   let cfg = wasm_vm::WasmConfig::{
-    ..wasm_vm::WasmConfig::sandbox_4mib(),
+    ..base_cfg,
     max_pages: manifest.limits.max_memory_pages,
     initial_fuel: manifest.limits.fuel_per_call,
   }
@@ -374,6 +379,167 @@ fn Run::connect(self : Run) -> Unit {
   self.ck(down.open_conns().length() == 0 && down.pending_timers() == 1, name + ": still down, one timer")
 }
 
+fn Run::runtime_acp(self : Run) -> Unit {
+  let name = "runtime_acp_demo"
+  let text = self.manifest(name)
+  let manifest = match proto::parse_manifest(text) {
+    Ok(m) => m
+    Err(_) => panic(name + ": manifest.json is not valid")
+  }
+  let g = self.load(name, manifest)
+  let open_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s1\",\"cwd\":\"/w\",\"model\":\"m\",\"mcpServers\":[],\"nowMs\":1,\"config\":{},\"hostApi\":\"v1alpha1\",\"capabilities\":[\"runtime.io\",\"runtime.emit\"]}"))
+  match open_r {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) => self.ck(data.contains("\"method\":\"initialize\"") && data.contains("\"id\":\"init\""), name + ": open writes initialize")
+      _ => self.ck(false, name + ": open effect")
+    }
+    _ => self.ck(false, name + ": open result")
+  }
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) => self.ck(data.contains("\"method\":\"session/new\"") && data.contains("\"id\":\"open\""), name + ": init reply writes session/new")
+      _ => self.ck(false, name + ": session/new effect")
+    }
+    _ => self.ck(false, name + ": init reply result")
+  }
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"acp-1\"}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => self.ck(proto::jstr_or(ev, "type", "") == "session.ready" && proto::jstr_or(ev, "runtimeSessionId", "") == "acp-1", name + ": session.ready")
+      _ => self.ck(false, name + ": session.ready effect")
+    }
+    _ => self.ck(false, name + ": open reply result")
+  }
+  let turn_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"input\":\"hi\",\"nowMs\":2,\"config\":{}}"))
+  self.ck(turn_r is Ok(proto::InvokeResult::Pending(_, "")), name + ": turn_start")
+  let before_batch = g.invokes
+  let batch = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"a\"}}}}\n" +
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"read_file\"}}}\n" +
+  "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"usage_update\",\"inputTokens\":1,\"outputTokens\":2}}}"
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_BATCH, batch)) {
+    Ok(proto::InvokeResult::Pending(es, "")) => self.ck(es.length() == 3 && g.invokes == before_batch + 1, name + ": batch in one invoke")
+    _ => self.ck(false, name + ": batch result")
+  }
+  let fuel_before = g.fuel
+  let blob_raw = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"status\":\"completed\",\"rawOutput\":\"$monoid_blob:0123456789abcdef:0$\"}}}"
+  let blob_ans = g.invoke(proto::OP_RUNTIME_CHUNK_RAW, blob_raw)
+  let blob_fuel = fuel_before - g.inst.fuel_remaining()
+  self.ck(blob_fuel < 500000L, name + ": placeholder raw fuel " + blob_fuel.to_string())
+  match proto::parse_result(blob_ans) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      self.ck(proto::jstr_or(ev, "name", "") == "read_file" && proto::jstr_or(ev, "output", "") == "$monoid_blob:0123456789abcdef:0$", name + ": preserves linear-memory tool name and placeholder")
+      _ => self.ck(false, name + ": tool_result effect")
+    }
+    _ => self.ck(false, name + ": tool_result result")
+  }
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"ok-1\"}]}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) => self.ck(es.length() == 2, name + ": request_permission replies and emits")
+    _ => self.ck(false, name + ": request_permission result")
+  }
+  let cancel_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_CANCEL, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"nowMs\":3,\"config\":{}}"))
+  self.ck(cancel_r is Ok(proto::InvokeResult::Pending(_, "")), name + ": cancel")
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_RAW, "{\"jsonrpc\":\"2.0\",\"id\":\"prompt:t1\",\"result\":{\"stopReason\":\"end_turn\"}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => self.ck(proto::jstr_or(ev, "type", "") == "turn.ended" && proto::jstr_or(ev, "stopReason", "") == "end_turn", name + ": prompt reply ends turn")
+      _ => self.ck(false, name + ": turn.ended effect")
+    }
+    _ => self.ck(false, name + ": prompt reply result")
+  }
+  let close_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_CLOSE, "{\"sessionId\":\"s1\",\"nowMs\":4,\"config\":{}}"))
+  self.ck(close_r is Ok(proto::InvokeResult::Done(_)), name + ": close")
+  self.ck(g.inst.memory_size() <= manifest.limits.max_memory_pages * 65536L, name + ": memory within 16 MiB")
+  self.ck(g.inst.release_memory() is Ok(_), name + ": release_memory ok")
+  self.ck(g.inst.memory_size() == 0L, name + ": memory released")
+  self.said(name, g)
+}
+
+fn Run::runtime_http_sse(self : Run) -> Unit {
+  let name = "runtime_http_sse_demo"
+  let text = self.manifest(name)
+  let manifest = match proto::parse_manifest(text) {
+    Ok(m) => m
+    Err(_) => panic(name + ": manifest.json is not valid")
+  }
+  let g = self.load(name, manifest)
+  let open_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s1\",\"cwd\":\"/w\",\"model\":\"demo-m\",\"nowMs\":1,\"config\":{\"endpoint\":\"https://runtime.example.com/v1/stream\",\"secretRef\":\"api_key\"},\"hostApi\":\"v1alpha1\",\"capabilities\":[\"net.http\",\"timer\",\"runtime.http_stream\",\"runtime.emit\"]}"))
+  match open_r {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => self.ck(proto::jstr_or(ev, "type", "") == "session.ready" && proto::jstr_or(ev, "runtimeSessionId", "") == "s1", name + ": session.ready")
+      _ => self.ck(false, name + ": open effect")
+    }
+    _ => self.ck(false, name + ": open result")
+  }
+  let turn_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"input\":\"hi\",\"nowMs\":2,\"config\":{}}"))
+  match turn_r {
+    Ok(proto::InvokeResult::Pending(es, st)) => {
+      self.ck(st == "runtime:open_stream:t1", name + ": turn_start state")
+      match es[0] {
+        proto::Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", _, body, "api_key", _) =>
+        self.ck(body.contains("\"turnId\":\"t1\""), name + ": stream open body")
+        _ => self.ck(false, name + ": stream open effect")
+      }
+    }
+    _ => self.ck(false, name + ": turn_start result")
+  }
+  let opened = proto::json_text(proto::async_request_json("runtime:open_stream:t1", [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 11L, 200, [])], 3L))
+  self.ck(proto::parse_result(g.invoke(proto::OP_ASYNC_COMPLETE, opened)) is Ok(proto::InvokeResult::Done(_)), name + ": stream opened")
+  let batch = "thinking.delta\t{\"text\":\"plan\"}\ntext.delta\t{\"text\":\"ok\"}\ntool.start\t{\"callId\":\"c1\",\"name\":\"read\",\"args\":{}}\nusage\t{\"inputTokens\":2,\"outputTokens\":4}"
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_BATCH, batch)) {
+    Ok(proto::InvokeResult::Pending(es, "")) => self.ck(es.length() == 4, name + ": batch 4 events")
+    _ => self.ck(false, name + ": batch result")
+  }
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CHUNK_RAW, "tool.end\t{\"callId\":\"c1\",\"isError\":false,\"output\":\"$monoid_blob:0123456789abcdef:0$\"}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => self.ck(proto::jstr_or(ev, "output", "") == "$monoid_blob:0123456789abcdef:0$", name + ": blob preserved")
+      _ => self.ck(false, name + ": blob emit")
+    }
+    _ => self.ck(false, name + ": blob raw result")
+  }
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_CANCEL, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"nowMs\":4,\"config\":{}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) => self.ck(es.length() == 2 && es[0] is proto::Effect::RuntimeHttpStreamClose(1L, 11L), name + ": cancel closes stream")
+    _ => self.ck(false, name + ": cancel result")
+  }
+  // Normal EOF after reopening a turn (with at least one turn event emitted first)
+  let _ = g.invoke(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t2\",\"input\":\"hi\",\"nowMs\":5,\"config\":{}}")
+  let opened2 = proto::json_text(proto::async_request_json("runtime:open_stream:t2", [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 12L, 200, [])], 6L))
+  let _ = g.invoke(proto::OP_ASYNC_COMPLETE, opened2)
+  let _ = g.invoke(proto::OP_RUNTIME_CHUNK_RAW, "text.delta\t{\"text\":\"done\"}")
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_STREAM_EOF, "{\"sessionId\":\"s1\",\"stream\":12,\"nowMs\":7,\"config\":{}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => self.ck(proto::jstr_or(ev, "type", "") == "turn.ended" && proto::jstr_or(ev, "stopReason", "") == "end_turn", name + ": eof ends turn")
+      _ => self.ck(false, name + ": eof emit")
+    }
+    _ => self.ck(false, name + ": eof result")
+  }
+  // 0-event clean EOF emits empty_stream error + turn.ended("error")
+  let _ = g.invoke(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t3\",\"input\":\"hi\",\"nowMs\":8,\"config\":{}}")
+  let opened3 = proto::json_text(proto::async_request_json("runtime:open_stream:t3", [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 13L, 200, [])], 9L))
+  let _ = g.invoke(proto::OP_ASYNC_COMPLETE, opened3)
+  match proto::parse_result(g.invoke(proto::OP_RUNTIME_STREAM_EOF, "{\"sessionId\":\"s1\",\"stream\":13,\"nowMs\":10,\"config\":{}}")) {
+    Ok(proto::InvokeResult::Pending(es, "")) =>
+    match (es.length() == 2, es[0], es[1]) {
+      (true, proto::Effect::RuntimeEmit(_, e0), proto::Effect::RuntimeEmit(_, e1)) =>
+      self.ck(proto::jstr_or(e0, "code", "") == "empty_stream" && proto::jstr_or(e1, "stopReason", "") == "error", name + ": 0-event eof errors")
+      _ => self.ck(false, name + ": 0-event eof emits")
+    }
+    _ => self.ck(false, name + ": 0-event eof result")
+  }
+  let close_r = proto::parse_result(g.invoke(proto::OP_RUNTIME_CLOSE, "{\"sessionId\":\"s1\",\"nowMs\":8,\"config\":{}}"))
+  self.ck(close_r is Ok(proto::InvokeResult::Done(_)), name + ": close")
+  self.ck(g.inst.memory_size() <= manifest.limits.max_memory_pages * 65536L, name + ": memory within 16 MiB")
+  self.ck(g.inst.release_memory() is Ok(_), name + ": release_memory ok")
+  self.ck(g.inst.memory_size() == 0L, name + ": memory released")
+  self.said(name, g)
+}
+
 fn main(world : World) -> Int {
   let argv = world_args(world)
   if argv.length() != 3 {
@@ -384,6 +550,8 @@ fn main(world : World) -> Int {
   run.sched()
   run.tool()
   run.connect()
+  run.runtime_acp()
+  run.runtime_http_sse()
   for f in run.failures {
     io_println(world, "FAIL\t" + f)
   }

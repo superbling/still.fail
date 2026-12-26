@@ -1,0 +1,81 @@
+// The accounts a person keeps a chat to (pinned to one, or a list), as it comes back to the station they were chosen on
+// (cross_station_handoff_chat_target.pion). They are that station's own accounts, so they never go with the chat: its
+// row there keeps them while it is away, and they bind who may run it there again.
+import "base_codec"
+import "sql_db"
+import "station_drivers"
+
+/// What a refusal says, after its base, where the accounts the chat is kept to there are why.
+let HANDOFF_KEPT_THERE : String = "this chat is kept to chosen accounts there"
+
+/// The accounts the chat of `prev` (its row as it left, `prevSession`) is kept to: its one where pinned, else its list;
+/// none: any.
+fn handoff_kept_to(prev : base_codec::Json) -> Array[String] {
+  let own = field(prev, "profile")
+  if handoff_was_pinned(prev) && own != "" { [own] } else { json_profiles(prop(prev, "profiles")).unwrap_or([]) }
+}
+
+fn handoff_was_pinned(prev : base_codec::Json) -> Bool {
+  match prop(prev, "profile_pinned") { Num(n, _) => n != 0.0; _ => false }
+}
+
+/// The list to put back as a hand-over is called off. A record from before does not say it: what the row says stands,
+/// never taken as none (`None`: neither says one, so the pin alone does).
+fn handoff_kept_list(t : sql_db::Db, key : String, prev : base_codec::Json) -> Result[Option[Option[Array[String]]], sql_db::SqlError] {
+  match base_codec::json_get(prev, "profiles") {
+    Some(v) => Ok(Some(json_profiles(v)))
+    None => match t.first("SELECT profiles FROM sessions WHERE key=?1", [base_codec::json_str(key)])? {
+      Some(r) => match json_profiles(sql_db::row_val(r, "profiles")) { Some(ids) => Ok(Some(Some(ids))); None => Ok(None) }
+      None => Ok(None)
+    }
+  }
+}
+
+/// `error`, a refusal of `handoff_admit_local` over accounts, saying that those the chat is kept to are why.
+fn handoff_kept_refusal(error : String) -> String {
+  for base in [NO_ACCOUNT_THERE, NO_SUBSCRIPTION_THERE] {
+    if error.starts_with(base + ": ") { return base + ": " + HANDOFF_KEPT_THERE + "; " + error.slice(base.length() + 2, error.length()) }
+  }
+  error
+}
+
+/// What of `error` tells the accounts the chat is kept to are why; None: something else is.
+fn handoff_kept_detail(error : String) -> Option[String] {
+  for base in [NO_ACCOUNT_THERE, NO_SUBSCRIPTION_THERE] {
+    let head = base + ": " + HANDOFF_KEPT_THERE + "; "
+    if error.starts_with(head) { return Some(error.slice(head.length(), error.length())) }
+  }
+  None
+}
+
+/// The account of `kept` a chat a person brings back waits on, where none can run it now: used up or out for a while, as
+/// if the chat had never left. Its own first. One turned off, signed out, failing its check, blocked, gone or not running
+/// its model is none: waiting mends none of these.
+fn handoff_kept_waits(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  cfg : base_codec::Json,
+  home : Option[String],
+  now_ms : Int64,
+  runtime : String,
+  model : Option[String],
+  ws : String,
+  speed : String,
+  own : String,
+  kept : Array[String],
+) -> Option[station_drivers::Profile] {
+  let snap = ProfileStatusSnapshot::load(db)
+  let order = if kept.contains(own) { [own] } else { [] }
+  for id in kept { if !order.contains(id) { order.push(id) } }
+  for id in order {
+    match select_profile_with_config(w_opt, db, owner, cfg, home, now_ms, runtime, model, Some(ws), [id], [], true, allow_unhealthy_fallback=true, uncapped=true, snap=Some(snap), speed~) {
+      Ok(p) => {
+        let runs = match model { Some(m) if m != "" => m; _ => p.model.unwrap_or("") }
+        if !owner.failover.is_model_unsupported(snap.resolve_account_key(p), runs, snap.status(id).check, now_ms) { return Some(p) }
+      }
+      Err(_) => ()
+    }
+  }
+  None
+}

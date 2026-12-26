@@ -1,0 +1,523 @@
+// Regression: `chat.pin` (Arc top and personal folder) pushes grouped `chats` exactly ONCE
+// on optimistic apply and ONCE on refused rollback, with `arc_top`/folder order already reverted
+// inside the rollback frame (no stale-order flicker).
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn cpg_must(ok : Bool, msg : String) -> Unit {
+  if !ok {
+    panic("chat_pin_grouped_refresh: " + msg)
+  }
+}
+
+fn cpg_group_keys(v : base_codec::Json) -> String {
+  let out : Array[String] = []
+  for g in present::cj_arr(v, "groups") {
+    out.push(present::cj_string(g, "key").unwrap_or("?"))
+  }
+  out.join(" ")
+}
+
+fn cpg_apply_frame(prev : Array[base_codec::Json], j : base_codec::Json) -> base_codec::Json {
+  match base_codec::json_get(j, "value") {
+    Some(v) => {
+      prev[0] = v
+      v
+    }
+    None =>
+    match base_codec::json_get(j, "delta") {
+      Some(base_codec::Json::Arr(ops)) => {
+        let next = protocol::apply_keyed(prev[0], ops)
+        prev[0] = next
+        next
+      }
+      _ => prev[0]
+    }
+  }
+}
+
+fn cpg_drain_sub(core : ClientCore, sub_id : Int64, prev : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let evs = core.drain_pending_wire_events()
+  for pair in evs {
+    if base_codec::json_parse(pair.0) is base_codec::JsonParseResult::Ok(j) {
+      if j_opt_int64(j, "id") == Some(sub_id) {
+        out.push(cpg_apply_frame(prev, j))
+      }
+    }
+  }
+  out
+}
+
+fn cpg_top_raw(core : ClientCore) -> String {
+  match store::get_workspace_pref(core.db, OPS_WS, "choice:arcTopOrder") {
+    sql::SqlResult::Ok(Some(t)) => t
+    _ => ""
+  }
+}
+
+test "arc chat.pin pushes grouped chats once on optimistic apply and once on refused rollback without stale order" {
+  let now = 1790000000000L
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = gp_core_with(rt, st, [
+    gp_chat("a1", 2, "", now - 60000L, pinned=Some(now - 3000L)),
+    gp_chat("b0", 11, "", now - 100000L),
+    gp_chat("g0", 13, "gamma", now - 200000L),
+  ])
+  arc_set_top(core, ["project:gamma", arc_k("a1")])
+  let prev : Array[base_codec::Json] = [base_codec::json_null()]
+  match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+    Some((txt, _)) => {
+      if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) {
+        let _ = cpg_apply_frame(prev, j)
+      }
+    }
+    None => panic("grouped chats subscribe did not answer")
+  }
+  let _ = core.drain_pending_wire_events()
+  // Keep folder_scopes inactive so this test exercises the legacy `arc_pinned` / `arc_pin_undone` path.
+  core.folder_scopes.remove(OPS_WS)
+  core.set_online(true)
+
+  // Optimistic pin of unclassified chat b0: must emit grouped chats exactly once with b0 at top.
+  let reply = core.handle_wire("{\"id\":10,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"b0\",\"thread\":11,\"pinned\":true}}")
+  cpg_must(reply.is_none(), "online pin waits for station")
+  let _ = rt.run_ready()
+  let opt_frames = cpg_drain_sub(core, 1L, prev)
+  cpg_must(opt_frames.length() == 1, "optimistic arc pin must push grouped chats exactly once, got " + opt_frames.length().to_string())
+  let opt_keys = cpg_group_keys(opt_frames[0])
+  cpg_must(opt_keys.contains(arc_k("b0")), "optimistic grouped frame must include b0 pin: " + opt_keys)
+  cpg_must(cpg_top_raw(core).contains(arc_k("b0")), "optimistic arcTopOrder contains b0: " + cpg_top_raw(core))
+
+  // Refused rollback: must emit grouped chats exactly once with b0 ALREADY removed (no stale pinned order flicker).
+  fr_answer(st, fr_put_at(st, 0), 403, "{\"error\":\"refused\"}")
+  let _ = rt.run_ready()
+  let rb_frames = cpg_drain_sub(core, 1L, prev)
+  cpg_must(rb_frames.length() == 1, "rollback arc pin must push grouped chats exactly once, got " + rb_frames.length().to_string())
+  let rb_keys = cpg_group_keys(rb_frames[0])
+  cpg_must(!rb_keys.contains(arc_k("b0")), "rollback grouped frame must not show stale b0 pin: " + rb_keys)
+  cpg_must(!cpg_top_raw(core).contains(arc_k("b0")), "rollback arcTopOrder reverted b0")
+  cpg_must(core.take_grouped_chats().is_some(), "touch_grouped_chats still recorded for core_runtime drain")
+
+  // Offline refused pin: still pushes optimistic once and rollback once with reverted order.
+  core.set_online(false)
+  let _ = core.drain_pending_wire_events()
+  let off_reply = core.handle_wire("{\"id\":11,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"b0\",\"thread\":11,\"pinned\":true}}")
+  cpg_must(off_reply.is_some(), "offline pin answers immediately")
+  let off_frames = cpg_drain_sub(core, 1L, prev)
+  cpg_must(off_frames.length() == 2, "offline pin must push 1 optimistic + 1 rollback grouped frame, got " + off_frames.length().to_string())
+  cpg_must(cpg_group_keys(off_frames[0]).contains(arc_k("b0")), "offline optimistic frame includes b0 pin")
+  cpg_must(!cpg_group_keys(off_frames[1]).contains(arc_k("b0")), "offline rollback frame already removed b0")
+  cpg_must(!cpg_top_raw(core).contains(arc_k("b0")), "offline rollback reverted arcTopOrder")
+  core.stop()
+}
+
+test "folder chat.pin pushes grouped chats once on optimistic apply and once on refused rollback without stale order" {
+  let now = 1790000000000L
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = personal_core(rt, st, [
+    gp_chat("x0", 11, "alpha", now - 500L),
+    gp_chat("x1", 12, "alpha", now - 600L),
+    gp_chat("b0", 13, "beta", now - 700L),
+  ])
+  let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(DL_ST), base_codec::json_str("{\"features\":[\"folders\"]}")])
+  let prev_chats : Array[base_codec::Json] = [base_codec::json_null()]
+  match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+    Some((txt, _)) => {
+      if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) {
+        let _ = cpg_apply_frame(prev_chats, j)
+      }
+    }
+    None => panic("grouped chats subscribe did not answer")
+  }
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"folders\",\"scope\":\"" + OPS_WS + "\"}}")
+  let _ = core.drain_pending_wire_events()
+  let order_before = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  core.set_online(true)
+
+  // Optimistic folder pin placing x0 first in alpha (natural order is x1,x0 so x0,x1 proves the order changed).
+  let reply = core.handle_wire("{\"id\":20,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+  cpg_must(reply.is_none(), "online folder pin waits for station")
+  let _ = rt.run_ready()
+  let evs_opt = core.drain_pending_wire_events()
+  let mut opt_chats = 0
+  let mut opt_folders = 0
+  for pair in evs_opt {
+    if base_codec::json_parse(pair.0) is base_codec::JsonParseResult::Ok(j) {
+      if j_opt_int64(j, "id") == Some(1L) {
+        opt_chats += 1
+        let _ = cpg_apply_frame(prev_chats, j)
+      } else if j_opt_int64(j, "id") == Some(2L) {
+        opt_folders += 1
+      }
+    }
+  }
+  cpg_must(opt_chats == 1, "optimistic folder pin must push grouped chats exactly once, got " + opt_chats.to_string())
+  cpg_must(opt_folders >= 1, "optimistic folder pin must still notify folders topic")
+  let mut opt_alpha_ids : Array[String] = []
+  for g in present::cj_arr(prev_chats[0], "groups") {
+    if present::cj_string(g, "key") == Some("folder:alpha") {
+      for it in present::cj_arr(g, "items") { opt_alpha_ids.push(present::cj_string(it, "id").unwrap_or("?")) }
+    }
+  }
+  cpg_must(opt_alpha_ids.join(",") == "x0,x1", "optimistic frame must show x0,x1 order, got " + opt_alpha_ids.join(","))
+  let order_opt = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  cpg_must(order_opt != order_before, "optimistic folder order updated")
+
+  // Refused rollback: must push grouped chats exactly once with folder order ALREADY reverted.
+  let _ = core.take_grouped_chats()
+  fr_answer(st, fr_put_at(st, 0), 400, "{\"error\":\"refused\"}")
+  let _ = rt.run_ready()
+  let evs_rb = core.drain_pending_wire_events()
+  let mut rb_chats = 0
+  let mut rb_folders = 0
+  for pair in evs_rb {
+    if base_codec::json_parse(pair.0) is base_codec::JsonParseResult::Ok(j) {
+      if j_opt_int64(j, "id") == Some(1L) {
+        rb_chats += 1
+        let _ = cpg_apply_frame(prev_chats, j)
+      } else if j_opt_int64(j, "id") == Some(2L) {
+        rb_folders += 1
+      }
+    }
+  }
+  let order_after = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  let after_obj = shared_field(core.folder_doc(OPS_WS), "order")
+  let before_obj = if order_before == "null" { base_codec::json_obj([]) } else { shape_parse(order_before) }
+  cpg_must(rb_chats == 1, "rollback folder pin must push grouped chats exactly once, got " + rb_chats.to_string())
+  cpg_must(rb_folders >= 1, "rollback folder pin must still notify folders topic")
+  cpg_must(present::cj_arr(after_obj, "top").length() == present::cj_arr(before_obj, "top").length() && base_codec::json_stringify(shared_field(after_obj, "byFolder")) == base_codec::json_stringify(shared_field(before_obj, "byFolder")), "rollback folder order reverted: got " + order_after + " want " + order_before)
+  cpg_must(core.take_grouped_chats().is_some(), "rollback folder pin still touches grouped chats")
+  // Also assert the rollback frame item order inside folder:alpha matches original natural order x1,x0.
+  let mut alpha_ids : Array[String] = []
+  for g in present::cj_arr(prev_chats[0], "groups") {
+    if present::cj_string(g, "key") == Some("folder:alpha") {
+      for it in present::cj_arr(g, "items") { alpha_ids.push(present::cj_string(it, "id").unwrap_or("?")) }
+    }
+  }
+  cpg_must(alpha_ids.join(",") == "x1,x0", "rollback frame must revert to x1,x0 order (no stale x0,x1), got " + alpha_ids.join(","))
+  core.stop()
+}
+
+test "folder chat.pin moved while in flight does not revert folder order when source station fails" {
+  let now = 1790000000000L
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = personal_core(rt, st, [
+    gp_chat("x0", 11, "alpha", now - 500L),
+    gp_chat("x1", 12, "alpha", now - 600L),
+  ])
+  let s2 = OPS_WS + "/s2"
+  let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(DL_ST), base_codec::json_str("{\"features\":[\"folders\"]}")])
+  let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(s2), base_codec::json_str("{\"features\":[\"folders\"]}")])
+  let order_before = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  core.set_online(true)
+
+  // Start folder pin on source station DL_ST; leave its HTTP request held in flight.
+  let reply = core.handle_wire("{\"id\":30,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+  cpg_must(reply.is_none(), "online folder pin waits for station")
+  let _ = rt.run_ready()
+  let order_opt = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  cpg_must(order_opt != order_before, "optimistic folder order updated before move")
+
+  // Move chat from DL_ST to offline s2 while the source pin request is still in flight.
+  let moved = core.local_outbox.move_chat_work(
+    rt,
+    DL_ST,
+    "x0",
+    Some(11),
+    store::ChatLocation::{ station: s2, session: "x0", thread: Some(42) },
+  )
+  cpg_must(moved, "move_chat_work must succeed")
+
+  // Source station fails its stale in-flight request: folder order must NOT revert and s2 overlay must remain.
+  let k = st.held[fr_put_at(st, 0)]
+  k(effect::Exit::Failed(effect::EffectError::Custom("link closed")))
+  let _ = rt.run_ready()
+  let order_after = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  cpg_must(order_after == order_opt, "stale source rollback must not revert folder order: got " + order_after + " want " + order_opt)
+  let s2_rows = match store::list_changing_for_station(core.db, s2) {
+    sql::SqlResult::Ok(rows) => rows
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let mut kept_s2_pin = false
+  for row in s2_rows {
+    if row.json.contains("\"kind\":\"chat.pin\"") { kept_s2_pin = true }
+  }
+  cpg_must(kept_s2_pin, "moved chat.pin overlay must remain queued on destination station")
+  core.stop()
+}
+
+test "chat.pin refused before write leaves order and grouped list unchanged" {
+  let now = 1790000000000L
+  // 1) Arc mode write_refused (pending auth confirm makes write_refused return Some before writing order).
+  {
+    let rt = effect::Runtime::new()
+    let st = FileStation::new()
+    let core = gp_core_with(rt, st, [
+      gp_chat("a1", 2, "", now - 60000L, pinned=Some(now - 3000L)),
+      gp_chat("b0", 11, "", now - 100000L),
+    ])
+    arc_set_top(core, [arc_k("a1")])
+    core.folder_scopes.remove(OPS_WS)
+    let prev : Array[base_codec::Json] = [base_codec::json_null()]
+    match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+      Some((txt, _)) => if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) { let _ = cpg_apply_frame(prev, j) }
+      None => panic("arc subscribe failed")
+    }
+    let _ = core.drain_pending_wire_events()
+    let top_before = cpg_top_raw(core)
+    let gen = core.auth.workspace_auth_gen(OPS_WS).to_int64()
+    let _ = core.membership.install_pending_auth_confirm(OPS_WS, gen, 2L)
+    let reply = core.handle_wire("{\"id\":40,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"b0\",\"thread\":11,\"pinned\":true}}")
+    cpg_must(reply is Some((txt, _)) && txt.contains("\"error\""), "arc write_refused returns Err")
+    cpg_must(cpg_top_raw(core) == top_before, "arc write_refused left arcTopOrder unchanged")
+    let _ = cpg_drain_sub(core, 1L, prev)
+    cpg_must(!cpg_group_keys(prev[0]).contains(arc_k("b0")), "arc write_refused emitted no stale b0 pin")
+    core.stop()
+  }
+  // 2) Folder mode write_refused leaves folder order unchanged.
+  {
+    let rt = effect::Runtime::new()
+    let st = FileStation::new()
+    let core = personal_core(rt, st, [
+      gp_chat("x0", 11, "alpha", now - 500L),
+      gp_chat("x1", 12, "alpha", now - 600L),
+    ])
+    let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(DL_ST), base_codec::json_str("{\"features\":[\"folders\"]}")])
+    let order_before = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+    let gen = core.auth.workspace_auth_gen(OPS_WS).to_int64()
+    let _ = core.membership.install_pending_auth_confirm(OPS_WS, gen, 2L)
+    let reply = core.handle_wire("{\"id\":41,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+    cpg_must(reply is Some((txt, _)) && txt.contains("\"error\""), "folder write_refused returns Err")
+    let order_after = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+    cpg_must(order_after == order_before, "folder write_refused left folder order unchanged: got " + order_after + " want " + order_before)
+    core.stop()
+  }
+}
+
+fn cpg_del_at(st : FileStation, n : Int) -> Int {
+  let mut seen = 0
+  for i in 0..<st.seen.length() {
+    if st.seen[i].starts_with("DELETE ") {
+      if seen == n { return i }
+      seen += 1
+    }
+  }
+  panic("no DELETE " + n.to_string() + ": " + st.seen.join(" | "))
+}
+
+test "chat.pin apply_op Err rolls back order and pushes restored grouped chats" {
+  let now = 1790000000000L
+  let make_core = fn(rt : effect::Runtime, st : FileStation, fail_changing : Array[Bool], rows : Array[base_codec::Json], seed_folders : Bool) -> ClientCore {
+    let base_shell = sqlite_shell::SqliteShell::new(rt)
+    let wrapped = shell::Shell::stood_in(
+      rt,
+      fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+      fn(op : String, args : base_codec::Json) -> shell::AskResult {
+        if fail_changing[0] && op == "sql.run" {
+          let stmt = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+          if stmt.contains("changing") {
+            fail_changing[0] = false
+            return shell::AskResult::Err(shell::ShellError::{ message: "SQLITE_BUSY: injected apply_op failure" })
+          }
+        }
+        base_shell.answer(op, args)
+      },
+      fn(n : Int) -> Bytes { Bytes::new(n) },
+    )
+    let seeded = if seed_folders { personal_rows(rows) } else { rows }
+    seed_empty_account(base_shell, "acct-cpg-apply-err")
+    let db = match store::open_account_db(wrapped, "acct-cpg-apply-err") {
+      sql::SqlResult::Ok(h) => h.db
+      sql::SqlResult::Err(e) => panic("sql open failed: " + e.message)
+    }
+    let core = ClientCore::new(OPS_WS, OPS_WS + "/st1", rt, db, st.transport(), fn() -> Unit {})
+    let _ = core.set_db_account_sub("u-alice")
+    let _ = store::upsert_workspace(db, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":1,\"members\":[],\"stations\":[{\"id\":\"st1\",\"name\":\"Tokyo\",\"online\":true}]}", confirmed=Some(1000L))
+    core.drive_kept = KeptSim::new(rt).drive_kept(rt)
+    core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS)
+    let _ = match core.station_events(DL_ST) {
+      Some(ev) => ev.apply_snapshot(base_codec::json_obj([("chats", base_codec::json_arr(seeded))]))
+      None => panic("no stream bound")
+    }
+    if seed_folders { personal_seed(core, rows) }
+    core
+  }
+  // 1) Arc mode apply_op Err rolls back arcTopOrder and notifies grouped chats with reverted order.
+  {
+    let rt = effect::Runtime::new()
+    let st = FileStation::new()
+    let fail_changing : Array[Bool] = [false]
+    let core = make_core(rt, st, fail_changing, [
+      gp_chat("a1", 2, "", now - 60000L, pinned=Some(now - 3000L)),
+      gp_chat("b0", 11, "", now - 100000L),
+    ], false)
+    arc_set_top(core, [arc_k("a1")])
+    core.folder_scopes.remove(OPS_WS)
+    let prev : Array[base_codec::Json] = [base_codec::json_null()]
+    match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+      Some((txt, _)) => if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) { let _ = cpg_apply_frame(prev, j) }
+      None => panic("arc subscribe failed")
+    }
+    let _ = core.drain_pending_wire_events()
+    let top_before = cpg_top_raw(core)
+    fail_changing[0] = true
+    let reply = core.handle_wire("{\"id\":50,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"b0\",\"thread\":11,\"pinned\":true}}")
+    cpg_must(reply is Some((txt, _)) && txt.contains("\"code\":\"sql_error\""), "arc apply_op Err surfaces sql_error")
+    cpg_must(cpg_top_raw(core) == top_before, "arc apply_op Err reverted arcTopOrder")
+    let arc_frames = cpg_drain_sub(core, 1L, prev)
+    cpg_must(arc_frames.length() == 1, "arc apply_op Err must emit restored grouped chats once, got " + arc_frames.length().to_string())
+    cpg_must(!cpg_group_keys(arc_frames[0]).contains(arc_k("b0")), "arc apply_op Err leaves no stale b0 pin")
+    core.stop()
+  }
+  // 2) Folder mode apply_op Err rolls back folder order and notifies grouped chats with reverted order.
+  {
+    let rt = effect::Runtime::new()
+    let st = FileStation::new()
+    let fail_changing : Array[Bool] = [false]
+    let core = make_core(rt, st, fail_changing, [
+      gp_chat("x0", 11, "alpha", now - 500L),
+      gp_chat("x1", 12, "alpha", now - 600L),
+    ], true)
+    let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(DL_ST), base_codec::json_str("{\"features\":[\"folders\"]}")])
+    let prev : Array[base_codec::Json] = [base_codec::json_null()]
+    match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+      Some((txt, _)) => if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) { let _ = cpg_apply_frame(prev, j) }
+      None => panic("folder subscribe failed")
+    }
+    let _ = core.drain_pending_wire_events()
+    let order_before = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+    let before_obj = if order_before == "null" { base_codec::json_obj([]) } else { shape_parse(order_before) }
+    fail_changing[0] = true
+    let reply = core.handle_wire("{\"id\":51,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+    cpg_must(reply is Some((txt, _)) && txt.contains("\"code\":\"sql_error\""), "folder apply_op Err surfaces sql_error")
+    let after_obj = shared_field(core.folder_doc(OPS_WS), "order")
+    cpg_must(base_codec::json_stringify(shared_field(after_obj, "byFolder")) == base_codec::json_stringify(shared_field(before_obj, "byFolder")), "folder apply_op Err reverted byFolder")
+    let folder_frames = cpg_drain_sub(core, 1L, prev)
+    cpg_must(folder_frames.length() == 1, "folder apply_op Err must emit restored grouped chats once, got " + folder_frames.length().to_string())
+    let mut alpha_ids : Array[String] = []
+    for g in present::cj_arr(folder_frames[0], "groups") {
+      if present::cj_string(g, "key") == Some("folder:alpha") {
+        for it in present::cj_arr(g, "items") { alpha_ids.push(present::cj_string(it, "id").unwrap_or("?")) }
+      }
+    }
+    cpg_must(alpha_ids.join(",") == "x1,x0", "folder apply_op Err reverted alpha order to x1,x0, got " + alpha_ids.join(","))
+    core.stop()
+  }
+}
+
+test "chat.pin account_epoch change while in flight returns signed_out without stale rollback" {
+  let now = 1790000000000L
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = personal_core(rt, st, [
+    gp_chat("x0", 11, "alpha", now - 500L),
+    gp_chat("x1", 12, "alpha", now - 600L),
+  ])
+  let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(DL_ST), base_codec::json_str("{\"features\":[\"folders\"]}")])
+  let order_before = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  core.set_online(true)
+  let reply = core.handle_wire("{\"id\":60,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+  cpg_must(reply.is_none(), "online folder pin waits for station")
+  let _ = rt.run_ready()
+  let order_opt = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+  cpg_must(order_opt != order_before, "optimistic order updated before epoch bump")
+  core.account_epoch += 1L
+  let _ = core.drain_pending_wire_events()
+  fr_answer(st, fr_put_at(st, 0), 403, "{\"error\":\"refused\"}")
+  let _ = rt.run_ready()
+  let evs = core.drain_pending_wire_events()
+  let mut saw_err = false
+  for pair in evs {
+    if pair.0.contains("\"id\":60") && pair.0.contains("\"error\"") && pair.0.contains("\"code\":\"signed_out\"") {
+      saw_err = true
+    }
+  }
+  cpg_must(saw_err, "epoch-changed chat.pin answers with signed_out error")
+  cpg_must(base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order")) == order_opt, "stale epoch does not trigger undo mutation")
+  core.stop()
+}
+
+test "unpin (pinned: false) refused rollback restores original order in both arc and folder modes" {
+  let now = 1790000000000L
+  // 1) Arc unpin rollback restores b0 back to its original position between a1 and g0.
+  {
+    let rt = effect::Runtime::new()
+    let st = FileStation::new()
+    let core = gp_core_with(rt, st, [
+      gp_chat("a1", 2, "", now - 60000L, pinned=Some(now - 3000L)),
+      gp_chat("b0", 11, "", now - 100000L, pinned=Some(now - 2000L)),
+      gp_chat("g0", 13, "gamma", now - 200000L),
+    ])
+    arc_set_top(core, [arc_k("a1"), arc_k("b0"), "project:gamma"])
+    let prev : Array[base_codec::Json] = [base_codec::json_null()]
+    match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+      Some((txt, _)) => if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) { let _ = cpg_apply_frame(prev, j) }
+      None => panic("arc subscribe failed")
+    }
+    let _ = core.drain_pending_wire_events()
+    core.folder_scopes.remove(OPS_WS)
+    core.set_online(true)
+    let top_before = cpg_top_raw(core)
+    let reply = core.handle_wire("{\"id\":70,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"b0\",\"thread\":11,\"pinned\":false}}")
+    cpg_must(reply.is_none(), "online arc unpin waits for station")
+    let _ = rt.run_ready()
+    let opt_frames = cpg_drain_sub(core, 1L, prev)
+    cpg_must(opt_frames.length() == 1, "optimistic arc unpin pushes grouped chats once, got " + opt_frames.length().to_string())
+    cpg_must(!cpg_group_keys(opt_frames[0]).contains(arc_k("b0")), "optimistic arc unpin removes b0")
+    fr_answer(st, cpg_del_at(st, 0), 403, "{\"error\":\"refused\"}")
+    let _ = rt.run_ready()
+    let rb_frames = cpg_drain_sub(core, 1L, prev)
+    cpg_must(rb_frames.length() == 1, "rollback arc unpin pushes grouped chats once, got " + rb_frames.length().to_string())
+    cpg_must(cpg_group_keys(rb_frames[0]).contains(arc_k("b0")), "rollback arc unpin restores b0")
+    cpg_must(cpg_top_raw(core) == top_before, "rollback arc unpin restores exact arcTopOrder")
+    core.stop()
+  }
+  // 2) Folder unpin rollback restores x0 back to pinned position x0,x1.
+  {
+    let rt = effect::Runtime::new()
+    let st = FileStation::new()
+    let core = personal_core(rt, st, [
+      gp_chat("x0", 11, "alpha", now - 500L),
+      gp_chat("x1", 12, "alpha", now - 600L),
+    ])
+    let _ = core.db.run(sql_station_overview_upsert(), params=[base_codec::json_str(DL_ST), base_codec::json_str("{\"features\":[\"folders\"]}")])
+    let prev : Array[base_codec::Json] = [base_codec::json_null()]
+    match core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\",\"groupBy\":\"arc\",\"keyed\":true}}") {
+      Some((txt, _)) => if base_codec::json_parse(txt) is base_codec::JsonParseResult::Ok(j) { let _ = cpg_apply_frame(prev, j) }
+      None => panic("folder subscribe failed")
+    }
+    let _ = core.drain_pending_wire_events()
+    core.set_online(true)
+    // First pin x0 to top of alpha and confirm it succeeds.
+    let _ = core.handle_wire("{\"id\":71,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"folder\":\"alpha\",\"place\":{\"at\":\"first\"},\"pinned\":true}}")
+    let _ = rt.run_ready()
+    fr_answer(st, fr_put_at(st, 0), 200, "{\"pinned\":true}")
+    let _ = rt.run_ready()
+    let _ = cpg_drain_sub(core, 1L, prev)
+    let order_pinned = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+    // Now unpin x0 and refuse it.
+    let reply = core.handle_wire("{\"id\":72,\"call\":\"chat.pin\",\"params\":{\"station\":\"" + DL_ST + "\",\"session\":\"x0\",\"thread\":11,\"pinned\":false}}")
+    cpg_must(reply.is_none(), "online folder unpin waits for station")
+    let _ = rt.run_ready()
+    let opt_frames = cpg_drain_sub(core, 1L, prev)
+    cpg_must(opt_frames.length() == 1, "optimistic folder unpin pushes grouped chats once, got " + opt_frames.length().to_string())
+    fr_answer(st, cpg_del_at(st, 0), 400, "{\"error\":\"refused\"}")
+    let _ = rt.run_ready()
+    let rb_frames = cpg_drain_sub(core, 1L, prev)
+    cpg_must(rb_frames.length() == 1, "rollback folder unpin pushes grouped chats once, got " + rb_frames.length().to_string())
+    let order_after = base_codec::json_stringify(shared_field(core.folder_doc(OPS_WS), "order"))
+    cpg_must(base_codec::json_stringify(shared_field(shape_parse(order_after), "byFolder")) == base_codec::json_stringify(shared_field(shape_parse(order_pinned), "byFolder")), "rollback folder unpin restores byFolder")
+    core.stop()
+  }
+}

@@ -383,7 +383,7 @@ export class DirectoryHub {
 
     const member = this.#db.one(
       `SELECT w.hub_enabled FROM station_members m JOIN workspaces w ON w.id = m.workspace
-       WHERE m.workspace = ? AND m.station = ? AND m.rig IS NULL`,
+       WHERE m.workspace = ? AND m.station = ? AND m.rig IS NULL${this.#db.enterprise.hasOrgSchema ? " AND m.access IS NOT 'oneway'" : ""}`,
       workspace,
       station,
     );
@@ -765,7 +765,7 @@ export class DirectoryHub {
       `SELECT m.workspace, w.hub_enabled
        FROM station_members m
        JOIN workspaces w ON w.id = m.workspace
-       WHERE m.station = ? AND m.rig IS NULL
+       WHERE m.station = ? AND m.rig IS NULL${this.#db.enterprise.hasOrgSchema ? " AND m.access IS NOT 'oneway'" : ""}
        ORDER BY m.enrolled_at, m.rowid`,
       station,
     );

@@ -147,20 +147,256 @@ pub fn note_arrived_stopped(data : String, keys : Array[String], ws : String, wa
   res
 }
 
-// What arrived here in workspace `ws` (scheduler.ts `arrived`): the chats of `ws` waiting for item `module`/`id`, no longer kept stopped.
-pub fn take_arrived(data : String, ws : String, module : String, id : String) -> Result[Array[String],String] {
+enum StoppedDb {
+  Unopened
+  NoDb
+  Opened(sql_db::Db)
+  Failed
+}
+
+enum ChatDeps {
+  Ready
+  Missing(base_codec::Json)
+  Empty
+  Unknown
+}
+
+fn config_profiles_snapshot(data : String) -> Array[base_codec::Json] {
+  match host_native::config_snapshot(data) {
+    Ok(b) => match base_codec::json_parse(b.raw) {
+      Ok(cfg) => match jget(cfg, "profiles") { Arr(a) => a; _ => [] }
+      Err(_) => []
+    }
+    Err(_) => []
+  }
+}
+
+fn waits_for_json(module_id : String, id : String, label : String, at : String) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("module", base_codec::json_str(module_id)),
+    ("id", base_codec::json_str(id)),
+    ("label", base_codec::json_str(if label != "" { label } else { id })),
+  ]
+  if at != "" { fields.push(("at", base_codec::json_str(at))) }
+  base_codec::json_obj(fields)
+}
+
+fn waits_for_changed(old_wf : base_codec::Json, new_wf : base_codec::Json) -> Bool {
+  jstr(old_wf, "module") != jstr(new_wf, "module")
+  || jstr(old_wf, "id") != jstr(new_wf, "id")
+  || jstr(old_wf, "label") != jstr(new_wf, "label")
+  || (jstr(new_wf, "at") != "" && jstr(old_wf, "at") != jstr(new_wf, "at"))
+}
+
+fn stopped_entry_json(chat_id : String, ws : String, nw : base_codec::Json) -> String {
+  let entry = base_codec::json_obj([
+    ("item", base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str(chat_id))])),
+    ("waitsFor", nw),
+    ("ws", base_codec::json_str(ws)),
+  ])
+  base_codec::json_stringify(entry)
+}
+
+fn own_profile_id(waited_id : String) -> String {
+  if !waited_id.starts_with("own:") { return "" }
+  let body = waited_id.slice(4, waited_id.length())
+  let mut at = -1
+  for i in 0..<body.length() {
+    if body.code_unit_at(i) == 64 { at = i }
+  }
+  if at > 0 { body.slice(0, at) } else { body }
+}
+
+// Evaluates ALL active account and non-routed platform/plugin connect dependencies of `chat_id` in one
+// deterministic order (sorted accounts first, then sorted `(origin, bare)` connects) so single-`waitsFor`
+// updates converge without oscillation. Fails closed (`Unknown`) on DB errors, in-flight `coming:`/unconfirmed
+// outgoing handovers, or missing `here` with connects.
+fn evaluate_chat_deps(
+  data : String,
+  db : sql_db::Db,
+  profiles : Array[base_codec::Json],
+  known : Map[String, base_codec::Json],
+  known_updates : Map[String, base_codec::Json],
+  here : String,
+  home : String,
+  ws : String,
+  chat_id : String,
+  prev_wf : base_codec::Json,
+) -> ChatDeps {
+  let prev_at = jstr(prev_wf, "at")
+  let keys = match handover_together_strict(db, chat_id) { Ok(ks) => ks; Err(_) => return ChatDeps::Unknown }
+  let rows = match fetch_missing_session_rows(db, keys) { Ok(r) => r; Err(_) => return ChatDeps::Unknown }
+  let live : Array[Map[String, base_codec::Json]] = []
+  let live_keys : Array[String] = []
+  let mut any_coming = false
+  let mut any_pending_out = false
+  for r in rows {
+    let handed = match sql_db::row_val(r, "station") { Str(s) => s; _ => "" }
+    let rws = match sql_db::row_val(r, "ws") { Str(s) => s; _ => "" }
+    if rws.starts_with("coming:") { any_coming = true }
+    if handed != "" && !rws.starts_with("handed:") { any_pending_out = true }
+    if handed == "" {
+      live.push(r)
+      match sql_db::row_val(r, "key") {
+        Str(k) if k != "" => live_keys.push(k)
+        _ => ()
+      }
+    }
+  }
+  if any_coming || any_pending_out {
+    return ChatDeps::Unknown
+  }
+  if live.length() == 0 {
+    return ChatDeps::Empty
+  }
+  let (_, needed, _) = chat_group_accounts(profiles, known, known_updates, here, live)
+  needed.sort()
+  let prev_mod = jstr(prev_wf, "module")
+  let prev_id = jstr(prev_wf, "id")
+  let prev_label = jstr(prev_wf, "label")
+  let prev_acct_id = if prev_mod == "accounts" { prev_id } else { "" }
+  for pid in needed {
+    match profile_in(profiles, pid) {
+      Some(p) if profile_usable_in_ws(p, ws, home) => ()
+      _ => {
+        let acct_opt = resolve_account_of(profiles, known, here, pid)
+        let raw_aid = account_item_id_of(pid, acct_opt)
+        // Preserve an existing `own:<pid>@<origin>` wire ID instead of degrading to `machine:<pid>`.
+        let aid = if raw_aid.starts_with("machine:") && own_profile_id(prev_acct_id) == pid { prev_acct_id } else { raw_aid }
+        let rt = match profile_in(profiles, pid) { Some(p) => jstr(p, "runtime"); None => "" }
+        let same_acct = prev_mod == "accounts" && prev_acct_id == aid
+        // Keep the sender's display label and `at` when still waiting on the same account without local metadata.
+        let label = match acct_opt {
+          Some(a) if jstr(a, "name") != "" => account_wait_label(jstr(a, "name"), rt)
+          _ => if same_acct && prev_label != "" { prev_label } else { account_wait_label(pid, rt) }
+        }
+        let acct_at = if same_acct { prev_at } else { "" }
+        return ChatDeps::Missing(waits_for_json("accounts", aid, label, acct_at))
+      }
+    }
+  }
+  let connect_ids = match chat_group_connect_ids(db, live_keys, here) {
+    Ok(xs) => xs
+    Err(_) => return ChatDeps::Unknown
+  }
+  if connect_ids.length() > 0 && here == "" { return ChatDeps::Unknown }
+  match chat_missing_non_routed_connect_ids(data, here, home, ws, connect_ids) {
+    Some((cid, clabel, cholder)) => {
+      let (bare, _) = connect_known_pair(cid, here)
+      let same_conn = prev_mod == "connects" && connect_ids_match(prev_id, cid, here)
+      let keep_label = if same_conn && prev_label != "" && (clabel == "" || clabel == bare) { prev_label } else { clabel }
+      let keep_at = if cholder != "" { cholder } else if same_conn { prev_at } else { "" }
+      return ChatDeps::Missing(waits_for_json("connects", cid, keep_label, keep_at))
+    }
+    None => ()
+  }
+  ChatDeps::Ready
+}
+
+fn account_waits_ready_no_db(
+  profiles : Array[base_codec::Json],
+  ws : String,
+  home : String,
+  id : String,
+) -> Bool {
+  let acct = if id.starts_with("share:") { Some(base_codec::json_obj([("share",base_codec::json_str(id.slice(6,id.length())))])) }
+  else if id.starts_with("key:") { Some(base_codec::json_obj([("key",base_codec::json_str(id.slice(4,id.length())))])) }
+  else if id.starts_with("own:") { Some(base_codec::json_obj([("own",base_codec::json_str(id.slice(4,id.length())))])) }
+  else { None }
+  match acct {
+    Some(a) => match account_here(profiles, a) {
+      Some(pid) => match profile_in(profiles, pid) {
+        Some(p) => profile_usable_in_ws(p, ws, home)
+        None => false
+      }
+      None => false
+    }
+    None => match profile_in(profiles, id) {
+      Some(p) => profile_usable_in_ws(p, ws, home)
+      None => false
+    }
+  }
+}
+
+fn open_stopped_db(db_path : String, state : StoppedDb) -> StoppedDb {
+  match state {
+    StoppedDb::Unopened => match station_sys::lstat_raw(db_path) {
+      Some(_) => match sql_db::Db::attach(db_path, wait_ms=1000) {
+        Ok(d) => StoppedDb::Opened(d)
+        Err(_) => StoppedDb::Failed
+      }
+      None => StoppedDb::NoDb
+    }
+    other => other
+  }
+}
+
+// What arrived here in workspace `ws` (scheduler.ts `arrived`): a notification only triggers a full
+// re-evaluation of the stopped chat's active accounts and non-routed connects when `stillfail.db` exists;
+// DB errors fail closed, and empty (removed/handed-away) chats are pruned without reporting them resumed.
+pub fn take_arrived(
+  data : String,
+  ws : String,
+  module : String,
+  id : String,
+  here~ : String = "",
+  home~ : String = "",
+) -> Result[Array[String],String] {
   let _ = ARRIVED_LOCK.lock()
   let log = load_stopped(data)
   let going : Array[String] = []
   let drop_keys : Array[String] = []
+  let updated : Array[(String, String)] = []
+  let eff_home = if home != "" { home } else { ws }
+  let profiles = config_profiles_snapshot(data)
+  let known = load_accounts_known(data)
+  let known_updates : Map[String, base_codec::Json] = Map::new()
+  let db_path = data + "/stillfail.db"
+  let mut db_state = StoppedDb::Unopened
   for k in log.keys() {
     match log.get(k) {
       Some(v) => match parse_stopped_chat(v) {
         Some((chat_id,s)) => {
           let wf = jget(s,"waitsFor")
-          if jstr(s,"ws") == ws && jstr(wf,"module") == module && jstr(wf,"id") == id {
-            going.push(chat_id)
-            drop_keys.push(k)
+          let wf_mod = jstr(wf,"module")
+          let wf_id = jstr(wf,"id")
+          if jstr(s,"ws") != ws || wf_mod != module { continue }
+          let id_matched = if module == "connects" { connect_ids_match(wf_id, id, here) } else { wf_id == id }
+          db_state = open_stopped_db(db_path, db_state)
+          match db_state {
+            StoppedDb::Opened(db) => {
+              // With a live DB, any same-workspace arrival for `module` triggers full dependency re-evaluation
+              // (so retargeted `machine:<pid>` waits still wake immediately on `own:<pid>@<origin>` notifications),
+              // releasing strictly when `evaluate_chat_deps` returns `Ready`.
+              match evaluate_chat_deps(data, db, profiles, known, known_updates, here, eff_home, ws, chat_id, wf) {
+                ChatDeps::Ready => {
+                  going.push(chat_id)
+                  drop_keys.push(k)
+                }
+                ChatDeps::Missing(nw) => {
+                  if waits_for_changed(wf, nw) { updated.push((k, stopped_entry_json(chat_id, ws, nw))) }
+                }
+                ChatDeps::Empty => {
+                  drop_keys.push(k)
+                }
+                ChatDeps::Unknown => ()
+              }
+            }
+            StoppedDb::Failed => ()
+            StoppedDb::NoDb => {
+              if !id_matched { continue }
+              if module == "accounts" {
+                going.push(chat_id)
+                drop_keys.push(k)
+              } else if module == "connects" {
+                let (bare, origin) = connect_known_pair(id, here)
+                if connect_usable_here(data, here, eff_home, ws, bare, origin) {
+                  going.push(chat_id)
+                  drop_keys.push(k)
+                }
+              }
+            }
+            StoppedDb::Unopened => ()
           }
         }
         None => ()
@@ -168,9 +404,12 @@ pub fn take_arrived(data : String, ws : String, module : String, id : String) ->
       None => ()
     }
   }
+  match db_state { StoppedDb::Opened(d) => d.close(); _ => () }
   for k in drop_keys { let _ = log.remove(k) }
-  let res = if going.length() > 0 { match save_stopped(data,log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
+  for pair in updated { let _ = log.set(pair.0, pair.1) }
+  let res = if drop_keys.length() > 0 || updated.length() > 0 { match save_stopped(data,log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
   ARRIVED_LOCK.unlock()
+  persist_accounts_known(data, known_updates)
   res
 }
 
@@ -190,122 +429,66 @@ pub fn forget_arrived(data : String, keys : Array[String]) -> Unit {
   ARRIVED_LOCK.unlock()
 }
 
-fn own_profile_id(waited_id : String) -> String {
-  if !waited_id.starts_with("own:") { return "" }
-  let body = waited_id.slice(4, waited_id.length())
-  let mut at = -1
-  for i in 0..<body.length() {
-    if body.code_unit_at(i) == 64 { at = i }
-  }
-  if at > 0 { body.slice(0, at) } else { body }
-}
-
 fn profile_usable_in_ws(p : base_codec::Json, ws : String, home : String) -> Bool {
   !(jget(p, "enabled") is Bool(false)) && share_allowed_in(p, ws, home)
 }
 
-// Whether stopped chat `chat_id` still depends on account item `waited_id` here (chats.ts `stillNeeds`):
-// false when the chat group's active account needs (after `pastLeft`) no longer include `waited_id` AND every
-// active profile is present in `profiles` and allowed in `ws`.
-fn chat_still_needs_account(
-  db : sql_db::Db,
-  profiles : Array[base_codec::Json],
-  known : Map[String, base_codec::Json],
-  known_updates : Map[String, base_codec::Json],
-  here : String,
-  home : String,
-  ws : String,
-  chat_id : String,
-  waited_id : String,
-) -> Bool {
-  let keys = handover_together(db, chat_id)
-  let rows = match fetch_missing_session_rows(db, keys) { Ok(r) => r; Err(_) => return true }
-  let live : Array[Map[String, base_codec::Json]] = []
-  for r in rows {
-    let handed = match sql_db::row_val(r, "station") { Str(s) => s; _ => "" }
-    if handed == "" { live.push(r) }
-  }
-  if live.length() == 0 { return true }
-  let (_, needed, _) = chat_group_accounts(profiles, known, known_updates, here, live)
-  if needed.length() == 0 { return true }
-  let own_pid = own_profile_id(waited_id)
-  for pid in needed {
-    let aid = account_item_id_of(pid, resolve_account_of(profiles, known, here, pid))
-    if aid == waited_id || (own_pid != "" && pid == own_pid) { return true }
-  }
-  for pid in needed {
-    match profile_in(profiles, pid) {
-      Some(p) if profile_usable_in_ws(p, ws, home) => ()
-      _ => return true
-    }
-  }
-  false
-}
-
-// Reconciles stopped.log against locally available accounts and active chat dependencies (scheduler.ts `settleStopped`):
-// recovers from lost `move.arrived` notifications and self-heals stale stopped entries whose chat switched to an
-// available local account. Returns chat keys now ready to resume.
-pub fn take_arrived_ready(data : String, home : String) -> Result[Array[String],String] {
+// Reconciles stopped.log against locally available accounts, non-routed connects, plugin connects, and active
+// chat dependencies (scheduler.ts `settleStopped`): recovers from lost `move.arrived` notifications and self-heals
+// stale stopped entries while failing closed on DB errors and pruning empty (removed/handed-away) rows silently.
+pub fn take_arrived_ready(data : String, home : String, here~ : String = "", ws~ : String = "") -> Result[Array[String],String] {
   let _ = ARRIVED_LOCK.lock()
-  let profiles = match host_native::config_snapshot(data) {
-    Ok(b) => match base_codec::json_parse(b.raw) {
-      Ok(cfg) => match jget(cfg,"profiles") { Arr(a) => a; _ => [] }
-      Err(_) => []
-    }
-    Err(_) => []
-  }
+  let profiles = config_profiles_snapshot(data)
   let log = load_stopped(data)
   let going : Array[String] = []
   let drop_keys : Array[String] = []
+  let updated : Array[(String, String)] = []
   let known = load_accounts_known(data)
   let known_updates : Map[String, base_codec::Json] = Map::new()
   let db_path = data + "/stillfail.db"
-  let mut db_opt : Option[sql_db::Db] = None
-  let ensure_db = fn() -> Option[sql_db::Db] {
-    match db_opt {
-      Some(d) => Some(d)
-      None => match station_sys::lstat_raw(db_path) {
-        Some(_) => match sql_db::Db::attach(db_path, wait_ms=5000) {
-          Ok(d) => { db_opt = Some(d); Some(d) }
-          Err(_) => None
-        }
-        None => None
-      }
-    }
-  }
+  let mut db_state = StoppedDb::Unopened
   for k in log.keys() {
     match log.get(k) {
       Some(v) => match parse_stopped_chat(v) {
         Some((chat_id,s)) => {
           let wf = jget(s,"waitsFor")
-          let ws = jstr(s,"ws")
-          if jstr(wf,"module") == "accounts" {
-            let id = jstr(wf,"id")
-            let acct = if id.starts_with("share:") { Some(base_codec::json_obj([("share",base_codec::json_str(id.slice(6,id.length())))])) }
-            else if id.starts_with("key:") { Some(base_codec::json_obj([("key",base_codec::json_str(id.slice(4,id.length())))])) }
-            else if id.starts_with("own:") { Some(base_codec::json_obj([("own",base_codec::json_str(id.slice(4,id.length())))])) }
-            else { None }
-            let mut ready = false
-            match acct {
-              Some(a) => match account_here(profiles,a) {
-                Some(pid) => match profile_in(profiles,pid) {
-                  Some(p) if profile_usable_in_ws(p,ws,home) => { ready = true }
-                  _ => ()
+          let wf_mod = jstr(wf,"module")
+          let row_ws = jstr(s,"ws")
+          if ws != "" && row_ws != ws { continue }
+          if wf_mod != "accounts" && wf_mod != "connects" { continue }
+          db_state = open_stopped_db(db_path, db_state)
+          match db_state {
+            StoppedDb::Opened(db) => {
+              match evaluate_chat_deps(data, db, profiles, known, known_updates, here, home, row_ws, chat_id, wf) {
+                ChatDeps::Ready => {
+                  going.push(chat_id)
+                  drop_keys.push(k)
                 }
-                None => ()
+                ChatDeps::Missing(nw) => {
+                  if waits_for_changed(wf, nw) { updated.push((k, stopped_entry_json(chat_id, row_ws, nw))) }
+                }
+                ChatDeps::Empty => {
+                  drop_keys.push(k)
+                }
+                ChatDeps::Unknown => ()
               }
-              None => ()
             }
-            if !ready {
-              match ensure_db() {
-                Some(db) => if !chat_still_needs_account(db, profiles, known, known_updates, "", home, ws, chat_id, id) { ready = true }
-                None => ()
+            StoppedDb::Failed => ()
+            StoppedDb::NoDb => {
+              if wf_mod == "accounts" {
+                if account_waits_ready_no_db(profiles, row_ws, home, jstr(wf, "id")) {
+                  going.push(chat_id)
+                  drop_keys.push(k)
+                }
+              } else if wf_mod == "connects" {
+                let (bare, origin) = connect_known_pair(jstr(wf, "id"), here)
+                if connect_usable_here(data, here, home, row_ws, bare, origin) {
+                  going.push(chat_id)
+                  drop_keys.push(k)
+                }
               }
             }
-            if ready {
-              going.push(chat_id)
-              drop_keys.push(k)
-            }
+            StoppedDb::Unopened => ()
           }
         }
         None => ()
@@ -313,17 +496,18 @@ pub fn take_arrived_ready(data : String, home : String) -> Result[Array[String],
       None => ()
     }
   }
-  match db_opt { Some(d) => d.close(); None => () }
+  match db_state { StoppedDb::Opened(d) => d.close(); _ => () }
   for k in drop_keys { let _ = log.remove(k) }
-  let res = if going.length() > 0 { match save_stopped(data,log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
+  for pair in updated { let _ = log.set(pair.0, pair.1) }
+  let res = if drop_keys.length() > 0 || updated.length() > 0 { match save_stopped(data,log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
   ARRIVED_LOCK.unlock()
   persist_accounts_known(data, known_updates)
   res
 }
 
-// Called after `configure` updates a session's runtime/profile (scheduler.ts `settleItem`): if its chat is stopped
-// waiting on an account it no longer needs (and its active account(s) are locally available), clears `stopped.log`
-// immediately and returns the released chat key(s).
+// Called after `configure` updates a session's runtime/profile/connect (scheduler.ts `settleItem`): evaluates ALL
+// active accounts and non-routed/plugin connects, clearing `stopped.log` only when ready, updating `waitsFor` in
+// place when still waiting on a different dependency, and pruning empty (removed/handed-away) rows silently.
 pub fn take_stopped_if_unneeded(data : String, db : sql_db::Db, here : String, home : String, key : String) -> Result[Array[String],String] {
   let _ = ARRIVED_LOCK.lock()
   let log = load_stopped(data)
@@ -337,30 +521,33 @@ pub fn take_stopped_if_unneeded(data : String, db : sql_db::Db, here : String, h
     ARRIVED_LOCK.unlock()
     return Ok([])
   }
-  let profiles = match host_native::config_snapshot(data) {
-    Ok(b) => match base_codec::json_parse(b.raw) {
-      Ok(cfg) => match jget(cfg,"profiles") { Arr(a) => a; _ => [] }
-      Err(_) => []
-    }
-    Err(_) => []
-  }
+  let profiles = config_profiles_snapshot(data)
   let known = load_accounts_known(data)
   let known_updates : Map[String, base_codec::Json] = Map::new()
   let going : Array[String] = []
   let drop_keys : Array[String] = []
+  let updated : Array[(String, String)] = []
   for chat_id in targets {
     let entry_key = "chats " + chat_id
     match log.get(entry_key) {
       Some(v) => match parse_stopped_chat(v) {
         Some((_, s)) => {
           let wf = jget(s, "waitsFor")
+          let wf_mod = jstr(wf, "module")
           let ws = jstr(s, "ws")
-          if jstr(wf, "module") == "accounts" {
-            let id = jstr(wf, "id")
-            if !chat_still_needs_account(db, profiles, known, known_updates, here, home, ws, chat_id, id) {
+          if wf_mod != "accounts" && wf_mod != "connects" { continue }
+          match evaluate_chat_deps(data, db, profiles, known, known_updates, here, home, ws, chat_id, wf) {
+            ChatDeps::Ready => {
               going.push(chat_id)
               drop_keys.push(entry_key)
             }
+            ChatDeps::Missing(nw) => {
+              if waits_for_changed(wf, nw) { updated.push((entry_key, stopped_entry_json(chat_id, ws, nw))) }
+            }
+            ChatDeps::Empty => {
+              drop_keys.push(entry_key)
+            }
+            ChatDeps::Unknown => ()
           }
         }
         None => ()
@@ -369,7 +556,8 @@ pub fn take_stopped_if_unneeded(data : String, db : sql_db::Db, here : String, h
     }
   }
   for k in drop_keys { let _ = log.remove(k) }
-  let res = if going.length() > 0 { match save_stopped(data, log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
+  for pair in updated { let _ = log.set(pair.0, pair.1) }
+  let res = if drop_keys.length() > 0 || updated.length() > 0 { match save_stopped(data, log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
   ARRIVED_LOCK.unlock()
   persist_accounts_known(data, known_updates)
   res

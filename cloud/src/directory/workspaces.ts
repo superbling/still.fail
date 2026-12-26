@@ -535,7 +535,7 @@ export class DirectoryWorkspaces {
         (SELECT COUNT(*) FROM station_members s WHERE s.workspace = w.id AND s.rig IS NULL) AS stations,
         (SELECT COUNT(*) FROM station_members s WHERE s.workspace = w.id AND s.rig = 1${this.#db.enterprise.hasOrgSchema ? " AND s.access IS NOT 'oneway'" : ""}) AS rigs,
         (SELECT COUNT(*) FROM members x WHERE x.workspace = w.id) AS members, w.relays, w.ways_off, w.emoji, w.icon, w.hub_enabled, w.transport_mode, w.ui_config,
-        g.origin AS garden_origin, g.tenant_slug AS garden_tenant_slug, g.handle AS garden_handle, g.updated_at AS garden_updated_at,
+        g.origin AS garden_origin, g.tenant_slug AS garden_tenant_slug, g.handle AS garden_handle, g.updated_at AS garden_updated_at, g.files AS garden_files,
         t.rev AS rev
       FROM members m JOIN workspaces w ON w.id = m.workspace LEFT JOIN workspace_garden g ON g.workspace = w.id LEFT JOIN told t ON t.workspace = w.id WHERE m.sub = ? ORDER BY w.created_at`, sub);
     // (the departments the account is in read only where a policy names some: once, for every org that does)
@@ -551,10 +551,10 @@ export class DirectoryWorkspaces {
       const org = refs.get(r.id as string);
       return org && namesTeams(policies[i]) ? [org.id] : [];
     }));
-    const workspaces = rows.map(({ rigs: ownRigs, rev, relays: wsRelays, ways_off, emoji, icon, hub_enabled, transport_mode, ui_config: _, garden_origin, garden_tenant_slug, garden_handle, garden_updated_at, ...w }, i) => {
+    const workspaces = rows.map(({ rigs: ownRigs, rev, relays: wsRelays, ways_off, emoji, icon, hub_enabled, transport_mode, ui_config: _, garden_origin, garden_tenant_slug, garden_handle, garden_updated_at, garden_files, ...w }, i) => {
         const hubUrl = this.#host.hubUrlFor(hub_enabled);
         const garden = typeof garden_origin === "string" && garden_origin
-          ? { origin: garden_origin, tenant_slug: garden_tenant_slug as string, handle: garden_handle as string, updated_at: garden_updated_at as number }
+          ? { origin: garden_origin, tenant_slug: garden_tenant_slug as string, handle: garden_handle as string, updated_at: garden_updated_at as number, ...(typeof garden_files === "number" ? { files: garden_files === 1 } : {}) }
           : null;
         const org = refs.get(w.id as string);
         const transportMode = org && hubUrl && transport_mode === "hub_only" ? ("hub_only" as const) : undefined;
@@ -812,8 +812,12 @@ export class DirectoryWorkspaces {
     ) {
       fail(403, "forbidden");
     }
-    if (station && !this.#db.one("SELECT 1 AS x FROM station_members WHERE station = ? AND workspace = ?", station, id)) {
-      fail(404, "station_not_found");
+    this.#db.enterprise.checkWorkspaceWritable(id);
+    if (station) {
+      if (!this.#db.one("SELECT 1 AS x FROM station_members WHERE station = ? AND workspace = ?", station, id)) {
+        fail(404, "station_not_found");
+      }
+      this.#db.enterprise.checkStationUpdate(id, station);
     }
   }
 

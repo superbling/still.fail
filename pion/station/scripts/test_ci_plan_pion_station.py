@@ -15,6 +15,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[2]
 PLANNER_PATH = SCRIPT_DIR / "ci_plan_pion_station.py"
 DOC = "pion/station/AGENTS.md"
+GATE_TEST = "pion/station-host/tests/e2e/builders-readers-parity.test.ts"
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/pion-station.yml"
 sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -91,21 +92,8 @@ class TestCiPlanPionStation(unittest.TestCase):
     def test_parses_every_gate_job(self) -> None:
         gates_seen = set().union(*self.gate_tests.values())
         self.assertEqual(gates_seen, set(planner.ALL_GATE_KEYS))
-        self.assertGreaterEqual(len(self.gate_tests), 100)
-        self.assertIn("pion/station-host/tests/e2e/builders-readers-parity.test.ts", self.gate_tests)
-        self.assertIn("gate_data_1_replica", self.gate_tests["pion/station-host/tests/e2e/builders-readers-parity.test.ts"])
-
-    def test_builders_readers_parity_paired_with_mb_packed_runs_gate_data_1_replica(self) -> None:
-        res = planner.plan(
-            [
-                "pion/station-host/tests/e2e/builders-readers-parity.test.ts",
-                "station/test/mb-packed.test.ts",
-            ],
-            self.gate_tests,
-        )
-        self.assertTrue(res["gate_data_1_replica"])
-        self.assertTrue(res["gate_data_2_workers_sqlite"])
-        self.assertTrue(res["any_gate"])
+        self.assertGreaterEqual(len(self.gate_tests), 7)
+        self.assertEqual(self.gate_tests[GATE_TEST], {"gate_reader_parity"})
 
     def test_every_workflow_test_routes_only_to_owning_gates(self) -> None:
         for test_path, expected_gates in self.gate_tests.items():
@@ -114,14 +102,12 @@ class TestCiPlanPionStation(unittest.TestCase):
             self.assertFalse(res["run_build_linux"], test_path)
             for gate_key in planner.ALL_GATE_KEYS:
                 self.assertEqual(res[gate_key], gate_key in expected_gates, f"{test_path} -> {gate_key}")
-            expected_natives = res["gate_w8_sessions_1"] or res["gate_w7_w8_sessions"]
-            self.assertEqual(res["need_gate_natives"], expected_natives, test_path)
             self.assertTrue(res["any_gate"], test_path)
 
     def test_import_closure_of_all_gate_tests_never_misses_a_gate(self) -> None:
         """Every file transitively imported by any gate test must enable at least every gate that imports it."""
         self.assertEqual(self.missing_tests, [], "missing workflow test files")
-        self.assertGreaterEqual(len(self.required_by_dep), 200)
+        self.assertGreaterEqual(len(self.required_by_dep), 40)
         for dep, required_gates in sorted(self.required_by_dep.items()):
             # Pair with a known no-op doc so unrecognized deps cannot pass via fail-open.
             res = planner.plan([dep, "pion/station/AGENTS.md"], self.gate_tests)
@@ -133,7 +119,7 @@ class TestCiPlanPionStation(unittest.TestCase):
 
     def test_main_and_all_enable_everything(self) -> None:
         for kw in ({"main": True}, {"force_all": True}):
-            res = planner.plan(["station/test/read-tail.test.ts"], self.gate_tests, **kw)
+            res = planner.plan([GATE_TEST], self.gate_tests, **kw)
             self.assertTrue(all(res.values()), kw)
 
     def test_empty_diff_and_unknown_only_fail_open(self) -> None:
@@ -147,7 +133,6 @@ class TestCiPlanPionStation(unittest.TestCase):
         self.assertFalse(res["run_pion_station_unit"])
         self.assertFalse(res["run_build_linux"])
         self.assertFalse(res["any_gate"])
-        self.assertFalse(res["need_gate_natives"])
 
     def test_base_codec_runs_everything(self) -> None:
         res = planner.plan(["pion/base/packages/base_codec/src/json.pion"], self.gate_tests)
@@ -191,27 +176,18 @@ class TestCiPlanPionStation(unittest.TestCase):
         for g in planner.ALL_GATE_KEYS:
             self.assertTrue(res[g])
 
-    def test_station_native_runs_only_sessions_gates(self) -> None:
-        res = planner.plan(["station/native/mesh/src/lib.rs"], self.gate_tests)
-        self.assertEqual(res, planner.plan(["pion/runner/scripts/build.sh"], self.gate_tests))
-        self.assertEqual(res, planner.plan(["pion/launcher/scripts/build.sh"], self.gate_tests))
-        self.assertFalse(res["run_pion_unit"])
-        self.assertFalse(res["run_build_linux"])
-        self.assertTrue(res["gate_w8_sessions_1"])
-        self.assertTrue(res["gate_w7_w8_sessions"])
-        self.assertTrue(res["need_gate_natives"])
-        self.assertFalse(res["gate_data_2_workers_sqlite"])
-        self.assertFalse(res["gate_data_1_replica"])
+    def test_natives_no_gate_takes_run_nothing(self) -> None:
+        self.assertFalse(any(planner.plan(["station/native/mesh/src/lib.rs"], self.gate_tests).values()))
+        push_patterns = planner.parse_workflow_push_paths(self.workflow_text)
+        for path in ("pion/runner/scripts/build.sh", "pion/launcher/scripts/build.sh"):
+            res = planner.plan([path], self.gate_tests, allow_unrelated=True, push_patterns=push_patterns)
+            self.assertFalse(any(res.values()), path)
 
-    def test_station_src_and_helpers_run_all_gates_without_pion_build(self) -> None:
+    def test_station_test_helpers_run_all_gates_without_pion_build(self) -> None:
         for path in (
-            "station/src/replica/carry.ts",
-            "station/src/sessions/live.ts",
-            "station/src/vault/use-index.ts",
-            "station/src/store/store.ts",
-            "station/src/unlisted-internal.ts",
-            "station/test/reference/backfill/archive-last.ts",
-            "station/test/footprint-reference.ts",
+            "station/test/support/store/backfill.ts",
+            "station/test/fixtures/reader-serve/golden.json",
+            "station/test/reader-modes.ts",
             "station/test/pion-pinned.ts",
             "station/other-file.ts",
         ):
@@ -223,15 +199,12 @@ class TestCiPlanPionStation(unittest.TestCase):
 
     def test_unrelated_file_alongside_targeted_test_does_not_widen(self) -> None:
         res = planner.plan(
-            ["docs/operations.md", "apps/mbui/README.md", "station/test/read-tail.test.ts"],
+            ["docs/operations.md", "apps/mbui/README.md", GATE_TEST],
             self.gate_tests,
         )
         self.assertFalse(res["run_pion_unit"])
         self.assertFalse(res["run_build_linux"])
-        self.assertTrue(res["gate_data_2_workers_sqlite"])
-        self.assertFalse(res["gate_data_1_replica"])
-        self.assertFalse(res["gate_w8_sessions_1"])
-        self.assertFalse(res["gate_w7_w8_sessions"])
+        self.assertTrue(res["gate_reader_parity"])
 
     def test_planner_test_only_skips_all_downstream_vms(self) -> None:
         res = planner.plan(["pion/station/scripts/test_ci_plan_pion_station.py"], self.gate_tests)
@@ -245,21 +218,21 @@ class TestCiPlanPionStation(unittest.TestCase):
             "./.github/workflows/pion-station.yml",
             "pion/station/scripts/ci_plan_pion_station.py",
         ):
-            for paths in ([p], [p, "station/test/read-tail.test.ts"]):
+            for paths in ([p], [p, GATE_TEST]):
                 res = planner.plan(paths, self.gate_tests)
                 self.assertTrue(all(res.values()), paths)
 
     def test_moved_shared_file_routes_by_imports_not_path_prefixes(self) -> None:
-        """#12171 moved client/core-ts/src/whitespace.ts to client/whitespace.ts and #12205 moved it to shared/whitespace.ts; the planner must follow."""
-        required = self.required_by_dep.get("shared/whitespace.ts", set())
-        self.assertIn("gate_data_2_workers_sqlite", required)
-        res = planner.plan(["shared/whitespace.ts", DOC], self.gate_tests)
+        """A shared file a gate test imports may move (#12171 and #12205 each moved one); the planner must follow."""
+        required = self.required_by_dep.get("shared/shapes/schema.ts", set())
+        self.assertIn("gate_reader_parity", required)
+        res = planner.plan(["shared/shapes/schema.ts", DOC], self.gate_tests)
         for gate_key in required:
             self.assertTrue(res[gate_key], gate_key)
         self.assertFalse(res["run_pion_unit"])
         self.assertFalse(res["run_build_linux"])
         source = PLANNER_PATH.read_text(encoding="utf-8")
-        for prefix in ('"client/i18n/', '"shared/', "shared/whitespace.ts", "client/whitespace.ts"):
+        for prefix in ('"client/i18n/', '"shared/', "shared/shapes/"):
             self.assertNotIn(prefix, source)
 
     def test_unfiltered_unrelated_paths_return_all_false_without_building_gate_deps(self) -> None:
@@ -301,10 +274,10 @@ class TestCiPlanPionStation(unittest.TestCase):
             )
 
         # A merge group's shared source: only the map says which gates load it.
-        self.assertTrue(matters("shared/whitespace.ts"))
+        self.assertTrue(matters("shared/shapes/schema.ts"))
         # The same beside a change that runs every gate, and on a pull request, which defers what the map would add.
-        self.assertFalse(matters("shared/whitespace.ts", "station/src/main.ts"))
-        self.assertFalse(matters("shared/whitespace.ts", pr=True))
+        self.assertFalse(matters("shared/shapes/schema.ts", "station/test/setup-env.mjs"))
+        self.assertFalse(matters("shared/shapes/schema.ts", pr=True))
         # A push path no rule names fails open unless the map holds it, on a pull request too.
         self.assertTrue(planner._matches_any_push_path("shared/x.ts", [planner._compile_workflow_glob("shared/**")]))
         for pr in (False, True):
@@ -317,7 +290,7 @@ class TestCiPlanPionStation(unittest.TestCase):
     def test_plan_without_the_import_map_equals_every_maps_plan(self) -> None:
         pool = [
             "shared/whitespace.ts", "client/i18n/brand.ts", "web/src/a.ts", "Makefile", "scripts/native.ts",
-            "station/src/main.ts", "station/test/read-tail.test.ts", "station/native/runner/x.ts",
+            "station/test/setup-env.mjs", GATE_TEST, "station/native/runner/x.ts",
             "pion/base/packages/net/x.ts", "pion/station/packages/x.pion", "pion/station-test-harness/build.ts",
             "pion/station-host/tests/e2e/helper.ts", "pion/launcher/tests/a.mjs", "vendor/x.js", "docs/a.md",
             "unnamed/push.ts",
@@ -350,7 +323,7 @@ class TestCiPlanPionStation(unittest.TestCase):
         assert deps is not None
         listed = subprocess.run(["git", "ls-files", "-z"], cwd=REPO_ROOT, check=True, capture_output=True).stdout
         tracked = sorted(set(listed.decode("utf-8", "surrogateescape").split("\0")) & set(deps))
-        self.assertGreater(len(tracked), 100)
+        self.assertGreater(len(tracked), 40)
         return tracked
 
     def test_no_file_in_the_import_map_is_one_the_names_rule_out(self) -> None:
@@ -429,7 +402,7 @@ class TestCiPlanPionStation(unittest.TestCase):
         self.assertFalse(res_station["run_build_linux"])
         self.assertFalse(res_station["any_gate"])
 
-        # Same edit in merge_group mode (pr_mode=False): runs full build-linux + all 4 gates.
+        # Same edit in merge_group mode (pr_mode=False): runs full build-linux + every gate.
         res_mg = planner.plan(
             ["pion/station/packages/smoke/src/main.pion"],
             self.gate_tests,
@@ -444,7 +417,7 @@ class TestCiPlanPionStation(unittest.TestCase):
 
         # Direct gate test edit on PR: runs only that owning gate.
         res_direct_test = planner.plan(
-            ["station/test/read-tail.test.ts"],
+            [GATE_TEST],
             self.gate_tests,
             pr_mode=True,
             allow_unrelated=True,
@@ -452,9 +425,7 @@ class TestCiPlanPionStation(unittest.TestCase):
         )
         self.assertFalse(res_direct_test["run_pion_unit"])
         self.assertFalse(res_direct_test["run_build_linux"])
-        self.assertTrue(res_direct_test["gate_data_2_workers_sqlite"])
-        for g in ("gate_data_1_replica", "gate_w8_sessions_1", "gate_w7_w8_sessions"):
-            self.assertFalse(res_direct_test[g], g)
+        self.assertTrue(res_direct_test["gate_reader_parity"])
 
         # Direct harness edit on PR: keeps build-linux.
         res_harness = planner.plan(
@@ -490,14 +461,10 @@ jobs:
   plan:
     steps:
       - run: python3 pion/station/scripts/ci_plan_pion_station.py
-  gate-data-2-workers-sqlite:
+  gate-reader-parity:
     steps:
       - run: node --test station/test/a.test.ts station/test/chain.test.ts
-  gate-w8-sessions-1:
-    steps:
       - run: node --test station/test/b.test.ts station/test/barrel.test.ts
-  gate-data-1-replica:
-    steps:
       - run: node --test pion/station-host/tests/e2e/c.test.ts
 """
 
@@ -510,8 +477,6 @@ class TestImportClosureSynthetic(unittest.TestCase):
         self.root = pathlib.Path(self._tmp.name).resolve()
         _write(self.root, ".github/workflows/pion-station.yml", SYNTHETIC_WORKFLOW)
         _write(self.root, DOC, "# docs\n")
-        _write(self.root, "station/src/main.ts", "import { only } from '../../ext/only.ts';\nonly();\n")
-        _write(self.root, "ext/only.ts", "export const only = () => 1;\n")
         _write(self.root, "station/test/a.test.ts", "import { util } from '../../moved_pkg/util.ts';\nutil();\n")
         _write(self.root, "moved_pkg/util.ts", "export const util = () => 1;\n")
         _write(self.root, "station/test/b.test.ts", "import { gone } from '../../lib/gone.js';\ngone();\n")
@@ -548,9 +513,9 @@ class TestImportClosureSynthetic(unittest.TestCase):
         self.assertFalse(res["run_build_linux"], paths)
         return {k for k in planner.ALL_GATE_KEYS if res[k]}
 
-    def test_file_in_new_top_level_directory_routes_to_its_importing_gate_only(self) -> None:
-        self.assertEqual(self._gates("moved_pkg/util.ts"), {"gate_data_2_workers_sqlite"})
-        self.assertEqual(self._gates("e2e_only/x.ts"), {"gate_data_1_replica"})
+    def test_file_in_new_top_level_directory_routes_to_its_importing_gate(self) -> None:
+        self.assertEqual(self._gates("moved_pkg/util.ts"), {"gate_reader_parity"})
+        self.assertEqual(self._gates("e2e_only/x.ts"), {"gate_reader_parity"})
 
     def test_multi_hop_imports_of_every_form_route_to_the_gate(self) -> None:
         for path in (
@@ -561,26 +526,23 @@ class TestImportClosureSynthetic(unittest.TestCase):
             "chain/worker.ts",  # new URL(..., import.meta.url)
             "chain/side.mjs",  # bare import
         ):
-            self.assertEqual(self._gates(path), {"gate_data_2_workers_sqlite"}, path)
+            self.assertEqual(self._gates(path), {"gate_reader_parity"}, path)
 
     def test_directory_barrels_and_deleted_barrels_route(self) -> None:
         # `from '..'` and `from '.'` name the directory's index.
-        self.assertEqual(self._gates("pkg/index.ts"), {"gate_w8_sessions_1"})
+        self.assertEqual(self._gates("pkg/index.ts"), {"gate_reader_parity"})
         # `'.'` in pkg/sub names pkg/sub/index.ts itself; `'../../old_dir'` names a deleted directory barrel.
-        self.assertEqual(self._gates("pkg/sub/index.ts"), {"gate_w8_sessions_1"})
+        self.assertEqual(self._gates("pkg/sub/index.ts"), {"gate_reader_parity"})
         self.assertFalse((self.root / "old_dir").exists())
-        self.assertEqual(self._gates("old_dir/index.ts"), {"gate_w8_sessions_1"})
+        self.assertEqual(self._gates("old_dir/index.ts"), {"gate_reader_parity"})
 
     def test_string_that_is_not_an_import_does_not_route(self) -> None:
         self.assertEqual(self._gates("chain/decoy.ts"), set())
 
     def test_deleted_file_still_imported_routes_to_the_gate(self) -> None:
         self.assertFalse((self.root / "lib/gone.ts").exists())
-        self.assertEqual(self._gates("lib/gone.ts"), {"gate_w8_sessions_1"})
-        self.assertEqual(self._gates("lib/gone.js"), {"gate_w8_sessions_1"})
-
-    def test_file_only_station_src_loads_runs_every_gate(self) -> None:
-        self.assertEqual(self._gates("ext/only.ts"), set(planner.ALL_GATE_KEYS))
+        self.assertEqual(self._gates("lib/gone.ts"), {"gate_reader_parity"})
+        self.assertEqual(self._gates("lib/gone.js"), {"gate_reader_parity"})
 
     def test_resolver_remaps_typescript_esm_suffixes(self) -> None:
         one = self.root / "chain/one.ts"
@@ -607,9 +569,7 @@ class TestImportClosureSynthetic(unittest.TestCase):
         )
         out = dict(line.split("=", 1) for line in proc.stdout.decode().splitlines())
         self.assertEqual(set(out), set(planner.ALL_OUTPUT_KEYS))
-        self.assertEqual(out["gate_data_2_workers_sqlite"], "true")
-        for k in ("gate_data_1_replica", "gate_w8_sessions_1", "gate_w7_w8_sessions"):
-            self.assertEqual(out[k], "false", k)
+        self.assertEqual(out["gate_reader_parity"], "true")
         self.assertEqual(out["run_build_linux"], "false")
         self.assertEqual(out["any_gate"], "true")
 
@@ -743,12 +703,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             steps.append({"name": planner.PR_REUSE_STEP_PROOF, "conclusion": proof_conclusion})
         steps.append({"name": planner.PR_REUSE_STEP_STATION_UNIT, "conclusion": station_unit})
         steps.append({"name": planner.PR_REUSE_STEP_BASE_UNIT, "conclusion": base_unit})
-        gate_map = {
-            "gate-data-2-workers-sqlite": "success",
-            "gate-data-1-replica": "success",
-            "gate-w8-sessions-1": "success",
-            "gate-w7-w8-sessions": "success",
-        }
+        gate_map = {"gate-reader-parity": "success"}
         if gates:
             gate_map.update(gates)
         jobs = [
@@ -760,7 +715,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
         return jobs
 
     def test_every_push_path_pattern_maps_to_at_least_one_job(self) -> None:
-        self.assertGreaterEqual(len(self.push_patterns), 200)
+        self.assertGreaterEqual(len(self.push_patterns), 25)
         for pat in self.push_patterns:
             sample = pat.replace("**", "x/y.ts").replace("*", "x")
             res = planner.plan([sample, DOC], self.gate_tests)
@@ -794,13 +749,10 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj()],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts", "docs/operations.md"]),
+            git_fn=self._fake_git([GATE_TEST, "docs/operations.md"]),
             log=lambda _msg: None,
         )
-        self.assertTrue(res["gate_data_2_workers_sqlite"])
-        self.assertFalse(res["gate_data_1_replica"])
-        self.assertFalse(res["gate_w8_sessions_1"])
-        self.assertFalse(res["gate_w7_w8_sessions"])
+        self.assertTrue(res["gate_reader_parity"])
         self.assertFalse(res["run_pion_unit"])
         self.assertFalse(res["run_build_linux"])
 
@@ -841,7 +793,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: runs,
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"]),
+            git_fn=self._fake_git([GATE_TEST]),
             log=lambda _msg: None,
         )
         self.assertTrue(all(res.values()))
@@ -856,7 +808,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj(run_attempt=2)],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"]),
+            git_fn=self._fake_git([GATE_TEST]),
             log=lambda _msg: None,
         )
         self.assertTrue(all(res.values()))
@@ -871,7 +823,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj()],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"]),
+            git_fn=self._fake_git([GATE_TEST]),
             log=lambda _msg: None,
         )
         self.assertTrue(all(res.values()))
@@ -886,7 +838,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj()],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"], is_ancestor=False),
+            git_fn=self._fake_git([GATE_TEST], is_ancestor=False),
             log=lambda _msg: None,
         )
         self.assertTrue(all(res.values()))
@@ -903,7 +855,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=boom,
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"]),
+            git_fn=self._fake_git([GATE_TEST]),
             log=lambda _msg: None,
         )
         self.assertTrue(all(res.values()))
@@ -919,7 +871,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj()],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [],
-            git_fn=self._fake_git(["station/test/read-tail.test.ts", "some/new/unmapped.ts"]),
+            git_fn=self._fake_git([GATE_TEST, "some/new/unmapped.ts"]),
             log=lambda _msg: None,
         )
         self.assertTrue(all(res.values()))
@@ -955,10 +907,10 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
                     fetch_pr_runs=lambda *_a: [self._pr_run_obj(rid=301, tree_id="d" * 40)],
                     fetch_run_jobs=lambda *_a: self._pr_jobs(proof_conclusion=proof),
                     monotonic_fn=lambda: 10.0,
-                    git_fn=self._fake_git(["station/test/read-tail.test.ts"], head_tree="d" * 40),
+                    git_fn=self._fake_git([GATE_TEST], head_tree="d" * 40),
                     log=lambda _msg: None,
                 )
-                self.assertTrue(res["gate_data_2_workers_sqlite"])
+                self.assertTrue(res["gate_reader_parity"])
                 self.assertTrue(res["any_gate"])
 
     def test_main_pr_reuse_partial_gate_keeps_unrun_gate_and_preserves_build_linux(self) -> None:
@@ -972,20 +924,16 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj()],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: [self._pr_run_obj(rid=301, tree_id="d" * 40)],
-            fetch_run_jobs=lambda *_a: self._pr_jobs(gates={"gate-w8-sessions-1": "skipped"}),
+            fetch_run_jobs=lambda *_a: self._pr_jobs(gates={"gate-reader-parity": "skipped"}),
             monotonic_fn=lambda: 10.0,
             git_fn=self._fake_git(["pion/station/packages/smoke/src/main.pion"], head_tree="d" * 40),
             log=logs.append,
         )
         self.assertFalse(res["run_pion_station_unit"])
         self.assertFalse(res["run_pion_unit"])
-        self.assertFalse(res["gate_data_2_workers_sqlite"])
-        self.assertFalse(res["gate_data_1_replica"])
-        self.assertFalse(res["gate_w7_w8_sessions"])
-        self.assertTrue(res["gate_w8_sessions_1"])
-        self.assertTrue(res["need_gate_natives"])
+        self.assertTrue(res["gate_reader_parity"])
         self.assertTrue(res["any_gate"])
-        # Because gate_w8_sessions_1 still runs and build-linux was originally needed, keep build-linux.
+        # Because gate_reader_parity still runs and build-linux was originally needed, keep build-linux.
         self.assertTrue(res["run_build_linux"])
         self.assertFalse(any("run_build_linux" in msg for msg in logs), logs)
 
@@ -1013,7 +961,6 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
                 self.assertTrue(res["run_pion_unit"])
                 self.assertTrue(res["run_build_linux"])
                 self.assertFalse(res["any_gate"])
-                self.assertFalse(res["need_gate_natives"])
 
         # When main baseline is missing/failed (diff_paths is None), preserve cache-warming jobs.
         res_no_base = planner.plan_main_incremental(
@@ -1026,7 +973,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_pr_runs=lambda *_a: [self._pr_run_obj(rid=301, tree_id="d" * 40)],
             fetch_run_jobs=lambda *_a: self._pr_jobs(),
             monotonic_fn=lambda: 10.0,
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"], head_tree="d" * 40),
+            git_fn=self._fake_git([GATE_TEST], head_tree="d" * 40),
             log=lambda _msg: None,
         )
         self.assertTrue(res_no_base["run_pion_station_unit"])
@@ -1046,11 +993,11 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_pr_runs=lambda *_a: [self._pr_run_obj(rid=301, tree_id="d" * 40, run_attempt=2)],
             fetch_run_jobs=lambda _api, _repo, rid, _tok, _t: jobs_fetched.append(rid) or self._pr_jobs(),
             monotonic_fn=lambda: 10.0,
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"], head_tree="d" * 40),
+            git_fn=self._fake_git([GATE_TEST], head_tree="d" * 40),
             log=lambda _msg: None,
         )
         self.assertEqual(jobs_fetched, [])
-        self.assertTrue(res["gate_data_2_workers_sqlite"])
+        self.assertTrue(res["gate_reader_parity"])
 
     def test_main_pr_reuse_rejects_mismatched_tree_without_fetching_jobs(self) -> None:
         now = 1797267600.0
@@ -1065,11 +1012,11 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_pr_runs=lambda *_a: [self._pr_run_obj(rid=301, tree_id="e" * 40)],
             fetch_run_jobs=lambda _api, _repo, rid, _tok, _t: jobs_fetched.append(rid) or self._pr_jobs(),
             monotonic_fn=lambda: 10.0,
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"], head_tree="d" * 40),
+            git_fn=self._fake_git([GATE_TEST], head_tree="d" * 40),
             log=lambda _msg: None,
         )
         self.assertEqual(jobs_fetched, [])
-        self.assertTrue(res["gate_data_2_workers_sqlite"])
+        self.assertTrue(res["gate_reader_parity"])
 
     def test_main_pr_reuse_fails_open_on_api_error_and_budget_timeout(self) -> None:
         now = 1797267600.0
@@ -1081,10 +1028,10 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_runs=lambda _api, _repo, _tok: [self._run_obj()],
             fetch_mg_runs=lambda *_a: [],
             fetch_pr_runs=lambda *_a: (_ for _ in ()).throw(RuntimeError("503 Service Unavailable")),
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"], head_tree="d" * 40),
+            git_fn=self._fake_git([GATE_TEST], head_tree="d" * 40),
             log=lambda _msg: None,
         )
-        self.assertTrue(res_err["gate_data_2_workers_sqlite"])
+        self.assertTrue(res_err["gate_reader_parity"])
 
         ticks = iter([0.0, 1.0, 0.0, 1.0, 26.0])
         res_timeout = planner.plan_main_incremental(
@@ -1097,10 +1044,10 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             fetch_pr_runs=lambda *_a: [self._pr_run_obj(rid=301, tree_id="d" * 40)],
             fetch_run_jobs=lambda *_a: self._pr_jobs(),
             monotonic_fn=lambda: next(ticks, 30.0),
-            git_fn=self._fake_git(["station/test/read-tail.test.ts"], head_tree="d" * 40),
+            git_fn=self._fake_git([GATE_TEST], head_tree="d" * 40),
             log=lambda _msg: None,
         )
-        self.assertTrue(res_timeout["gate_data_2_workers_sqlite"])
+        self.assertTrue(res_timeout["gate_reader_parity"])
 
     def test_main_mg_reuse_exact_tree_skips_all_even_after_failed_baseline(self) -> None:
         now = 1797267600.0
@@ -1160,7 +1107,7 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
             git_fn=self._fake_git(
                 ["pion/station/packages/smoke/src/main.pion"],
                 ancestors=[("3" * 40, first), ("4" * 40, second)],
-                diff_by_base={"3" * 40: ["station/test/read-tail.test.ts"], "4" * 40: ["docs/operations.md"]},
+                diff_by_base={"3" * 40: [GATE_TEST], "4" * 40: ["docs/operations.md"]},
             ),
             log=lambda _: None,
         )
@@ -1185,17 +1132,14 @@ class TestMainIncrementalAndPushPaths(unittest.TestCase):
                 ["pion/station/packages/smoke/src/main.pion"],
                 head_tree="d" * 40,
                 ancestors=[(anc_sha, anc_tree)],
-                diff_by_base={anc_sha: ["station/test/read-tail.test.ts", "docs/operations.md"]},
+                diff_by_base={anc_sha: [GATE_TEST, "docs/operations.md"]},
             ),
             log=lambda _msg: None,
         )
-        # Ancestor passed everything; only gate_data_2_workers_sqlite changed since ancestor, so others skip
-        # while run_build_linux stays True because original plan required it and gate_data_2_workers_sqlite still runs.
+        # Ancestor passed everything; only gate_reader_parity changed since ancestor, so the unit tests skip
+        # while run_build_linux stays True because original plan required it and gate_reader_parity still runs.
         self.assertFalse(res["run_pion_station_unit"])
-        self.assertTrue(res["gate_data_2_workers_sqlite"])
-        self.assertFalse(res["gate_data_1_replica"])
-        self.assertFalse(res["gate_w8_sessions_1"])
-        self.assertFalse(res["gate_w7_w8_sessions"])
+        self.assertTrue(res["gate_reader_parity"])
         self.assertTrue(res["run_build_linux"])
 
     def test_main_mg_reuse_preserves_cache_warm_across_recent_ancestors_when_baseline_failed(self) -> None:

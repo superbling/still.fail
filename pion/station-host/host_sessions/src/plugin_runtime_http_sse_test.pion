@@ -1,0 +1,854 @@
+// End-to-end tests for zero-subprocess `provider.runtime` `http_sse` profiles, `warm_session_run`,
+// steer flush ordering, keep-alive stall-guard reset, mid-stream Stop (`P2-15`), and PR 2 P2 fixes
+// (`P2-18`..`P2-23` + `plugin_runtime_workspace` helper).
+
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_plugins"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_drivers"
+import "station_sys"
+
+let PR3_SSE_ID : String = "monoid.example.runtime-http-sse"
+let PR3_WS : String = "ws-pr3-sse"
+
+fn pr3_install_sse_demo(data : String) -> host_plugins::PluginTools {
+  let manifest = pr_read_bytes("pion/plugin_sdk/examples/runtime_http_sse_demo/manifest.json").to_string()
+  let wasm = pr_read_bytes("pion/station-host/host_plugins/testdata/runtime_http_sse_demo.wasm")
+  let policy = reg::SafeModePolicy::Locked([pr_owner_key(1)])
+  let card = match reg::build_approval_request(PR3_WS, manifest, wasm) { Ok(c) => c; Err(e) => panic(e) }
+  let sig = match reg::sign_install_ed25519(pr_seed(1), "sub_lin", card) { Ok(s) => s; Err(e) => panic(e) }
+  let e = reg::entry_of_request(card, "sub_member", Some(sig))
+  match reg::verify_install(PR3_WS, e, wasm, policy) { Ok(_) => (); Err(err) => panic(err) }
+  match host_plugins::write_blob(data, PR3_WS, e.wasm_sha256, wasm) { Ok(_) => (); Err(err) => panic(err) }
+  let r0 = match host_plugins::load_registry(data, PR3_WS) { Ok(r) => r; Err(err) => panic(err) }
+  let r1 = match reg::install_entry(r0, e) { Ok(r) => r; Err(err) => panic(err) }
+  let signed = match reg::sign_registry_head(pr_seed(1), "sub_lin", r1) { Ok(r) => r; Err(err) => panic(err) }
+  match host_plugins::save_registry(data, signed) { Ok(_) => (); Err(err) => panic(err) }
+  host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+}
+
+fn pr3_policy_fn() -> () -> reg::SafeModePolicy {
+  fn() { reg::SafeModePolicy::Locked([pr_owner_key(1)]) }
+}
+
+fn pr3_scripted_sse_net(chunks : Array[Result[Option[Bytes], String]], closed : Array[Int], delay_ms~ : Int = 0) -> host_plugins::Net {
+  let mut idx = 0
+  let read_fn = fn(_ms : Int) -> Result[Option[Bytes], String] {
+    if idx >= chunks.length() {
+      return Ok(None)
+    }
+    let item = chunks[idx]
+    idx = idx + 1
+    if delay_ms > 0 {
+      let _ = host_runtime::CancelToken::new().wait_ms(delay_ms.to_int64())
+    }
+    item
+  }
+  host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) { Ok(host_plugins::HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] }) },
+        read: read_fn,
+        read_poll: read_fn,
+        close: fn() { closed.push(1) },
+      })
+    },
+  }
+}
+
+fn pr3_input(data : String, home : String, turn : String, stop : host_runtime::CancelToken, inbox : host_runtime::Mailbox[String], events : host_runtime::Mailbox[host_http::Publication], reqs : host_runtime::Mailbox[Request]) -> RunnerInput {
+  RunnerInput::{
+    mark: "",
+    compact: false,
+    data,
+    mid_turn_waits: None,
+    profile_home: home,
+    mcp_url: "http://127.0.0.1:9999/mcp",
+    credential: "",
+    model: "demo-model",
+    effort: "",
+    instructions: "",
+    skills_dir: None,
+    ws: PR3_WS,
+    share: None,
+    resume: "",
+    sessions: reqs,
+    inbox,
+    events,
+    key: "chat:pr3-sse",
+    turn,
+    stop,
+  }
+}
+
+fn pr3_read_transcript(home : String, state : PluginRuntimeState) -> String {
+  if state.generic_id == "" {
+    return ""
+  }
+  let parts = match locate::parse_acp_session_id(state.generic_id) {
+    Some(p) => p
+    None => return ""
+  }
+  match station_sys::read_file_strict(home + "/acp/sessions/" + parts.local + ".jsonl") {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+}
+
+/// Pure `monoid-plugin-v1` module emitting `session.ready`, `thinking_delta`, `text_delta`, accepting
+/// `OP_RUNTIME_STEER` (0x0903), and ending the turn on `OP_RUNTIME_CHUNK_RAW`.
+fn pr3_steer_wasm() -> Bytes {
+  let done = "{\"status\":\"done\"}"
+  let open_j = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"st-1\"}}],\"state\":\"\"}"
+  let turn_j = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"thinking_delta\",\"text\":\"PLAN\"}},{\"id\":2,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"text_delta\",\"text\":\"PART1\"}}],\"state\":\"\"}"
+  let steer_j = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-steer\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"
+  let segs = [(1024, done), (2048, open_j), (3072, turn_j), (4096, steer_j)]
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  pr2_section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  pr2_section(out, 3, [5, 0, 1, 2, 3, 4])
+  pr2_section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  pr2_leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    pr2_put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    pr2_leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  pr2_section(out, 7, ex)
+  let ins : Array[Int] = []
+  let push_all = fn(xs : Array[Int]) -> Unit { for x in xs { ins.push(x) } }
+  push_all([0x20, 0x00, 0x41, 0x81, 0x12, 0x46, 0x04, 0x7E])
+  push_all(pr2_ans(2048, open_j))
+  push_all([0x05, 0x20, 0x00, 0x41, 0x82, 0x12, 0x46, 0x04, 0x7E])
+  push_all(pr2_ans(3072, turn_j))
+  push_all([0x05, 0x20, 0x00, 0x41, 0x83, 0x12, 0x46, 0x04, 0x7E])
+  push_all(pr2_ans(4096, steer_j))
+  push_all([0x05])
+  push_all(pr2_ans(1024, done))
+  push_all([0x0B, 0x0B, 0x0B])
+  let code : Array[Int] = []
+  pr2_leb(code, 5)
+  pr2_body(code, [0x41, 0x80, 0xC0, 0x00])
+  pr2_body(code, [])
+  pr2_body(code, [0x41, 1])
+  pr2_body(code, pr2_ans(1024, done))
+  pr2_body(code, ins)
+  pr2_section(out, 10, code)
+  let data : Array[Int] = []
+  pr2_leb(data, segs.length())
+  for seg in segs {
+    data.push(0)
+    data.push(0x41)
+    pr2_sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    pr2_leb(data, b.length())
+    for i in 0..<b.length() { data.push(b[i].to_int()) }
+  }
+  pr2_section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out { b[i] = x as Byte }
+  b
+}
+
+test "plugin_runtime_http_sse: empty command validation, zero-subprocess probe, and workspace helper" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-probe")
+  let home = data + "/homes/p-sse"
+  debug_assert(station_sys::mkdir_p(home) && station_sys::mkdir_p(data + "/mesh"), "mkdir home and mesh")
+  debug_assert(
+    station_sys::write_file_mode(data + "/mesh/cloud.json", ("{\"station\":\"station-pr3\",\"workspace\":\"" + PR3_WS + "\"}").to_bytes(), 384, false),
+    "write cloud.json",
+  )
+  let tools = pr3_install_sse_demo(data)
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+
+  let p_ok = base_codec::json_obj([
+    ("id", base_codec::json_str("p-sse")),
+    ("name", base_codec::json_str("HTTP SSE Demo")),
+    ("home", base_codec::json_str(home)),
+    ("runtime", base_codec::json_str("acp")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("env"))])),
+    ("acp", base_codec::json_obj([("command", base_codec::json_str("")), ("args", base_codec::json_arr([])), ("plugin", base_codec::json_str(PR3_SSE_ID))])),
+  ])
+  let p_bad = base_codec::json_obj([
+    ("id", base_codec::json_str("p-bad")),
+    ("home", base_codec::json_str(home)),
+    ("runtime", base_codec::json_str("acp")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("env"))])),
+    ("acp", base_codec::json_obj([("command", base_codec::json_str("")), ("args", base_codec::json_arr([]))])),
+  ])
+  debug_assert(station_drivers::acp_profile_problem(p_ok) is None, "empty command with acp.plugin allowed")
+  debug_assert(station_drivers::acp_profile_problem(p_bad).is_some(), "empty command without plugin rejected")
+
+  // Zero-subprocess generic_probe succeeds immediately with session.ready models.
+  match generic_probe(w, host_runtime::CancelToken::new(), data, p_ok, plugins=Some(tools), ws=PR3_WS) {
+    Ok((label, check)) => {
+      debug_assert(label == "HTTP SSE Demo", "probe label: " + label)
+      debug_assert(field(check, "state") == "ok", "probe ok: " + base_codec::json_stringify(check))
+    }
+    Err(e) => panic("zero-subprocess generic_probe failed: " + e)
+  }
+
+  // P2-19: open failure on missing plugin carries `"runtime plugin (<code>): "` prefix.
+  let p_missing = base_codec::json_obj([
+    ("id", base_codec::json_str("p-miss")),
+    ("home", base_codec::json_str(home)),
+    ("runtime", base_codec::json_str("acp")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("env"))])),
+    ("acp", base_codec::json_obj([("command", base_codec::json_str("")), ("args", base_codec::json_arr([])), ("plugin", base_codec::json_str("monoid.example.missing-sse"))])),
+  ])
+  match generic_probe(w, host_runtime::CancelToken::new(), data, p_missing, plugins=Some(tools), ws=PR3_WS) {
+    Err(e) => debug_assert(e.starts_with("runtime plugin ("), "P2-19 open error prefix: " + e)
+    Ok(_) => panic("missing plugin unexpectedly probed ok")
+  }
+
+  // plugin_runtime_workspace helper handles explicit, empty, and LOCAL_WORKSPACE.
+  debug_assert(plugin_runtime_workspace(Some(w), data, "ws-explicit") == "ws-explicit", "explicit ws kept")
+  debug_assert(plugin_runtime_workspace(Some(w), data, "") == PR3_WS, "empty ws falls back to home_workspace")
+  debug_assert(plugin_runtime_workspace(Some(w), data, host_mesh::LOCAL_WORKSPACE) == PR3_WS, "LOCAL_WORKSPACE falls back")
+
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}
+
+test "plugin_runtime_http_sse: keep-alive resets stall guard, mid-stream Stop cancels, and warm_session_run runs multi-turn" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-stream")
+  let home = data + "/homes/p-sse"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "prepare home")
+  let tools = pr3_install_sse_demo(data)
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+
+  let closed1 : Array[Int] = []
+  let net1 = pr3_scripted_sse_net(
+    [
+      Ok(Some(":keep-alive\r\n\r\n".to_bytes())),
+      Ok(Some(":keep-alive\r\n\r\n".to_bytes())),
+      Ok(Some(":keep-alive\r\n\r\n".to_bytes())),
+      Ok(Some("event: text.delta\ndata: {\"text\":\"alive\"}\n\n".to_bytes())),
+      Ok(None),
+    ],
+    closed1,
+    delay_ms=70,
+  )
+  let state1 = PluginRuntimeState::new("p-sse", home, "/work", "spec-sse", "", "", "")
+  let env1 = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: net1,
+    stop: host_runtime::CancelToken::new(),
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  let s1 = match host_plugins::RuntimeDriver::new(tools).open_session(
+    PR3_WS,
+    pr3_policy_fn(),
+    PR3_SSE_ID,
+    "sess-ka",
+    "/work",
+    "demo-model",
+    host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }),
+    env1,
+    state1.hooks(fn(_l) { Err("no stdio") }),
+    plugin_config=Some(proto::obj([("endpoint", proto::js("https://runtime.example.com/v1/stream"))])),
+  ) {
+    Ok(s) => s
+    Err((c, m)) => panic("open s1: " + c + ": " + m)
+  }
+  let inbox1_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox1 = match inbox1_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs1_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs1 = match evs1_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs1_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs1 = match reqs1_r { Ok(m) => m; Err(e) => panic(e) }
+  // 4 chunks * 70ms = 280ms > stall_ms(180ms): only passes if keep-alive resets stall guard.
+  let r1 = plugin_runtime_exchange(state1, s1, plugin_runtime_noop_io(), "hi", pr3_input(data, home, "t-ka", host_runtime::CancelToken::new(), inbox1, evs1, reqs1), host_runtime::CancelToken::new(), stall_ms=180L, http_mode=true)
+  match r1 {
+    Ok(_) => ()
+    Err(e) => panic("keep-alive did not reset stall guard: " + e)
+  }
+  let tr1 = pr3_read_transcript(home, state1)
+  debug_assert(tr1.contains("alive") && tr1.contains("\"status\":\"completed\""), "keep-alive turn completed cleanly: " + tr1)
+  debug_assert(closed1.length() == 1, "stream closed on EOF")
+
+  // Mid-stream Stop cancels immediately via turn_stop (P2-15) and finishes with cancelled.
+  let closed2 : Array[Int] = []
+  let stop2 = host_runtime::CancelToken::new()
+  let hard2 = host_runtime::CancelToken::new()
+  let mut cancel_sent = false
+  let read_cancel = fn(_ms : Int) -> Result[Option[Bytes], String] {
+    if !cancel_sent {
+      cancel_sent = true
+      host_runtime::cancel(stop2)
+    }
+    Err("nothing more came within 20 ms")
+  }
+  let net2 = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) { Ok(host_plugins::HttpHead::{ status: 200, headers: [] }) },
+        read: read_cancel,
+        read_poll: read_cancel,
+        close: fn() { closed2.push(1) },
+      })
+    },
+  }
+  let state2 = PluginRuntimeState::new("p-sse", home, "/work", "spec-sse", "", "", "")
+  let env2 = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: net2,
+    stop: host_runtime::CancelToken::new(),
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  let s2 = match host_plugins::RuntimeDriver::new(tools).open_session(
+    PR3_WS,
+    pr3_policy_fn(),
+    PR3_SSE_ID,
+    "sess-stop",
+    "/work",
+    "demo-model",
+    host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }),
+    env2,
+    state2.hooks(fn(_l) { Err("no stdio") }),
+    plugin_config=Some(proto::obj([("endpoint", proto::js("https://runtime.example.com/v1/stream"))])),
+    hard_stop=Some(hard2),
+    net_for_wake=Some(fn(_wake : Int) { Ok(net2) }),
+  ) {
+    Ok(s) => s
+    Err((c, m)) => panic("open s2: " + c + ": " + m)
+  }
+  let inbox2_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox2 = match inbox2_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs2_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs2 = match evs2_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs2_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs2 = match reqs2_r { Ok(m) => m; Err(e) => panic(e) }
+  let r2 = plugin_runtime_exchange(state2, s2, plugin_runtime_noop_io(), "stop me", pr3_input(data, home, "t-stop", stop2, inbox2, evs2, reqs2), host_runtime::CancelToken::new(), http_mode=true)
+  debug_assert(r2 is Ok(_), "mid-stream stop finished as cancelled")
+  debug_assert(!host_runtime::cancelled(hard2) && closed2.length() == 1, "hard_stop intact and stream closed")
+  debug_assert(pr3_read_transcript(home, state2).contains("\"status\":\"cancelled\""), "transcript recorded cancelled")
+
+  // Zero-subprocess warm_session_run multi-turn check (P0-1): server emits turn.ended WITHOUT closing the HTTP stream.
+  let closed3 : Array[Int] = []
+  let mut turn3_n = 0
+  let net3 = host_plugins::Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      turn3_n = turn3_n + 1
+      let tid = "wt-" + turn3_n.to_string()
+      let txt = "ans-" + turn3_n.to_string()
+      let mut sent = false
+      let read_fn = fn(_ms : Int) -> Result[Option[Bytes], String] {
+        if !sent {
+          sent = true
+          Ok(Some(("event: text.delta\ndata: {\"text\":\"" + txt + "\"}\n\nevent: turn.ended\ndata: {\"turnId\":\"" + tid + "\",\"stopReason\":\"end_turn\"}\n\nevent: text.delta\ndata: {\"text\":\"LATE\"}\n\n").to_bytes()))
+        } else {
+          Err("server kept stream open after turn.ended")
+        }
+      }
+      Ok(host_plugins::HttpAnswer::{
+        head: fn(_ms) { Ok(host_plugins::HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] }) },
+        read: read_fn,
+        read_poll: read_fn,
+        close: fn() { closed3.push(1) },
+      })
+    },
+  }
+  let state3 = PluginRuntimeState::new("p-sse", home, "/work", "spec-sse", "", "", "")
+  let env3 = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: net3,
+    stop: host_runtime::CancelToken::new(),
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  let s3 = match host_plugins::RuntimeDriver::new(tools).open_session(
+    PR3_WS,
+    pr3_policy_fn(),
+    PR3_SSE_ID,
+    "sess-warm",
+    "/work",
+    "demo-model",
+    host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }),
+    env3,
+    state3.hooks(fn(_l) { Err("no stdio") }),
+    plugin_config=Some(proto::obj([("endpoint", proto::js("https://runtime.example.com/v1/stream"))])),
+  ) {
+    Ok(s) => s
+    Err((c, m)) => panic("open s3: " + c + ": " + m)
+  }
+  let inbox3a_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox3a = match inbox3a_r { Ok(m) => m; Err(e) => panic(e) }
+  let inbox3b_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox3b = match inbox3b_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs3_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs3 = match evs3_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs3_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs3 = match reqs3_r { Ok(m) => m; Err(e) => panic(e) }
+  let t1 = WarmTurn::{ prompt: "first", mar: None, warm_only: false, input: pr3_input(data, home, "wt-1", host_runtime::CancelToken::new(), inbox3a, evs3, reqs3) }
+  let t2 = WarmTurn::{ prompt: "second", mar: None, warm_only: false, input: pr3_input(data, home, "wt-2", host_runtime::CancelToken::new(), inbox3b, evs3, reqs3) }
+  let queued : Array[WarmTurn] = [t2]
+  let mut q_idx = 0
+  let turns_ran = [0]
+  let agent = WarmAgent::{
+    idle: None,
+    bg: None,
+    turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit, String] {
+      turns_ran[0] = turns_ran[0] + 1
+      plugin_runtime_exchange(state3, s3, plugin_runtime_noop_io(), t.prompt, t.input, host_runtime::CancelToken::new(), fk=fk, http_mode=true, w=Some(w))
+    },
+    leavable: fn() -> Bool { false },
+    close: fn(_left : Bool) -> String {
+      let _ = s3.close(reason="done")
+      s3.release()
+      ""
+    },
+    outlived: None,
+    sign_in_expired: None,
+    credential_lease: None,
+  }
+  let told : Channel[String] = Channel::new(1)
+  let (ws_res, _, exited) = warm_session_run(
+    host_runtime::CancelToken::new(),
+    host_runtime::CancelToken::new(),
+    t1,
+    agent,
+    told,
+    fn() -> Bool { q_idx < queued.length() },
+    fn() -> Option[WarmTurn] {
+      if q_idx < queued.length() {
+        let next = queued[q_idx]
+        q_idx = q_idx + 1
+        Some(next)
+      } else {
+        None
+      }
+    },
+    fn() -> Unit { () },
+    fn(ib : host_runtime::Mailbox[String]) -> Unit { ib.release(w) },
+    fn() -> Unit { () },
+    fn() -> Bool { true },
+  )
+  let tr3 = pr3_read_transcript(home, state3)
+  debug_assert(ws_res is WarmSessionResult::Done(Ok(_)) && exited && turns_ran[0] == 2, "P0-1 warm_session_run ran 2 turns cleanly")
+  debug_assert(closed3.length() == 2, "P0-1 both open streams closed on turn.ended, got " + closed3.length().to_string())
+  debug_assert(tr3.contains("ans-1") && tr3.contains("ans-2") && !tr3.contains("\"status\":\"error\""), "P0-1 transcript has both answers without error: " + tr3)
+  debug_assert(!tr3.contains("LATE"), "P1-6 trailing text_delta after turn.ended did not leak into next turn: " + tr3)
+
+  for s in [s1, s2] {
+    let _ = s.close()
+    s.release()
+  }
+  for ib in [inbox1, inbox2, inbox3a, inbox3b] { ib.release(w) }
+  for ev in [evs1, evs2, evs3] { ev.release(w) }
+  for rq in [reqs1, reqs2, reqs3] { rq.release(w) }
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}
+
+test "plugin_runtime_http_sse: P2-18, P2-20 steer flush, P2-21 exit err separation, P2-22 ProfileJob ws, P2-23 drain_events" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-p2")
+  let home = data + "/homes/p-p2"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok(), "prepare home")
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+
+  let inbox_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let inbox = match inbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let evs_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs = match evs_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs = match reqs_r { Ok(m) => m; Err(e) => panic(e) }
+  let inp = pr3_input(data, home, "t-steer", host_runtime::CancelToken::new(), inbox, evs, reqs)
+
+  // P2-18: resumed_id != "" with resumed_raw == "" still sets resume_lost = true.
+  let st18 = PluginRuntimeState::new("p-p2", home, "/work", "spec-18", "", "old-session-id", "")
+  match st18.open_transcript(inp, "fresh-raw") {
+    Ok(_) => debug_assert(st18.resume_lost, "P2-18 set resume_lost when resumed_id != empty")
+    Err(e) => panic("P2-18 open_transcript failed: " + e)
+  }
+
+  // P2-21: process_exit_error stays separate from last_error.
+  let st21 = PluginRuntimeState::new("p-p2", home, "/work", "spec-21", "", "", "")
+  let fk : Array[TurnFailKind] = [TurnFailKind::Other]
+  st21.process_exit_error = Some("sigterm")
+  let (r_ex, m_ex) = plugin_runtime_exit_err(st21, fk)
+  debug_assert(r_ex == "process_exited" && m_ex.contains("sigterm") && fk[0] is TurnFailKind::Exited, "P2-21 exit err surfaced when last_error None")
+  st21.last_error = Some(("rate_limited", "quota exceeded"))
+  let fk2 : Array[TurnFailKind] = [TurnFailKind::Other]
+  let (r_pl, m_pl) = plugin_runtime_exit_err(st21, fk2)
+  debug_assert(r_pl == "session_closed" && m_pl.contains("rate_limited") && st21.process_exit_error == Some("sigterm"), "P2-21 plugin error preserved separately from exit error")
+
+  // P2-22: ProfileJob carries ws field.
+  let pj = ProfileJob::{
+    work: ProfileWork::PushCloudBatches("k", [].take_imm()),
+    data,
+    stop: host_runtime::CancelToken::new(),
+    box: reqs,
+    share: None,
+    ask: 0L,
+    ws: "ws_member_check",
+  }
+  debug_assert(pj.ws == "ws_member_check", "P2-22 ProfileJob stores requester workspace")
+
+  // P1-6: drain_events preserves same-batch trailing error/usage after turn.ended and drops other trailing events.
+  let st23 = PluginRuntimeState::new("p-p2", home, "/work", "spec-23", "", "", "")
+  st23.active_turn_id = "t-23"
+  let stall23 = station_drivers::AcpTurnGuard::with_stall_ms(station_drivers::RuntimeKind::Acp, 5000L)
+  st23.events_buf.push(proto::obj([("type", proto::js("turn.ended")), ("turnId", proto::js("t-23")), ("stopReason", proto::js("error"))]))
+  st23.events_buf.push(proto::obj([("type", proto::js("usage")), ("inputTokens", proto::ji(9L)), ("outputTokens", proto::ji(4L))]))
+  st23.events_buf.push(proto::obj([("type", proto::js("error")), ("code", proto::js("late_code")), ("message", proto::js("late detail"))]))
+  st23.events_buf.push(proto::obj([("type", proto::js("text_delta")), ("text", proto::js("next-turn"))]))
+  match st23.drain_events(inp, stall23, 100L, 100L) {
+    Ok(_) => ()
+    Err(e) => panic("P1-6 drain_events failed: " + e)
+  }
+  debug_assert(st23.turn_ended == Some("error"), "P1-6 turn_ended captured")
+  debug_assert(st23.has_usage && st23.in_tokens == 9L && st23.out_tokens == 4L, "P1-6 trailing usage preserved")
+  debug_assert(st23.last_error == Some(("late_code", "late detail")), "P1-6 trailing error preserved")
+  debug_assert(st23.events_buf.length() == 0, "P1-6 trailing non-error/usage event dropped")
+
+  // P2-20: steer flushes thinking and text before writing steer user line.
+  let steer_wasm = pr3_steer_wasm()
+  let steer_id = "monoid.example.runtime-steer"
+  let steer_manifest = "{\"schema\":1,\"id\":\"" + steer_id + "\",\"version\":\"0.1.0\",\"name\":\"Steer\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"apiVersions\":{\"provider.runtime\":\"v1alpha1\"}," +
+  "\"wasm\":{\"file\":\"plugin.wasm\",\"sha256\":\"" + crypto::sha256_hex(steer_wasm) + "\",\"profile\":\"core1+bulk+signext\"}," +
+  "\"contributes\":{\"provider\":{\"kind\":\"runtime\",\"label\":\"Steer\",\"transports\":[\"http_sse\"],\"framing\":\"sse\",\"capabilities\":[\"steer\"]}}," +
+  "\"capabilities\":{\"http\":{\"outbound\":[\"https://runtime.example.com/*\"]}}," +
+  "\"limits\":{\"maxMemoryPages\":256,\"fuelPerCall\":20000000,\"maxAsyncSteps\":4,\"maxConcurrentOps\":2}}"
+  let card = match reg::build_approval_request(PR3_WS, steer_manifest, steer_wasm) { Ok(c) => c; Err(e) => panic(e) }
+  let sig = match reg::sign_install_ed25519(pr_seed(1), "sub_lin", card) { Ok(s) => s; Err(e) => panic(e) }
+  let ent = reg::entry_of_request(card, "sub_member", Some(sig))
+  match host_plugins::write_blob(data, PR3_WS, ent.wasm_sha256, steer_wasm) { Ok(_) => (); Err(e) => panic(e) }
+  let r0 = match host_plugins::load_registry(data, PR3_WS) { Ok(r) => r; Err(e) => panic(e) }
+  let r1 = match reg::install_entry(r0, ent) { Ok(r) => r; Err(e) => panic(e) }
+  match host_plugins::save_registry(data, match reg::sign_registry_head(pr_seed(1), "sub_lin", r1) { Ok(h) => h; Err(e) => panic(e) }) { Ok(_) => (); Err(e) => panic(e) }
+  let tools = host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+  let st20 = PluginRuntimeState::new("p-steer", home, "/work", "spec-20", "", "", "")
+  let env20 = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: pr3_scripted_sse_net([], []),
+    stop: host_runtime::CancelToken::new(),
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  let s20 = match host_plugins::RuntimeDriver::new(tools).open_session(
+    PR3_WS,
+    pr3_policy_fn(),
+    steer_id,
+    "sess-steer",
+    "/work",
+    "m",
+    host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }),
+    env20,
+    st20.hooks(fn(_l) { Err("no stdio") }),
+  ) {
+    Ok(s) => s
+    Err((c, m)) => panic("open s20: " + c + ": " + m)
+  }
+  let _ = inbox.send("seq:1\nSTEER-MSG")
+  let r20 = plugin_runtime_exchange(st20, s20, plugin_runtime_noop_io(), "go", inp, host_runtime::CancelToken::new(), http_mode=true)
+  debug_assert(r20 is Ok(_), "steer turn completed")
+  let tr20 = pr3_read_transcript(home, st20)
+  let i_think = tr20.index_of("PLAN")
+  let i_text = tr20.index_of("PART1")
+  let i_steer = tr20.index_of("STEER-MSG")
+  debug_assert(i_think >= 0 && i_text > i_think && i_steer > i_text, "P2-20 flush order thinking -> assistant -> steer: " + tr20)
+  let _ = s20.close()
+  s20.release()
+
+  inbox.release(w)
+  evs.release(w)
+  reqs.release(w)
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}
+
+fn pr3_dispatch_wasm(cases : Array[(Int, String)], fallback : String) -> Bytes {
+  let segs : Array[(Int, String)] = []
+  let mut addr = 1024
+  let fb_addr = addr
+  segs.push((fb_addr, fallback))
+  addr = addr + fallback.to_bytes().length() + 16
+  let case_addrs : Array[(Int, Int, String)] = []
+  for tc in cases {
+    case_addrs.push((tc.0, addr, tc.1))
+    segs.push((addr, tc.1))
+    addr = addr + tc.1.to_bytes().length() + 16
+  }
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  pr2_section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  pr2_section(out, 3, [5, 0, 1, 2, 3, 4])
+  pr2_section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  pr2_leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    pr2_put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    pr2_leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  pr2_section(out, 7, ex)
+  let ins : Array[Int] = []
+  let push_all = fn(xs : Array[Int]) -> Unit { for x in xs { ins.push(x) } }
+  for tc in case_addrs {
+    push_all([0x20, 0x00, 0x41])
+    pr2_sleb(ins, tc.0.to_int64())
+    push_all([0x46, 0x04, 0x7E])
+    push_all(pr2_ans(tc.1, tc.2))
+    ins.push(0x05)
+  }
+  push_all(pr2_ans(fb_addr, fallback))
+  for _ in 0..<case_addrs.length() { ins.push(0x0B) }
+  let code : Array[Int] = []
+  pr2_leb(code, 5)
+  pr2_body(code, [0x41, 0x80, 0xC0, 0x00])
+  pr2_body(code, [])
+  pr2_body(code, [0x41, 1])
+  pr2_body(code, pr2_ans(fb_addr, fallback))
+  pr2_body(code, ins)
+  pr2_section(out, 10, code)
+  let data : Array[Int] = []
+  pr2_leb(data, segs.length())
+  for seg in segs {
+    data.push(0)
+    data.push(0x41)
+    pr2_sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    pr2_leb(data, b.length())
+    for i in 0..<b.length() { data.push(b[i].to_int()) }
+  }
+  pr2_section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out { b[i] = x as Byte }
+  b
+}
+
+fn pr3_install_custom(data : String, ws : String, id : String, wasm : Bytes, caps~ : String = "[\"cancel\",\"compact\",\"usage\",\"tools\"]") -> host_plugins::PluginTools {
+  let manifest = "{\"schema\":1,\"id\":\"" + id + "\",\"version\":\"0.1.0\",\"name\":\"Custom\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"apiVersions\":{\"provider.runtime\":\"v1alpha1\"}," +
+  "\"wasm\":{\"file\":\"plugin.wasm\",\"sha256\":\"" + crypto::sha256_hex(wasm) + "\",\"profile\":\"core1+bulk+signext\"}," +
+  "\"contributes\":{\"provider\":{\"kind\":\"runtime\",\"label\":\"Custom\",\"transports\":[\"http_sse\"],\"framing\":\"sse\",\"capabilities\":" + caps + "}}," +
+  "\"capabilities\":{\"http\":{\"outbound\":[\"https://runtime.example.com/*\"]}}," +
+  "\"limits\":{\"maxMemoryPages\":256,\"fuelPerCall\":20000000,\"maxAsyncSteps\":4,\"maxConcurrentOps\":2}}"
+  let card = match reg::build_approval_request(ws, manifest, wasm) { Ok(c) => c; Err(e) => panic(e) }
+  let sig = match reg::sign_install_ed25519(pr_seed(1), "sub_lin", card) { Ok(s) => s; Err(e) => panic(e) }
+  let ent = reg::entry_of_request(card, "sub_member", Some(sig))
+  match host_plugins::write_blob(data, ws, ent.wasm_sha256, wasm) { Ok(_) => (); Err(e) => panic(e) }
+  let r0 = match host_plugins::load_registry(data, ws) { Ok(r) => r; Err(e) => panic(e) }
+  let r1 = match reg::install_entry(r0, ent) { Ok(r) => r; Err(e) => panic(e) }
+  match host_plugins::save_registry(data, match reg::sign_registry_head(pr_seed(1), "sub_lin", r1) { Ok(h) => h; Err(e) => panic(e) }) { Ok(_) => (); Err(e) => panic(e) }
+  host_plugins::PluginTools::new(data, host_plugins::SyncBox::new())
+}
+
+test "plugin_runtime_http_sse: Round 2 idle non-spin, open_timeout, head-stop cancel, acp.config flow, and ProfileJob.ws wiring" (w : World) {
+  station_sys::set_world(w)
+  let data = rl_temp_dir("pr3-r2")
+  let home = data + "/homes/p-r2"
+  debug_assert(station_sys::mkdir_p(home) && prepare_generic_acp(home).is_ok() && station_sys::mkdir_p(data + "/mesh"), "mkdirs")
+  debug_assert(
+    station_sys::write_file_mode(data + "/mesh/cloud.json", ("{\"station\":\"station-r2\",\"workspace\":\"ws-home-only\"}").to_bytes(), 384, false),
+    "write cloud.json",
+  )
+  let prev = host_plugins::station_alpha_enabled()
+  host_plugins::set_station_alpha_for_test(Some(true))
+  let done = "{\"status\":\"done\"}"
+  let open_ready = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"r2\"}}],\"state\":\"\"}"
+  let evs_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let evs = match evs_r { Ok(m) => m; Err(e) => panic(e) }
+  let reqs_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let reqs = match reqs_r { Ok(m) => m; Err(e) => panic(e) }
+  let ib_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let ib = match ib_r { Ok(m) => m; Err(e) => panic(e) }
+
+  // 1. P1-2: Idle wait (no active stream) for 250ms timer completes in < 50 loop iterations.
+  let wait_wasm = pr3_dispatch_wasm(
+    [
+      (proto::OP_RUNTIME_OPEN, open_ready),
+      (proto::OP_RUNTIME_TURN_START, "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"timer\",\"delayMs\":250}],\"state\":\"\"}"),
+      (proto::OP_RUNTIME_TIMER, "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-wait\",\"stopReason\":\"end_turn\"}}],\"state\":\"\"}"),
+    ],
+    done,
+  )
+  let t_wait = pr3_install_custom(data, PR3_WS, "monoid.example.idle-wait", wait_wasm)
+  let st_w = PluginRuntimeState::new("p-w", home, "/work", "spec-w", "", "", "")
+  let env_w = host_plugins::CallEnv::{
+    secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net: pr3_scripted_sse_net([], []),
+    stop: host_runtime::CancelToken::new(),
+    now_ms: host_plugins::wall_clock(),
+    clock: host_plugins::wall_clock,
+  }
+  let s_w = match host_plugins::RuntimeDriver::new(t_wait).open_session(PR3_WS, pr3_policy_fn(), "monoid.example.idle-wait", "s-wait", "/work", "m", host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }), env_w, st_w.hooks(fn(_l) { Err("no stdio") })) {
+    Ok(s) => s
+    Err((c, m)) => panic("open s_w: " + c + ": " + m)
+  }
+  let iters = [0]
+  let rw = plugin_runtime_exchange(st_w, s_w, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-wait", host_runtime::CancelToken::new(), ib, evs, reqs), host_runtime::CancelToken::new(), http_mode=true, w=Some(w), http_iters=Some(iters))
+  debug_assert(rw is Ok(_) && iters[0] < 50, "P1-2 idle wait must not spin, iters=" + iters[0].to_string())
+  let _ = s_w.close()
+  s_w.release()
+
+  // 2. P1-2: Plugin never emits session.ready -> open_timeout at stall_ms.
+  let silent_wasm = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, done)], done)
+  let t_sil = pr3_install_custom(data, PR3_WS, "monoid.example.no-ready", silent_wasm)
+  let st_sil = PluginRuntimeState::new("p-sil", home, "/work", "spec-sil", "", "", "")
+  let s_sil = match host_plugins::RuntimeDriver::new(t_sil).open_session(PR3_WS, pr3_policy_fn(), "monoid.example.no-ready", "s-sil", "/work", "m", host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }), env_w, st_sil.hooks(fn(_l) { Err("no stdio") })) {
+    Ok(s) => s
+    Err((c, m)) => panic("open s_sil: " + c + ": " + m)
+  }
+  match plugin_runtime_exchange(st_sil, s_sil, plugin_runtime_noop_io(), "go", pr3_input(data, home, "t-sil", host_runtime::CancelToken::new(), ib, evs, reqs), host_runtime::CancelToken::new(), stall_ms=120L, http_mode=true, w=Some(w)) {
+    Err(e) => debug_assert(e.contains("did not become ready"), "P1-2 open_timeout err: " + e)
+    Ok(_) => panic("expected open_timeout")
+  }
+
+  // 3. P2 #1 & P2 #2: Stop during response-header wait (turn_start AND compact) records cancelled and calls OP_RUNTIME_CANCEL.
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/v1/stream\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"s\"}"
+  let cancel_end = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"turn.ended\",\"turnId\":\"t-hstop\",\"stopReason\":\"cancelled\"}}],\"state\":\"\"}"
+  let hstop_wasm = pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ready), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_COMPACT, open_stream), (proto::OP_RUNTIME_CANCEL, cancel_end)], done)
+  let t_hs = pr3_install_custom(data, PR3_WS, "monoid.example.head-stop", hstop_wasm)
+  for is_compact in [false, true] {
+    let user_stop = host_runtime::CancelToken::new()
+    let net_hs = host_plugins::Net::{
+      via: fn(_u) { "" },
+      resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+      send: fn(_ask, _ms) {
+        host_runtime::cancel(user_stop)
+        Err("cancelled while waiting for headers")
+      },
+    }
+    let st_hs = PluginRuntimeState::new("p-hs", home, "/work", "spec-hs", "", "", "")
+    let env_hs = host_plugins::CallEnv::{
+      secret: fn(_p, _k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+      net: net_hs,
+      stop: host_runtime::CancelToken::new(),
+      now_ms: host_plugins::wall_clock(),
+      clock: host_plugins::wall_clock,
+    }
+    let s_hs = match host_plugins::RuntimeDriver::new(t_hs).open_session(PR3_WS, pr3_policy_fn(), "monoid.example.head-stop", "s-hs", "/work", "m", host_plugins::station_wire(-1, fn(_u) { "" }, fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) }, host_plugins::wall_clock, fn(_c, _h, _f) { () }), env_hs, st_hs.hooks(fn(_l) { Err("no stdio") })) {
+      Ok(s) => s
+      Err((c, m)) => panic("open s_hs: " + c + ": " + m)
+    }
+    let inp_hs = RunnerInput::{ ..pr3_input(data, home, "t-hstop", user_stop, ib, evs, reqs), compact: is_compact }
+    let r_hs = plugin_runtime_exchange(st_hs, s_hs, plugin_runtime_noop_io(), "go", inp_hs, host_runtime::CancelToken::new(), http_mode=true, w=Some(w))
+    debug_assert(r_hs is Ok(_), "P2 #1/#2 head-stop finished as cancelled (compact=" + is_compact.to_string() + ")")
+    let tr_hs = pr3_read_transcript(home, st_hs)
+    debug_assert(tr_hs.contains("\"status\":\"cancelled\"") && !tr_hs.contains("\"status\":\"error\""), "P2 #1/#2 transcript cancelled: " + tr_hs)
+    let _ = s_hs.close()
+    s_hs.release()
+  }
+
+  // 4. P1-4: generic_probe and plugin_runtime_open_agent pass acp.config + transport into OP_RUNTIME_OPEN.
+  let d_cfg = rl_temp_dir("pr3-r2-cfg")
+  let home_cfg = d_cfg + "/homes/p-cfg"
+  debug_assert(station_sys::mkdir_p(home_cfg) && prepare_generic_acp(home_cfg).is_ok() && station_sys::mkdir_p(d_cfg + "/mesh"), "mkdir cfg")
+  debug_assert(
+    station_sys::write_file_mode(d_cfg + "/mesh/cloud.json", ("{\"station\":\"station-r2\",\"workspace\":\"" + PR3_WS + "\"}").to_bytes(), 384, false),
+    "write cfg cloud.json",
+  )
+  let t_sse = pr3_install_sse_demo(d_cfg)
+  let p_flat = base_codec::json_obj([
+    ("id", base_codec::json_str("p-cfg")),
+    ("name", base_codec::json_str("Cfg Demo")),
+    ("home", base_codec::json_str(home_cfg)),
+    ("runtime", base_codec::json_str("acp")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("env"))])),
+    ("acp", base_codec::json_obj([
+      ("command", base_codec::json_str("")),
+      ("args", base_codec::json_arr([])),
+      ("plugin", base_codec::json_str(PR3_SSE_ID)),
+      ("config", base_codec::json_obj([
+        ("endpoint", base_codec::json_str("https://runtime.example.com/v1/stream")),
+        ("secretRef", base_codec::json_str("api_key")),
+      ])),
+    ])),
+  ])
+  debug_assert(station_drivers::acp_profile_problem(p_flat) is None, "flat acp.config accepted")
+  match generic_probe(w, host_runtime::CancelToken::new(), d_cfg, p_flat, plugins=Some(t_sse), ws=PR3_WS) {
+    Ok((_, check)) => debug_assert(field(check, "state") == "ok", "generic_probe with acp.config ok")
+    Err(e) => panic("generic_probe with acp.config failed: " + e)
+  }
+  let prof_flat = driver_profile_of_json(p_flat)
+  let open_opts = station_drivers::OpenOptions::new("chat:cfg", prof_flat, "/work", "http://127.0.0.1:9999/mcp", "tok", home_cfg, fn(_s) { true }, fn() { "11111111-1111-4111-8111-111111111111" })
+  let launch_flat = match station_drivers::build_generic_acp_launch(open_opts) { Ok(l) => l; Err(e) => panic(e) }
+  match generic_runtime_plugin_config(launch_flat) {
+    Some(cfg_p) => debug_assert(proto::jstr_or(cfg_p, "endpoint", "") == "https://runtime.example.com/v1/stream" && proto::jstr_or(cfg_p, "secretRef", "") == "api_key", "generic_runtime_plugin_config decoded endpoint & secretRef")
+    None => panic("missing generic_runtime_plugin_config")
+  }
+  let first_turn = WarmTurn::{ prompt: "hi", mar: None, warm_only: false, input: pr3_input(d_cfg, home_cfg, "t-open", host_runtime::CancelToken::new(), ib, evs, reqs) }
+  match plugin_runtime_open_agent(w, launch_flat, PR3_SSE_ID, "http_sse", PR3_WS, plugin_runtime_noop_io(), first_turn, host_runtime::CancelToken::new(), host_runtime::CancelToken::new(), false, profile_id="p-cfg", plugins=Some(t_sse)) {
+    Ok(wa) => {
+      let _ = (wa.close)(false)
+    }
+    Err(e) => panic("plugin_runtime_open_agent with acp.config failed: " + e)
+  }
+  rl_rm_tree(d_cfg)
+
+  // 5. P2-22: real ProfileJob::run_check_any forwards job.ws into generic_probe (plugin installed ONLY in ws-p2-22).
+  let p22_ws = "ws-p2-22"
+  let d22 = rl_temp_dir("pr3-r2-p22")
+  let home22 = d22 + "/homes/p-22"
+  debug_assert(station_sys::mkdir_p(home22) && prepare_generic_acp(home22).is_ok() && station_sys::mkdir_p(d22 + "/mesh"), "mkdir p22")
+  debug_assert(
+    station_sys::write_file_mode(d22 + "/mesh/cloud.json", ("{\"station\":\"station-r2\",\"workspace\":\"" + p22_ws + "\"}").to_bytes(), 384, false),
+    "write p22 cloud.json",
+  )
+  let t22 = pr3_install_custom(d22, p22_ws, "monoid.example.p22-only", pr3_dispatch_wasm([(proto::OP_RUNTIME_OPEN, open_ready)], done))
+  let p22_json = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str("p-22")),
+    ("name", base_codec::json_str("P22")),
+    ("home", base_codec::json_str(home22)),
+    ("runtime", base_codec::json_str("acp")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("env"))])),
+    ("acp", base_codec::json_obj([("command", base_codec::json_str("")), ("args", base_codec::json_arr([])), ("plugin", base_codec::json_str("monoid.example.p22-only"))])),
+  ]))
+  let reqs22_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let reqs22 = match reqs22_r { Ok(m) => m; Err(e) => panic(e) }
+  let pj_ok = ProfileJob::{
+    work: ProfileWork::PushCloudBatches("k", [].take_imm()),
+    data: d22,
+    stop: host_runtime::CancelToken::new(),
+    box: reqs22,
+    share: None,
+    ask: 0L,
+    ws: p22_ws,
+  }
+  pj_ok.run_check_any(w, "p-22", p22_json, false, 1L, "", "", false, rediscover_decision=false, plugins=Some(t22))
+  match reqs22.receive() {
+    Some(Request::Profiled(Checked(_, id, check_raw, _, _, _, _))) => {
+      debug_assert(id == "p-22" && check_raw.contains("\"state\":\"ok\""), "P2-22 ProfileJob.ws reached run_check_any: " + check_raw)
+    }
+    _ => panic("P2-22 missing Checked reply")
+  }
+  let pj_wrong = ProfileJob::{ ..pj_ok, ws: "ws-wrong" }
+  pj_wrong.run_check_any(w, "p-22", p22_json, false, 2L, "", "", false, rediscover_decision=false, plugins=Some(t22))
+  match reqs22.receive() {
+    Some(Request::Profiled(Checked(_, id, check_raw, _, _, _, _))) => {
+      debug_assert(id == "p-22" && !check_raw.contains("\"state\":\"ok\""), "P2-22 wrong ws must fail: " + check_raw)
+    }
+    _ => panic("P2-22 missing wrong-ws Checked reply")
+  }
+  reqs22.release(w)
+  rl_rm_tree(d22)
+
+  ib.release(w)
+  evs.release(w)
+  reqs.release(w)
+  host_plugins::set_station_alpha_for_test(Some(prev))
+  rl_rm_tree(data)
+}

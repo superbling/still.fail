@@ -550,15 +550,19 @@ fn VtTerminal::feed_csi(self : VtTerminal, b : Int) -> Unit {
   }
 }
 
-fn parse_csi_params(raw : String) -> (Bool, Array[Int]) {
+fn parse_csi_params(raw : String) -> (Int, Bool, Array[Int]) {
   let bytes = raw.to_bytes()
   let len = bytes.length()
   let mut i = 0
-  let mut is_private = false
-  if i < len && (bytes[i].to_int() == 0x3F || bytes[i].to_int() == 0x3E || bytes[i].to_int() == 0x3C) {
-    is_private = bytes[i].to_int() == 0x3F
-    i = i + 1
+  let mut prefix = 0
+  if i < len {
+    let first = bytes[i].to_int() & 0xFF
+    if first >= 0x3C && first <= 0x3F {
+      prefix = first
+      i = i + 1
+    }
   }
+  let mut has_extra = false
   let params : Array[Int] = []
   let mut cur = 0
   let mut has_digit = false
@@ -571,13 +575,15 @@ fn parse_csi_params(raw : String) -> (Bool, Array[Int]) {
       params.push(if has_digit { cur } else { 0 })
       cur = 0
       has_digit = false
+    } else {
+      has_extra = true
     }
     i = i + 1
   }
   if has_digit || params.length() > 0 {
     params.push(if has_digit { cur } else { 0 })
   }
-  (is_private, params)
+  (prefix, has_extra, params)
 }
 
 fn param_or(params : Array[Int], idx : Int, default_val : Int) -> Int {
@@ -598,8 +604,11 @@ fn clamp_int(v : Int, lo : Int, hi : Int) -> Int {
 }
 
 fn VtTerminal::handle_csi(self : VtTerminal, raw : String, final_byte : Int) -> Unit {
-  let (is_private, params) = parse_csi_params(raw)
-  if is_private {
+  let (prefix, has_extra, params) = parse_csi_params(raw)
+  if has_extra {
+    return
+  }
+  if prefix == 0x3F {
     // Private modes: ?25h/l (cursor visible), ?2004h/l (bracketed paste), ?1049h/l, etc.
     if final_byte == 0x68 || final_byte == 0x6C {
       let on = final_byte == 0x68
@@ -612,6 +621,9 @@ fn VtTerminal::handle_csi(self : VtTerminal, raw : String, final_byte : Int) -> 
         }
       }
     }
+    return
+  }
+  if prefix != 0 {
     return
   }
 
@@ -824,17 +836,21 @@ fn VtTerminal::handle_csi(self : VtTerminal, raw : String, final_byte : Int) -> 
     }
     return
   }
-  // 's' SCOSC: save cursor (absolute line index across scrollback)
+  // 's' SCOSC: save cursor (absolute line index across scrollback; only without parameters)
   if final_byte == 0x73 {
-    self.saved_x = self.cursor_x
-    self.saved_y = self.base_y + self.cursor_y
+    if params.length() == 0 {
+      self.saved_x = self.cursor_x
+      self.saved_y = self.base_y + self.cursor_y
+    }
     return
   }
-  // 'u' SCORC: restore cursor
+  // 'u' SCORC: restore cursor (only without parameters)
   if final_byte == 0x75 {
-    self.cursor_x = clamp_int(self.saved_x, 0, self.cols - 1)
-    self.cursor_y = clamp_int(self.saved_y - self.base_y, 0, self.rows - 1)
-    self.pending_wrap = false
+    if params.length() == 0 {
+      self.cursor_x = clamp_int(self.saved_x, 0, self.cols - 1)
+      self.cursor_y = clamp_int(self.saved_y - self.base_y, 0, self.rows - 1)
+      self.pending_wrap = false
+    }
     return
   }
   // 'm' SGR and other unrecognized CSI sequences are safely ignored.

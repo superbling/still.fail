@@ -156,6 +156,60 @@ test "slack-cards-batch-pending: a pending_cards read that fails keeps every car
   db.close()
 }
 
+// A login card is a system card (`pending_system_cards`): a person's words and a newer question leave it waiting, and only
+// what closes it takes its button and its link off where it shows.
+test "slack-cards-look: a login card is changed where it shows only once it is closed" {
+  let db = scl_open(":memory:")
+  sbp_seed_threads(db, 2)
+  debug_assert(db.run("UPDATE threads SET surface='feishu:cli_1' WHERE id=102", []).is_ok(), "thread 102 is a Feishu one")
+  let shown = SlackCardsShown::new()
+  let pool = WaitPool::new(1, 16)
+  let answered = SlackAnswered::new()
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=0L)
+  let login = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for id in [101, 102] {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(?1,1,?2,'message','agent','s1','Sign in',?3,1)",
+        [base_codec::json_int(id), base_codec::json_str(id.to_string() + ".1"), base_codec::json_str("{\"type\":\"login\",\"login\":\"l1\"}")],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(login.is_ok(), "a login card in each thread")
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=10L)
+  debug_assert(shown.open.length() == 2, "both followed, got " + shown.open.length().to_string())
+  debug_assert(!answered.has("101.1") && !answered.has("102.1") && pool.held.load() == 0, "a login card still waiting is not changed")
+
+  let talk = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(101,2,'101.2','message','person','U1','one moment',2)", [])?
+    let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(101,2,'s1',2)", [])?
+    sbp_card(t, 101, 3)
+  })
+  debug_assert(talk.is_ok(), "a person's message its agent took, and a newer question")
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=20L)
+  debug_assert(shown.open.length() == 3 && !answered.has("101.1") && pool.held.load() == 0, "neither ends the login card")
+
+  // A station that starts again follows it from the first look.
+  let again = SlackCardsShown::new()
+  again.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=30L)
+  debug_assert(again.open.length() == 3, "followed after a restart, got " + again.open.length().to_string())
+
+  debug_assert(db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(101,1,'s1',3),(102,1,'s1',3)", []).is_ok(), "both logins ended")
+  again.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=40L)
+  debug_assert(answered.has("101.1") && answered.has("102.1") && !answered.has("101.3"), "closed cards alone are changed")
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=50L)
+  debug_assert(pool.held.load() == 2 && shown.open.length() == 1, "each once, got " + pool.held.load().to_string())
+  // (closed in the name of the agent that posted it, as `close_login_cards` does: that is no withdrawal of a login)
+  for _ in 0..<2 {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::SlackPress(j))) => debug_assert(j.ended == "closed", "said closed: " + j.ended)
+      Ok(Some(Job::FeishuCardEnded(j))) => debug_assert(j.end_why == "closed", "said closed: " + j.end_why)
+      _ => panic("not changed")
+    }
+  }
+  db.close()
+}
+
 test "telegram-shown-batch-pending: two cards followed in one thread name it once in json_each" (w : World) {
   station_sys::set_world(w)
   let (dir, path, store) = d4_open_temp_store("tg-batch-dedup")

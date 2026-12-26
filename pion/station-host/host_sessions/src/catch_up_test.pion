@@ -7,7 +7,6 @@ import "sql_db"
 import "station_sys"
 
 struct CuRig {
-  s : Scope
   engine : SessionEngine
   db : sql_db::Db
   owner : TurnOwner
@@ -15,7 +14,7 @@ struct CuRig {
   told : Channel[String]
 }
 
-fn cu_run(w : World, name : String, chats : Int, body : (CuRig) -> Unit) -> Unit {
+fn cu_run(w : World, name : String, chats : Int, body : (Scope, CuRig) -> Unit) -> Unit {
   station_sys::set_world(w)
   let (dir, engine, db) = rpf_station("catch-up-" + name, rpf_cfg_with_fallback(scratch("catch-up-" + name)))
   for i in 1..=chats { rpf_insert_session(db, dir, "c" + i.to_string(), i.to_int64(), "cc-ok", 0) }
@@ -36,7 +35,7 @@ fn cu_run(w : World, name : String, chats : Int, body : (CuRig) -> Unit) -> Unit
         }
       }
     })
-    body(CuRig::{ s, engine, db, owner, clock, told })
+    body(s, CuRig::{ engine, db, owner, clock, told })
     launches.close()
   })
   engine.close()
@@ -54,9 +53,9 @@ fn cu_wait_over(r : CuRig, i : Int) -> Unit {
   debug_assert(r.db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,wait_seconds,thread,profile) VALUES('w'||?1,'c'||?1,'message',10,20,'completed','waiting',30,?1,'cc-ok')", [base_codec::json_int(i)]).is_ok(), "waiting")
 }
 
-fn cu_deliver(w : World, r : CuRig) -> Result[Unit, String] { deliver_pending(w, r.s, r.engine, r.db, r.owner) }
+fn cu_deliver(w : World, s : Scope, r : CuRig) -> Result[Unit, String] { deliver_pending(w, s, r.engine, r.db, r.owner) }
 
-fn cu_step(w : World, r : CuRig) -> Result[Unit, String] { r.owner.failover.catch_up.go_on(fn() -> Result[Unit, String] { cu_deliver(w, r) }) }
+fn cu_step(w : World, s : Scope, r : CuRig) -> Result[Unit, String] { r.owner.failover.catch_up.go_on_scope(s, fn(s : Scope) -> Result[Unit, String] { cu_deliver(w, s, r) }) }
 
 // The chats begun since, in order.
 fn cu_begun(r : CuRig) -> String {
@@ -68,61 +67,61 @@ fn cu_begun(r : CuRig) -> String {
 fn cu_is(got : String, want : String, what : String) -> Unit { debug_assert(got == want, what + ": " + got + ", not " + want) }
 
 test "catch up: what waits is begun a step at a time in its order, each once, and the waits that are over come after" (w : World) {
-  cu_run(w, "steps", 6, fn(r) {
+  cu_run(w, "steps", 6, fn(s, r) {
     let c = r.owner.failover.catch_up
     for i in [2, 1, 3, 4, 5] { cu_waits(r, i, 1, "hi") }
     cu_wait_over(r, 6)
     r.owner.waiting.set("c6", WaitingTimer::{ due_mono_ms: 100L, seconds: 30L })
     debug_assert(c.delay(r.owner.mono_ms()) == -1L, "none to make before it serves")
     c.begin(r.owner.mono_ms())
-    debug_assert(cu_step(w, r).is_ok() && c.delay(r.owner.mono_ms()) == 0L, "the next step follows at once, whatever comes")
+    debug_assert(cu_step(w, s, r).is_ok() && c.delay(r.owner.mono_ms()) == 0L, "the next step follows at once, whatever comes")
     cu_is(cu_begun(r), "c2,c1", "the first step")
-    fire_due_waiting(w, r.s, r.engine, r.db, r.owner, r.owner.mono_ms())
+    fire_due_waiting(w, s, r.engine, r.db, r.owner, r.owner.mono_ms())
     debug_assert(r.owner.waiting.contains("c6") && cu_begun(r) == "", "a wait that is over stays behind them")
     // said while the steps go on: after what its chat already had
     cu_waits(r, 5, 2, "and this")
-    debug_assert(cu_step(w, r).is_ok(), "second")
+    debug_assert(cu_step(w, s, r).is_ok(), "second")
     cu_is(cu_begun(r), "c3,c4", "the second step")
-    debug_assert(cu_step(w, r).is_ok(), "third")
+    debug_assert(cu_step(w, s, r).is_ok(), "third")
     let last = bpr_launched(r.told)
     debug_assert(last.length() == 1 && last[0].starts_with("c5:") && last[0].index_of("hi") >= 0 && last[0].index_of("hi") < last[0].index_of("and this"), "in the order said: " + last.join("|"))
     debug_assert(c.delay(r.owner.mono_ms()) == -1L && !c.on, "over")
-    fire_due_waiting(w, r.s, r.engine, r.db, r.owner, r.owner.mono_ms())
+    fire_due_waiting(w, s, r.engine, r.db, r.owner, r.owner.mono_ms())
     cu_is(cu_begun(r), "c6", "then the wait")
   })
 }
 
 test "catch up: only the waits that are over stay behind the steps, and a pass a freed place brings is one step" (w : World) {
-  cu_run(w, "rest", 6, fn(r) {
+  cu_run(w, "rest", 6, fn(s, r) {
     let c = r.owner.failover.catch_up
     for i in 1..=5 { cu_waits(r, i, 1, "hi") }
     cu_wait_over(r, 6)
     r.owner.waiting.set("c6", WaitingTimer::{ due_mono_ms: 100L, seconds: 30L })
     c.begin(r.owner.mono_ms())
-    debug_assert(cu_step(w, r).is_ok(), "first")
+    debug_assert(cu_step(w, s, r).is_ok(), "first")
     cu_is(cu_begun(r), "c1,c2", "the first step")
     // due by now, each: a tool's retry, a tier not come back, a place let go of
     let now = r.owner.mono_ms()
     r.owner.failover.tools.retry_due.set("c1", PendingToolsRetry::{ key: "c1", due_ms: now, thread_id: 1L, trigger_ts: "1.1" })
     r.owner.tiers.held.set("c4", now)
     r.owner.failover.cap_redeliver_pending = true
-    fire_due_waiting(w, r.s, r.engine, r.db, r.owner, now)
+    fire_due_waiting(w, s, r.engine, r.db, r.owner, now)
     debug_assert(r.owner.failover.tools.retry_due.is_empty() && !r.owner.tiers.holds("c4") && !r.owner.failover.cap_redeliver_pending, "done as ever")
     cu_is(cu_begun(r), "c3,c4", "one step, not all that waits")
     debug_assert(c.on && r.owner.waiting.contains("c6"), "the wait that is over stays behind")
-    // a start to be made again
-    net_redeliver_at(r.owner, "c5", "claude", now)
-    fire_due_waiting(w, r.s, r.engine, r.db, r.owner, r.owner.mono_ms())
-    debug_assert(!net_redeliver_held(r.owner, "c5") && r.owner.waiting.contains("c6"), "made again")
+    // what was held for its account's limit
+    r.owner.retries.set_team_hold("c5", Some(now))
+    fire_due_waiting(w, s, r.engine, r.db, r.owner, r.owner.mono_ms())
+    debug_assert(team_hold_left(r.owner, "c5", now) is None && r.owner.waiting.contains("c6"), "held no more")
     cu_is(cu_begun(r), "c5", "it alone")
-    while c.delay(r.owner.mono_ms()) >= 0L { debug_assert(cu_step(w, r).is_ok(), "the end of them") }
-    fire_due_waiting(w, r.s, r.engine, r.db, r.owner, r.owner.mono_ms())
+    while c.delay(r.owner.mono_ms()) >= 0L { debug_assert(cu_step(w, s, r).is_ok(), "the end of them") }
+    fire_due_waiting(w, s, r.engine, r.db, r.owner, r.owner.mono_ms())
     cu_is(cu_begun(r), "c6", "then the wait")
   })
 }
 
 test "catch up: a pass others ask for is a step too, so an actor always busy ends it, and then makes a whole one" (w : World) {
-  cu_run(w, "busy", 5, fn(r) {
+  cu_run(w, "busy", 5, fn(s, r) {
     let c = r.owner.failover.catch_up
     for i in 1..=5 { cu_waits(r, i, 1, "hi") }
     debug_assert(r.owner.rooms.start("c1", true), "held")
@@ -131,63 +130,63 @@ test "catch up: a pass others ask for is a step too, so an actor always busy end
     let mut rounds = 0
     while c.on {
       rounds = rounds + 1
-      debug_assert(rounds <= 5 && cu_deliver(w, r).is_ok(), "never more rounds than chats")
+      debug_assert(rounds <= 5 && cu_deliver(w, s, r).is_ok(), "never more rounds than chats")
       begun.push(cu_begun(r))
       // what c1 was held for is over: a pass is asked for, and c1 was passed over by it
       if rounds == 1 { r.owner.rooms.end("c1") }
     }
     cu_is(begun.join("|"), "c2,c3|c4,c5", "steps")
-    debug_assert(c.delay(r.owner.mono_ms()) == 0L && cu_step(w, r).is_ok(), "the whole pass asked for")
+    debug_assert(c.delay(r.owner.mono_ms()) == 0L && cu_step(w, s, r).is_ok(), "the whole pass asked for")
     cu_is(cu_begun(r), "c1", "what was passed over")
     debug_assert(c.delay(r.owner.mono_ms()) == -1L, "nothing more")
   })
 }
 
 test "catch up: a chat passed over is looked at again at once with something new in it" (w : World) {
-  cu_run(w, "new", 6, fn(r) {
+  cu_run(w, "new", 6, fn(s, r) {
     let c = r.owner.failover.catch_up
     for i in 1..=6 { cu_waits(r, i, 1, "hi") }
     debug_assert(r.owner.rooms.start("c1", true), "held")
     c.begin(r.owner.mono_ms())
-    debug_assert(cu_step(w, r).is_ok(), "first")
+    debug_assert(cu_step(w, s, r).is_ok(), "first")
     cu_is(cu_begun(r), "c2,c3", "all but the one held")
     r.owner.rooms.end("c1")
     cu_waits(r, 1, 2, "now")
-    debug_assert(cu_step(w, r).is_ok(), "second")
+    debug_assert(cu_step(w, s, r).is_ok(), "second")
     cu_is(cu_begun(r), "c1,c4", "it goes first, as it came first, and one never looked at with it")
   })
 }
 
 test "catch up: what waits that cannot be read is read again, and the waits that are over go on meanwhile" (w : World) {
-  cu_run(w, "unread", 3, fn(r) {
+  cu_run(w, "unread", 3, fn(s, r) {
     let c = r.owner.failover.catch_up
     for i in 1..=2 { cu_waits(r, i, 1, "hi") }
     c.begin(r.owner.mono_ms())
     debug_assert(r.db.exec("ALTER TABLE deliveries RENAME TO away").is_ok(), "away")
-    debug_assert(cu_step(w, r).is_err() && !c.before_waits(), "unread")
+    debug_assert(cu_step(w, s, r).is_err() && !c.before_waits(), "unread")
     debug_assert(c.delay(r.owner.mono_ms()) == CATCH_UP_RETRY_MS, "again after a while")
     debug_assert(r.db.exec("ALTER TABLE away RENAME TO deliveries").is_ok(), "back")
     r.clock.advance(CATCH_UP_RETRY_MS)
-    debug_assert(cu_step(w, r).is_ok() && !c.on, "read")
+    debug_assert(cu_step(w, s, r).is_ok() && !c.on, "read")
     cu_is(cu_begun(r), "c1,c2", "given")
   })
 }
 
 test "catch up: a station stopped between two steps leaves the rest to the next, none twice" (w : World) {
-  cu_run(w, "stopped", 4, fn(r) {
+  cu_run(w, "stopped", 4, fn(s, r) {
     for i in 1..=4 { cu_waits(r, i, 1, "hi") }
     r.owner.failover.catch_up.begin(r.owner.mono_ms())
-    debug_assert(cu_step(w, r).is_ok(), "first")
+    debug_assert(cu_step(w, s, r).is_ok(), "first")
     cu_is(cu_begun(r), "c1,c2", "before the stop")
     let next = CuRig::{ ..r, owner: TurnOwner::{ ..wt_test_owner(r.owner.data), active: r.owner.active, port: r.owner.port, hooks: r.owner.hooks } }
     next.owner.failover.catch_up.begin(next.owner.mono_ms())
-    while next.owner.failover.catch_up.on { debug_assert(cu_step(w, next).is_ok(), "next") }
+    while next.owner.failover.catch_up.on { debug_assert(cu_step(w, s, next).is_ok(), "next") }
     cu_is(cu_begun(next), "c3,c4", "the rest")
   })
 }
 
 test "catch up: chats queued for an account keep their places from step to step" (w : World) {
-  cu_run(w, "queue", 5, fn(r) {
+  cu_run(w, "queue", 5, fn(s, r) {
     // c5 has no place, and came first; c3's message came before c2's, whose place is before c3's
     for i in [5, 3, 2] { cu_waits(r, i, 1, "hi") }
     for i in 1..=4 {
@@ -196,14 +195,14 @@ test "catch up: chats queued for an account keep their places from step to step"
     }
     r.owner.failover.catch_up.begin(r.owner.mono_ms())
     let begun : Array[String] = []
-    while r.owner.failover.catch_up.on { debug_assert(cu_step(w, r).is_ok(), "step"); begun.push(cu_begun(r)) }
+    while r.owner.failover.catch_up.on { debug_assert(cu_step(w, s, r).is_ok(), "step"); begun.push(cu_begun(r)) }
     cu_is(begun.join("|"), "c1,c2|c3,c4|c5", "by place, then by age")
     debug_assert(r.owner.failover.cap_queue.len() == 0, "every place taken")
   })
 }
 
 test "catch up: a chat whose start fails each time, first in its account's queue, holds up none and is not begun again without end" (w : World) {
-  cu_run(w, "fails", 4, fn(r) {
+  cu_run(w, "fails", 4, fn(s, r) {
     let c = r.owner.failover.catch_up
     for i in [2, 1, 3, 4] { cu_waits(r, i, 1, "hi") }
     debug_assert(r.db.run("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome,detail,profile) VALUES('cap:c1','c1',1,'message',30,30,'failed','other: session_cap','cc-ok')", []).is_ok(), "the notice")
@@ -214,7 +213,7 @@ test "catch up: a chat whose start fails each time, first in its account's queue
     let begun : Array[String] = []
     while c.delay(r.owner.mono_ms()) >= 0L {
       debug_assert(begun.length() < 5, "an end: " + begun.join("|"))
-      let failed = cu_step(w, r).is_err()
+      let failed = cu_step(w, s, r).is_err()
       // (let start, it has no place in the queue any more, so it is looked at again only for something new)
       debug_assert(!r.owner.failover.cap_queue.is_queued("c1"), "its place was taken")
       begun.push((if failed { "failed " } else { "" }) + cu_begun(r))
@@ -225,14 +224,14 @@ test "catch up: a chat whose start fails each time, first in its account's queue
 }
 
 test "catch up: many waits over at once are begun a few a round, the rest due at once" (w : World) {
-  cu_run(w, "waits", 5, fn(r) {
+  cu_run(w, "waits", 5, fn(s, r) {
     for i in 1..=5 {
       cu_wait_over(r, i)
       r.owner.waiting.set("c" + i.to_string(), WaitingTimer::{ due_mono_ms: 200L - i.to_int64(), seconds: 30L })
     }
     let begun : Array[String] = []
     while waiting_delay_ms(r.owner, r.owner.mono_ms()) == 0L {
-      fire_due_waiting(w, r.s, r.engine, r.db, r.owner, r.owner.mono_ms())
+      fire_due_waiting(w, s, r.engine, r.db, r.owner, r.owner.mono_ms())
       begun.push(cu_begun(r))
     }
     cu_is(begun.join("|"), "c5,c4|c3,c2|c1", "each once, the one longest over first")

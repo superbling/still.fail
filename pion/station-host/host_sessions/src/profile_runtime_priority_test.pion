@@ -1,0 +1,341 @@
+// Unit tests for profile-level `disabledRuntimes` and `runtimeOrder` across `host_sessions`:
+// validation, persistence, recheck skipping, `profile_view_with`, `enabled_runtimes_in`,
+// `model_candidates`, `effective_profile_runtimes`, Codex+MAR identity preservation,
+// peer runtime tracking/pruning, and MCP `tools/list` dynamic enum pruning.
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_tools"
+
+test "parse_profile_runtime_list validates, trims, deduplicates, and rejects unknown runtimes" {
+  let ok1 = parse_profile_runtime_list(
+    base_codec::json_arr([base_codec::json_str(" pi "), base_codec::json_str("claude"), base_codec::json_str("pi")]),
+    "runtimeOrder",
+  )
+  match ok1 {
+    Ok(xs) => debug_assert(xs == ["pi", "claude"], "expected [pi, claude]")
+    Err(e) => panic("expected Ok, got Err: " + e)
+  }
+  let ok_null = parse_profile_runtime_list(base_codec::json_null(), "disabledRuntimes")
+  match ok_null {
+    Ok(xs) => debug_assert(xs.length() == 0, "null clears list")
+    Err(e) => panic("expected Ok for null, got Err: " + e)
+  }
+  let bad_rt = parse_profile_runtime_list(
+    base_codec::json_arr([base_codec::json_str("not_a_runtime")]),
+    "disabledRuntimes",
+  )
+  debug_assert(bad_rt.is_err(), "unknown runtime must fail")
+  let bad_type = parse_profile_runtime_list(base_codec::json_str("claude"), "runtimeOrder")
+  debug_assert(bad_type.is_err(), "non-array must fail")
+}
+
+test "put_profile_should_recheck skips external check when only disabledRuntimes or runtimeOrder change" {
+  let prof = match base_codec::json_parse("{\"id\":\"p1\",\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-1\"}}") {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  debug_assert(!put_profile_should_recheck(["disabledRuntimes"], "/tmp/none", prof, None), "skip disabledRuntimes")
+  debug_assert(!put_profile_should_recheck(["runtimeOrder"], "/tmp/none", prof, None), "skip runtimeOrder")
+  debug_assert(!put_profile_should_recheck(["disabledRuntimes", "runtimeOrder"], "/tmp/none", prof, None), "skip both")
+}
+
+test "Codex subscription preserves underlying codex runtime identity when MAR is first or sole enabled" {
+  let cx_mar_first = match base_codec::json_parse(
+    "{\"id\":\"cx1\",\"runtime\":\"codex\",\"home\":\"homes/cx1\",\"access\":{\"kind\":\"subscription\"},\"runtimeOrder\":[\"mar\",\"codex\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  let cx_mar_only = match base_codec::json_parse(
+    "{\"id\":\"cx2\",\"runtime\":\"codex\",\"home\":\"homes/cx2\",\"access\":{\"kind\":\"subscription\"},\"disabledRuntimes\":[\"codex\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  match profile_own_runtime(cx_mar_first, "mar") {
+    Some(station_drivers::RuntimeKind::Codex) => ()
+    _ => panic("cx_mar_first must keep underlying Codex runtime")
+  }
+  match profile_own_runtime(cx_mar_only, "mar") {
+    Some(station_drivers::RuntimeKind::Codex) => ()
+    _ => panic("cx_mar_only must keep underlying Codex runtime")
+  }
+  match parse_profile_entry(cx_mar_first, "/tmp/data", "cx1", "mar") {
+    Ok(p) => {
+      debug_assert(p.runtime == Some(station_drivers::RuntimeKind::Codex), "mar_first parsed profile keeps Codex")
+      debug_assert(station_drivers::supported_profile_runtimes(p) == [station_drivers::RuntimeKind::Codex, station_drivers::RuntimeKind::Mar], "supported still [codex, mar]")
+    }
+    Err(e) => panic("expected cx_mar_first to parse for mar: " + e)
+  }
+  match parse_profile_entry(cx_mar_only, "/tmp/data", "cx2", "mar") {
+    Ok(p) => {
+      debug_assert(p.runtime == Some(station_drivers::RuntimeKind::Codex), "mar_only parsed profile keeps Codex")
+      debug_assert(station_drivers::profile_runtimes(p) == [station_drivers::RuntimeKind::Mar], "enabled runtimes is [mar]")
+    }
+    Err(e) => panic("expected cx_mar_only to parse for mar: " + e)
+  }
+  debug_assert(parse_profile_entry(cx_mar_only, "/tmp/data", "cx2", "codex").is_err(), "disabled codex must be rejected")
+
+  // config_profile_for_refill should still resolve cx_mar_only via mar when codex is disabled
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cx_mar_only]))])
+  match config_profile_for_refill(cfg, cx_mar_only, "/tmp/data", "codex") {
+    Some(p) => debug_assert(p.id == "cx2", "refill resolves mar-only codex profile")
+    None => panic("expected config_profile_for_refill to resolve cx_mar_only")
+  }
+}
+
+test "effective_profile_runtimes applies disabledRuntimes and runtimeOrder to legacy runtimes and never falls back when all disabled" {
+  let legacy = match base_codec::json_parse(
+    "{\"id\":\"leg\",\"runtime\":\"claude\",\"runtimes\":[\"claude\",\"dsh\",\"pi\"],\"disabledRuntimes\":[\"dsh\"],\"runtimeOrder\":[\"pi\",\"claude\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  debug_assert(effective_profile_runtimes(legacy) == ["pi", "claude"], "legacy runtimes filtered and ordered")
+
+  let legacy_all_off = match base_codec::json_parse(
+    "{\"id\":\"leg2\",\"runtime\":\"claude\",\"runtimes\":[\"claude\",\"pi\"],\"disabledRuntimes\":[\"claude\",\"pi\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  debug_assert(effective_profile_runtimes(legacy_all_off).length() == 0, "legacy all-disabled stays empty")
+  debug_assert(profile_runtimes(legacy_all_off).length() == 0, "connect_put profile_runtimes does not fall back to claude")
+}
+
+test "profile_view_with, enabled_runtimes_in, model_candidates respect disabledRuntimes and runtimeOrder" {
+  let p = match base_codec::json_parse(
+    "{\"id\":\"anth\",\"name\":\"Anth\",\"home\":\"homes/anth\",\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-1\"},\"models\":[\"claude-sonnet-5\"],\"disabledRuntimes\":[\"dsh\"],\"runtimeOrder\":[\"pi\",\"claude\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  let view = profile_view_with(
+    "/tmp/data",
+    p,
+    base_codec::json_null(),
+    base_codec::json_null(),
+    base_codec::json_null(),
+    [],
+    None,
+    Some("ws1"),
+    fn(_) { Err("none") },
+    fn(_) { false },
+    disabled_runtimes=["mar"],
+  )
+  debug_assert(string_items(prop(view, "runtimes")) == ["pi", "claude"], "view runtimes ordered & filtered")
+  debug_assert(string_items(prop(view, "supportedRuntimes")) == ["claude", "dsh", "pi"], "view supportedRuntimes minus station disabled")
+  debug_assert(string_items(prop(view, "disabledRuntimes")) == ["dsh"], "view disabledRuntimes exposed")
+  debug_assert(string_items(prop(view, "runtimeOrder")) == ["pi", "claude"], "view runtimeOrder exposed")
+
+  // All runtimes disabled on profile -> runtimes is [] (does not fall back to runtime field).
+  let p_off = match base_codec::json_parse(
+    "{\"id\":\"cx\",\"name\":\"CX\",\"runtime\":\"codex\",\"home\":\"homes/cx\",\"access\":{\"kind\":\"subscription\"},\"disabledRuntimes\":[\"codex\",\"mar\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  let view_off = profile_view_with(
+    "/tmp/data",
+    p_off,
+    base_codec::json_null(),
+    base_codec::json_null(),
+    base_codec::json_null(),
+    [],
+    None,
+    Some("ws1"),
+    fn(_) { Err("none") },
+    fn(_) { false },
+  )
+  debug_assert(string_items(prop(view_off, "runtimes")).length() == 0, "all disabled yields empty runtimes")
+  debug_assert(string_items(prop(view_off, "supportedRuntimes")) == ["codex", "mar"], "supportedRuntimes still lists codex and mar")
+
+  let cfg = base_codec::json_obj([
+    ("disabledRuntimes", base_codec::json_arr([base_codec::json_str("mar")])),
+    ("profiles", base_codec::json_arr([p, p_off])),
+  ])
+  let enabled_rts = enabled_runtimes_in(cfg, Some("ws1"), "ws1")
+  debug_assert(enabled_rts == ["claude", "pi"], "enabled_runtimes_in excludes disabled dsh, mar, codex")
+
+  let cands = model_candidates(cfg, Some("ws1"), Some("ws1"), Map::new(), None)
+  let cand_rts : Array[String] = []
+  for c in cands { cand_rts.push(c.runtime) }
+  debug_assert(cand_rts == ["pi", "claude"], "model_candidates follows runtimeOrder and skips disabled")
+}
+
+test "peer_runtimes_keep, drop, and prune track and expire peer station runtimes" {
+  let ws = "ws_peer_rt_test"
+  let t0 = 2_000_000L
+  peer_runtimes_keep(ws, "st_a", base_codec::json_obj([("runtimes", base_codec::json_arr([base_codec::json_str("claude"), base_codec::json_str("codex")]))]), now_ms=t0)
+  peer_runtimes_keep(ws, "st_b", base_codec::json_obj([("runtimes", base_codec::json_arr([base_codec::json_str("pi")]))]), now_ms=t0)
+  let rts1 = peer_runtimes_known_for(ws, ["st_a", "st_b"], now_ms=t0).unwrap_or([])
+  debug_assert(rts1.contains("claude") && rts1.contains("codex") && rts1.contains("pi"), "keeps both peers")
+  peer_runtimes_drop(ws, "st_b")
+  debug_assert(peer_runtimes_known_for(ws, ["st_a", "st_b"], now_ms=t0).is_none(), "drop removes offline peer")
+  let rts2 = peer_runtimes_known_for(ws, ["st_a"], now_ms=t0).unwrap_or([])
+  debug_assert(!rts2.contains("pi") && rts2.contains("claude"), "remaining peer kept")
+  peer_runtimes_prune(ws, [])
+  debug_assert(peer_runtimes_known_for(ws, ["st_a"], now_ms=t0).is_none(), "prune clears departed peers")
+}
+
+test "station_tools::filter_runtime_enum handles Some(subset), Some([]) (removes runtime), and None (unchanged)" {
+  let decls = station_tools::station_tools()
+  // Subset pruning
+  let filtered = station_tools::filter_runtime_enum(decls, Some(["claude", "pi"]))
+  let mut checked = 0
+  for d in filtered {
+    if d.name == "chat_create" || d.name == "chat_configure" {
+      let rt_enum = string_items(prop(prop(prop(d.input_schema, "properties"), "runtime"), "enum"))
+      debug_assert(rt_enum == ["claude", "pi"], d.name + " runtime enum pruned: " + rt_enum.join(","))
+      checked += 1
+    }
+  }
+  debug_assert(checked == 2, "both chat_create and chat_configure checked for subset")
+
+  // Known empty: removes runtime property rather than falling back to full enum
+  let empty_filtered = station_tools::filter_runtime_enum(decls, Some([]))
+  let mut empty_checked = 0
+  for d in empty_filtered {
+    if d.name == "chat_create" || d.name == "chat_configure" {
+      let props = prop(d.input_schema, "properties")
+      debug_assert(base_codec::json_get(props, "runtime").is_none(), d.name + " must remove runtime when known empty")
+      empty_checked += 1
+    }
+  }
+  debug_assert(empty_checked == 2, "both chat_create and chat_configure checked for empty")
+
+  // Unknown (None): leaves full enum intact
+  let unchanged = station_tools::filter_runtime_enum(decls, None)
+  for d in unchanged {
+    if d.name == "chat_create" {
+      let rt_enum = string_items(prop(prop(prop(d.input_schema, "properties"), "runtime"), "enum"))
+      debug_assert(rt_enum.length() > 2, "None keeps full runtime enum")
+    }
+  }
+}
+
+test "preferred_model_runtime_in_cfg preserves fallback without runtimeOrder and respects ultrafast speed" {
+  // Without explicit runtimeOrder, caller/current runtime "pi" is preserved when compatible.
+  let cfg_no_order = match base_codec::json_parse(
+    "{\"profiles\":[{\"id\":\"anth\",\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-1\"}}]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  debug_assert(
+    preferred_model_runtime_in_cfg(cfg_no_order, ["claude", "pi", "dsh"], fallback_rt="pi").is_none(),
+    "without runtimeOrder, compatible fallback_rt pi must be preserved",
+  )
+
+  // With explicit runtimeOrder ["mar", "codex"], ultrafast skips mar and selects codex.
+  let cfg_cx = match base_codec::json_parse(
+    "{\"profiles\":[{\"id\":\"cx\",\"runtime\":\"codex\",\"access\":{\"kind\":\"subscription\"},\"runtimeOrder\":[\"mar\",\"codex\"]}]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse")
+  }
+  debug_assert(
+    preferred_model_runtime_in_cfg(cfg_cx, ["mar", "codex"], speed="ultrafast") == Some("codex"),
+    "ultrafast must skip mar and pick codex",
+  )
+  debug_assert(
+    preferred_model_runtime_in_cfg(cfg_cx, ["mar", "codex"], speed="fast") == Some("codex"),
+    "explicit fast speed must skip mar and pick codex",
+  )
+  debug_assert(
+    preferred_model_runtime_in_cfg(cfg_cx, ["mar", "codex"], speed="standard") == Some("codex"),
+    "explicit standard speed must skip mar and pick codex",
+  )
+  debug_assert(
+    preferred_model_runtime_in_cfg(cfg_cx, ["mar", "codex"], speed="") == Some("mar"),
+    "omitted speed honors explicit runtimeOrder mar first",
+  )
+}
+
+test "peer_runtimes_known_for fails open when any peer is unknown or stale (60s TTL) and returns Some([]) for single-station or all-empty peers" {
+  let ws = "ws_fail_open_test"
+  let t0 = 1_000_000L
+  // Single-station workspace (no peers): known empty
+  debug_assert(peer_runtimes_known_for(ws, [], now_ms=t0) == Some([]), "single-station returns Some([])")
+
+  // Multi-station workspace with unknown peer: fail-open (None)
+  peer_runtimes_drop(ws, "peer_a")
+  peer_runtimes_drop(ws, "peer_b")
+  debug_assert(peer_runtimes_known_for(ws, ["peer_a", "peer_b"], now_ms=t0).is_none(), "unknown peers fail open")
+
+  // Only one peer known: still fail-open
+  peer_runtimes_keep(ws, "peer_a", base_codec::json_obj([("runtimes", base_codec::json_arr([base_codec::json_str("codex")]))]), now_ms=t0)
+  debug_assert(peer_runtimes_known_for(ws, ["peer_a", "peer_b"], now_ms=t0).is_none(), "partially known peers fail open")
+
+  // Both peers known (peer_b reported empty []): returns Some(["codex"]) within TTL
+  peer_runtimes_keep(ws, "peer_b", base_codec::json_obj([("runtimes", base_codec::json_arr([]))]), now_ms=t0)
+  debug_assert(peer_runtimes_known_for(ws, ["peer_a", "peer_b"], now_ms=t0 + 30_000L) == Some(["codex"]), "all fresh peers return Some(union)")
+
+  // Past 60s TTL: fails open (None)
+  debug_assert(peer_runtimes_known_for(ws, ["peer_a", "peer_b"], now_ms=t0 + 61_000L).is_none(), "expired TTL fails open")
+
+  // Described missing runtimes field clears stale cache -> fail-open again
+  peer_runtimes_keep(ws, "peer_a", base_codec::json_obj([("version", base_codec::json_str("1.0"))]), now_ms=t0)
+  debug_assert(peer_runtimes_known_for(ws, ["peer_a", "peer_b"], now_ms=t0).is_none(), "missing runtimes clears stale cache and fails open")
+
+  peer_runtimes_prune(ws, [])
+}
+
+test "last_of_runtime ignores disabled profiles, respects disabledRuntimes, and guards explicit connect profile bindings" {
+  let words = host_upkeep::words_for("en")
+  let p1 = match base_codec::json_parse(
+    "{\"id\":\"p1\",\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-1\"}}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse p1")
+  }
+  let p1_next = match base_codec::json_parse(
+    "{\"id\":\"p1\",\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-1\"},\"disabledRuntimes\":[\"claude\"]}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse p1_next")
+  }
+  let p2_disabled = match base_codec::json_parse(
+    "{\"id\":\"p2\",\"enabled\":false,\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-2\"}}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse p2")
+  }
+  let p2_enabled = match base_codec::json_parse(
+    "{\"id\":\"p2\",\"enabled\":true,\"access\":{\"kind\":\"anthropic-api\",\"key\":\"sk-2\"}}"
+  ) {
+    Ok(v) => v
+    Err(_) => panic("parse p2_enabled")
+  }
+  let raw_only_disabled = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([p1, p2_disabled])),
+    ("connects", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("c1")),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude"))])),
+      ]),
+    ])),
+  ])
+  debug_assert(
+    last_of_runtime(raw_only_disabled, "p1", p1, p1_next, words).is_some(),
+    "last_of_runtime must refuse disabling claude when the only other profile is enabled=false",
+  )
+
+  // Even when another enabled profile exists, a connect explicitly pinned to p1 must still refuse disabling claude.
+  let raw_pinned_connect = base_codec::json_obj([
+    ("profiles", base_codec::json_arr([p1, p2_enabled])),
+    ("connects", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("c-pinned")),
+        ("bind", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("p1"))])),
+      ]),
+    ])),
+  ])
+  debug_assert(
+    last_of_runtime(raw_pinned_connect, "p1", p1, p1_next, words).is_some(),
+    "last_of_runtime must refuse disabling claude when a connect is explicitly bound to profile p1",
+  )
+}

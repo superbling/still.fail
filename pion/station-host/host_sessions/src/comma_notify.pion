@@ -56,7 +56,7 @@ struct WsNotifyDelta {
 // puts it and taken whole by the worker, so a telling the pool's one keyed slot coalesced into a newer loses nothing.
 struct NotifyMailbox {
   mut here : String
-  mut wss : Array[String]
+  mut wss : ImmArray[String]
   mut pending : Map[String, WsNotifyDelta]
 }
 
@@ -64,7 +64,7 @@ fn NotifyMailbox::new() -> NotifyMailbox { NotifyMailbox::{ here: "", wss: [], p
 
 // What the keeper tells: this station's id, the workspaces it is a full station of now, and each one's delta, put
 // with the newer telling's generation under one lock, so no older telling takes half of it.
-fn notify_mailbox_put_all(mailbox : Mutex[NotifyMailbox], current : AtomicInt, here : String, wss : Array[String], batch : Array[(String, PeerNotifyPending, Option[String])]) -> Int {
+fn notify_mailbox_put_all(mailbox : Mutex[NotifyMailbox], current : AtomicInt, here : String, wss : ImmArray[String], batch : Array[(String, PeerNotifyPending, Option[String])]) -> Int {
   let gen = mailbox.with_lock(fn(m) {
     m.here = here
     m.wss = wss
@@ -72,7 +72,10 @@ fn notify_mailbox_put_all(mailbox : Mutex[NotifyMailbox], current : AtomicInt, h
       let (ws, told, active) = b
       match m.pending.get(ws) {
         Some(d) => { d.told.merge(told); d.active = active }
-        None => m.pending.set(ws, WsNotifyDelta::{ told: told.copy(), active })
+        None => {
+          m.pending.set(ws, WsNotifyDelta::{ told: PeerNotifyPending::new(), active })
+          m.pending[ws].told.merge(told)
+        }
       }
     }
     let gen = current.fetch_add(1) + 1
@@ -83,16 +86,34 @@ fn notify_mailbox_put_all(mailbox : Mutex[NotifyMailbox], current : AtomicInt, h
 
 // What the worker of telling `gen` takes: all of it, left empty; None (left as it is) once a newer telling was put.
 fn notify_mailbox_take(mailbox : Mutex[NotifyMailbox], current : AtomicInt, gen : Int) -> Option[(String, Array[String], Map[String, WsNotifyDelta])] {
-  let mut taken : Option[(String, Array[String], Map[String, WsNotifyDelta])] = None
-  mailbox.with_lock(fn(m) {
-    if current.load() == gen {
-      let pending : Map[String, WsNotifyDelta] = Map::new()
-      for key in m.pending.keys() { pending.set(key, m.pending[key]) }
-      m.pending.clear()
-      taken = Some((m.here, m.wss.copy(), pending))
+  let wss : Array[String] = []
+  let actives : Array[(String, Option[String], Bool, Bool)] = []
+  let threads : Array[(Int, String, (Double, String))] = []
+  let sessions : Array[(Int, String)] = []
+  let here = mailbox.with_lock(fn(m) {
+    if current.load() != gen { return None }
+    for ws in m.wss { wss.push(ws) }
+    for ws in m.pending.keys() {
+      let d = m.pending[ws]
+      let at = actives.length()
+      actives.push((ws, d.active, d.told.usage, d.told.moved.whole))
+      for k in d.told.moved.threads.keys() { threads.push((at, k, d.told.moved.threads[k])) }
+      for k in d.told.moved.sessions.keys() { sessions.push((at, k)) }
     }
+    m.pending.clear()
+    Some(m.here)
   })
-  taken
+  let here = match here { Some(h) => h; None => return None }
+  // (made anew of what was said: nothing taken is still the mailbox's)
+  let told : Array[PeerNotifyPending] = []
+  for a in actives {
+    told.push(PeerNotifyPending::{ moved: ChatsMoved::{ threads: Map::new(), sessions: Map::new(), whole: a.3 }, usage: a.2 })
+  }
+  for t in threads { told[t.0].moved.threads.set(t.1, t.2) }
+  for s in sessions { told[s.0].moved.sessions.set(s.1, true) }
+  let pending : Map[String, WsNotifyDelta] = Map::new()
+  for i in 0..<actives.length() { pending.set(actives[i].0, WsNotifyDelta::{ told: told[i], active: actives[i].1 }) }
+  Some((here, wss, pending))
 }
 
 // The `notices` worker's own (one worker: no lock): what each station of each workspace is still owed, and what a
@@ -318,7 +339,7 @@ fn IndexKeeper::notify_peers(self : IndexKeeper) -> Unit {
   for ws in full {
     batch.push((ws, PeerNotifyPending::{ moved: notify_moved_of(comma_told_keys(self.reads, ws, home, keys)), usage }, self.active.get(ws)))
   }
-  let gen = notify_mailbox_put_all(self.mailbox, self.notify_gen, here, full, batch)
+  let gen = notify_mailbox_put_all(self.mailbox, self.notify_gen, here, full.to_imm(), batch)
   match self.notices {
     Some(pool) => { let _ = pool.submit(IndexNotice::{ gen }, key=Some("notice")) }
     None => ()

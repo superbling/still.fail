@@ -295,7 +295,7 @@ test "search_chats_cache: UPDATE threads project and home trigger immediate safe
     debug_assert(sql_db::thread_project_touched_since(start) == Some((start, [])), "uncommitted ID hidden")
     Err(sql_db::SqlError::{ code: 1, message: "roll back" })
   })
-  debug_assert(rolled.is_err() && !sql_db::thread_project_committing() && sql_db::thread_project_touched_since(start).is_none(), "rollback invalidates")
+  debug_assert(rolled.is_err() && !sql_db::thread_project_committing() && sql_db::thread_project_touched_since(start) == Some((start, [])), "rollback leaves project cursor unchanged")
   let _ = scc_oracle_check(db, args, SCC_NOW, "after rollback")
   let seq = match db.thread_project_cache_gens() { Some((_, ring)) => ring; None => panic("after rollback cursor") }
   let rows = db.all_projects_live_threads("UPDATE threads SET project='classified' WHERE id=102 RETURNING id", [])
@@ -542,11 +542,14 @@ test "outflow touches: all_outflow_sessions reports the written keys or discards
     ot_check(sql_db::outflow_chats_touched_since(start).is_none(), "invalid key " + key)
   }
   let start = generation().1
+  let mut ret_rows = 0
   let rolled = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    let _ = t.all_outflow_sessions("UPDATE turns SET need='rollback' WHERE id='c' RETURNING session_key", [])?
+    let rows = t.all_outflow_sessions("UPDATE turns SET need='rollback' WHERE id='c' RETURNING session_key", [])?
+    ret_rows = rows.length()
     Err(sql_db::sql_error(1, "abort"))
   })
-  ot_check(rolled.is_err() && sql_db::outflow_chats_touched_since(start).is_none(), "rollback")
+  let rolled_abort = match rolled { Err(e) => e.message == "abort"; Ok(_) => false }
+  ot_check(ret_rows == 1 && rolled_abort && sql_db::outflow_chats_touched_since(start) == Some((start, [], [])) && generation().1 == start && match db.first("SELECT need FROM turns WHERE id='c'", []) { Ok(Some(r)) => sql_db::stringify_json(sql_db::row_val(r, "need")) != "\"rollback\""; _ => false }, "rollback leaves outflow cursor and row unchanged")
   db.close()
   lw_rm(dir)
 }
@@ -759,9 +762,9 @@ test "sqlite_ffi: borrowed column text and blob handle boundary cases" (w : Worl
   let utf8_bytes = utf8_want.to_bytes()
   for _ in 0..<3 {
     debug_assert(stmt.column_text(5) == utf8_want, "utf8 text repeat")
-    debug_assert(stmt.column_text_with(5, len_buf) == utf8_want, "utf8 text_with repeat")
+    debug_assert(unsafe { stmt.column_text_with(5, len_buf) } == utf8_want, "utf8 text_with repeat")
     debug_assert(stmt.column_text_bytes(5) == utf8_bytes, "utf8 text_bytes repeat")
-    debug_assert(stmt.column_text_bytes_with(5, len_buf) == utf8_bytes, "utf8 text_bytes_with repeat")
+    debug_assert(unsafe { stmt.column_text_bytes_with(5, len_buf) } == utf8_bytes, "utf8 text_bytes_with repeat")
   }
   let raw_blob = Bytes::new(3)
   raw_blob[0] = 0xFF as Byte
@@ -769,24 +772,24 @@ test "sqlite_ffi: borrowed column text and blob handle boundary cases" (w : Worl
   raw_blob[2] = 0xFE as Byte
   for _ in 0..<3 {
     debug_assert(stmt.column_blob(6) == raw_blob, "raw blob repeat")
-    debug_assert(stmt.column_blob_with(6, len_buf) == raw_blob, "raw blob_with repeat")
+    debug_assert(unsafe { stmt.column_blob_with(6, len_buf) } == raw_blob, "raw blob_with repeat")
   }
 
   // SQL NULL
   debug_assert(stmt.column_text(0) == "", "null text")
-  debug_assert(stmt.column_text_with(0, len_buf) == "", "null text_with")
+  debug_assert(unsafe { stmt.column_text_with(0, len_buf) } == "", "null text_with")
   debug_assert(stmt.column_text_bytes(0) == Bytes::new(0), "null text_bytes")
-  debug_assert(stmt.column_text_bytes_with(0, len_buf) == Bytes::new(0), "null text_bytes_with")
+  debug_assert(unsafe { stmt.column_text_bytes_with(0, len_buf) } == Bytes::new(0), "null text_bytes_with")
   debug_assert(stmt.column_blob(0) == Bytes::new(0), "null blob")
-  debug_assert(stmt.column_blob_with(0, len_buf) == Bytes::new(0), "null blob_with")
+  debug_assert(unsafe { stmt.column_blob_with(0, len_buf) } == Bytes::new(0), "null blob_with")
 
   // Empty string and empty blob
   debug_assert(stmt.column_text(1) == "", "empty text")
-  debug_assert(stmt.column_text_with(1, len_buf) == "", "empty text_with")
+  debug_assert(unsafe { stmt.column_text_with(1, len_buf) } == "", "empty text_with")
   debug_assert(stmt.column_text_bytes(1) == Bytes::new(0), "empty text_bytes")
-  debug_assert(stmt.column_text_bytes_with(1, len_buf) == Bytes::new(0), "empty text_bytes_with")
+  debug_assert(unsafe { stmt.column_text_bytes_with(1, len_buf) } == Bytes::new(0), "empty text_bytes_with")
   debug_assert(stmt.column_blob(2) == Bytes::new(0), "empty blob")
-  debug_assert(stmt.column_blob_with(2, len_buf) == Bytes::new(0), "empty blob_with")
+  debug_assert(unsafe { stmt.column_blob_with(2, len_buf) } == Bytes::new(0), "empty blob_with")
 
   // Embedded NUL in text and blob
   let nul_text = Bytes::new(3)
@@ -794,9 +797,9 @@ test "sqlite_ffi: borrowed column text and blob handle boundary cases" (w : Worl
   nul_text[1] = 0x00 as Byte
   nul_text[2] = 0x62 as Byte
   debug_assert(stmt.column_text_bytes(3) == nul_text, "nul text_bytes")
-  debug_assert(stmt.column_text_bytes_with(3, len_buf) == nul_text, "nul text_bytes_with")
+  debug_assert(unsafe { stmt.column_text_bytes_with(3, len_buf) } == nul_text, "nul text_bytes_with")
   debug_assert(stmt.column_text(3) == nul_text.to_string(), "nul text")
-  debug_assert(stmt.column_text_with(3, len_buf) == nul_text.to_string(), "nul text_with")
+  debug_assert(unsafe { stmt.column_text_with(3, len_buf) } == nul_text.to_string(), "nul text_with")
 
   let nul_blob = Bytes::new(4)
   nul_blob[0] = 0x00 as Byte
@@ -804,18 +807,18 @@ test "sqlite_ffi: borrowed column text and blob handle boundary cases" (w : Worl
   nul_blob[2] = 0x00 as Byte
   nul_blob[3] = 0x02 as Byte
   debug_assert(stmt.column_blob(4) == nul_blob, "nul blob")
-  debug_assert(stmt.column_blob_with(4, len_buf) == nul_blob, "nul blob_with")
+  debug_assert(unsafe { stmt.column_blob_with(4, len_buf) } == nul_blob, "nul blob_with")
 
   // Finalized/stale handle returns empty without freeing invalid memory
   let _ = stmt.finalize()
   debug_assert(stmt.column_text(5) == "", "stale text")
-  debug_assert(stmt.column_text_with(5, len_buf) == "", "stale text_with")
+  debug_assert(unsafe { stmt.column_text_with(5, len_buf) } == "", "stale text_with")
   debug_assert(stmt.column_text_bytes(5) == Bytes::new(0), "stale text_bytes")
-  debug_assert(stmt.column_text_bytes_with(5, len_buf) == Bytes::new(0), "stale text_bytes_with")
+  debug_assert(unsafe { stmt.column_text_bytes_with(5, len_buf) } == Bytes::new(0), "stale text_bytes_with")
   debug_assert(stmt.column_blob(6) == Bytes::new(0), "stale blob")
-  debug_assert(stmt.column_blob_with(6, len_buf) == Bytes::new(0), "stale blob_with")
+  debug_assert(unsafe { stmt.column_blob_with(6, len_buf) } == Bytes::new(0), "stale blob_with")
 
-  sqlite_ffi::free_ptr(len_buf)
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
   let _ = db.close()
 }
 
@@ -1273,16 +1276,20 @@ test "search_chats_cache: T2 recheck immunity, InFlight handling, external fail-
   let a2_ext = match sqlite_ffi::Db::open(path, sqlite_ffi::OPEN_READWRITE, busy_timeout_ms=2000) { Ok(d) => d; Err(_) => panic("a2 ext") }
   let a2_saw_fresh = AtomicInt::new(0)
   scope(w, fn(s : Scope) -> Unit {
+    // (begun here, held until `go`: only the scope's own callback starts its threads)
+    let go : Channel[Unit] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      if go.recv() is None { return }
+      let bw = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      let _ = bw.run("UPDATE jobs SET name = 'x' WHERE id = 'no-such-t2-a2'", [])
+      bw.close()
+    })
     db.set_timing_hook(Some(fn(_op : String, sql : String, _ms : Int64, _rows : Int, _failed : Option[String]) -> Unit {
       if sql == "SAVEPOINT search_chat_list_read" && a2_fired.fetch_add(1) == 0 {
         debug_assert(a2_ext.exec("UPDATE threads SET title = 'Deploy InFlightExt' WHERE id = 101").is_ok(), "a2 ext write")
         let seq0 = sql_db::file_stamp_commit_seq()
         debug_assert(a2_locker.exec("BEGIN IMMEDIATE").is_ok(), "a2 locker begin")
-        spawn(s, fn() -> Unit {
-          let bw = match sql_db::Db::attach(path, wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
-          let _ = bw.run("UPDATE jobs SET name = 'x' WHERE id = 'no-such-t2-a2'", [])
-          bw.close()
-        })
+        let _ = go.send(())
         let dl = clock_monotonic_us() + 2000000L
         while sql_db::file_stamp_commit_seq() == seq0 && clock_monotonic_us() < dl {
           sleep_ms(w, 1)
@@ -1298,6 +1305,7 @@ test "search_chats_cache: T2 recheck immunity, InFlight handling, external fail-
       Err(e) => panic(readops_core::read_error_message(e))
     }
     let _ = a2_locker.exec("ROLLBACK")
+    go.close()
   })
   db.set_timing_hook(None)
   db.set_query_observer(None)
@@ -1768,6 +1776,8 @@ test "read_cache_telemetry: pure delta calculation omits zero groups and clamps 
     outflow_diag: readops_usage::OutflowThreadsCacheDiag::{
       ext_invalidations: 3, inflight_bypass: 5, token_upgrades: 2,
     },
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 0, unscoped: 0, cap: 0, evict: 0, shared_create: 0, shared_exec: 0, shared_stmt: 0, shared_other: 0 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 0, untracked: 0, failed: 0, cap: 0, mismatch: 0, mismatch_token: 0, mismatch_check: 0, mismatch_wave: 0, mismatch_trunc: 0, mismatch_verify: 0 },
   }
   ot_check(read_cache_telemetry_fields_between(base, base).length() == 0, "equal snapshot emits nothing")
   let search_only = ReadCacheSnapshot::{
@@ -1796,6 +1806,17 @@ test "read_cache_telemetry: pure delta calculation omits zero groups and clamps 
   )
   let backward = empty_read_cache_snapshot()
   ot_check(read_cache_telemetry_fields_between(base, backward).length() == 0, "backward snapshot clamps to 0 and omits")
+  let diag_only = ReadCacheSnapshot::{
+    ..base,
+    outflow_all_diag: sql_db::OutflowAllCounts::{ shared: 2, unscoped: 1, cap: 3, evict: 4, shared_create: 0, shared_exec: 0, shared_stmt: 0, shared_other: 0 },
+    ext_gen_diag: sql_db::ExtGenBumpCounts::{ forget: 1, untracked: 2, failed: 3, cap: 4, mismatch: 5, mismatch_token: 0, mismatch_check: 0, mismatch_wave: 0, mismatch_trunc: 0, mismatch_verify: 0 },
+  }
+  let d_fields = read_cache_telemetry_fields_between(base, diag_only)
+  ot_check(d_fields.length() == 2 && d_fields[0].0 == "outflowAll" && d_fields[1].0 == "extGen", "outflowAll and extGen present")
+  let oa_json = sql_db::stringify_json(d_fields[0].1)
+  let eg_json = sql_db::stringify_json(d_fields[1].1)
+  ot_check(oa_json == "{\"shared\":2,\"unscoped\":1,\"cap\":3,\"evict\":4}", "outflowAll json: " + oa_json)
+  ot_check(eg_json == "{\"forget\":1,\"untracked\":2,\"failed\":3,\"cap\":4,\"mismatch\":5}", "extGen json: " + eg_json)
   // Drain once and verify an immediate second call with no cache ops emits nothing.
   let _ = take_read_cache_telemetry_fields()
   ot_check(take_read_cache_telemetry_fields().length() == 0, "second consecutive take emits nothing")

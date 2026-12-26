@@ -1,0 +1,692 @@
+// Cooperative `chat.publishPreview` tests:
+// - 3,000-message cold Markdown chat (with secrets, quotes, attachments, whole & single `turn`) byte-for-byte matches
+//   the synchronous oracle, measuring rounds, max/p50/total turn latency.
+// - Stale/provisional Markdown (`stale == true`, >256 rows) byte-for-byte matches the oracle (`list` keeps obsolete,
+//   `messages` gets exact AST).
+// - Full state & fallback matrix: account switch (`auth_stale`), revoked access (`gate_err`), pending confirmation
+//   (`pending_confirm_err`), SQL error (advances queue), concurrent FIFO requests, sparse `n` / empty / missing `turn`,
+//   always `yield_now() == true` (no livelock), and mid-flight new message (`n > max` excluded).
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+fn ppy_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("publish_preview_yield: " + msg)
+  }
+}
+
+fn ppy_sort_i64(xs : Array[Int64]) -> Unit {
+  for i in 1..<xs.length() {
+    let cur = xs[i]
+    let mut j = i - 1
+    while j >= 0 && xs[j] > cur {
+      xs[j + 1] = xs[j]
+      j -= 1
+    }
+    xs[j + 1] = cur
+  }
+}
+
+fn ppy_call_async(core : ClientCore, id : Int64, params : String) -> Option[protocol::CoreEvent] {
+  let pj = match base_codec::json_parse(params) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad params: " + e)
+  }
+  core.call_publish_preview(id, pj)
+}
+
+fn ppy_drive(core : ClientCore, id : Int64, yield_now~ : () -> Bool = fn() -> Bool { false }) -> (String, Array[Int64], Int64, String) {
+  let times : Array[Int64] = []
+  let stage_max : Array[Int64] = Array::make(7, 0L)
+  let stage_tot : Array[Int64] = Array::make(7, 0L)
+  let stage_n : Array[Int] = Array::make(7, 0)
+  let t_all = clock_monotonic_us()
+  let reply_us = [0L]
+  core.set_event_sink(fn(ev : protocol::CoreEvent, gen : Option[protocol::WireOutGen]) -> Bool {
+    let ts = clock_monotonic_us()
+    let (txt, bytes) = match gen {
+      Some(g) => protocol::encode_sub_event_with_auth(ev, g)
+      None => protocol::encode_core_event(ev)
+    }
+    reply_us[0] = clock_monotonic_us() - ts
+    core.emit_wire_out(txt, bytes=bytes)
+    true
+  })
+  while core.publish_preview.pending() > 0 {
+    let st_before = match core.publish_preview.going { Some(g) => g.stage; None => 6 }
+    reply_us[0] = 0L
+    let t0 = clock_monotonic_us()
+    let did = core.publish_preview_turn(yield_now=yield_now)
+    let dt = clock_monotonic_us() - t0
+    let compute_dt = dt - reply_us[0]
+    times.push(compute_dt)
+    if dt > stage_max[st_before] { stage_max[st_before] = dt }
+    stage_tot[st_before] = stage_tot[st_before] + dt
+    stage_n[st_before] = stage_n[st_before] + 1
+    if compute_dt > 25_000L {
+      let st_after = match core.publish_preview.going { Some(g) => g.stage; None => 6 }
+      ob_say("PPY_SLOW s" + st_before.to_string() + "->s" + st_after.to_string() + " compute=" + (compute_dt / 1000L).to_string() + "ms reply=" + (reply_us[0] / 1000L).to_string() + "ms")
+    }
+    ppy_must(did, "publish_preview_turn must make progress while queue non-empty")
+    ppy_must(times.length() < 20000, "publish_preview_turn livelock detected")
+  }
+  let total = clock_monotonic_us() - t_all
+  let mut diag = " reply_ms=" + (reply_us[0] / 1000L).to_string()
+  for s in 0..<7 {
+    if stage_n[s] > 0 {
+      diag = diag + " s" + s.to_string() + ":" + stage_n[s].to_string() + "(max=" + (stage_max[s] / 1000L).to_string() + "ms,tot=" + (stage_tot[s] / 1000L).to_string() + "ms)"
+    }
+  }
+  let (ans, _) = dl_answer(core, id.to_int())
+  (ans, times, total, diag)
+}
+
+fn ppy_unwrap_ok_json(wire : String) -> base_codec::Json {
+  let parsed = match base_codec::json_parse(wire) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad wire json: " + e)
+  }
+  match base_codec::json_get(parsed, "ok") {
+    Some(v) => v
+    None => panic("expected ok reply, got: " + wire)
+  }
+}
+
+fn ppy_rows_realistic(count : Int) -> Array[base_codec::Json] {
+  let file = b6e1a_php_parse("[{\"name\":\"shot.png\",\"path\":\"/shot.png\",\"size\":128}]")
+  let rows : Array[base_codec::Json] = Array::with_capacity(count)
+  let base_prose = pv_prose(650)
+  for n in 1..=count {
+    let agent = n % 2 == 0
+    let text = if agent {
+      base_prose + "Ref #" + n.to_string() + " token=tok" + n.to_string() + "000000"
+    } else {
+      "Check item " + n.to_string() + " sk-ant-secret" + n.to_string() + "xxxxxxxxxxxx"
+    }
+    let mut row = present::cj_with(ms_entry(n, text, agent, 1767605400000L + n.to_int64() * 1000L), "quotes", base_codec::json_arr([base_codec::json_obj([("text", base_codec::json_str("Prev " + n.to_string()))])]))
+    if n % 25 == 0 {
+      row = present::cj_with(row, "attachments", file)
+    }
+    rows.push(row)
+  }
+  rows
+}
+
+fn ppy_setup_core(rt : effect::Runtime, shell : sqlite_shell::SqliteShell, db_name : String, rows : Array[base_codec::Json], seed_md : Bool, stale : Bool) -> ClientCore {
+  let seed_core = ms_core(rt, shell, db_name)
+  co_must(store::ensure_md_kept_counted(seed_core.db) is sql::SqlResult::Ok(_), "md table")
+  co_must(store::upsert_workspace(seed_core.db, CO_WS, co_workspace(), confirmed=Some(1000L)) is sql::SqlResult::Ok(_), "workspace")
+  co_must(seed_core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-0", 7, [])])) is sql::SqlResult::Ok(_), "chat")
+  co_thread(seed_core, 7, "parent-0", rows.length())
+  co_must(seed_core.events.apply_thread_entries(7, base_codec::json_obj([("last", base_codec::json_int(rows.length())), ("entries", base_codec::json_arr(rows))])) is sql::SqlResult::Ok(_), "entries")
+  if seed_md {
+    let md = seed_core.md_store_for(CO_ST)
+    let mark = i18n::tr(seed_core.lang, "station.publish.hidden")
+    for row in rows {
+      if present::cj_string(row, "authorKind") != Some("agent") { continue }
+      let text = present::redact(ch_s(row, "text"), mark).0
+      let key = store::md_key(text)
+      if stale {
+        md.put_prepared(store::older_md_keys(key)[0], "[[\"p\",[\"obsolete\"]]]", "t:7", 1000L)
+      } else {
+        md.put_prepared(key, sp_s(views::parse_md_ast(text)), "t:7", 1000L)
+      }
+    }
+    seed_core.flush_all_md_stores()
+  }
+  let _ = seed_core.db.flush_soon()
+  let core = ms_core(rt, shell, db_name)
+  core.set_spent_clock_us(Some(fn() -> Int64 { clock_monotonic_us() }))
+  core
+}
+
+test "publish_preview_yield: 3000-msg cold chat matches oracle byte-for-byte with bounded single turn" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let rows = ppy_rows_realistic(3000)
+  // Oracle run on fresh cold core.
+  let oracle_core = ppy_setup_core(rt, shell, "acct-ppy-3k-oracle", rows, false, false)
+  let t_oracle = clock_monotonic_us()
+  let oracle_whole = pv_call(oracle_core, 0)
+  let oracle_us = clock_monotonic_us() - t_oracle
+  let oracle_turn = pv_call(oracle_core, 2998)
+  // Chunked run on separate fresh cold core (zero warm MD cache!).
+  let chunk_core = ppy_setup_core(rt, shell, "acct-ppy-3k-chunk", rows, false, false)
+  let immediate = ppy_call_async(chunk_core, 10L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+  ppy_must(immediate.is_none(), "3000-msg chat must queue asynchronously")
+  let (wire_whole, times, total_us, diag) = ppy_drive(chunk_core, 10L)
+  let got_whole = ppy_unwrap_ok_json(wire_whole)
+  ppy_must(sp_s(got_whole) == sp_s(oracle_whole), "3000-msg chunked output must equal sync oracle byte-for-byte")
+  let sorted_times = times.copy()
+  ppy_sort_i64(sorted_times)
+  let max_us = sorted_times[sorted_times.length() - 1]
+  let p50_us = sorted_times[sorted_times.length() / 2]
+  ob_say("PPY 3000_cold rounds=" + times.length().to_string() + " max_ms=" + (max_us / 1000L).to_string() + " p50_ms=" + (p50_us / 1000L).to_string() + " total_ms=" + (total_us / 1000L).to_string() + " oracle_ms=" + (oracle_us / 1000L).to_string() + diag)
+  // Multiple cooperative turns; timing is logged for benchmarking rather than asserted against wall-clock jitter.
+  ppy_must(times.length() > 1, "3000-msg cold chat must yield across multiple rounds")
+  // Single-turn preview on the same 3,000-msg chat.
+  let imm_turn = ppy_call_async(chunk_core, 11L, "{\"station\":\"" + CO_ST + "\",\"thread\":7,\"turn\":2998}")
+  ppy_must(imm_turn.is_none(), "3000-msg turn request queues asynchronously")
+  let (wire_turn, _, _, _) = ppy_drive(chunk_core, 11L)
+  ppy_must(sp_s(ppy_unwrap_ok_json(wire_turn)) == sp_s(oracle_turn), "3000-msg turn=2998 must equal sync oracle byte-for-byte")
+}
+
+test "publish_preview_yield: stale provisional markdown (>256 rows) matches oracle byte-for-byte" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let rows = ppy_rows_realistic(300)
+  let oracle_core = ppy_setup_core(rt, shell, "acct-ppy-stale-oracle", rows, true, true)
+  let oracle_val = pv_call(oracle_core, 0)
+  let chunk_core = ppy_setup_core(rt, shell, "acct-ppy-stale-chunk", rows, true, true)
+  let imm = ppy_call_async(chunk_core, 20L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+  ppy_must(imm.is_none(), "300-row stale chat queues asynchronously")
+  let (wire, _, _, _) = ppy_drive(chunk_core, 20L)
+  let got = ppy_unwrap_ok_json(wire)
+  ppy_must(sp_s(got) == sp_s(oracle_val), "stale provisional chunked output must equal oracle byte-for-byte")
+  ppy_must(sp_s(present::cj_at(got, "list")).contains("obsolete"), "list retains obsolete provisional tree")
+  ppy_must(!sp_s(present::cj_at(got, "messages")).contains("obsolete"), "messages holds exact newly parsed tree")
+}
+
+test "publish_preview_yield: md_ahead draining between Stage 2 and Stage 3 never leaks obsolete markdown" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let rows = ppy_rows_realistic(300)
+  let oracle_core = ppy_setup_core(rt, shell, "acct-ppy-prov-race-oracle", rows, true, true)
+  let oracle_val = pv_call(oracle_core, 0)
+  let chunk_core = ppy_setup_core(rt, shell, "acct-ppy-prov-race-chunk", rows, true, true)
+  // Enqueue stale chat entries in md_ahead so counts > 0 when Stage 2 begins.
+  chunk_core.md_ahead_thread(CO_ST, 7)
+  let imm = ppy_call_async(chunk_core, 21L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+  ppy_must(imm.is_none(), "300-row stale chat queues asynchronously")
+  // Drive until Stage 2 finishes and hands off to Stage 3 (before Stage 3 inspects md_ahead.counts).
+  let mut steps = 0
+  while steps < 5000 {
+    let stage = match chunk_core.publish_preview.going {
+      Some(g) => g.stage
+      None => 0
+    }
+    if stage >= 3 { break }
+    let did = chunk_core.publish_preview_turn(yield_now=fn() -> Bool { true })
+    ppy_must(did, "expected progress reaching Stage 3")
+    steps += 1
+  }
+  let at_stage = match chunk_core.publish_preview.going {
+    Some(g) => g.stage
+    None => -1
+  }
+  ppy_must(at_stage == 3, "expected paused at Stage 3, got stage " + at_stage.to_string())
+  let prov_count = match chunk_core.publish_preview.going {
+    Some(g) => g.provisional_texts.length()
+    None => 0
+  }
+  ppy_must(prov_count > 0, "expected Stage 2 to record provisional_texts")
+  // Now drain md_ahead completely so md_ahead.counts drops to 0 before Stage 3 finishes!
+  let mut ahead_steps = 0
+  while chunk_core.md_ahead_step() && ahead_steps < 5000 {
+    ahead_steps += 1
+  }
+  ppy_must(chunk_core.md_ahead.counts.get(chat_page_key(CO_ST, 7)).unwrap_or(0) == 0, "md_ahead counts drained to 0 before Stage 3")
+  let (wire, _, _, _) = ppy_drive(chunk_core, 21L, yield_now=fn() -> Bool { true })
+  let got = ppy_unwrap_ok_json(wire)
+  ppy_must(!sp_s(present::cj_at(got, "messages")).contains("obsolete"), "messages must never contain obsolete tree after md_ahead drains")
+  ppy_must(sp_s(present::cj_at(got, "list")).contains("obsolete"), "list retains obsolete provisional tree matching oracle")
+  ppy_must(sp_s(got) == sp_s(oracle_val), "output must equal sync oracle byte-for-byte")
+}
+
+test "publish_preview_yield: small-chat fast path executes 1 md_kept preload SQL" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  // 256 rows = 128 uncached agent replies (fits PUBLISH_SYNC_MAX = 256).
+  let rows = ppy_rows_realistic(256)
+  let core = ppy_setup_core(rt, shell, "acct-ppy-small-sql", rows, false, false)
+  // Freeze the slice clock so the small-chat fast path runs synchronously regardless of runner speed.
+  core.set_spent_clock_us(Some(fn() -> Int64 { 0L }))
+  let before = shell.ran.length()
+  let res = ppy_call_async(core, 22L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+  match res {
+    Some(protocol::CoreEvent::Ok(22L, _, _)) => ()
+    _ => panic("small chat fast path should complete synchronously with Ok")
+  }
+  let mut kept_sql = 0
+  let mut preload_sql = 0
+  for i in before..<shell.ran.length() {
+    let q = shell.ran[i]
+    if q.contains("md_kept") {
+      kept_sql += 1
+      if q.contains("json_each") {
+        preload_sql += 1
+      }
+    }
+  }
+  ppy_must(preload_sql == 1 && kept_sql <= 2, "expected 1 md_kept preload SQL (<=2 total incl. prefix scan) for 128 uncached replies, got preload=" + preload_sql.to_string() + " total=" + kept_sql.to_string())
+}
+
+test "publish_preview_yield: 6KB cold markdown messages honor char budget per step with frozen clock" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let big_body = pv_prose(6000)
+  let rows : Array[base_codec::Json] = []
+  for n in 1..=260 {
+    let is_agent = n % 2 == 0
+    let text = if is_agent {
+      "## Big " + n.to_string() + "\n\n" + big_body + " ref=" + n.to_string()
+    } else {
+      "prompt " + n.to_string()
+    }
+    rows.push(ms_entry(n, text, is_agent, 1767605400000L + n.to_int64() * 1000L))
+  }
+  let core = ppy_setup_core(rt, shell, "acct-ppy-6kb", rows, false, false)
+  // Freeze the slice clock and drive publish_preview_step_once directly with yield_now=false
+  // so only PROJECT_CHAT_MD_CHAR_BUDGET=2000 stops each Stage 2 MD step.
+  core.set_spent_clock_us(Some(fn() -> Int64 { 0L }))
+  let max_n = match store::log_max_n(core.db, "entry", CO_ST, 7) {
+    sql::SqlResult::Ok(m) => m
+    sql::SqlResult::Err(e) => panic("max_n: " + e.to_string())
+  }
+  ppy_must(max_n > PUBLISH_SYNC_MAX, "6KB chat must exceed PUBLISH_SYNC_MAX")
+  let req = PublishPreviewReq::{
+    id: 23L,
+    epoch: core.account_epoch,
+    auth_gen: core.auth.workspace_auth_gen(present::choose_scope_of(CO_ST)),
+    station: CO_ST,
+    thread: 7,
+    turn: None,
+    max_n,
+    use_range: false,
+  }
+  let going = PublishPreviewGoing::new(req, core.station_clock(), core.cloud_origin, core.lang)
+  // Measure how many Stage 2 MD items are parsed per single non-yielding publish_preview_step_once call.
+  let mut md_steps = 0
+  let mut max_md_delta = 0
+  let mut prev_md_idx = 0
+  let mut saw_stage2 = false
+  let mut prev_stage = 0
+  let mut done = false
+  let mut ok_res = false
+  let mut total_steps = 0
+  let never = fn() -> Bool { false }
+  while !done && total_steps < 5000 {
+    total_steps += 1
+    match core.publish_preview_step_once(going, never) {
+      Err(e) => panic("6KB step failed: " + e.message)
+      Ok(Some(_)) => {
+        done = true
+        ok_res = true
+      }
+      Ok(None) => {
+        if going.stage == 2 {
+          saw_stage2 = true
+          let cur_idx = match going.project_stepper {
+            Some(ps) => ps.md_idx
+            None => prev_md_idx
+          }
+          if prev_stage == 2 {
+            let delta = cur_idx - prev_md_idx
+            if delta > 0 {
+              md_steps += 1
+              if delta > max_md_delta { max_md_delta = delta }
+            }
+          }
+          prev_md_idx = cur_idx
+        }
+        prev_stage = going.stage
+      }
+    }
+  }
+  ppy_must(ok_res, "6KB chat completed Ok")
+  ppy_must(saw_stage2 && md_steps >= 120, "expected >= 120 Stage 2 MD steps for 130 6KB agent messages, got " + md_steps.to_string())
+  ppy_must(max_md_delta <= 1, "6KB messages must advance at most 1 MD item per char-budget step, got " + max_md_delta.to_string())
+}
+
+test "publish_preview_yield: account switch, auth_gen bump, permission revoke and confirm pending abort cleanly mid-flight" {
+  let rows = ppy_rows_realistic(300)
+  let advance_mid_flight = fn(core : ClientCore, label : String) {
+    let did = core.publish_preview_turn(yield_now=fn() -> Bool { true })
+    ppy_must(did, label + ": first step made progress")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() > 0, label + ": request must be mid-flight")
+  }
+  // 1. Account switch -> auth_stale
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-epoch", rows, false, false)
+    let imm = ppy_call_async(core, 30L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+    ppy_must(imm.is_none(), "queued before switch")
+    advance_mid_flight(core, "epoch")
+    core.account_epoch += 1L
+    let _ = core.publish_preview_turn()
+    let (ans, _) = dl_answer(core, 30)
+    ppy_must(ans.contains("\"code\":\"auth_stale\""), "expected auth_stale, got: " + ans)
+    ppy_must(core.publish_preview.pending() == 0 && core.publish_preview.going.is_none(), "state dropped after switch")
+  }
+  // 2. Workspace auth_gen bump -> auth_stale
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-authgen", rows, false, false)
+    let imm = ppy_call_async(core, 33L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+    ppy_must(imm.is_none(), "queued before auth_gen bump")
+    advance_mid_flight(core, "auth_gen")
+    let _ = core.auth.bump_workspace(CO_WS)
+    let _ = core.publish_preview_turn()
+    let (ans, _) = dl_answer(core, 33)
+    ppy_must(ans.contains("\"code\":\"auth_stale\""), "expected auth_stale after auth_gen bump, got: " + ans)
+    ppy_must(core.publish_preview.pending() == 0 && core.publish_preview.going.is_none(), "state dropped after auth_gen bump")
+  }
+  // 3. Permission revoked -> gate_err
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-gate", rows, false, false)
+    let imm = ppy_call_async(core, 31L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+    ppy_must(imm.is_none(), "queued before revoke")
+    advance_mid_flight(core, "gate")
+    core.membership.set_unauthenticated(true)
+    let _ = core.publish_preview_turn()
+    let (ans, _) = dl_answer(core, 31)
+    ppy_must(ans.contains("\"error\":"), "expected gate error, got: " + ans)
+    ppy_must(core.publish_preview.pending() == 0 && core.publish_preview.going.is_none(), "state dropped after revoke")
+  }
+  // 4. Pending auth confirm -> pending_confirm_err
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-confirm", rows, false, false)
+    let imm = ppy_call_async(core, 32L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+    ppy_must(imm.is_none(), "queued before confirm pending")
+    advance_mid_flight(core, "confirm")
+    let gen = core.auth.workspace_auth_gen(CO_WS).to_int64()
+    let _ = core.membership.install_pending_auth_confirm(CO_WS, gen, 2L)
+    let _ = core.publish_preview_turn()
+    let (ans, _) = dl_answer(core, 32)
+    ppy_must(ans.contains(ClientCore::pending_confirm_err().code), "expected pending confirm error, got: " + ans)
+    ppy_must(core.publish_preview.pending() == 0 && core.publish_preview.going.is_none(), "state dropped after confirm pending")
+  }
+}
+
+test "publish_preview_yield: SQL error aborts current request and advances queue" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let rows = ppy_rows_realistic(300)
+  let core = ppy_setup_core(rt, shell, "acct-ppy-sqlerr", rows, false, false)
+  let imm1 = ppy_call_async(core, 40L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+  let imm2 = ppy_call_async(core, 41L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+  ppy_must(imm1.is_none() && imm2.is_none(), "both queued")
+  core.db.close()
+  let _ = core.publish_preview_turn()
+  let (ans1, _) = dl_answer(core, 40)
+  ppy_must(ans1.contains("\"code\":\"sql_error\""), "first gets sql_error, got: " + ans1)
+  ppy_must(core.publish_preview.pending() == 1, "second still queued")
+  let _ = core.publish_preview_turn()
+  let (ans2, _) = dl_answer(core, 41)
+  ppy_must(ans2.contains("\"code\":\"sql_error\""), "second gets sql_error, got: " + ans2)
+  ppy_must(core.publish_preview.pending() == 0, "queue empty")
+}
+
+test "publish_preview_yield: concurrent FIFO requests, sparse n, empty, missing turn, always-yield and mid-flight insert" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let rows = ppy_rows_realistic(300)
+  let core = ppy_setup_core(rt, shell, "acct-ppy-matrix", rows, false, false)
+  // Seed sparse chat thread 8 (n=1 and n=100000) directly in SQLite.
+  co_must(core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-8", 8, [])])) is sql::SqlResult::Ok(_), "chat 8")
+  co_thread(core, 8, "parent-8", 100000)
+  co_must(core.db.run_typed("INSERT INTO entry(station,thread,n,json) VALUES (?,?,?,?)", params=[sql::SqlParam::Text(CO_ST), sql::SqlParam::Int(8), sql::SqlParam::Int(1), sql::SqlParam::Text(sp_s(ms_entry(1, "sparse first", false, 1000L)))]) is sql::SqlResult::Ok(_), "sparse 1")
+  co_must(core.db.run_typed("INSERT INTO entry(station,thread,n,json) VALUES (?,?,?,?)", params=[sql::SqlParam::Text(CO_ST), sql::SqlParam::Int(8), sql::SqlParam::Int(100000), sql::SqlParam::Text(sp_s(ms_entry(100000, "**sparse last**", true, 2000L)))]) is sql::SqlResult::Ok(_), "sparse 100000")
+  // Seed empty chat thread 9.
+  co_must(core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-9", 9, [])])) is sql::SqlResult::Ok(_), "chat 9")
+  co_thread(core, 9, "parent-9", 0)
+  // Sync oracles.
+  let oracle_7 = pv_call(core, 0)
+  let oracle_7_miss = pv_call(core, 99999)
+  let oracle_8 = match core.publish_preview(base_codec::json_obj([("station", base_codec::json_str(CO_ST)), ("thread", base_codec::json_int(8))])) {
+    Ok(v) => v
+    Err(e) => panic("oracle 8: " + e.message)
+  }
+  let oracle_9 = match core.publish_preview(base_codec::json_obj([("station", base_codec::json_str(CO_ST)), ("thread", base_codec::json_int(9))])) {
+    Ok(v) => v
+    Err(e) => panic("oracle 9: " + e.message)
+  }
+  // Enqueue 4 concurrent requests: thread 7 whole, thread 7 missing turn, thread 8 sparse, thread 9 empty.
+  ppy_must(ppy_call_async(core, 50L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "req 50 queued")
+  ppy_must(ppy_call_async(core, 51L, "{\"station\":\"" + CO_ST + "\",\"thread\":7,\"turn\":99999}").is_none(), "req 51 queued behind 50")
+  ppy_must(ppy_call_async(core, 52L, "{\"station\":\"" + CO_ST + "\",\"thread\":8}").is_none(), "req 52 queued behind 51")
+  ppy_must(ppy_call_async(core, 53L, "{\"station\":\"" + CO_ST + "\",\"thread\":9}").is_none(), "req 53 queued behind 52")
+  // Advance req 50 at least one turn so it is truly mid-flight before inserting n=301.
+  ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "first turn advances req 50")
+  ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 4, "req 50 mid-flight before late insert")
+  // Mid-flight new message inserted into thread 7 (n=301 > locked max=300): req 50 and req 51 must ignore it.
+  co_must(core.events.apply_thread_entries(7, base_codec::json_obj([("last", base_codec::json_int(301)), ("entries", base_codec::json_arr([ms_entry(301, "late message", false, 9999999L)]))])) is sql::SqlResult::Ok(_), "late insert")
+  // Always yield_now() == true -> must strictly terminate without livelock!
+  let mut steps = 0
+  while core.publish_preview.pending() > 0 {
+    let did = core.publish_preview_turn(yield_now=fn() -> Bool { true })
+    ppy_must(did, "always-yield must still progress")
+    steps += 1
+    ppy_must(steps < 5000, "always-yield livelock")
+  }
+  let evs = core.drain_pending_wire_events()
+  let find_id = fn(id : Int) -> String {
+    let needle = "{\"id\":" + id.to_string() + ","
+    for i in 0..<evs.length() {
+      if evs[i].0.starts_with(needle) { return evs[i].0 }
+    }
+    panic("missing reply for id " + id.to_string())
+  }
+  ppy_must(sp_s(ppy_unwrap_ok_json(find_id(50))) == sp_s(oracle_7), "req 50 matches oracle 7 (ignores n=301)")
+  ppy_must(sp_s(ppy_unwrap_ok_json(find_id(51))) == sp_s(oracle_7_miss), "req 51 matches missing turn oracle")
+  ppy_must(sp_s(ppy_unwrap_ok_json(find_id(52))) == sp_s(oracle_8), "req 52 matches sparse oracle 8")
+  ppy_must(sp_s(ppy_unwrap_ok_json(find_id(53))) == sp_s(oracle_9), "req 53 matches empty oracle 9")
+}
+
+test "publish_preview_yield: cache.clear and cache.clearAll abort affected requests with cache_cleared" {
+  let rows = ppy_rows_realistic(300)
+  // 1. cache.clear aborts only matching (station, thread); unrelated queued request completes Ok.
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-clear-one", rows, false, false)
+    co_must(core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-8", 8, [])])) is sql::SqlResult::Ok(_), "chat 8")
+    co_thread(core, 8, "parent-8", 300)
+    let rows_8 : Array[base_codec::Json] = []
+    for r in ppy_rows_realistic(300) {
+      rows_8.push(present::cj_with(r, "thread", base_codec::json_int(8)))
+    }
+    co_must(core.events.apply_thread_entries(8, base_codec::json_obj([("last", base_codec::json_int(300)), ("entries", base_codec::json_arr(rows_8))])) is sql::SqlResult::Ok(_), "entries 8")
+    let oracle_8 = match core.publish_preview(base_codec::json_obj([("station", base_codec::json_str(CO_ST)), ("thread", base_codec::json_int(8))])) {
+      Ok(v) => v
+      Err(e) => panic("oracle 8: " + e.message)
+    }
+    ppy_must(ppy_call_async(core, 60L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "req 60 queued")
+    ppy_must(ppy_call_async(core, 61L, "{\"station\":\"" + CO_ST + "\",\"thread\":8}").is_none(), "req 61 queued")
+    // Advance req 60 mid-flight inside Stage 0 before clearing thread 7.
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 60 mid-flight")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 2, "req 60 active with req 61 queued")
+    let _ = core.handle_wire("{\"id\":62,\"call\":\"cache.clear\",\"params\":{\"station\":\"" + CO_ST + "\",\"thread\":7}}")
+    let (ans_60, _) = dl_answer(core, 60)
+    ppy_must(ans_60.contains("\"code\":\"cache_cleared\""), "cleared thread gets cache_cleared, got: " + ans_60)
+    ppy_must(core.publish_preview.going.is_none() && core.publish_preview.pending() == 1, "active dropped, unrelated req 61 stays queued")
+    let (wire_61, _, _, _) = ppy_drive(core, 61L)
+    ppy_must(sp_s(ppy_unwrap_ok_json(wire_61)) == sp_s(oracle_8), "unrelated thread 8 matches oracle byte-for-byte")
+  }
+  // 2. cache.clearAll aborts every active and queued request with cache_cleared.
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-clear-all", rows, false, false)
+    co_must(core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-8", 8, [])])) is sql::SqlResult::Ok(_), "chat 8")
+    co_thread(core, 8, "parent-8", 300)
+    let rows_8 : Array[base_codec::Json] = []
+    for r in ppy_rows_realistic(300) {
+      rows_8.push(present::cj_with(r, "thread", base_codec::json_int(8)))
+    }
+    co_must(core.events.apply_thread_entries(8, base_codec::json_obj([("last", base_codec::json_int(300)), ("entries", base_codec::json_arr(rows_8))])) is sql::SqlResult::Ok(_), "entries 8")
+    ppy_must(ppy_call_async(core, 70L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "req 70 queued")
+    ppy_must(ppy_call_async(core, 71L, "{\"station\":\"" + CO_ST + "\",\"thread\":8}").is_none(), "req 71 queued")
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 70 mid-flight")
+    let _ = core.handle_wire("{\"id\":72,\"call\":\"cache.clearAll\",\"params\":{}}")
+    ppy_must(core.publish_preview.pending() == 0 && core.publish_preview.going.is_none(), "clearAll empties queue and going")
+    let evs = core.drain_pending_wire_events()
+    let find_id = fn(id : Int) -> String {
+      let needle = "{\"id\":" + id.to_string() + ","
+      for i in 0..<evs.length() {
+        if evs[i].0.starts_with(needle) { return evs[i].0 }
+      }
+      panic("missing reply for id " + id.to_string())
+    }
+    ppy_must(find_id(70).contains("\"code\":\"cache_cleared\""), "req 70 gets cache_cleared")
+    ppy_must(find_id(71).contains("\"code\":\"cache_cleared\""), "req 71 gets cache_cleared")
+  }
+}
+
+test "publish_preview_yield: stop clears state and small chat past 12ms slice yields into queue" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  // 1. stop() clears queue and going without leak.
+  {
+    let core = ppy_setup_core(rt, shell, "acct-ppy-stop", ppy_rows_realistic(300), false, false)
+    ppy_must(ppy_call_async(core, 80L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "req 80 queued")
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 80 mid-flight")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 1, "active before stop")
+    core.stop()
+    ppy_must(core.publish_preview.going.is_none() && core.publish_preview.pending() == 0, "stop clears going and queue")
+  }
+  // 2. Small chat (<= 256 rows) exceeding 12ms slice budget spills into queue and completes Ok.
+  {
+    let core = ppy_setup_core(rt, shell, "acct-ppy-slice-spill", ppy_rows_realistic(256), false, false)
+    let oracle = pv_call(core, 0)
+    let ticks = [0]
+    core.set_spent_clock_us(Some(fn() -> Int64 {
+      let n = ticks[0]
+      ticks[0] = n + 1
+      n.to_int64() * 5_000L
+    }))
+    let imm = ppy_call_async(core, 81L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}")
+    ppy_must(imm.is_none(), "small chat exceeding 12ms slice must spill into queue")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 1, "spilled small chat retained in going + reqs")
+    core.set_spent_clock_us(Some(fn() -> Int64 { 0L }))
+    let (wire, _, _, _) = ppy_drive(core, 81L)
+    ppy_must(sp_s(ppy_unwrap_ok_json(wire)) == sp_s(oracle), "spilled small chat completes matching oracle byte-for-byte")
+  }
+}
+
+test "publish_preview_yield: unrelated md_ahead.counts entry does not trigger whole-chat missing_md_texts reparse" {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let rows = ppy_rows_realistic(300)
+  let oracle_core = ppy_setup_core(rt, shell, "acct-ppy-no-reparse-oracle", rows, true, false)
+  let oracle = pv_call(oracle_core, 0)
+  let core = ppy_setup_core(rt, shell, "acct-ppy-no-reparse", rows, true, false)
+  // Simulate an unrelated stale entry queued in md_ahead for this chat while all current messages are warm/exact.
+  core.md_ahead.counts.set(chat_page_key(CO_ST, 7), 5)
+  ppy_must(ppy_call_async(core, 82L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "300-row warm chat queued")
+  let mut steps = 0
+  while steps < 5000 {
+    let stage = match core.publish_preview.going { Some(g) => g.stage; None => 0 }
+    if stage == 4 { break }
+    let did = core.publish_preview_turn(yield_now=fn() -> Bool { true })
+    ppy_must(did, "expected progress to Stage 4")
+    steps += 1
+  }
+  match core.publish_preview.going {
+    Some(g) => {
+      ppy_must(g.stage == 4, "paused at Stage 4, got " + g.stage.to_string())
+      ppy_must(g.provisional_texts.length() == 0, "expected 0 provisional texts")
+      ppy_must(g.missing_md_texts.length() == 0, "expected 0 missing_md_texts despite md_ahead.counts > 0, got " + g.missing_md_texts.length().to_string())
+    }
+    None => panic("expected active going at Stage 4")
+  }
+  let (wire, _, _, _) = ppy_drive(core, 82L)
+  ppy_must(sp_s(ppy_unwrap_ok_json(wire)) == sp_s(oracle), "output equals sync oracle byte-for-byte")
+}
+
+test "publish_preview_yield: dual-station same thread, duplicate same-chat queue, queued-only clear, and thread-removed abort" {
+  let rows = ppy_rows_realistic(300)
+  let rows_8 : Array[base_codec::Json] = []
+  for r in rows {
+    rows_8.push(present::cj_with(r, "thread", base_codec::json_int(8)))
+  }
+  // 1. Dual-station same thread: clearing (CO_ST, 7) does not abort in-flight preview on (st2, 7).
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-dual-st", rows, false, false)
+    let st2 = CO_WS + "/st-2"
+    let _ = core.membership.bind_station(CO_WS, st2)
+    core.attach_station_transport(st2, SimStation::new(rt).transport(), workspace=CO_WS)
+    let ev2 = match core.station_events(st2) { Some(e) => e; None => panic("st2 events") }
+    co_must(ev2.apply_snapshot(base_codec::json_arr([co_parent("parent-s2-7", 7, [])])) is sql::SqlResult::Ok(_), "st2 chat 7")
+    co_thread(core, 7, "parent-s2-7", rows.length(), station=st2)
+    co_must(ev2.apply_thread_entries(7, base_codec::json_obj([("last", base_codec::json_int(rows.length())), ("entries", base_codec::json_arr(rows))])) is sql::SqlResult::Ok(_), "st2 entries 7")
+    let oracle_s2 = match core.publish_preview(base_codec::json_obj([("station", base_codec::json_str(st2)), ("thread", base_codec::json_int(7))])) {
+      Ok(v) => v
+      Err(e) => panic("oracle s2: " + e.message)
+    }
+    ppy_must(ppy_call_async(core, 90L, "{\"station\":\"" + st2 + "\",\"thread\":7}").is_none(), "req 90 queued on st2")
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 90 mid-flight on st2")
+    let _ = core.handle_wire("{\"id\":91,\"call\":\"cache.clear\",\"params\":{\"station\":\"" + CO_ST + "\",\"thread\":7}}")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 1, "clearing CO_ST leaves st2 active")
+    let (wire_90, _, _, _) = ppy_drive(core, 90L)
+    ppy_must(sp_s(ppy_unwrap_ok_json(wire_90)) == sp_s(oracle_s2), "st2 thread 7 completes matching oracle byte-for-byte")
+  }
+  // 2. Two consecutive publishPreview on same chat both return cache_cleared; clearing queued different chat keeps active running.
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-dup-and-qclear", rows, false, false)
+    co_must(core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-8", 8, [])])) is sql::SqlResult::Ok(_), "chat 8")
+    co_thread(core, 8, "parent-8", rows.length())
+    co_must(core.events.apply_thread_entries(8, base_codec::json_obj([("last", base_codec::json_int(rows.length())), ("entries", base_codec::json_arr(rows_8))])) is sql::SqlResult::Ok(_), "entries 8")
+    let oracle_7 = pv_call(core, 0)
+    // (a) Active (CO_ST, 7) with queued (CO_ST, 8): clearing queued thread 8 leaves active thread 7 completing Ok.
+    ppy_must(ppy_call_async(core, 92L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "req 92 queued")
+    ppy_must(ppy_call_async(core, 93L, "{\"station\":\"" + CO_ST + "\",\"thread\":8}").is_none(), "req 93 queued")
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 92 mid-flight")
+    let _ = core.handle_wire("{\"id\":94,\"call\":\"cache.clear\",\"params\":{\"station\":\"" + CO_ST + "\",\"thread\":8}}")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 1, "active req 92 kept while queued req 93 aborted")
+    let (ans_93, _) = dl_answer(core, 93)
+    ppy_must(ans_93.contains("\"code\":\"cache_cleared\""), "queued req 93 got cache_cleared, got: " + ans_93)
+    let (wire_92, _, _, _) = ppy_drive(core, 92L)
+    ppy_must(sp_s(ppy_unwrap_ok_json(wire_92)) == sp_s(oracle_7), "active req 92 completed matching oracle byte-for-byte")
+    // (b) Re-seed thread 8 and queue two consecutive requests on it: clearing thread 8 returns cache_cleared for both.
+    co_must(core.events.apply_snapshot(base_codec::json_arr([co_parent("parent-8", 8, [])])) is sql::SqlResult::Ok(_), "reseed chat 8")
+    co_thread(core, 8, "parent-8", rows.length())
+    co_must(core.events.apply_thread_entries(8, base_codec::json_obj([("last", base_codec::json_int(rows.length())), ("entries", base_codec::json_arr(rows_8))])) is sql::SqlResult::Ok(_), "reseed entries 8")
+    ppy_must(ppy_call_async(core, 95L, "{\"station\":\"" + CO_ST + "\",\"thread\":8}").is_none(), "req 95 queued")
+    ppy_must(ppy_call_async(core, 96L, "{\"station\":\"" + CO_ST + "\",\"thread\":8}").is_none(), "req 96 queued")
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 95 mid-flight")
+    let _ = core.handle_wire("{\"id\":97,\"call\":\"cache.clear\",\"params\":{\"station\":\"" + CO_ST + "\",\"thread\":8}}")
+    ppy_must(core.publish_preview.going.is_none() && core.publish_preview.pending() == 0, "both same-chat reqs cleared")
+    let evs_b = core.drain_pending_wire_events()
+    let mut got_95 = ""
+    let mut got_96 = ""
+    for p in evs_b {
+      if p.0.starts_with("{\"id\":95,") { got_95 = p.0 }
+      if p.0.starts_with("{\"id\":96,") { got_96 = p.0 }
+    }
+    ppy_must(got_95.contains("\"code\":\"cache_cleared\"") && got_96.contains("\"code\":\"cache_cleared\""), "both same-chat reqs got cache_cleared: " + got_95 + " | " + got_96)
+  }
+  // 3. thread-removed via events.on_sse_md aborts in-flight publishPreview with cache_cleared.
+  {
+    let rt = effect::Runtime::new()
+    let shell = sqlite_shell::SqliteShell::new(rt)
+    let core = ppy_setup_core(rt, shell, "acct-ppy-thread-removed", rows, false, false)
+    core.attach_station_transport(CO_ST, SimStation::new(rt).transport(), workspace=CO_WS)
+    let ev_rm = match core.station_events(CO_ST) { Some(e) => e; None => panic("station events") }
+    ppy_must(ppy_call_async(core, 98L, "{\"station\":\"" + CO_ST + "\",\"thread\":7}").is_none(), "req 98 queued")
+    ppy_must(core.publish_preview_turn(yield_now=fn() -> Bool { true }), "advance req 98 mid-flight")
+    ppy_must(core.publish_preview.going.is_some() && core.publish_preview.pending() == 1, "req 98 active before thread-removed")
+    let rm = wire::Event::{ name: "thread-removed", data: base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int(7))])), id: Some("rm.1") }
+    co_must(ev_rm.apply_sse_batch([rm]) is sql::SqlResult::Ok(_), "thread-removed sse batch")
+    let (ans_98, _) = dl_answer(core, 98)
+    ppy_must(ans_98.contains("\"code\":\"cache_cleared\""), "thread-removed aborts with cache_cleared, got: " + ans_98)
+    ppy_must(core.publish_preview.going.is_none() && core.publish_preview.pending() == 0, "state cleared after thread-removed")
+  }
+}

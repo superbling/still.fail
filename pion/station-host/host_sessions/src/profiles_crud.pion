@@ -34,6 +34,29 @@ fn known_runtime_name(rt : String) -> Bool {
   || rt == "devin" || rt == "hermes" || rt == "agy" || rt == "pi" || rt == "copilot" || rt == "kiro" || rt == "fx" || rt == "vibe" || rt == "acp"
 }
 
+fn parse_profile_runtime_list(v : base_codec::Json, field_name : String) -> Result[Array[String], String] {
+  match v {
+    Null => Ok([])
+    Arr(items) => {
+      let out : Array[String] = []
+      for it in items {
+        match it {
+          Str(raw) => {
+            let rt = raw.trim()
+            if station_drivers::runtime_kind_from_str(rt).is_none() {
+              return Err(field_name + ": unknown runtime " + raw)
+            }
+            if !out.contains(rt) { out.push(rt) }
+          }
+          _ => return Err(field_name + " must be an array of runtime names or null")
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(field_name + " must be an array of runtime names or null")
+  }
+}
+
 fn acp_profile_refusal(words : host_upkeep::Words, status : Int, key : String) -> host_http::Reply {
   reply(status, station_ops::refusal_body(words.tr(key, []), Some(station_ops::notice_code(key))))
 }
@@ -178,10 +201,15 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, db : sql_db::Db, own
         }
       }
       if base_codec::json_stringify(prop(next_prof, "access")) != prev_access {
+        let _ = self.tokens.borrowed.auth_revoked.remove(id)
+        let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
+        self.login_cooldown.clear(id)
         profile_login_changed(db, owner, id)
       }
       // (accounts/index.ts `putProfile`: one turned on again is back from its login's cooldown, its allowance read anew)
       if !was_enabled && !(prop(next_prof, "enabled") is Bool(false)) {
+        let _ = self.tokens.borrowed.auth_revoked.remove(id)
+        let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
         self.login_cooldown.clear(id)
         if is_local_claude_setup_token(w, self.data, next_prof) {
           let _ = self.token_quota(w, db, owner, id, false, None)
@@ -286,12 +314,12 @@ fn ProfileDoor::edit_profile_with(
       Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
     }
   }
-  let allowed = ["labels", "name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "allowedModels", "modelPolicy", "expectedPolicy", "models", "addModel", "addModels", "removeModels", "enableModels", "disableModels", "maxConcurrentSessions", "newAccountProtection", "access", "contextDefault", "directQuota", "fast", "backgroundOnMessage", "claudeArtifacts", "env", "runtime", "home", "model", "acp"]
+  let allowed = ["labels", "name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "allowedModels", "modelPolicy", "expectedPolicy", "models", "addModel", "addModels", "removeModels", "enableModels", "disableModels", "disabledRuntimes", "runtimeOrder", "maxConcurrentSessions", "newAccountProtection", "access", "contextDefault", "directQuota", "fast", "backgroundOnMessage", "claudeArtifacts", "env", "runtime", "home", "model", "acp"]
   let patch : Map[String, base_codec::Json] = Map::new()
   let body_keys : Array[String] = []
   // (accounts/index.ts `putProfile`: one on the machine's login is the machine's: only which of its models are used,
   // and how it runs, are chosen here)
-  let machine_own = ["labels", "model", "models", "modelPolicy", "expectedPolicy", "allowedModels", "addModel", "disabledModels", "addModels", "removeModels", "enableModels", "disableModels", "backgroundOnMessage", "claudeArtifacts", "fast", "maxConcurrentSessions", "newAccountProtection", "directQuota", "contextDefault", "withheld", "workspaces"]
+  let machine_own = ["labels", "model", "models", "modelPolicy", "expectedPolicy", "allowedModels", "addModel", "disabledModels", "addModels", "removeModels", "enableModels", "disableModels", "disabledRuntimes", "runtimeOrder", "backgroundOnMessage", "claudeArtifacts", "fast", "maxConcurrentSessions", "newAccountProtection", "directQuota", "contextDefault", "withheld", "workspaces"]
   let on_machine = prop(existing, "machine") is Bool(true)
   for kv in body {
     body_keys.push(kv.0)
@@ -300,6 +328,23 @@ fn ProfileDoor::edit_profile_with(
   let model_patch = match parse_profile_model_patch(patch) {
     Ok(v) => v
     Err(e) => return Some(said_json(400, e))
+  }
+  for rt_field in ["disabledRuntimes", "runtimeOrder"] {
+    match patch.get(rt_field) {
+      None => ()
+      Some(v) => match parse_profile_runtime_list(v, rt_field) {
+        Ok(list) => {
+          if list.length() == 0 {
+            patch.set(rt_field, base_codec::json_null())
+          } else {
+            let arr : Array[base_codec::Json] = []
+            for item in list { arr.push(base_codec::json_str(item)) }
+            patch.set(rt_field, base_codec::json_arr(arr))
+          }
+        }
+        Err(e) => return Some(said_json(400, e))
+      }
+    }
   }
   match patch.get("runtime") {
     None | Some(Null) => ()
@@ -417,7 +462,7 @@ fn ProfileDoor::edit_profile_with(
                   }
                 }
               }
-              if (pk == "labels" || pk == "workspaces" || pk == "withheld" || pk == "contextDefault") && v is Null { continue }
+              if (pk == "labels" || pk == "workspaces" || pk == "withheld" || pk == "contextDefault" || pk == "disabledRuntimes" || pk == "runtimeOrder") && v is Null { continue }
               if pk == "maxConcurrentSessions" {
                 match v {
                   Null => continue
@@ -430,6 +475,48 @@ fn ProfileDoor::edit_profile_with(
               }
               if (pk == "directQuota" || pk == "fast") && v is Bool(false) { continue }
               if (pk == "backgroundOnMessage" || pk == "claudeArtifacts") && v is Bool(true) { continue }
+              if pk == "acp" {
+                match v {
+                  Obj(afs) if base_codec::json_obj_get(afs, "builtin") is None => {
+                    let old_acp = prop(p, "acp")
+                    let old_plugin : Option[String] = match base_codec::json_get(old_acp, "plugin") {
+                      Some(Str(s)) if s != "" => Some(s)
+                      _ => None
+                    }
+                    let next_afs = afs.copy()
+                    let mut changed = false
+                    let mut kept_same_plugin = false
+                    match base_codec::json_obj_get(afs, "plugin") {
+                      None =>
+                      match old_plugin {
+                        Some(old_pid) => {
+                          next_afs.push(("plugin", base_codec::json_str(old_pid)))
+                          changed = true
+                          kept_same_plugin = true
+                        }
+                        None => ()
+                      }
+                      Some(Str(new_pid)) =>
+                      if old_plugin == Some(new_pid) { kept_same_plugin = true }
+                      _ => ()
+                    }
+                    if kept_same_plugin && base_codec::json_obj_get(afs, "config") is None {
+                      match base_codec::json_get(old_acp, "config") {
+                        Some(old_cfg) if !(old_cfg is Null) => {
+                          next_afs.push(("config", old_cfg))
+                          changed = true
+                        }
+                        _ => ()
+                      }
+                    }
+                    if changed {
+                      merged.push((pk, base_codec::json_obj(next_afs)))
+                      continue
+                    }
+                  }
+                  _ => ()
+                }
+              }
               merged.push((pk, v))
             }
             match apply_profile_model_patch(merged, p, model_patch, patch, catalog) {

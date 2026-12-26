@@ -4,6 +4,7 @@
 
 import "base_codec"
 import "host_shim"
+import "imm_map"
 import "jscase"
 import "sql_db"
 
@@ -24,14 +25,14 @@ pub struct AccountUse {
 pub struct Accounts {
   // (only what differs from the row's own word is here: with no email changed, nothing)
   // The emails that say no more by themselves whose they are, each with the accounts that had it.
-  uses : Map[String, Array[AccountUse]]
+  uses : imm_map::ImmMap[String, ImmArray[AccountUse]]
   // The email each account comes with now; "": it is another's since, and the account came with none after.
-  current : Map[String, String]
+  current : imm_map::ImmMap[String, String]
   // The account each email is of now.
-  holder : Map[String, String]
+  holder : imm_map::ImmMap[String, String]
 }
 
-fn Accounts::none() -> Accounts { Accounts::{ uses: Map::new(), current: Map::new(), holder: Map::new() } }
+fn Accounts::none() -> Accounts { Accounts::{ uses: imm_map::empty(), current: imm_map::empty(), holder: imm_map::empty() } }
 
 /// Whether an account came with an email later than with another (or than another account came with it): by when its
 /// newest credential was issued (`iat`, unix seconds), else (0: not said) by when it was last seen (`last`, unix ms).
@@ -118,14 +119,16 @@ fn read_accounts(db : sql_db::Db) -> Result[Accounts, sql_db::SqlError] {
     let u = AccountUse::{ sub: k.sub, first: k.first, last: k.last, has: held[k.email].sub == k.sub }
     match uses.get(k.email) { Some(us) => us.push(u); None => uses.set(k.email, [u]) }
   }
-  let out = Accounts::none()
-  for sub in now.keys() { out.current.set(sub, if held[now[sub].email].sub == sub { now[sub].email } else { "" }) }
+  let out_current : Map[String, String] = Map::new()
+  let out_holder : Map[String, String] = Map::new()
+  let out_uses : Map[String, ImmArray[AccountUse]] = Map::new()
+  for sub in now.keys() { out_current.set(sub, if held[now[sub].email].sub == sub { now[sub].email } else { "" }) }
   for email in uses.keys() {
-    out.holder.set(email, held[email].sub)
+    out_holder.set(email, held[email].sub)
     let us = uses[email]
-    if us.length() > 1 || out.current[us[0].sub] != email { out.uses.set(email, us) }
+    if us.length() > 1 || out_current[us[0].sub] != email { out_uses.set(email, us.take_imm()) }
   }
-  Ok(out)
+  Ok(Accounts::{ uses: imm_map::take_imm(out_uses), current: imm_map::take_imm(out_current), holder: imm_map::take_imm(out_holder) })
 }
 
 /// The email of a name nobody is told by (`UNCLAIMED`).
@@ -135,7 +138,9 @@ fn is_email(r : String) -> Bool { r.contains("@") && !r.contains(":") }
 
 /// Whether any email had two accounts.
 pub fn Accounts::shared(self : Accounts) -> Bool {
-  for e in self.uses.keys() { if self.uses[e].length() > 1 { return true } }
+  for e in self.uses.keys() {
+    match self.uses.get(e) { Some(us) if us.length() > 1 => return true; _ => () }
+  }
   false
 }
 
@@ -152,7 +157,7 @@ pub fn Accounts::name(self : Accounts, r : String, at : Double, sub~ : String = 
   if self.uses.length() == 0 || !is_email(r) { return r }
   let us = match self.uses.get(jscase::lower(r)) { Some(us) => us; None => return r }
   // (an account the station never saw come is none of those it saw with the email)
-  let who = if names_account(sub) { Some(sub) } else { account_at(us, at) }
+  let who = if names_account(sub) { Some(sub) } else { account_at(us.to_array(), at) }
   let now = match who { Some(s) => self.current.get(s).unwrap_or(""); None => "" }
   if now == "" { UNCLAIMED + r } else if now == jscase::lower(r) { r } else { now }
 }

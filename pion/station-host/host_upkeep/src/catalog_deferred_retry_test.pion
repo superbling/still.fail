@@ -1,0 +1,574 @@
+// Tests for Round 2 deferred-delete durability, bounded confirmation cache, and post-mark retry.
+import "crypto"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn cdr_clear_confirmed_cache() -> Unit {
+  CATALOG_CONFIRMED_DELETED.with_lock(fn(c) {
+    c.entries.clear()
+    c.order = []
+    c.total_keys = 0
+    c.next_seq = 0L
+  })
+}
+
+fn cdr_target(tag : String) -> station_replica::NormalizedS3Target {
+  station_replica::NormalizedS3Target::{ ..cwl_target(), prefix: "cdr-" + tag }
+}
+
+test "deferred-delete: delete_batch retains queue and blocks removal on unlocked 503, retries after restart" (w : World) {
+  station_sys::set_world(w)
+  cdr_clear_confirmed_cache()
+  let rig = CaRig::new()
+  let t = rig.cloud().targets(false)[0]
+  // Seed an initial root so the delete_batch commit retires an existing root page via flush_deferred_delete.
+  let c0 = old_catalog(rig)
+  live_ok(c0.set("w:" + old_blob(c0, "cdr-seed"), Some("1")))
+  live_ok(c0.commit([], 1L))
+  let old_root_id = match c0.committed_hash == "" {
+    true => ""
+    false => match live_ok(Catalog::open(rig.cloud().client_of(t), "ws", CA_ORIGIN, None)).state {
+      Some(s) => s.root.unwrap_or("")
+      None => ""
+    }
+  }
+  debug_assert(old_root_id != "", "seeded prior root exists")
+  let old_root_key = c0.path(old_root_id)
+  let a = old_fixture(rig, c0, "cdr-a", ["cdr-pic"])
+  old_enqueue(rig, a)
+
+  let mut fail_unlocked_del = true
+  let mut del_503_hits = 0
+  let mut fence_puts = 0
+  let base_send = rig.bucket.send("kept")
+  let cloud = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && key.ends_with("/fence.enc") { fence_puts += 1 }
+    if fail_unlocked_del && catalog_write_locks_held() == 0 && clm_is_delete(method, url) {
+      del_503_hits += 1
+      return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "busy".to_bytes() })
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+
+  // Round 1: fence PUT succeeds, unlocked POST ?delete= returns 503 -> queue row MUST stay.
+  let done1 = live_ok(cloud.drain_delete_queue(rig.db))
+  debug_assert(done1 == 0 && del_503_hits >= 1 && fence_puts >= 1,
+    "unlocked delete 503 must fail delete_batch: done=" + done1.to_string() + " hits=" + del_503_hits.to_string())
+  let held = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+  debug_assert(held.length() == 1 && held[0].attempts == 1, "queue row retained with failure recorded")
+  let (pc1, _) = live_ok(pending_cleanup(rig.db, [(t.id, delete_target_scope(t))]))
+  debug_assert(pc1.deletes > 0, "copies_settings must keep blocking target removal")
+  debug_assert(rig.bucket.objects.contains(old_root_key), "retired root page stays in bucket on 503")
+
+  // Simulate process restart (empty in-memory confirmation cache) and restore S3 delete to 200 with no new publish.
+  cdr_clear_confirmed_cache()
+  fail_unlocked_del = false
+  let done2 = live_ok(cloud.drain_delete_queue(rig.db))
+  debug_assert(done2 == 1, "retry after restart must finish queued deletion without new publishes")
+  let left = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+  debug_assert(left.length() == 0, "queue drained cleanly")
+  let (pc2, _) = live_ok(pending_cleanup(rig.db, [(t.id, delete_target_scope(t))]))
+  debug_assert(pc2.deletes == 0, "removal block lifted after confirmed delete")
+  debug_assert(!rig.bucket.objects.contains(old_root_key), "retired root page deleted on retry")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  cdr_clear_confirmed_cache()
+}
+
+test "deferred-delete: compact(force=true) propagates unlocked 503 and retries unconfirmed previous unlocked" (w : World) {
+  station_sys::set_world(w)
+  cdr_clear_confirmed_cache()
+  let rig = CaRig::new()
+  let (_, _, _, _, old_pack, _, _) = dcu_seed_split_fixture(rig, true, false)
+  let mut fail_unlocked_del = true
+  let mut del_503_hits = 0
+  let mut fence_puts = 0
+  let mut locked_deletes = 0
+  let mut unlocked_deletes = 0
+  let base_send = rig.bucket.send("kept")
+  let cloud = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && key.ends_with("/fence.enc") { fence_puts += 1 }
+    if clm_is_delete(method, url) {
+      if catalog_write_locks_held() > 0 { locked_deletes += 1 } else { unlocked_deletes += 1 }
+      if fail_unlocked_del && catalog_write_locks_held() == 0 {
+        del_503_hits += 1
+        return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "busy".to_bytes() })
+      }
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+
+  // Round 1: compact commits new root, unlocked flush_deferred_delete hits 503 -> returns Err.
+  let r1 = cloud.compact(rig.db, rig.now_ref[0], true, workspace="ws")
+  debug_assert(r1.is_err() && del_503_hits >= 1,
+    "compact(force=true) must return Err on unlocked delete 503: hits=" + del_503_hits.to_string())
+  debug_assert(rig.bucket.objects.contains(old_pack), "old dirty pack stays after unlocked delete 503")
+  let fence_after_r1 = fence_puts
+
+  // Round 2: simulate restart and restore 200 with no new dirty rows or sweep due -> zero root rewrite, unlocked retry.
+  cdr_clear_confirmed_cache()
+  fail_unlocked_del = false
+  locked_deletes = 0
+  unlocked_deletes = 0
+  let r2 = cloud.compact(rig.db, rig.now_ref[0], true, workspace="ws")
+  debug_assert(r2.is_ok(), "compact retry must succeed after delete recovers")
+  debug_assert(fence_puts == fence_after_r1, "zero-write retry must not rewrite fence root")
+  debug_assert(locked_deletes == 0 && unlocked_deletes >= 1,
+    "unconfirmed previous must retry unlocked: locked=" + locked_deletes.to_string() + " unlocked=" + unlocked_deletes.to_string())
+  debug_assert(!rig.bucket.objects.contains(old_pack), "old dirty pack deleted on unlocked retry")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  cdr_clear_confirmed_cache()
+}
+
+test "deferred-delete: confirmed cache enforces empty skip, fence cap, batch/total caps, seq order, and pin match" {
+  cdr_clear_confirmed_cache()
+  // 1) Empty set is never inserted.
+  let t0 = cdr_target("empty")
+  catalog_note_confirmed_deleted(t0, "ws", CA_ORIGIN, "pin0", [])
+  let (e0, o0, tot0) = CATALOG_CONFIRMED_DELETED.with_lock(fn(c) { (c.entries.length(), c.order.length(), c.total_keys) })
+  debug_assert(e0 == 0 && o0 == 0 && tot0 == 0, "empty set must not enter cache")
+
+  // 2) Exceeding CATALOG_CONFIRMED_MAX_FENCES (64) evicts oldest fences.
+  for i in 0..<70 {
+    let ti = cdr_target("f" + i.to_string())
+    catalog_note_confirmed_deleted(ti, "ws", CA_ORIGIN, "pin-" + i.to_string(), ["k" + i.to_string()])
+  }
+  let (e1, o1, tot1) = CATALOG_CONFIRMED_DELETED.with_lock(fn(c) { (c.entries.length(), c.order.length(), c.total_keys) })
+  debug_assert(e1 == CATALOG_CONFIRMED_MAX_FENCES && o1 == CATALOG_CONFIRMED_MAX_FENCES && tot1 == CATALOG_CONFIRMED_MAX_FENCES,
+    "fence cap must stay exact at 64: got " + e1.to_string())
+  debug_assert(catalog_unconfirmed_previous(cdr_target("f0"), "ws", CA_ORIGIN, "pin-0", ["k0"]) == ["k0"], "oldest fence evicted")
+  debug_assert(catalog_unconfirmed_previous(cdr_target("f69"), "ws", CA_ORIGIN, "pin-69", ["k69"]).length() == 0, "newest fence retained")
+
+  // 3) Single batch > CATALOG_CONFIRMED_MAX_BATCH_KEYS (4096) is skipped and drops prior entry.
+  cdr_clear_confirmed_cache()
+  let tb = cdr_target("batch")
+  catalog_note_confirmed_deleted(tb, "ws", CA_ORIGIN, "pin-old", ["keep-old"])
+  debug_assert(catalog_unconfirmed_previous(tb, "ws", CA_ORIGIN, "pin-old", ["keep-old"]).length() == 0, "prior entry present")
+  let big : Array[String] = []
+  for i in 0..<(CATALOG_CONFIRMED_MAX_BATCH_KEYS + 1) { big.push("b-" + i.to_string()) }
+  catalog_note_confirmed_deleted(tb, "ws", CA_ORIGIN, "pin-big", big)
+  let (eb, ob, totb) = CATALOG_CONFIRMED_DELETED.with_lock(fn(c) { (c.entries.length(), c.order.length(), c.total_keys) })
+  debug_assert(eb == 0 && ob == 0 && totb == 0, "oversized batch must be skipped and drop prior entry")
+  debug_assert(catalog_unconfirmed_previous(tb, "ws", CA_ORIGIN, "pin-old", ["keep-old"]) == ["keep-old"], "prior entry dropped")
+
+  // 4) Total keys > CATALOG_CONFIRMED_MAX_TOTAL_KEYS (16384) evicts oldest fences.
+  cdr_clear_confirmed_cache()
+  for g in 0..<5 {
+    let tg = cdr_target("tot-" + g.to_string())
+    let ks : Array[String] = []
+    for i in 0..<4000 { ks.push("g" + g.to_string() + "-" + i.to_string()) }
+    catalog_note_confirmed_deleted(tg, "ws", CA_ORIGIN, "pin-g" + g.to_string(), ks)
+  }
+  let (et, _, tott) = CATALOG_CONFIRMED_DELETED.with_lock(fn(c) { (c.entries.length(), c.order.length(), c.total_keys) })
+  debug_assert(et == 4 && tott == 16000, "total keys cap must evict oldest fence: fences=" + et.to_string() + " total=" + tott.to_string())
+  debug_assert(catalog_unconfirmed_previous(cdr_target("tot-0"), "ws", CA_ORIGIN, "pin-g0", ["g0-0"]) == ["g0-0"], "tot-0 evicted")
+  debug_assert(catalog_unconfirmed_previous(cdr_target("tot-4"), "ws", CA_ORIGIN, "pin-g4", ["g4-0"]).length() == 0, "tot-4 retained")
+
+  // 5) Out-of-order seq writeback (both non-empty and empty) is ignored; wrong pin_hash falls back.
+  cdr_clear_confirmed_cache()
+  let ts = cdr_target("seq")
+  let seq1 = catalog_alloc_confirm_seq()
+  let seq2 = catalog_alloc_confirm_seq()
+  catalog_note_confirmed_deleted(ts, "ws", CA_ORIGIN, "pin-2", ["k2"], seq=seq2)
+  catalog_note_confirmed_deleted(ts, "ws", CA_ORIGIN, "pin-1", ["k1"], seq=seq1)
+  catalog_note_confirmed_deleted(ts, "ws", CA_ORIGIN, "pin-1", [], seq=seq1)
+  debug_assert(catalog_unconfirmed_previous(ts, "ws", CA_ORIGIN, "pin-2", ["k2"]).length() == 0, "newer seq retained against late writeback")
+  debug_assert(catalog_unconfirmed_previous(ts, "ws", CA_ORIGIN, "pin-1", ["k1"]) == ["k1"], "stale seq did not overwrite")
+  debug_assert(catalog_unconfirmed_previous(ts, "ws", CA_ORIGIN, "wrong-pin", ["k2"]) == ["k2"], "wrong pin_hash falls back to full delete")
+  cdr_clear_confirmed_cache()
+}
+
+test "deferred-delete: compact retries Round 2 unlocked when v:pending is set and sweep retires staged bundle post-mark" (w : World) {
+  station_sys::set_world(w)
+  let rig = CaRig::new()
+  let (t, _, shared_sha, _, old_pack, _, _) = dcu_seed_split_fixture(rig, true, false)
+  let init_cat = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+  live_ok(init_cat.set("w:" + old_blob(init_cat, "cdr-pending"), Some("1")))
+  live_ok(init_cat.set("v:pending", Some("1")))
+  live_ok(init_cat.commit([], rig.now_ref[0] - 10L))
+  // Advance past 24h so non-force compact triggers sweep_at=Some(now) inside mark_archives.
+  rig.now_ref[0] = rig.now_ref[0] + 2L * CLOUD_DAY_MS
+  let bundles_before = archive_bundle_keys(rig.bucket.objects)
+
+  let mut staged_bundle = ""
+  let mut z_seeded = false
+  let mut in_side = false
+  let mut r2_unlocked_put = false
+  let counts = ClmCounts::new()
+  let base_send = rig.bucket.send("kept")
+  let cloud = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if !in_side { clm_record(counts, "kept", method, url) }
+    let resp = base_send(method, url, headers, body)
+    if !in_side && catalog_write_locks_held() == 0 && method == "PUT" && key.contains("/objects/bundle/") {
+      if staged_bundle == "" {
+        staged_bundle = key
+        // Mark the newly uploaded staged bundle as >24h old in `z:` before Round 1 locks the catalog.
+        // `dcu_staged_has_changed_due` passes; `mark_archives` -> `Catalog::sweep` retires `staged_bundle`;
+        // `dcu_apply_staged_compacts` then reports `skipped_changed` so Round 2 must NOT be skipped by `attempted`.
+        z_seeded = true
+        in_side = true
+        let sc = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+        live_ok(sc.set("z:" + staged_bundle, Some((rig.now_ref[0] - 2L * CLOUD_DAY_MS).to_string())))
+        live_ok(sc.commit([], rig.now_ref[0] - 1L))
+        in_side = false
+      } else {
+        r2_unlocked_put = true
+      }
+    }
+    resp
+  }, fn() {})
+
+  live_ok(cloud.compact(rig.db, rig.now_ref[0], false, workspace="ws"))
+  debug_assert(staged_bundle != "" && z_seeded && r2_unlocked_put,
+    "v:pending post-mark invalidation must retry Round 2 unlocked: staged=" + (staged_bundle != "").to_string() + " r2=" + r2_unlocked_put.to_string())
+  debug_assert(!rig.bucket.objects.contains(staged_bundle), "retired Round 1 staged bundle deleted")
+  debug_assert(counts.locked_bundle_put == 0,
+    "v:pending post-mark invalidation must perform 0 locked bundle PUTs, got " + counts.locked_bundle_put.to_string())
+  debug_assert(!rig.bucket.objects.contains(old_pack), "old dirty pack deleted on Round 2 retry")
+  let vc = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+  debug_assert(!vc.root_rows.contains("v:pending"), "v:pending cleared after Round 2")
+  debug_assert(live_ok(vc.entries("d:")).length() == 0, "dirty row cleared after Round 2")
+  let ref_key = live_ok(vc.get("c:" + shared_sha)).unwrap_or("")
+  debug_assert(live_ok(vc.read_small(ref_key)) == "dcu-shared-small-live-item".to_bytes(), "shared item intact")
+  debug_assert(archive_bundle_keys(rig.bucket.objects).length() == bundles_before.length(), "0 orphan bundles")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+fn cdr_upkeep_row(db : sql_db::Db, t : station_replica::NormalizedS3Target, ws : String, origin : String) -> (Int64, Int64, Option[Int64]) {
+  let row = live_ok(catalog_sql(db.first(
+    "SELECT pending_legacy, pending_compaction, swept_at FROM cloud_catalog_upkeep WHERE target_scope=?1 AND ws=?2 AND origin=?3",
+    [base_codec::json_str(delete_target_scope(t)), base_codec::json_str(ws), base_codec::json_str(origin)])))
+  match row {
+    None => (-1L, -1L, None)
+    Some(r) => (row_i64_opt_j(r, "pending_legacy").unwrap_or(-1L),
+      row_i64_opt_j(r, "pending_compaction").unwrap_or(-1L),
+      row_i64_opt_j(r, "swept_at"))
+  }
+}
+
+test "deferred-delete: last compact(force=true) keeps pending_compaction on 503, blocks removal, and probes before retry delete" (w : World) {
+  station_sys::set_world(w)
+  cdr_clear_confirmed_cache()
+  let rig = CaRig::new()
+  let (t, _, _, _, old_pack, _, _) = dcu_seed_split_fixture(rig, true, false)
+  let init_cat = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+  live_ok(init_cat.set("w:" + old_blob(init_cat, "cdr-last-pending"), Some("1")))
+  live_ok(init_cat.set("v:pending", Some("1")))
+  live_ok(init_cat.commit([], rig.now_ref[0] - 10L))
+
+  let mut fail_unlocked_del = true
+  let mut del_503_hits = 0
+  let mut fence_puts = 0
+  let base_send = rig.bucket.send("kept")
+  let cloud1 = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && key.ends_with("/fence.enc") { fence_puts += 1 }
+    if fail_unlocked_del && catalog_write_locks_held() == 0 && clm_is_delete(method, url) {
+      del_503_hits += 1
+      return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "busy".to_bytes() })
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+
+  // Round 1: last compact clears last `d:` and `v:pending`, fence PUT succeeds, unlocked delete 503.
+  let r1 = cloud1.compact(rig.db, rig.now_ref[0], true, workspace="ws")
+  debug_assert(r1.is_err() && del_503_hits >= 1,
+    "last compact(force=true) must fail on unlocked delete 503: hits=" + del_503_hits.to_string())
+  // Check SQLite upkeep row and check_removal BEFORE any Catalog::open so we prove commit persisted pending_compaction=1 directly.
+  let (pl1, pc1, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pl1 == 0L && pc1 == 1L,
+    "pending_compaction must remain 1 until unlocked delete succeeds: legacy=" + pl1.to_string() + " compaction=" + pc1.to_string())
+  let cfg = ca_backup_cfg(true, true, 15, "kept")
+  let empty_cfg = station_replica::NormalizedBackupConfig::{ ..cfg, s3: [] }
+  match check_removal(rig.db, cfg, empty_cfg, "ws", false, "") {
+    Err(BackupRefusal::CleanupPending(_, pending, _)) => debug_assert(pending.compaction > 0, "CleanupPending must report compaction > 0")
+    _ => panic("check_removal must block ordinary removal while deferred delete is unconfirmed")
+  }
+  let vc = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+  debug_assert(!vc.root_rows.contains("v:pending") && live_ok(vc.entries("d:")).length() == 0,
+    "root must have cleared last v:pending and last d:")
+  let (pl1_after_open, pc1_after_open, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pl1_after_open == 0L && pc1_after_open == 1L,
+    "Catalog::open must preserve pending_compaction=1 while previous root is unconfirmed")
+  let fence_after_r1 = fence_puts
+
+  // Round 2 (P2-1): two fresh cold clients with 403 / ignored conditional probe must hit .probe unlocked, 0 fence PUTs, 0 DELETEs.
+  cdr_clear_confirmed_cache()
+  let mut probe_hits_403 = 0
+  let mut locked_probe_hits_403 = 0
+  let mut fence_puts_403 = 0
+  let mut retry_deletes_403 = 0
+  let cloud_probe_fail = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && key.ends_with("/fence.enc") { fence_puts_403 += 1 }
+    if clm_is_delete(method, url) { retry_deletes_403 += 1 }
+    if key.ends_with(".probe") {
+      probe_hits_403 += 1
+      if catalog_write_locks_held() > 0 { locked_probe_hits_403 += 1 }
+      return Ok(station_replica::S3HttpResponse::{ status: 403, headers: Map::new(), body: "denied".to_bytes() })
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+  debug_assert(cloud_probe_fail.compact(rig.db, rig.now_ref[0], true, workspace="ws").is_err(), "403 probe must fail retry")
+  debug_assert(probe_hits_403 >= 1 && locked_probe_hits_403 == 0 && fence_puts_403 == 0 && retry_deletes_403 == 0,
+    "403 cold client must hit unlocked .probe with 0 fence PUTs and 0 DELETEs: probe=" + probe_hits_403.to_string() +
+    " locked=" + locked_probe_hits_403.to_string() + " fence=" + fence_puts_403.to_string() + " del=" + retry_deletes_403.to_string())
+
+  let mut probe_hits_ign = 0
+  let mut locked_probe_hits_ign = 0
+  let mut fence_puts_ign = 0
+  let mut retry_deletes_ign = 0
+  let cloud_probe_ign = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && key.ends_with("/fence.enc") { fence_puts_ign += 1 }
+    if clm_is_delete(method, url) { retry_deletes_ign += 1 }
+    if key.ends_with(".probe") {
+      probe_hits_ign += 1
+      if catalog_write_locks_held() > 0 { locked_probe_hits_ign += 1 }
+      if method == "PUT" {
+        let h : Map[String, String] = Map::new()
+        h.set("etag", "\"ignored-etag\"")
+        return Ok(station_replica::S3HttpResponse::{ status: 200, headers: h, body: Bytes::new(0) })
+      }
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+  debug_assert(cloud_probe_ign.compact(rig.db, rig.now_ref[0], true, workspace="ws").is_err(), "ignored conditional probe must fail retry")
+  debug_assert(probe_hits_ign >= 1 && locked_probe_hits_ign == 0 && fence_puts_ign == 0 && retry_deletes_ign == 0,
+    "ignored cold client must hit unlocked .probe with 0 fence PUTs and 0 DELETEs: probe=" + probe_hits_ign.to_string() +
+    " locked=" + locked_probe_hits_ign.to_string() + " fence=" + fence_puts_ign.to_string() + " del=" + retry_deletes_ign.to_string())
+  debug_assert(rig.bucket.objects.contains(old_pack), "old dirty pack stays when probe fails")
+
+  // Round 3: restore probe + delete to 200 with a fresh cold client -> probes unlocked, zero root rewrite, deletes old pack, lifts removal block.
+  fail_unlocked_del = false
+  let mut probe_hits_3 = 0
+  let mut locked_probe_hits_3 = 0
+  let mut fence_puts_3 = 0
+  let cloud3 = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && key.ends_with("/fence.enc") { fence_puts_3 += 1 }
+    if key.ends_with(".probe") {
+      probe_hits_3 += 1
+      if catalog_write_locks_held() > 0 { locked_probe_hits_3 += 1 }
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+  let r3 = cloud3.compact(rig.db, rig.now_ref[0], true, workspace="ws")
+  debug_assert(r3.is_ok(), "compact retry must succeed after probe and delete recover")
+  debug_assert(probe_hits_3 >= 1 && locked_probe_hits_3 == 0 && fence_puts_3 == 0 && fence_puts == fence_after_r1,
+    "cold recovery must probe unlocked with zero fence PUT: probe=" + probe_hits_3.to_string() +
+    " locked=" + locked_probe_hits_3.to_string() + " fence=" + fence_puts_3.to_string())
+  debug_assert(!rig.bucket.objects.contains(old_pack), "old dirty pack deleted on retry")
+  let (pl3, pc3, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pl3 == 0L && pc3 == 0L,
+    "pending flags must clear after confirmed delete: legacy=" + pl3.to_string() + " compaction=" + pc3.to_string())
+  debug_assert(check_removal(rig.db, cfg, empty_cfg, "ws", false, "").is_ok(), "check_removal must pass after confirmed delete")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  cdr_clear_confirmed_cache()
+}
+
+test "deferred-delete: non-force compact does not record swept_at on 503 and retries at now+1" (w : World) {
+  station_sys::set_world(w)
+  cdr_clear_confirmed_cache()
+  let rig = CaRig::new()
+  let (t, _, _, _, old_pack, _, _) = dcu_seed_split_fixture(rig, true, false)
+  rig.now_ref[0] = rig.now_ref[0] + 2L * CLOUD_DAY_MS
+  let fail_at = rig.now_ref[0]
+  let mut fail_unlocked_del = true
+  let mut del_503_hits = 0
+  let base_send = rig.bucket.send("kept")
+  let make_cloud = fn() {
+    esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+      if fail_unlocked_del && catalog_write_locks_held() == 0 && clm_is_delete(method, url) {
+        del_503_hits += 1
+        return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "busy".to_bytes() })
+      }
+      base_send(method, url, headers, body)
+    }, fn() {})
+  }
+
+  let cloud1 = make_cloud()
+  let r1 = cloud1.compact(rig.db, fail_at, false, workspace="ws")
+  debug_assert(r1.is_err() && del_503_hits >= 1,
+    "non-force compact must fail on unlocked delete 503: hits=" + del_503_hits.to_string())
+  let (_, pc1, swept1) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pc1 == 1L, "pending_compaction must remain 1 after failed unlocked delete")
+  debug_assert(swept1 != Some(fail_at), "swept_at must not be recorded before unlocked delete succeeds")
+  debug_assert(live_ok(compact_needed_locally(rig.db, t, "ws", CA_ORIGIN, fail_at + 1L)),
+    "compact_needed_locally must stay true at now+1")
+
+  // Restart client, restore 200, and run ordinary non-force compact at now+1 (no 24h stall).
+  cdr_clear_confirmed_cache()
+  fail_unlocked_del = false
+  rig.now_ref[0] = fail_at + 1L
+  let cloud2 = make_cloud()
+  live_ok(cloud2.compact(rig.db, fail_at + 1L, false, workspace="ws"))
+  debug_assert(!rig.bucket.objects.contains(old_pack), "old dirty pack deleted immediately at now+1")
+  let (pl2, pc2, swept2) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pl2 == 0L && pc2 == 0L && swept2 == Some(fail_at + 1L),
+    "pending must clear and swept_at record after retry: legacy=" + pl2.to_string() + " compaction=" + pc2.to_string())
+  debug_assert(!live_ok(compact_needed_locally(rig.db, t, "ws", CA_ORIGIN, fail_at + 2L)),
+    "compact_needed_locally becomes false after confirmed delete and sweep")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  cdr_clear_confirmed_cache()
+
+  // Also verify fresh swept_at (< 1 day old) still keeps compact_needed_locally true after unlocked 503.
+  let rig2 = CaRig::new()
+  let (t2, _, _, _, _, _, _) = dcu_seed_split_fixture(rig2, true, false)
+  let now2 = rig2.now_ref[0] + 2L * CLOUD_DAY_MS
+  rig2.now_ref[0] = now2
+  let _ = live_ok(catalog_sql(rig2.db.run(
+    "INSERT INTO cloud_catalog_upkeep(target_scope,ws,origin,target_id,pending_legacy,pending_compaction,swept_at) VALUES(?1,?2,?3,?4,0,1,?5) " +
+    "ON CONFLICT(target_scope,ws,origin) DO UPDATE SET swept_at=excluded.swept_at,pending_compaction=1",
+    [base_codec::json_str(delete_target_scope(t2)), base_codec::json_str("ws"), base_codec::json_str(CA_ORIGIN), base_codec::json_str(t2.id), sql_db::int64_to_json(now2 - 1000L)])))
+  let base2 = rig2.bucket.send("kept")
+  let mut hits2 = 0
+  let cloud_fresh = esu_cloud_with_hooks(rig2, fn(method, url, headers, body) {
+    if catalog_write_locks_held() == 0 && clm_is_delete(method, url) {
+      hits2 += 1
+      return Ok(station_replica::S3HttpResponse::{ status: 503, headers: Map::new(), body: "busy".to_bytes() })
+    }
+    base2(method, url, headers, body)
+  }, fn() {})
+  debug_assert(cloud_fresh.compact(rig2.db, now2, false, workspace="ws").is_err() && hits2 >= 1,
+    "fresh-swept compact must fail on unlocked 503")
+  debug_assert(live_ok(compact_needed_locally(rig2.db, t2, "ws", CA_ORIGIN, now2 + 1L)),
+    "fresh swept_at (< 1d) must not mask unconfirmed deferred delete")
+  rig2.db.close()
+  ca_cleanup(rig2.root)
+  cdr_clear_confirmed_cache()
+}
+
+fn cdr_pin_hash(db : sql_db::Db, t : station_replica::NormalizedS3Target, ws : String, origin : String) -> String {
+  let row = live_ok(catalog_sql(db.first(
+    "SELECT hash FROM cloud_fence_pins WHERE target_scope=?1 AND ws=?2 AND origin=?3",
+    [base_codec::json_str(delete_target_scope(t)), base_codec::json_str(ws), base_codec::json_str(origin)])))
+  match row { Some(r) => text_of(r, "hash"); None => "" }
+}
+
+test "deferred-delete: concurrent writer B reservation with lost fence PUT survives late clear from A" (w : World) {
+  station_sys::set_world(w)
+  cdr_clear_confirmed_cache()
+  let rig = CaRig::new()
+  let (t, _, _, _, old_pack, _, _) = dcu_seed_split_fixture(rig, true, false)
+  rig.now_ref[0] = rig.now_ref[0] + 2L * CLOUD_DAY_MS
+  let run_at = rig.now_ref[0]
+  let base_send = rig.bucket.send("kept")
+  let mut interleaved = false
+  let mut b_ran_unlocked = false
+  let mut b_fence_status = 0
+  let mut b_err = false
+  let mut pin_a = ""
+
+  let cloud_a = esu_cloud_with_hooks(rig, fn(method, url, headers, body) {
+    if !interleaved && catalog_write_locks_held() == 0 && clm_is_delete(method, url) {
+      interleaved = true
+      b_ran_unlocked = catalog_write_locks_held() == 0
+      pin_a = cdr_pin_hash(rig.db, t, "ws", CA_ORIGIN)
+      // Writer B enters lock, reserves pending_compaction=1 via sync_pending, lands fence PUT (2xx),
+      // then loses the response so local cloud_fence_pins.hash stays equal to pin_a.
+      let mut b_lost = false
+      let b_res = with_catalog_write_lock(t, "ws", CA_ORIGIN, fn() { false }, fn() -> Result[Unit, String] {
+        let cfg_b = ca_backup_cfg(true, true, 15, "kept")
+        let acc = catalog_access(rig.db, t, "ws", CA_ORIGIN, CA_ORIGIN, [], fn() { cfg_b })?
+        let c_b = station_replica::S3Client::new(t, fn() { run_at + 1L }, fn(bm, bu, bh, bb) {
+          let bkey = dcu_url_key("kept", bu)
+          if !b_lost && bm == "PUT" && bkey.ends_with("/fence.enc") {
+            let r = base_send(bm, bu, bh, bb)?
+            b_fence_status = r.status
+            b_lost = true
+            return Err("simulated connection reset")
+          }
+          base_send(bm, bu, bh, bb)
+        })
+        let cat_b = Catalog::open(c_b, "ws", CA_ORIGIN, Some(acc))?
+        cat_b.set("x:" + crypto::sha256_hex("r4-b".to_bytes()).slice(0, 32), Some(crypto::sha256_hex("v-r4-b".to_bytes())))?
+        cat_b.commit([], run_at + 1L, defer_delete=true)
+      }, try_only=true, op="cdr_b_lost")
+      b_err = b_res.is_err()
+    }
+    base_send(method, url, headers, body)
+  }, fn() {})
+
+  live_ok(cloud_a.compact(rig.db, run_at, false, workspace="ws"))
+  debug_assert(interleaved && b_ran_unlocked && b_err && b_fence_status >= 200 && b_fence_status < 300,
+    "writer B must interleave unlocked, land fence PUT 2xx, and fail before saving pin: status=" + b_fence_status.to_string())
+  debug_assert(!rig.bucket.objects.contains(old_pack), "A unlocked delete still finished")
+  // Check BEFORE any writer reopen: local pin is still A, yet B's reservation and swept_at guard MUST hold.
+  debug_assert(pin_a != "" && cdr_pin_hash(rig.db, t, "ws", CA_ORIGIN) == pin_a,
+    "lost fence PUT response must leave local pin at A")
+  let (_, pc_after, swept_after) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pc_after == 1L,
+    "pending_compaction must remain 1 when writer B reserves before A clears: got " + pc_after.to_string())
+  debug_assert(swept_after != Some(run_at),
+    "superseded A must not overwrite swept_at")
+  let cfg = ca_backup_cfg(true, true, 15, "kept")
+  let empty_cfg = station_replica::NormalizedBackupConfig::{ ..cfg, s3: [] }
+  match check_removal(rig.db, cfg, empty_cfg, "ws", false, "") {
+    Err(BackupRefusal::CleanupPending(_, pending, _)) => debug_assert(pending.compaction > 0, "CleanupPending must report compaction > 0")
+    _ => panic("check_removal must block removal after superseded clear")
+  }
+  debug_assert(live_ok(compact_needed_locally(rig.db, t, "ws", CA_ORIGIN, run_at + 1L)),
+    "compact_needed_locally must stay true after superseded clear")
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  cdr_clear_confirmed_cache()
+}
+
+test "deferred-delete: stale clear_deferred_pending_if_pin does not erase newer pin pending" (w : World) {
+  station_sys::set_world(w)
+  cdr_clear_confirmed_cache()
+  let rig = CaRig::new()
+  let (t, _, _, _, _, _, _) = dcu_seed_split_fixture(rig, true, false)
+  let c0 = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+  let dirty = live_ok(c0.entries("d:"))
+  debug_assert(dirty.length() == 1, "fixture seeds one dirty row")
+  let d_key = dirty[0].0
+  let d_val = dirty[0].1
+
+  // Commit pin1 (clean root, pending_compaction=0).
+  live_ok(c0.set(d_key, None))
+  live_ok(c0.commit([], 1L))
+  let pin1 = c0.committed_hash
+  let epoch1 = catalog_pending_epoch(t, "ws", CA_ORIGIN)
+  let (_, pc1, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pin1 != "" && pc1 == 0L, "pin1 must be clean")
+
+  // Commit pin2 (new d: row, pending_compaction=1).
+  let c2 = live_ok(rig.cloud().catalog(rig.db, t, "ws", CA_ORIGIN))
+  live_ok(c2.set(d_key, Some(d_val)))
+  live_ok(c2.commit([], 2L))
+  let pin2 = c2.committed_hash
+  let epoch2 = catalog_pending_epoch(t, "ws", CA_ORIGIN)
+  let (_, pc2, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pin2 != "" && pin2 != pin1 && epoch2 > epoch1 && pc2 == 1L, "pin2 must have pending_compaction=1 and higher epoch")
+
+  // Late callback for pin1/epoch1 must NOT clear pin2's pending_compaction.
+  let cleared_stale = live_ok(clear_deferred_pending_if_pin(rig.db, t, "ws", CA_ORIGIN, pin1, epoch1, CatalogPending::{ legacy: false, compaction: false }))
+  debug_assert(!cleared_stale, "stale callback must return false")
+  let (_, pc_after_stale, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pc_after_stale == 1L, "stale pin1 callback must leave pending_compaction=1")
+
+  // Matching callback for pin2/epoch2 updates pending_compaction as expected.
+  let cleared_match = live_ok(clear_deferred_pending_if_pin(rig.db, t, "ws", CA_ORIGIN, pin2, epoch2, CatalogPending::{ legacy: false, compaction: false }))
+  debug_assert(cleared_match, "matching callback must return true")
+  let (_, pc_after_match, _) = cdr_upkeep_row(rig.db, t, "ws", CA_ORIGIN)
+  debug_assert(pc_after_match == 0L, "matching pin2 callback must clear pending_compaction=0")
+  rig.db.close()
+  ca_cleanup(rig.root)
+  cdr_clear_confirmed_cache()
+}

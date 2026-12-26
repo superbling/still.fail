@@ -7,7 +7,7 @@
 - Every job sets `timeout-minutes` <= 5 except `scripts/ci-timeouts.py`'s `LONGER` (10m; 15m: `prebuild.yml` `build`,
   `security-checks.yml` `codeql`, `secret-scan`). Pion workflows (`pion-*.yml`, `PION_WORKFLOWS`) cap jobs at 3m (`PION_LIMIT`),
   total slots at `MAX_PION_WORKFLOW_SLOTS` (`DYNAMIC_SLOTS` for dynamic matrices; caps only fall), and warn `> 60s`
-  (`if: always()`). Never split runs. CAS saves only on main/dispatch (Windows Pion, `pion-client-core-test`), plus core on main schedules or ready same-repo PRs (no `fork-pr-*`, `cache-matched-key == ''`, `refs/pull/<N>/merge`, `JOB_END - 14`). Success uses full key, cuts/failures stay red with `<prefix>-<run_id>-<attempt>`. Minutes are whole (the runner cuts 3.8 to 3): steps needing trailing cache saves run under `scripts/with-timeout.sh`
+  (`if: always()`). Never split runs. CAS saves (Windows Pion, `pion-client-core-test`): main/dispatch/schedule, or ready same-repo PRs (no `fork-pr-*`, `refs/pull/<N>/merge`: core empty match `JOB_END - 14`; both Windows host `cas_warm != 'true'` `DEADLINE=152`). Pass: full key; cut/fail: `<prefix>-<run_id>-<attempt>`. Minutes truncate (3.8→3): trailing saves use `scripts/with-timeout.sh`
   `@$((JOB_END - 35))` (by what follows it), `JOB_END` set by the first step minus 5 s setup (preview ios/windows 8). Linux and iOS (`xcode-27`) unit stores
   key on compiler (`IMG`: `cc`, 12 hex of clang `--version`, preprocessed C standard headers, plus iOS SDK build — not
   `linux-libc-dev` or `ImageVersion`) to avoid mixed-compiler overwrites and same-compiler store splits.
@@ -33,7 +33,8 @@
   and Cargo target; `plan.sh` selects Rust checks when inputs change.
 - Run Apple jobs on Macs. Queue `check-mac`, `helper-tests`, `station-host-macos*` and `desktop-build` on
   `macos-26` (main uses `macos-ci` unless `vars.MINI1 = 'off'`). Keep stable R2 `--hand` on hosted Macs.
-  Only `workflows/macos-pion-cache.yml` may save hosted CAS on `release/*` after a manual warm.
+  Only `workflows/macos-pion-cache.yml` saves hosted CAS on `release/*`, by hand. Run it on main with `ref` before you
+  queue a new station compiler.
   Keep `natives-mac*` separate for the 5m cap. Use `--publish` on main's hosted Macs. With the production token,
   use `--publish-store` on main's self-hosted Macs and stable's `station-natives-*` for faster uploads and reruns. Build Android on `ubuntu-24.04` and sign Mac builds on `macos-26`.
 - A job that needs another job's output says that job's result in its `if:` (`contains(fromJSON('["success","skipped"]'),

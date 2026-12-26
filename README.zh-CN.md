@@ -162,16 +162,16 @@ Standard 可用邀请码解锁，或推荐 3 位好友解锁：每位好友通�
 
 ## 仓库结构
 
-- **station（`station/`、`pion/station/`）**：运行在内置 Node 上的 TypeScript 服务，搭配预编译原生组件（launcher、Pion 编写的 runner、mesh、screen，以及 macOS 上的 Swift Helper）和 Pion 编写的读取与索引程序（`pion/station/`，负责所有读取、索引构建与 agent 输出解析）。纯 Pion 实现的 station（`pion/station-host/`，基于 `pion/station-main/` 的包）随版本一起发布，可选启用。
+- **station（`pion/station-host/`、`pion/station-main/`、`pion/station/`、`station/`）**：用 Pion 编写，搭配 Pion 编写的读取与索引程序（`pion/station/`，负责所有读取、索引构建与 agent 输出解析）和预编译原生组件（launcher、Pion 编写的 runner、mesh、screen，以及 macOS 上的 Swift Helper）；agent 用的脚本运行在内置的 Node 上。
 - **客户端（`pion/app/`、`pion/ui/`、`pion/client-core/`）**：Android、iOS、macOS、Windows、Linux 与网页共用同一套 app，使用 Pion 在 `AFK-surf/invar` 上编写。所有原生端（Android、iOS、macOS、Windows、Linux）只运行纯 Pion 核心（`pion/client-core/`），不含任何 Hermes，也没有第二个核心可切换或回退；网页版在 worker 中运行编译为 WebAssembly 的同一核心。客户端核心负责本地缓存 workspace 数据并通过 mesh 与各 station 同步。
 
 | 路径 | 内容 |
 | --- | --- |
-| `station/` | station 服务（agent runtime、Slack / 飞书 / Telegram / Comma、任务、文件、屏幕、密钥库）、原生组件（`station/native/`）与 Docker 镜像配置（`station/docker/`） |
+| `station/` | station 运行所需的内容：agent 的脚本与技能（`station/assets/`）、原生组件（`station/native/`）、Docker 镜像配置（`station/docker/`）与测试 |
 | `client/` | Rust 原生外壳（`shell/`）、浏览器端 iroh（`iroh-wasm/`）与多语言文案（`i18n/`） |
 | `apps/extension/` | Chrome / Edge 浏览器扩展，可将网页、链接和选中文本发送到对话（[README](apps/extension/README.md)） |
 | `libs/` | `mesh-transport`（Rust 编写的 mesh 数据包传输层） |
-| `pion/` | Pion 工作区：跨平台客户端（`app`：Android、iOS、macOS、Windows、Linux、网页）及其组件库（`ui`）、终端客户端（`tui`）、station 读取与索引程序（`station`）、纯 Pion station（`station-host`、`station-main`、`station-test-harness`）、`client-core`、任务执行器（`runner`）、station 命令行（`cli`）、自动更新器（`updater`）、调度（`sched`）、插件（`plugin_sdk`、`plugin_registry`）及其 Wasm 解释器（`wasm_vm`）、安全锁与密钥库规则（`rules`）、`base` 与 `tools` |
+| `pion/` | Pion 工作区：跨平台客户端（`app`：Android、iOS、macOS、Windows、Linux、网页）及其组件库（`ui`）、终端客户端（`tui`）、station（`station-host`、`station-main`、`station-test-harness`：agent runtime、Slack / 飞书 / Telegram / Comma、任务、文件、屏幕、密钥库）及其读取与索引程序（`station`）、`client-core`、任务执行器（`runner`）、station 命令行（`cli`）、自动更新器（`updater`）、调度（`sched`）、插件（`plugin_sdk`、`plugin_registry`）及其 Wasm 解释器（`wasm_vm`）、安全锁与密钥库规则（`rules`）、`base` 与 `tools` |
 | `web/` | 网页版客户端宿主，以及登录、分享、预览与管理后台页面 |
 | `website/` | 官网：[monoid.build](https://monoid.build) |
 | `cloud/` | Cloudflare Workers 账号、workspace、中继、发布服务，以及[`workerd` 自托管方案](cloud/selfhost/README.md) |

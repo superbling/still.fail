@@ -132,7 +132,7 @@ sh "$ROOT/pion/station/scripts/ensure-pionc.sh" --with-cc "$work/cc.sh" \
 rt_extra=()
 if [[ "$target" == linux-* ]]; then rt_extra+=(-Dmmap=sf_mmap); fi
 if [ "$target" = "linux-x64" ] || [ "$target" = win32-x64 ]; then rt_extra+=('-D__builtin_cpu_supports(x)=0'); fi
-"${cc[@]}" -std=c11 "${LAUNCHER_OPT:--Os}" "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
+"${cc[@]}" -std=c11 "${LAUNCHER_OPT:--Os}" "${cc_extra[@]}" ${rt_extra[@]+"${rt_extra[@]}"} -I"$PION_RT_DIR" -DPION_RT_WITH_BUDGET_STUB -c "$PION_RT_DIR/pion_rt.c" -o "$work/pion_rt.o"
 mkdir -p "$(dirname "$out")"
 "${cc[@]}" "${LAUNCHER_OPT:--Os}" "${cc_extra[@]}" -o "$out" "$work/liblauncher.a" "$work/pion_rt.o" "${libs[@]}"
 if [ "$target" = "darwin-arm64" ]; then

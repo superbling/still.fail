@@ -177,7 +177,7 @@ test("a member stops a session's turn under way, ends its idle process and archi
 test("sessions a restart cut off are offered to be taken up again or let be, of the viewer's workspace", { skip, timeout: 90000 }, async () => {
   const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
   const a = stationDir({
-    language: "en", maxNudges: 0,
+    language: "en", maxNudges: 0, resumeAfterCrash: false,
     profiles: [{ id: "p", name: "p", runtime: "claude", home: "homes/p", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }],
   });
   const peers = [{ id: a.id, name: "a", ips: [] as string[] }];

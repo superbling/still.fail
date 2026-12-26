@@ -74,6 +74,11 @@ EXPECTED_RATELIMITS = [
         "namespace_id": "1002",
         "simple": {"limit": 20, "period": 60},
     },
+    {
+        "name": "GUEST_SIGNUP_LIMITER",
+        "namespace_id": "1003",
+        "simple": {"limit": 120, "period": 60},
+    },
 ]
 
 EXPECTED_VARS = {

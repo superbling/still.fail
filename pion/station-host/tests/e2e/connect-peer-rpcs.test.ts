@@ -3,7 +3,8 @@
 // - B's persisted `remote-connects.json` descriptor says all that Node's `describe` said of a Slack connect
 // - A broadcasts Slack `auth.test` bot (`UBOT`) to B via `connect.bots` -> B suppresses `NOTICE_MARK` (`0/1`)
 // - Cross-station options card clicks await B's ACK before `chat.update` (offline B sends ephemeral, keeps pending_cards=1)
-// - Local & cross-station `sf_login` login code submits directly to `logins.answer` (NEVER written to `entries`).
+// - Local & cross-station `sf_login` login code submits directly to `logins.answer` (NEVER written to `entries`), a login
+//   the agent runs on another station included: its card opens its page, asked of that station, and its words say its link.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -48,6 +49,8 @@ test("two live Pion stations forward routed Slack events, keep the connect as No
             ? { ok: true, user: { id: "U1", profile: { display_name: "Lin" } } }
             : req.url?.endsWith("/files.getUploadURLExternal")
               ? { ok: true, upload_url: `http://127.0.0.1:${addr.port}/api/upload-target`, file_id: "F_UP_1" }
+              : req.url?.endsWith("/conversations.info")
+                ? { ok: true, channel: { id: form.get("channel"), name: "room", is_channel: true } }
               : req.url?.endsWith("/files.completeUploadExternal")
                 ? { ok: true, files: [{ id: "F_UP_1" }] }
                 : req.url?.endsWith("/chat.postMessage")
@@ -204,26 +207,30 @@ rl.on("close", () => clearInterval(timer));
       body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: args } }),
     })).json() as any;
 
-  for (const [label, door, tok, ch, tts, secret] of [
-    ["local", stations[0]!.door, boundLocal.token, "CLOCAL", "1750000000.000001", "SECRET-LOCAL-CODE-91"],
-    ["remote", stations[1]!.door, bound.token, "CROUTE", root, "SECRET-REMOTE-CODE-92"],
+  const { origin } = JSON.parse(readFileSync(join(a.data, "mesh", "cloud.json"), "utf8")) as { origin: string };
+  for (const [label, door, tok, ch, tts, secret, runsOn, there] of [
+    ["local", stations[0]!.door, boundLocal.token, "CLOCAL", "1750000000.000001", "SECRET-LOCAL-CODE-91", a.id, {}],
+    ["remote", stations[1]!.door, bound.token, "CROUTE", root, "SECRET-REMOTE-CODE-92", b.id, {}],
+    ["elsewhere", stations[1]!.door, bound.token, "CROUTE", root, "SECRET-ELSEWHERE-CODE-93", a.id, { station: "alpha" }],
   ] as const) {
     const outFile = join(fakeBin, `login-${label}.txt`);
-    const started = await mcpCall(door, tok, "login", { command: [process.execPath, "-e", "console.log('Open https://example.com/auth'); process.stdin.on('data', (d) => { const s = d.toString().trim(); if (s) { require('node:fs').writeFileSync(process.argv[1], s); process.exit(0); } });", outFile] });
+    const started = await mcpCall(door, tok, "login", { command: [process.execPath, "-e", "console.log('Open https://example.com/auth'); process.stdin.on('data', (d) => { const s = d.toString().trim(); if (s) { require('node:fs').writeFileSync(process.argv[1], s); process.exit(0); } });", outFile], ...there });
     const startText = String(started.result?.content?.[0]?.text ?? "");
     const idMatch = startText.match(/"id":\s*"([a-z0-9]+)"/i);
     assert.ok(idMatch, `${label} login start output missing id: ${startText}`);
     const loginId = idMatch[1]!;
     await given(`${label} login ready for pasted code`, async () => {
-      const p = await mcpCall(door, tok, "login", { id: loginId, paste: true });
+      const p = await mcpCall(door, tok, "login", { id: loginId, paste: true, ...there });
       const t = String(p.result?.content?.[0]?.text ?? "");
       return t.includes('"waiting":true') || t.includes('"waiting": true') || t.includes('"paste":true') || t.includes('"paste": true');
     }, () => `${label} login paste never became ready`);
     const beforePost = calls.length;
-    const postRes = await mcpCall(door, tok, "chat_post", { to: `${ch}/${tts}`, text: `Sign in ${label}`, card: { type: "login", login: loginId } });
-    const lp = await given(`${label} login card posted`, () => calls.slice(beforePost).find((c) => c.url.endsWith("chat.postMessage") && c.form.get("text") === `Sign in ${label}`), () => `${label} postRes=${JSON.stringify(postRes)} calls=${JSON.stringify(calls.slice(beforePost).map((c) => [c.url, c.form.get("text")]))}`);
+    const postRes = await mcpCall(door, tok, "chat_post", { to: `${ch}/${tts}`, text: `Sign in ${label}`, card: { type: "login", login: loginId, ...("station" in there ? { station: runsOn } : {}) } });
+    const said = `Sign in ${label}\n\n${origin}/w/w1/s/${runsOn}/login/${loginId}`;
+    const lp = await given(`${label} login card posted`, () => calls.slice(beforePost).find((c) => c.url.endsWith("chat.postMessage") && c.form.get("text") === said), () => `${label} postRes=${JSON.stringify(postRes)} calls=${JSON.stringify(calls.slice(beforePost).map((c) => [c.url, c.form.get("text")]))}`);
     assert.ok(lp.ts, `${label} login card ts missing`);
     const lbs = JSON.parse(lp.form.get("blocks")!);
+    assert.equal(lbs.flatMap((blk: any) => blk.elements ?? []).find((e: any) => e.url)?.url, "https://example.com/auth", `${label} card opens its page`);
     const inp = lbs.find((blk: any) => blk.type === "input");
     const btnId = lbs.at(-1).elements[0].action_id;
     const lts = lp.ts;
@@ -234,6 +241,8 @@ rl.on("close", () => clearInterval(timer));
       payload: { type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: ch }, message: { ts: lts, thread_ts: tts, text: `Sign in ${label}`, blocks: lbs }, container: { channel_id: ch, message_ts: lts, thread_ts: tts }, state: { values: { [inp.block_id]: { [inp.element.action_id]: { value: "" } } } }, actions: [{ action_id: btnId, action_ts: "1750000002.000190" }] },
     }));
     await given(`${label} empty sf_login ephemeral`, () => calls.slice(beforeEmpty).some((c) => c.url.endsWith("chat.postEphemeral")), () => "no ephemeral");
+    // (its button, its field and its link stay till a code is entered: a login card waits for its login alone)
+    assert.deepEqual(calls.slice(beforePost).filter((c) => c.url.endsWith("chat.update") && c.form.get("ts") === lts).map((c) => c.form.get("text")), [], `${label} login card changed while it waits`);
     // Non-empty submit -> delivered to real login command stdin, NEVER persisted to entries on A or B!
     client.send(JSON.stringify({
       type: "interactive", envelope_id: `code-${label}`,

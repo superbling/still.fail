@@ -12,7 +12,7 @@ test("a changed Helper goes in with a higher version alone", () => {
 });
 
 test("what does not reach the Helper asks nothing", () => {
-  assert.equal(refused(["station/native/helper/Tests/StillfailHelperTests/QccTests.swift", "vendor/serve-sim/README.md", "station/src/helper/app.ts"], 2, 2), null);
+  assert.equal(refused(["station/native/helper/Tests/StillfailHelperTests/QccTests.swift", "vendor/serve-sim/README.md", "pion/station-host/host_connects/src/helper_grants.pion"], 2, 2), null);
 });
 
 test("another agent-desktop in it is a change of the Helper", () => {

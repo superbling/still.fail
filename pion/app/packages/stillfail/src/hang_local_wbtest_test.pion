@@ -1104,6 +1104,49 @@ test "worst frame minor faults includes zero, reports 4-slot deltas, and omits 3
 }
 
 ///|
+test "worst frame GPU waits are reported when host provides gpu_waits and omitted otherwise" {
+  let summaries : Array[ui::HangSummary] = []
+  let prev_gw = signals::ref_new(fn(_ : FixedArray[Double]) -> Bool { false })
+  let call_n = signals::ref_new(0)
+  let t = ui::Tester::tree(
+    fn(root) {
+      root.box(fn(b) { b.words(view::Live::By(fn() { "tick" })) |> ignore }) |> ignore
+    },
+    begun=fn() {
+      let h = hostapi::host()
+      prev_gw.v = h.gpu_waits
+      h.gpu_waits = fn(out) {
+        if out.length() < 5 { return false }
+        let n = call_n.v
+        call_n.v = n + 1
+        let is_before = n % 2 == 0
+        out[0] = 1.0
+        out[1] = if is_before { 2.0 } else { 5.0 }
+        out[2] = if is_before { 1.25 } else { 7.625 }
+        out[3] = if is_before { 2.0 } else { 1.0 }
+        out[4] = if is_before { 4.0 } else { 5.0 }
+        true
+      }
+      ui::hang_summary_told(Some(fn(s) { summaries.push(s) }))
+    },
+  )
+  t.frame(ms=16.0)
+  t.app_state(false, false)
+  let h = hostapi::host()
+  h.gpu_waits = prev_gw.v
+  ui::hang_summary_told(Option::None)
+  t.dispose()
+  if summaries.length() != 1 { panic("expected one summary for worst_gpu") }
+  let reported = attrs_of(hang_summary_metric_params(summaries[0], 10.0))
+  if !(collections::ordered_map_get_mapkey(reported, "worst_gpu_backend") == Some(codec::Json::String("webgl2"))) {
+    panic("expected worst_gpu_backend=webgl2")
+  }
+  attr_is(reported, "worst_gpu_sync_calls", 3.0)
+  attr_is(reported, "worst_gpu_sync_ms", 6.38)
+  attr_is(reported, "worst_gpu_compiling", 3.0)
+}
+
+///|
 test "hang summary rounds memory and omits missing or invalid readings" {
   let s = sealed_summary(0, 0.0, [])
   for bad in [-1.0, 0.0, 0.0 / 0.0, 1.0 / 0.0, 1048577.0] {

@@ -8,6 +8,7 @@
 import "base_codec"
 import "host_upkeep"
 import "sql_db"
+import "station_connects"
 import "station_drivers"
 import "station_sessions"
 
@@ -101,17 +102,54 @@ fn team_held(w : Option[World], db : sql_db::Db, owner : TurnOwner, profile_id :
   }
 }
 
-// The `NetRedeliver` runtime of the chats `team_holds_input` holds: no runtime's name, so none reached again wakes them.
-let TEAM_WAITS : String = "team-limit"
+// Whether what waits for chat `key`, said by a person (`said`), is their word: not in a Comma connect's chat, whose program
+// sends it all under one name.
+fn is_persons_word(key : String, said : Bool) -> Bool { said && !key.starts_with(station_connects::CLOUD_CHANNEL_CONNECT_PREFIX) }
 
 /// Holds what chat `key` was told with no person's word in it (a job's end, an agent's letter) while a Team mark stands
 /// on the account it would run on: it stays pending, and is given again as the mark is over or the account well.
 fn team_holds_input(w : Option[World], db : sql_db::Db, owner : TurnOwner, key : String, profile_id : String, runtime : String, model : String, now_ms : Int64) -> Bool {
   let left = team_held(w, db, owner, profile_id, runtime, model, now_ms)
   if left <= 0L { return false }
-  let due = owner.mono_ms() + left
-  net_redeliver_at(owner, key, TEAM_WAITS, due)
+  owner.retries.set_team_hold(key, Some(owner.mono_ms() + left))
   true
+}
+
+// What `team_holds_input` holds is given now. True where there was any.
+fn team_waits_over(owner : TurnOwner, now_mono_ms : Int64) -> Bool {
+  let mut any = false
+  for key in owner.retries.sessions.keys() {
+    let s = owner.retries.sessions[key]
+    match s.team_hold { Some(until) if until > now_mono_ms => { s.team_hold = Some(now_mono_ms); any = true }; _ => () }
+  }
+  any
+}
+
+// The chats whose hold is over now, let go of: the caller gives what waits for them (`deliver_pending(only_keys)`).
+fn team_holds_due(owner : TurnOwner, now_mono_ms : Int64) -> Array[String] {
+  let due : Array[String] = []
+  for key in owner.retries.sessions.keys() {
+    match owner.retries.sessions[key].team_hold { Some(until) if until <= now_mono_ms && !begins_held(owner, key) => due.push(key); _ => () }
+  }
+  for key in due { owner.retries.set_team_hold(key, None); clear_failed_input(owner, key) }
+  due
+}
+
+// How long the hold of `key` stands yet. None: nothing holds it so.
+fn team_hold_left(owner : TurnOwner, key : String, now_mono_ms : Int64) -> Option[Int64] {
+  match owner.retries.sessions.get(key) {
+    Some(s) => match s.team_hold { Some(until) => Some(if until > now_mono_ms { until - now_mono_ms } else { 0L }); None => None }
+    None => None
+  }
+}
+
+// How long until the next hold is over (-1: none), for the actor's next wake (`waiting_delay_ms`).
+fn team_holds_delay(owner : TurnOwner, now_mono_ms : Int64) -> Int64 {
+  let mut best = -1L
+  for key in owner.retries.sessions.keys() {
+    match team_hold_left(owner, key, now_mono_ms) { Some(left) if !begins_held(owner, key) && (best < 0L || left < best) => best = left; _ => () }
+  }
+  best
 }
 
 /// Where chat `key` runs instead of a Team account whose mark stands: any account of its own here with something left,
@@ -167,6 +205,8 @@ fn team_recovered(w : Option[World], db : sql_db::Db, owner : TurnOwner, on_wake
     let ids = team_profiles(w, db, owner, account)
     if ids.length() > 0 { let _ = allowance_reset_wake_waiting(w, db, owner, ids[0], account_key=account, on_wake~) }
   }
-  if net_redeliver_soon(owner, TEAM_WAITS, "", owner.mono_ms()) { on_wake() }
+  if team_waits_over(owner, owner.mono_ms()) { on_wake() }
+  // (a turn came through on it, so its model is reached: what that limit held of the waits for it is tried now)
+  net_reached(w, db, owner, "", "agy", owner.wall_ms_opt(w), owner.mono_ms())
   account_summary_due()
 }

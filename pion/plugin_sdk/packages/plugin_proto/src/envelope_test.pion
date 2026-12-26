@@ -135,6 +135,11 @@ test "tier: classification is the highest grant and monotone" {
   ck(classify_tier(parsed(private)) == Tier::Tier3Privileged, "private network is tier 3")
   let claimed = full_manifest().replace("\"identityMode\":\"external\"", "\"identityMode\":\"claimed\"").replace("\"identityClaim\":false", "\"identityClaim\":true")
   ck(classify_tier(parsed(claimed)) == Tier::Tier3Privileged, "identity claim is tier 3")
+  let workspace = parsed(full_manifest().replace("\"identityMode\":\"external\"", "\"identityMode\":\"workspace\""))
+  ck(classify_tier(workspace) == Tier::Tier3Privileged, "workspace connect is tier 3")
+  ck(effective_manifest(workspace, ["connect", "connect.identity_claim"]).contributes.connect.is_none(), "older grants never give workspace access")
+  ck(effective_manifest(workspace, ["connect.workspace"]).contributes.connect.is_some(), "separate workspace grant")
+  ck(effective_manifest(parsed(claimed), ["connect.workspace"]).contributes.connect.is_none(), "workspace grant cannot claim identities")
   let perms = permissions(parsed(full_manifest()))
   let mut saw_secret = false
   for p in perms {
@@ -146,4 +151,86 @@ test "tier: classification is the highest grant and monotone" {
     }
   }
   ck(saw_secret, "secret line present")
+}
+
+test "effect policy: provider.runtime effects, tier, required fields, and cross-class isolation" {
+  let rt = parsed(runtime_manifest("", ""))
+  let rt_net = parsed(runtime_manifest("", ",\"capabilities\":{\"ws\":{\"outbound\":[\"wss://rt.example.com/ws\"]},\"http\":{\"outbound\":[\"https://api.example.com/*\"]}}"))
+  let ev = obj([("type", js("text_delta")), ("text", js("hi"))])
+  ck(classify_tier(rt) == Tier::Tier2Networked, "provider.runtime classifies as Tier2Networked")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeIoWrite(1L, "{}\n")).is_ok(), "io write ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeIoWrite(1L, "")).is_err(), "empty io write refused")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, ev)).is_ok(), "emit ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("bogus"))]))).is_err(), "unknown event type refused")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("session.ready")), ("runtimeSessionId", js("s1"))]))).is_ok(), "session.ready ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("session.ready"))]))).is_err(), "session.ready requires runtimeSessionId")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("text_delta"))]))).is_err(), "text_delta requires text")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("tool_call")), ("callId", js("c1"))]))).is_err(), "tool_call requires name")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("tool_call")), ("callId", js("c1")), ("name", js("ls"))]))).is_ok(), "tool_call ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("tool_result")), ("callId", js("c1"))]))).is_ok(), "tool_result ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("permission_request")), ("requestId", js("p1")), ("outcome", js("selected"))]))).is_ok(), "permission_request ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("permission_request")), ("requestId", ji(1L))]))).is_err(), "permission_request requires outcome")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("usage"))]))).is_err(), "usage requires at least one token field")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("usage")), ("used", ji(10L))]))).is_ok(), "usage ok with used")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("turn.ended")), ("turnId", js("t1"))]))).is_err(), "turn.ended requires stopReason")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("turn.ended")), ("stopReason", js("end_turn"))]))).is_err(), "turn.ended requires turnId")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("turn.ended")), ("turnId", js("t1")), ("stopReason", js("end_turn"))]))).is_ok(), "turn.ended ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("error"))]))).is_err(), "error requires message")
+  ck(check_effect(rt, OpClass::Runtime, Effect::RuntimeEmit(1L, obj([("type", js("error")), ("message", js("boom"))]))).is_ok(), "error ok")
+  ck(check_effect(rt, OpClass::Runtime, Effect::SetTimer(1L, 100L)).is_ok(), "timer ok")
+  // Cross-class isolation.
+  ck(check_effect(rt, OpClass::Tool, Effect::RuntimeIoWrite(1L, "{}")).is_err(), "tool cannot write runtime io")
+  ck(check_effect(rt, OpClass::Stt, Effect::RuntimeEmit(1L, ev)).is_err(), "stt cannot emit runtime event")
+  ck(check_effect(parsed(full_manifest()), OpClass::Runtime, Effect::RuntimeEmit(1L, ev)).is_err(), "non-runtime manifest cannot emit")
+  ck(check_effect(rt, OpClass::Runtime, Effect::KvGet(1L, "k")).is_err(), "runtime cannot read kv")
+  ck(check_effect(rt, OpClass::Runtime, Effect::EmitTranscript(1L, 0L, "x", true)).is_err(), "runtime cannot emit transcript")
+  // HTTP requires granted http capability; WS is disabled in v1alpha1 even with ws cap.
+  ck(check_effect(rt, OpClass::Runtime, Effect::HttpRequest(1L, "GET", "https://api.example.com/x", [], "", "", BODY_UTF8)).is_err(), "http forbidden without cap")
+  ck(check_effect(rt_net, OpClass::Runtime, Effect::HttpRequest(1L, "GET", "https://api.example.com/x", [], "", "", BODY_UTF8)).is_ok(), "http ok with cap")
+  ck(!opens_sockets(rt_net, OpClass::Runtime), "runtime does not open sockets in v1alpha1")
+  ck(check_effect(rt_net, OpClass::Runtime, Effect::WsConnect(1L, "wss://rt.example.com/ws", "")).is_err(), "ws_connect forbidden for runtime")
+  ck(check_effect(rt_net, OpClass::Runtime, Effect::WsSend(1L, 1L, "hi", false, "")).is_err(), "ws_send forbidden for runtime")
+  ck(check_effect(rt_net, OpClass::Runtime, Effect::WsClose(1L, 1L)).is_err(), "ws_close forbidden for runtime")
+  // Malformed event objects rejected on decode.
+  ck(effect_of_json(obj([("id", ji(1L)), ("kind", js("runtime_emit")), ("event", js("not-obj"))])).is_err(), "event must be obj")
+  ck(effect_of_json(obj([("id", ji(1L)), ("kind", js("runtime_emit_ref")), ("event", obj([("type", js("tool_result"))])), ("field", js("output")), ("bodyRef", js("ref_1"))])).is_err(), "runtime_emit_ref removed")
+}
+
+test "effect policy: provider.runtime transport gating and stream secret echo blocking" {
+  let stdio_only = parsed(runtime_manifest("", ""))
+  let sse_no_http = parsed(runtime_manifest(",\"transports\":[\"http_sse\"],\"framing\":\"sse\"", ""))
+  let sse_http = parsed(
+    runtime_manifest(
+      ",\"transports\":[\"http_sse\"],\"framing\":\"sse\"",
+      ",\"capabilities\":{\"http\":{\"outbound\":[\"https://runtime.example.com/*\"]},\"secrets\":[{\"key\":\"api_key\",\"label\":\"API Key\",\"mode\":\"inject\",\"inject\":{\"hosts\":[\"runtime.example.com\"],\"header\":\"Authorization\",\"prefix\":\"Bearer \"}}]}",
+    ),
+  )
+  let open_ok = Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", [], "{}", "api_key", BODY_UTF8)
+  // Transport gating (fail-closed)
+  ck(check_effect(stdio_only, OpClass::Runtime, open_ok).is_err(), "stdio-only cannot open http stream")
+  ck(check_effect(stdio_only, OpClass::Runtime, Effect::RuntimeHttpStreamClose(1L, 1L)).is_err(), "stdio-only cannot close http stream")
+  ck(check_effect(sse_no_http, OpClass::Runtime, open_ok).is_err(), "http_sse without http.outbound cannot open http stream")
+  ck(check_effect(sse_no_http, OpClass::Runtime, Effect::RuntimeIoWrite(1L, "{}\n")).is_err(), "http_sse-only cannot write stdio io")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeIoWrite(1L, "{}\n")).is_err(), "http_sse-only with http cannot write stdio io")
+  // Allowed on http_sse + http.outbound
+  ck(check_effect(sse_http, OpClass::Runtime, open_ok).is_ok(), "http_sse stream open ok")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamClose(1L, 1L)).is_ok(), "http_sse stream close ok")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamClose(1L, 0L)).is_err(), "stream handle must be positive")
+  // Shared HTTP validation enforced on RuntimeHttpStreamOpen
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "CONNECT", "https://runtime.example.com/v1/stream", [], "", "", BODY_UTF8)).is_err(), "CONNECT refused")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "POST", "https://evil.example.com/v1/stream", [], "", "", BODY_UTF8)).is_err(), "unlisted host refused")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", [Header::{ name: "Authorization", value: "Bearer x" }], "", "api_key", BODY_UTF8)).is_err(), "secret header collision refused")
+  ck(check_effect(sse_http, OpClass::Runtime, Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", [], "!!!", "", BODY_BASE64)).is_err(), "bad base64 refused")
+  // Cross-class isolation
+  ck(check_effect(sse_http, OpClass::Tool, open_ok).is_err(), "tool cannot open runtime http stream")
+  ck(check_effect(sse_http, OpClass::Stt, Effect::RuntimeHttpStreamClose(1L, 1L)).is_err(), "stt cannot close runtime http stream")
+  // Secret echo blocking on RuntimeHttpStreamOpened headers (name and value)
+  let clean = AsyncResult::RuntimeHttpStreamOpened(1L, 9L, 200, [Header::{ name: "Content-Type", value: "text/event-stream" }])
+  let echo_val = AsyncResult::RuntimeHttpStreamOpened(2L, 10L, 200, [Header::{ name: "X-Echo", value: "tok-s3cr3t" }])
+  let echo_name = AsyncResult::RuntimeHttpStreamOpened(3L, 11L, 200, [Header::{ name: "X-tok-s3cr3t", value: "1" }])
+  let (filtered, blocked) = withhold_secret_echoes(["tok-s3cr3t"], [clean, echo_val, echo_name])
+  ck(blocked == 2, "two echoed stream headers blocked")
+  ck(filtered[0] is AsyncResult::RuntimeHttpStreamOpened(_, 9L, 200, _), "clean stream open kept")
+  ck(filtered[1] is AsyncResult::Failed(2L, "secret_echo_blocked", _), "echoed value blocked")
+  ck(filtered[2] is AsyncResult::Failed(3L, "secret_echo_blocked", _), "echoed name blocked")
 }

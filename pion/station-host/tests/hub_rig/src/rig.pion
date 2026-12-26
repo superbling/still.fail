@@ -19,17 +19,12 @@ extern "C" fn sth_push_sys(id : Int64, bytes : Ptr, length : Int64) -> Unit
 // mailboxes, deterministic virtual wall/monotonic clocks, and scripted in-process turns.
 
 let HUB_RIG_SEQ : AtomicInt = AtomicInt::new(1)
-let HUB_RIG_DB_TEMPLATES : Mutex[Map[Int64, Bytes]] = Mutex::new(Map::new())
+let HUB_RIG_DB_TEMPLATES : Mutex[Map[Int64, ImmBytes]] = Mutex::new(Map::new())
 
 fn hub_rig_write_template_db(dest : String, initial_wall_ms : Int64) -> Bool {
-  let wrote = HUB_RIG_DB_TEMPLATES.with_lock(fn(m) {
-    match m.get(initial_wall_ms) {
-      Some(b) => Some(station_sys::write_file_atomic(dest, b))
-      None => None
-    }
-  })
-  match wrote {
-    Some(ok) => return ok
+  let kept = HUB_RIG_DB_TEMPLATES.with_lock(fn(m) { m.get(initial_wall_ms) })
+  match kept {
+    Some(b) => return station_sys::write_file_atomic(dest, b.to_bytes())
     None => ()
   }
   let tmp = station_sys::tmpdir() + "/sf-hub-rig-tpl-" + station_sys::random_hex(6).unwrap_or("0") + ".db"
@@ -55,7 +50,8 @@ fn hub_rig_write_template_db(dest : String, initial_wall_ms : Int64) -> Bool {
   let _ = station_sys::unlink(tmp + "-wal")
   let _ = station_sys::unlink(tmp + "-shm")
   let ok = station_sys::write_file_atomic(dest, bytes)
-  HUB_RIG_DB_TEMPLATES.with_lock(fn(m) { m.set(initial_wall_ms, bytes) })
+  let kept = bytes.to_imm()
+  HUB_RIG_DB_TEMPLATES.with_lock(fn(m) { m.set(initial_wall_ms, kept) })
   ok
 }
 
@@ -107,6 +103,13 @@ struct FakeTurn {
 
 fn FakeTurn::mark_written(self : FakeTurn) -> Unit {
   if self.sessions.send(host_sessions::Request::Written(self.key, self.turn)) {
+    host_sessions::wake()
+  }
+}
+
+// Its words were written to its agent, which answered nothing.
+fn FakeTurn::mark_unanswered(self : FakeTurn) -> Unit {
+  if self.sessions.send(host_sessions::Request::WordsOut(self.key, self.turn)) {
     host_sessions::wake()
   }
 }
@@ -220,6 +223,8 @@ struct HubTestRig {
   stop : host_runtime::CancelToken
   // The station's stop begun, before the actor is told (`stop`): main.pion's `shutdown_started`.
   shutdown : host_runtime::CancelToken
+  // Said after `stop`, as host_main says it (`startup_db_stop`).
+  db_stop : Int64
   actor_done : Channel[Result[Unit, String]]
   launch_ch : Channel[host_sessions::ActorRunnerRequest]
   clock : host_sessions::ActorClock
@@ -268,6 +273,7 @@ fn HubTestRig::start_in_dir(
   initial_wall_ms~ : Int64 = 1700000000000L,
   initial_mono_ms~ : Int64 = 100000L,
   launcher_handed_over~ : Bool = false,
+  handover_flag~ : Option[AtomicInt] = None,
   ops~ : host_sessions::MemberOps = host_sessions::MemberOps::none(),
   real_runners~ : Bool = false,
   with_devices~ : Bool = false,
@@ -292,6 +298,7 @@ fn HubTestRig::start_in_dir(
   let ready : Channel[Bool] = Channel::new(1)
   let stop = host_runtime::CancelToken::new()
   let shutdown = host_runtime::CancelToken::new()
+  let db_stop = unsafe { sql_db::stop_word_id(sql_db::stop_word()) }
   let actor_done : Channel[Result[Unit, String]] = Channel::new(1)
   let launch_ch : Channel[host_sessions::ActorRunnerRequest] = Channel::new(32)
   let clock = host_sessions::ActorClock::new(initial_wall_ms, initial_mono_ms)
@@ -406,7 +413,7 @@ fn HubTestRig::start_in_dir(
   let ho_flag : Option[AtomicInt] = if launcher_handed_over { Some(AtomicInt::new(1)) } else { None }
   let status_procs = host_sessions::StatusProcesses::new()
   spawn(s, fn() -> Unit {
-    let res = host_sessions::run(w, data, "", 1, admin, events, box, ready, stop, plane=Some(plane), devices=move devices_opt, connects=move connects, share=share, ops=ops, status_procs=Some(status_procs), hooks=Some(hooks), launcher_handed_over=ho_flag, shutdown_started=Some(shutdown))
+    let res = host_sessions::run(w, data, "", 1, admin, events, box, ready, stop, plane=Some(plane), devices=move devices_opt, connects=move connects, share=share, ops=ops, status_procs=Some(status_procs), hooks=Some(hooks), launcher_handed_over=ho_flag, handover_flag=handover_flag, shutdown_started=Some(shutdown), startup_db_stop=Some(db_stop))
     let _ = actor_done.send(res)
   })
   let is_ready = match ready.recv_timeout(10000L) {
@@ -424,6 +431,7 @@ fn HubTestRig::start_in_dir(
     box: box,
     stop: stop,
     shutdown: shutdown,
+    db_stop: db_stop,
     actor_done: actor_done,
     launch_ch: launch_ch,
     clock: clock,
@@ -451,6 +459,7 @@ fn HubTestRig::stop_keep_dir(self : HubTestRig) -> Unit {
   host_runtime::cancel(self.shutdown)
   host_runtime::cancel(self.stop)
   host_sessions::wake()
+  unsafe { sql_db::stop_word_say(sql_db::stop_word_from_id(self.db_stop)) }
   match self.actor_done.recv_timeout(10000L) {
     Ok(Some(Ok(()))) => ()
     Ok(Some(Err(e))) => panic("actor exited with error on stop_keep_dir: " + e)
@@ -470,6 +479,7 @@ fn HubTestRig::start(
   auto_serving~ : Bool = true,
   initial_wall_ms~ : Int64 = 1700000000000L,
   initial_mono_ms~ : Int64 = 100000L,
+  handover_flag~ : Option[AtomicInt] = None,
   ops~ : host_sessions::MemberOps = host_sessions::MemberOps::none(),
   real_runners~ : Bool = false,
   with_devices~ : Bool = false,
@@ -502,6 +512,7 @@ fn HubTestRig::start(
     auto_serving=auto_serving,
     initial_wall_ms=initial_wall_ms,
     initial_mono_ms=initial_mono_ms,
+    handover_flag=handover_flag,
     ops=ops,
     real_runners=real_runners,
     with_devices=with_devices,
@@ -816,7 +827,7 @@ fn HubTestRig::member_req(self : HubTestRig, method : String, path : String, bod
   // Chinese, station_ops `core_lang`)
   let ask = host_mesh::MemberAsk::new(viewer, method, path, "{\"stillfail-lang\":\"en\"}", body, tok, self.plane)
   rig_assert(mq.put(host_mesh::MemberNote::Asked(ask)), "member_req put: " + method + " " + path)
-  if wake_id != 0L { sth_push_sys(wake_id, ptr_null(), 0L) } else { host_sessions::wake() }
+  if wake_id != 0L { unsafe { sth_push_sys(wake_id, ptr_null(), 0L) } } else { host_sessions::wake() }
   match ch.recv_timeout(timeout_ms) {
     Ok(Some(res)) => res
     _ => panic("timeout waiting for member_req reply: " + method + " " + path)
@@ -838,6 +849,7 @@ fn HubTestRig::close(self : HubTestRig) -> Unit {
   host_runtime::cancel(self.shutdown)
   host_runtime::cancel(self.stop)
   host_sessions::wake()
+  unsafe { sql_db::stop_word_say(sql_db::stop_word_from_id(self.db_stop)) }
   match self.actor_done.recv_timeout(10000L) {
     Ok(Some(Ok(()))) => ()
     Ok(Some(Err(e))) => panic("actor exited with error on close: " + e)

@@ -10,13 +10,15 @@ enum PeerWork {
   WorkPosting(RemotePost, RemotePosting)
   WorkApi(ConnectApiAsked)
   WorkVault(VaultAway, VaultAwaited)
+  // (a chat's post waiting for the page of its login there, as it goes out and with its files)
+  WorkLoginCard(ConnectPostSent, ConnectPostJob, ImmArray[String])
 }
 
 // Asks `station` for what `work` goes on from. With no `forwards` it is waited for on this thread; with one that takes
-// no more (the station stopping) nothing is asked.
-fn peer_work_ask(w : World, work : PeerWork, stop : host_runtime::CancelToken, plane : host_mesh::PlaneInbox, station : String, ws : String, request : base_codec::Json, file : Option[station_sys::ReadOnlyFile], forwards : Option[PeerForwards]) -> Unit {
+// no more (the station stopping) nothing is asked. `until`: as `PeerForwards::keep`'s.
+fn peer_work_ask(w : World, work : PeerWork, stop : host_runtime::CancelToken, plane : host_mesh::PlaneInbox, station : String, ws : String, request : base_codec::Json, file : Option[station_sys::ReadOnlyFile], forwards : Option[PeerForwards], until~ : Int64 = 0L) -> Unit {
   match forwards {
-    Some(f) => if !f.work(plane, station, ws, request, file, work) { work.next(w, Err("station stopping"), None) }
+    Some(f) => if !f.work(plane, station, ws, request, file, work, until~) { work.next(w, Err("station stopping"), None) }
     None => work.next(w, match file {
       Some(f) => plane.ask_file(Some(ws), station, request, f, stop~).result
       None => plane.ask_cancel(stop, Some(ws), station, request, None)
@@ -29,7 +31,20 @@ fn PeerWork::next(self : PeerWork, w : World, got : Result[host_mesh::PeerAnswer
     WorkPosting(post, posting) => posting.go_on(w, post.next(got), forwards)
     WorkApi(asked) => asked.next(w, got, forwards)
     WorkVault(away, awaited) => away.next(w, awaited, got, forwards)
+    WorkLoginCard(sent, out, staged_files) => match login_card_still_goes(sent.job, got, forwards) {
+      // (none came: the post goes all the same)
+      Ok(_) => sent.send_shown(w, login_shown(w, out, page=match got { Ok(a) => prop(a.json(), "page"); Err(_) => base_codec::json_null() }), staged_files.to_array(), forwards)
+      Err(e) => sent.posted(w, posted_remotely(Err(e)), forwards)
+    }
   }
+}
+
+// Whether a post that waited for a login's page (`got`) may still go: not once this station stops, which lets go of the
+// waits first and cancels `stop` only later, nor where its chat or its turn ended meanwhile.
+fn login_card_still_goes(job : ConnectPostJob, got : Result[host_mesh::PeerAnswer, String], forwards : Option[PeerForwards]) -> Result[Unit, String] {
+  let let_go = match forwards { Some(f) => f.closed(); None => got is Err("station stopping") }
+  if let_go || host_runtime::cancelled(job.stop) { return Err("station stopping") }
+  connect_post_verify_before_send(job)
 }
 
 // Whose post it is, and so what is still to be done once it was made.

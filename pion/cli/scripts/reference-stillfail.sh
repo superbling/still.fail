@@ -328,16 +328,6 @@ PLAN
     if [ -x "$pion_bin" ] && [ ! -d "$pion_bin" ]; then
       exec "$pion_bin" worktree "$@"
     fi
-    node=""
-    for at in "${STILLFAIL_NODE:-}" "$here/node/bin/node"; do
-      [ -n "$at" ] && [ -x "$at" ] && [ ! -d "$at" ] && { node=$at; break; }
-    done
-    [ -n "$node" ] || node=$(command -v node 2>/dev/null || true)
-    entry=""
-    [ ! -f "$here/station/src/main.ts" ] || entry=$here/station/src/main.ts
-    if [ -n "$node" ] && [ -n "$entry" ]; then
-      exec "$node" "$entry" worktree "$@"
-    fi
     echo "stillfail worktree: $pion_bin cannot be run; reinstall still.fail" >&2
     exit 1 ;;
   "admin "*)

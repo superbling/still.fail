@@ -186,10 +186,10 @@ fn PendingStationSaidTs::drain_said_ts(
   }
   let batch : ImmArray[PendingSaidTsItem] = self.state.with_lock(fn(st) {
     if start_mono > 0L && st.next_retry_mono > 0L && start_mono < st.next_retry_mono {
-      return [].to_imm()
+      return ImmArray::new()
     }
     let total = st.items.length()
-    if total == 0 { return [].to_imm() }
+    if total == 0 { return ImmArray::new() }
     let take = if total > PENDING_SAID_TS_MAX_PER_DRAIN { PENDING_SAID_TS_MAX_PER_DRAIN } else { total }
     let out : Array[PendingSaidTsItem] = []
     for i in 0..<take {
@@ -388,7 +388,7 @@ fn station_said_post_entry(
           ("switch", base_codec::json_bool(is_choice)),
         ])))
       }
-      match station_post_job(owner, sayer, home_ws, p.surface, p.connect_id, p.channel, p.thread_ts, p.workspace, p.session, thread, text) {
+      match station_post_job(owner, sayer, home_ws, p.surface, p.connect_id, p.channel, p.thread_ts, p.workspace, p.session, thread, text, words~, notice_key~) {
         Some(job) => Some((ConnectPostJob::{
           ..job,
           card_raw: cap_card_raw,
@@ -460,7 +460,7 @@ fn thread_post_place(db : sql_db::Db, thread : Int64, session : String) -> Optio
 // A post of the station's words `text` to the thread `(channel, tts)` of connect `connect_id` (its `surface`), for
 // `session` (none for a thread no session holds yet) of workspace `ws` (its id: `sessions.ws`, none for the home's; words
 // alone, so no session directory is staged from); None where the surface is no platform's.
-fn station_post_job(owner : ConnectPoster, sayer : StationSayer, home_ws : String, surface : String, connect_id : String, channel : String, tts : String, ws : String, session : String, thread : Int64, text : String, mark~ : Bool = true) -> Option[ConnectPostJob] {
+fn station_post_job(owner : ConnectPoster, sayer : StationSayer, home_ws : String, surface : String, connect_id : String, channel : String, tts : String, ws : String, session : String, thread : Int64, text : String, mark~ : Bool = true, words~ : Option[host_upkeep::Words] = None, notice_key~ : Option[String] = None) -> Option[ConnectPostJob] {
   let is_slack = surface.starts_with("slack:")
   let is_feishu = surface.starts_with("feishu:")
   let is_comma = surface.starts_with("comma:")
@@ -471,12 +471,24 @@ fn station_post_job(owner : ConnectPoster, sayer : StationSayer, home_ws : Strin
   if !(is_slack || is_feishu || is_comma || is_group || is_weixin || is_telegram || is_plugin) { return None }
   if connect_id == "" || connect_id == "chat" || channel == "" { return None }
   let want_ws = if ws != "" { ws } else { home_ws }
+  // Workspace trust lets a channel use tools, not read the station's account or error details.
+  let text = if is_plugin && tts == station_store::WORKSPACE_THREAD {
+    if !station_store::plugin_workspace_open(want_ws, plugin_of_connect(connect_id).unwrap_or("")) { return None }
+    let lang = match words { Some(v) => v; None => return None }
+    if cap_action_code(notice_key) || notice_key == Some("station.notice.accountRateCapPaused") {
+      lang.tr("station.connect.pluginQueued", [])
+    } else if session == "" {
+      lang.tr("station.connect.pluginFailed", [])
+    } else {
+      lang.tr("station.connect.pluginUpdate", [])
+    }
+  } else { text }
   Some(ConnectPostJob::{
     stop: sayer.stop, plane: sayer.plane, stands: sayer.stands, drive_state: None, data: owner.data, box: owner.box,
     comma_bridge: owner.comma_bridge.clone(), group_bridge: owner.group_bridge.clone(), session, connect_id, want_ws,
     home_ws, is_slack, is_comma, is_group, is_weixin, is_telegram, is_plugin, session_workspace: "", channel,
     reply_ts_opt: Some(tts), explicit_reply_to: None, edit_ts_opt: None, can_fold_opening: false, existing_tid: thread,
-    to: channel + "/" + tts, text: if mark { mark_station_notice(text) } else { text }, files: [].to_imm(), card_raw: None, slack_card_raw: None,
+    to: channel + "/" + tts, text: if mark { mark_station_notice(text) } else { text }, files: ImmArray::new(), card_raw: None, slack_card_raw: None,
     kind: "", state: "", why: "", about: None, turn_id: "", held_id: "", identity: "", is_progress: false, args_str: "{}", signin: None,
     rid: "null", done: host_http::Pending::waiting(Channel::new(1)),
   })
@@ -515,7 +527,8 @@ fn submit_station_post(
 fn say_station_only(w : World, actor : TurnOwner, sayer : StationSayer, said : StationSaysOnly) -> Unit {
   let owner = actor.poster()
   let home_ws = home_workspace(w, owner.data).unwrap_or("")
-  match station_post_job(owner, sayer, home_ws, said.surface, said.connect_id, said.channel, said.thread_ts, said.workspace, said.session, 0L, said.text, mark=said.marked) {
+  let words = if said.surface.starts_with("plugin:") && said.thread_ts == station_store::WORKSPACE_THREAD { Some(host_upkeep::config_lang(w, owner.data)) } else { None }
+  match station_post_job(owner, sayer, home_ws, said.surface, said.connect_id, said.channel, said.thread_ts, said.workspace, said.session, 0L, said.text, mark=said.marked, words~) {
     Some(job) => submit_station_post(w, sayer, job)
     None => ()
   }
@@ -844,7 +857,10 @@ fn say_session_failed(w : World, db : sql_db::Db, owner : TurnOwner, ev : host_c
     _ => return
   }
   let words = host_upkeep::config_lang(w, owner.data)
-  let text = "⚠️ " + words.tr("station.slack.sessionFailed", [("error", error)])
+  let text = if workspace_channel(ev) {
+    if !station_store::plugin_workspace_open(ev.workspace, plugin_of_connect(ev.connect_id).unwrap_or("")) { return }
+    words.tr("station.connect.pluginFailed", [])
+  } else { "⚠️ " + words.tr("station.slack.sessionFailed", [("error", error)]) }
   // (sent to its own mailbox, woken as every sender wakes it: a request with no wake waits behind the next one)
   if owner.box.try_send(Request::StationSaysOnly(StationSaysOnly::{ connect_id: ev.connect_id, surface: ev.surface, channel: ev.channel, thread_ts: ev.thread_ts, workspace: ev.workspace, session: "", text, marked: true })) { wake() }
 }

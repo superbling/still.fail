@@ -1,5 +1,10 @@
 import "base_codec"
 import "core_bus"
+import "json"
+
+fn opened_test_json(x : core_bus::TypedOpenedChat) -> String {
+  core_bus::strip_null_fields(json::to_string(x))
+}
 
 test "opened direct items preserve the exact wire bytes and unshaped rank" {
   let ctx = OpenedItemCtx::of("zh")
@@ -39,11 +44,11 @@ test "opened direct items preserve the exact wire bytes and unshaped rank" {
             let f = OpenedFound::{ row: Some(r), title: None, thread: None, archived: dismissed && extra != "{}" }
             for p in variants {
               let raw = opened_item(origin, "at", "s", Some(f), p, "zh")
-              let expected = base_codec::json_stringify(as_shaped("OpenedChat", raw))
+              let expected = opened_test_json(raw)
               let (item, rank) = opened_item_shaped(origin, "at", "s", Some(f), p, "zh")
               let cached = opened_item_shaped_ctx(origin, "at", "s", Some(f), p, ctx, Some(opened_row_view(r, ctx)))
-              if cached.1 != rank || base_codec::json_stringify(cached.0) != expected { panic("batch parity") }
-              if base_codec::json_stringify(item) != expected || rank != opened_rank(raw) {
+              if cached.1 != rank || opened_test_json(cached.0) != expected { panic("batch parity") }
+              if opened_test_json(item) != expected || rank != opened_rank(raw) {
                 panic("opened mismatch " + spec + extra + last + runtime + expected)
               }
             }
@@ -381,7 +386,17 @@ fn ref_state(row : base_codec::Json, lang : String, shaped : Bool, ctx : Option[
   }
   let listed : Array[base_codec::Json] = []
   for i in 0..<agents.length() {
-    listed.push(if shaped { op_shaped_agent(agents[i], lang) } else { listed_agent(agents[i], lang) })
+    if shaped {
+      match op_shaped_agent(agents[i], lang) {
+        Some(v) => match base_codec::json_parse(core_bus::strip_null_fields(json::to_string(v))) {
+          base_codec::JsonParseResult::Ok(j) => listed.push(j)
+          _ => ()
+        }
+        None => ()
+      }
+    } else {
+      listed.push(listed_agent(agents[i], lang))
+    }
   }
   let (text, lead) = match line {
     Some((t, l)) => (Some(t), l)
@@ -490,7 +505,30 @@ test "opened_state in one pass says what reading each agent and card again and a
             let got = base_codec::json_stringify(opened_state_json(opened_state(row, lang)))
             if got != want { panic("opened_state " + base_codec::json_stringify(row) + " " + lang + "\n" + want + "\n" + got) }
             let want_shaped = base_codec::json_stringify(opened_state_json(ref_state(row, lang, true, ctx=Some(ref_ctx))))
-            let got_shaped = base_codec::json_stringify(opened_state_json(opened_row_view(row, ctx).state))
+            let rv = opened_row_view(row, ctx)
+            let rv_agents : Array[base_codec::Json] = []
+            match rv.agents {
+              Some(xs) => {
+                for a in xs.items {
+                  match base_codec::json_parse(core_bus::strip_null_fields(json::to_string(a))) {
+                    base_codec::JsonParseResult::Ok(j) => rv_agents.push(j)
+                    _ => ()
+                  }
+                }
+              }
+              None => ()
+            }
+            let rv_last : Option[base_codec::Json] = match rv.last {
+              Some(l) => match base_codec::json_parse(core_bus::strip_null_fields(json::to_string(l))) {
+                base_codec::JsonParseResult::Ok(j) => Some(j)
+                _ => None
+              }
+              None => None
+            }
+            let got_shaped = base_codec::json_stringify(opened_state_json(OpenedState::{
+              mark: rv.mark, tone: rv.tone, text: rv.state_text, lead: rv.state_lead, lead_text: rv.state_lead_text, rest: rv.state_rest,
+              last: rv_last, agents: rv_agents,
+            }))
             if got_shaped != want_shaped { panic("shaped " + base_codec::json_stringify(row) + " " + lang + "\n" + want_shaped + "\n" + got_shaped) }
             for vp in tviews {
               let want_end = ref_end_state(vp.0, row, lang)
@@ -518,8 +556,8 @@ test "opened shaped agents held once a runtime, model and effort: no model or ef
   let d = pst_parse("{\"runtime\":\"claude\",\"model\":\"\",\"effort\":\"1:m\"}")
   for round in 0..<2 {
     for x in [a, b, c, d] {
-      let held = base_codec::json_stringify(op_shaped_agent_in(x, "en", Some(ctx)))
-      let made = base_codec::json_stringify(op_shaped_agent(x, "en"))
+      let held = match op_shaped_agent_in(x, "en", Some(ctx)) { Some(v) => json::to_string(v); None => "null" }
+      let made = match op_shaped_agent(x, "en") { Some(v) => json::to_string(v); None => "null" }
       if held != made { panic("round " + round.to_string() + ": " + held + " vs " + made) }
     }
   }
@@ -531,12 +569,56 @@ test "opened item honors raw archived when local row is absent and lets local ro
   let arch_origin = pst_parse("{\"title\":\"Old child\",\"led\":true,\"archived\":true}")
   let raw_none = opened_item(arch_origin, "at", "s-arch", None, None, "en")
   let (shaped_none, rank_none) = opened_item_shaped_ctx(arch_origin, "at", "s-arch", None, None, ctx, None)
-  let want_none = base_codec::json_stringify(as_shaped("OpenedChat", raw_none))
+  let want_none = opened_test_json(raw_none)
   if rank_none != 4 || opened_rank(raw_none) != 4 { panic("raw archived must have rank 4") }
-  if !hw_is(raw_none, "archived", true) || hw_str(raw_none, "note") != Some(ctx.archived_note) { panic("raw archived missing archived/note") }
-  if base_codec::json_stringify(shaped_none) != want_none { panic("raw archived shaped mismatch: " + base_codec::json_stringify(shaped_none) + " vs " + want_none) }
+  if raw_none.archived != Some(true) || raw_none.note != Some(ctx.archived_note) { panic("raw archived missing archived/note") }
+  if opened_test_json(shaped_none) != want_none { panic("raw archived shaped mismatch: " + opened_test_json(shaped_none) + " vs " + want_none) }
   let active_local = OpenedFound::{ row: None, title: Some("Restored child"), thread: None, archived: false }
   let raw_local = opened_item(arch_origin, "at", "s-arch", Some(active_local), None, "en")
   let (shaped_local, rank_local) = opened_item_shaped_ctx(arch_origin, "at", "s-arch", Some(active_local), None, ctx, None)
-  if rank_local == 4 || hw_is(raw_local, "archived", true) || hw_is(shaped_local, "archived", true) { panic("local active row must override stale raw archived") }
+  if rank_local == 4 || raw_local.archived == Some(true) || shaped_local.archived == Some(true) { panic("local active row must override stale raw archived") }
+}
+
+test "opened item keeps valid sibling fields on malformed agents, last, and since" {
+  let ctx = OpenedItemCtx::of("en")
+  let origin = pst_parse("{\"title\":\"Child\",\"led\":true}")
+  let check_case = fn(label : String, row_s : String, want_json : String, want_rank : Int) {
+    let row = pst_parse(row_s)
+    let found = OpenedFound::{ row: Some(row), title: None, thread: None, archived: false }
+    let (item, rank) = opened_item_shaped_ctx(origin, "ws/s", "sess-1", Some(found), None, ctx, None)
+    let got = opened_test_json(item)
+    if got != want_json || rank != want_rank {
+      panic(label + ": rank=" + rank.to_string() + " want=" + want_rank.to_string() + "\nwant: " + want_json + "\ngot:  " + got)
+    }
+  }
+  check_case(
+    "mixed agents drop non-object and unknown runtime",
+    "{\"agents\":[{\"runtime\":\"claude\",\"model\":\"\",\"effort\":\"\"},1,{\"runtime\":\"bogus\"}],\"unread\":false,\"last\":{\"seq\":4,\"text\":\"x\"}}",
+    "{\"station\":\"ws/s\",\"session\":\"sess-1\",\"title\":\"Child\",\"agents\":[{\"runtime\":\"claude\",\"agentText\":\"Default model\"}],\"last\":{\"seq\":4,\"preview\":\"x\"},\"led\":true}",
+    3,
+  )
+  check_case(
+    "only invalid agents become empty array while keeping last",
+    "{\"agents\":[1,\"x\",{\"runtime\":\"bogus\"}],\"last\":{\"seq\":9,\"text\":\"ok\"}}",
+    "{\"station\":\"ws/s\",\"session\":\"sess-1\",\"title\":\"Child\",\"agents\":[],\"last\":{\"seq\":9,\"preview\":\"ok\"},\"led\":true}",
+    3,
+  )
+  check_case(
+    "fractional last.seq drops last while keeping agents, mark, tone, and since",
+    "{\"agents\":[{\"runtime\":\"claude\",\"process\":\"running\",\"lastTurn\":{\"startedAt\":1000}}],\"last\":{\"seq\":1.5,\"text\":\"hello\"}}",
+    "{\"station\":\"ws/s\",\"session\":\"sess-1\",\"title\":\"Child\",\"agents\":[{\"runtime\":\"claude\",\"agentText\":\"Default model\"}],\"mark\":\"run\",\"tone\":\"busy\",\"led\":true,\"since\":1000}",
+    2,
+  )
+  check_case(
+    "fractional since drops since while keeping agents, mark, tone, and last",
+    "{\"agents\":[{\"runtime\":\"claude\",\"process\":\"running\",\"lastTurn\":{\"startedAt\":1.5}}],\"last\":{\"seq\":7,\"text\":\"hi\"}}",
+    "{\"station\":\"ws/s\",\"session\":\"sess-1\",\"title\":\"Child\",\"agents\":[{\"runtime\":\"claude\",\"agentText\":\"Default model\"}],\"mark\":\"run\",\"tone\":\"busy\",\"last\":{\"seq\":7,\"preview\":\"hi\"},\"led\":true}",
+    2,
+  )
+  check_case(
+    "non-object last drops last while keeping valid agents",
+    "{\"agents\":[{\"runtime\":\"claude\",\"model\":\"\",\"effort\":\"\"}],\"last\":\"bad\"}",
+    "{\"station\":\"ws/s\",\"session\":\"sess-1\",\"title\":\"Child\",\"agents\":[{\"runtime\":\"claude\",\"agentText\":\"Default model\"}],\"led\":true}",
+    3,
+  )
 }

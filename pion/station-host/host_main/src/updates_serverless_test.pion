@@ -1,0 +1,72 @@
+// What a serverless station's updates count on: it is awake while one goes on (`any_updating`), and a release feed not
+// read is read again soon, not hours later.
+import "host_runtime"
+import "host_upkeep"
+import "station_sys"
+
+fn us_updates(w : World, root : String, station_only : Bool) -> Updates {
+  station_sys::set_world(w)
+  debug_assert(station_sys::mkdir_p(root + "/app"), "mkdir app")
+  Updates::new(w, root, root + "/app", host_upkeep::UpdatesDoor::new(), host_runtime::CancelToken::new(), host_upkeep::MachineLogins::new(), station_only=station_only)
+}
+
+fn us_root(name : String) -> String { station_sys::tmpdir() + "/stillfail-updates-serverless-" + name + "-" + host_upkeep::random_hex(8) }
+
+// A reading as `due_look` asks it, in which the station's feed came as `feed`.
+fn us_reading(u : Updates, w : World, s : Scope, runtimes : Bool, feed : StationFeed) -> Unit {
+  debug_assert(u.begin_check(true, runtimes) is Started, "a check begins")
+  u.worked(w, s, Work::StationRead(StationSeen::{ version: Some("0.1.9700"), note: None, channel: u.channel(w), feed: feed, included: None }))
+  u.worked(w, s, Work::Checked)
+}
+
+fn us_next(u : Updates) -> Int64 { u.next_look - u.last_check.unwrap_or(0L) }
+
+test "updates serverless: updating is the station's or a runtime's update under way, and nothing else" (w : World) {
+  let root = us_root("updating")
+  let u = us_updates(w, root, false)
+  debug_assert(!u.any_updating(), "nothing goes on")
+  for kind in ["station", "claude"] {
+    u.set(w, kind, fn(i : Item) -> Unit { i.updating = Some(1L) })
+    debug_assert(u.any_updating(), kind + " updating")
+    u.set(w, kind, fn(i : Item) -> Unit { i.updating = None; i.failed = Some(host_upkeep::Said::Text("no space")) })
+    debug_assert(!u.any_updating(), kind + " failed")
+    u.set(w, kind, fn(i : Item) -> Unit { i.failed = None; i.done = Some(host_upkeep::Said::Text("done")) })
+    debug_assert(!u.any_updating(), kind + " done")
+  }
+  let _ = u.begin_check(true, true)
+  debug_assert(!u.any_updating(), "a check alone")
+  u.retry_at = 1L
+  u.backoff = Some(UpdateBackoff::{ version: "0.1.9801", failures: 1, next_retry_at: 9000000000000L })
+  debug_assert(!u.any_updating(), "one waiting to be tried again")
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+}
+
+test "updates serverless: a release feed not read is read again after a minute, then twice as long each time" (w : World) {
+  for station_only in [false, true] {
+    let root = us_root("retry")
+    let u = us_updates(w, root, station_only)
+    let of = if station_only { "station only: " } else { "with runtimes: " }
+    scope(w, fn(s : Scope) -> Unit {
+      us_reading(u, w, s, !station_only, StationFeed::Failed)
+      debug_assert(u.read_retry == 60000L && us_next(u) == 60000L, of + "a minute after the first")
+      us_reading(u, w, s, !station_only, StationFeed::Failed)
+      debug_assert(u.read_retry == 120000L && us_next(u) == 120000L, of + "two after the second")
+      us_reading(u, w, s, !station_only, StationFeed::Text("{}"))
+      debug_assert(u.read_retry == 0L && us_next(u) == EVERY_MS, of + "read: as ever")
+      us_reading(u, w, s, !station_only, StationFeed::Unjoined)
+      debug_assert(!u.unread && u.read_retry == 0L && us_next(u) == EVERY_MS, of + "in no workspace there is no feed to read again")
+    })
+    let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+  }
+}
+
+test "updates serverless: a feed alone not read between two readings leaves when the runtimes are read as it was" (w : World) {
+  let root = us_root("feed-alone")
+  let u = us_updates(w, root, false)
+  scope(w, fn(s : Scope) -> Unit {
+    us_reading(u, w, s, true, StationFeed::Text("{}"))
+    us_reading(u, w, s, false, StationFeed::Failed)
+    debug_assert(!u.unread && u.read_retry == 0L && us_next(u) == EVERY_MS, "as it was")
+  })
+  let _ = host_upkeep::remove_tree_under_root(station_sys::tmpdir(), root)
+}

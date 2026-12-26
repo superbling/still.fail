@@ -4,7 +4,7 @@ import "station_devices"
 import "station_mesh"
 
 test "out_snap_push bounds output ring buffer to 4 MiB and preserves tail slice" {
-  let mut snap = OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: false, exit_code: None }
+  let mut snap = OutSnap::{ chunks: ImmArray::new(), base: 0, total: 0, exited: false, exit_code: None }
   let mb = Bytes::new(1048576).to_string()
   for _ in 0..<6 {
     snap = out_snap_push(snap, mb)
@@ -43,30 +43,30 @@ test "ways_sync: ways_fingerprint and answer_ways roundtrip" {
 test "presence proc ffi: 1 MiB cat echo through a non-blocking stdin + SIGTERM-ignored SIGKILL reap under kill_mu" {
   // 1. Real subprocess `cat` echoing 1 MiB, far past both pipes' buffers: written through its non-blocking stdin while
   // its stdout is read on the same thread. A blocking write of it all before reading never returns (cat's stdout full).
-  let h = match pt_spawn_sh("/bin/sh", "cat", "", [].to_imm(), [].to_imm()) {
+  let h = match pt_spawn_sh("/bin/sh", "cat", "", ImmArray::new(), ImmArray::new()) {
     Ok(v) => v
     Err(e) => { debug_assert(false, "pt_spawn_sh cat failed: " + e); return }
   }
-  let fd = mesh_stdin_writer_of(pt_proc_pid(h))
+  let fd = unsafe { mesh_stdin_writer_of(pt_proc_pid(h)) }
   debug_assert(fd >= 0, "cat's stdin pipe found and made non-blocking")
   let total = 1048576
   let payload = Bytes::new(total)
   for i in 0..<total { payload[i] = 65.to_byte() }
-  let out_mu = Mutex::new(OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: false, exit_code: None })
-  let buf = ptr_alloc(65536L)
+  let out_mu = Mutex::new(OutSnap::{ chunks: ImmArray::new(), base: 0, total: 0, exited: false, exit_code: None })
+  let buf = unsafe { ptr_alloc(65536L) }
   let mut off = 0
   let started = clock_monotonic_us()
   while off < total {
     let take = if total - off < 65536 { total - off } else { 65536 }
-    bytes_copy_to_ptr(payload, off, buf, take)
-    let n = mesh_write_some(fd, buf, take)
+    unsafe { bytes_copy_to_ptr(payload, off, buf, take) }
+    let n = unsafe { mesh_write_some(fd, buf, take) }
     debug_assert(n >= 0, "cat's stdin broke")
     off = off + n
     drain_proc_stream_nonblocking(h, 0, out_mu)
     debug_assert(clock_monotonic_us() - started < 10000000L, "1 MiB through cat within 10 s")
   }
-  ptr_free(buf)
-  pt_proc_close_stdin(h)
+  unsafe { ptr_free(buf) }
+  unsafe { pt_proc_close_stdin(h) }
   let mut reaped = false
   let mut code = -1
   for _ in 0..<500 {
@@ -78,35 +78,35 @@ test "presence proc ffi: 1 MiB cat echo through a non-blocking stdin + SIGTERM-i
         drain_proc_stream_nonblocking(h, 0, out_mu)
         break
       }
-      _ => { let _ = usleep(10000) }
+      _ => { let _ = unsafe { usleep(10000) } }
     }
   }
-  pt_proc_close(h)
+  unsafe { pt_proc_close(h) }
   let snap = out_mu.lock()
   let echoed = snap.total
   out_mu.unlock()
   debug_assert(reaped && code == 0, "cat exited cleanly with 0")
   debug_assert(echoed == total, "cat echoed all 1 MiB: " + echoed.to_string())
   // A stop seen while the pipe is full: the writer returns instead of waiting on a reader.
-  let h3 = match pt_spawn_sh("/bin/sh", "exec sleep 600", "", [].to_imm(), [].to_imm()) { Ok(v) => v; Err(e) => { debug_assert(false, e); return } }
-  let fd3 = mesh_stdin_writer_of(pt_proc_pid(h3))
+  let h3 = match pt_spawn_sh("/bin/sh", "exec sleep 600", "", ImmArray::new(), ImmArray::new()) { Ok(v) => v; Err(e) => { debug_assert(false, e); return } }
+  let fd3 = unsafe { mesh_stdin_writer_of(pt_proc_pid(h3)) }
   let stop_now = AtomicInt::new(1)
   debug_assert(fd3 >= 0 && !pt_write_all(fd3, payload, stop_now), "a stopped writer gives up on a full pipe")
   debug_assert(!pt_write_all(-1, payload, AtomicInt::new(0)), "without the pipe's non-blocking end nothing is written, never a blocking write")
   pt_signal_tree_force(h3)
-  for _ in 0..<100 { match pt_try_wait(h3) { Ok(Some(_)) => break; _ => { let _ = usleep(10000) } } }
-  pt_proc_close(h3)
+  for _ in 0..<100 { match pt_try_wait(h3) { Ok(Some(_)) => break; _ => { let _ = unsafe { usleep(10000) } } } }
+  unsafe { pt_proc_close(h3) }
 
   // 2. Real subprocess ignoring SIGTERM: verify SIGKILL tree escalation + atomic kill_mu flip on reap (P2-1).
-  let h2 = match pt_spawn_sh("/bin/sh", "trap '' TERM; exec sleep 600", "", [].to_imm(), [].to_imm()) {
+  let h2 = match pt_spawn_sh("/bin/sh", "trap '' TERM; exec sleep 600", "", ImmArray::new(), ImmArray::new()) {
     Ok(v) => v
     Err(e) => { debug_assert(false, "pt_spawn_sh sleep failed: " + e); return }
   }
-  let pid2 = pt_proc_pid(h2)
+  let pid2 = unsafe { pt_proc_pid(h2) }
   let kill_mu = Mutex::new(false)
-  let _ = usleep(30000)
+  let _ = unsafe { usleep(30000) }
   signal_proc_group_guarded(pid2, kill_mu, station_sys::SIG_TERM)
-  let _ = usleep(20000)
+  let _ = unsafe { usleep(20000) }
   signal_proc_group_guarded(pid2, kill_mu, station_sys::SIG_KILL)
   pt_signal_tree_force(h2)
   let mut reaped2 = false
@@ -121,29 +121,29 @@ test "presence proc ffi: 1 MiB cat echo through a non-blocking stdin + SIGTERM-i
       }
       _ => {
         kill_mu.unlock()
-        let _ = usleep(10000)
+        let _ = unsafe { usleep(10000) }
       }
     }
   }
-  pt_proc_close(h2)
+  unsafe { pt_proc_close(h2) }
   let is_marked_reaped = kill_mu.lock()
   kill_mu.unlock()
   debug_assert(reaped2 && is_marked_reaped, "SIGTERM-ignoring child reaped and kill_mu flipped atomically")
 }
 
 test "presence tools: process.stop on exited returns exited=true without signaling and evict_exited reclaims slot" {
-  let tools = PresenceTools::new("/tmp", proc_scope=None)
+  let tools = PresenceTools::new("/tmp")
   // Exited process slot (P2-2): stop must return { process_id, exited: true, stopped: true }
-  let closed_stdin = StdinBox::new()
-  closed_stdin.closed = true
+  let closed_stdin = Mutex::new(StdinBox::new())
+  closed_stdin.with_lock(fn(b) { b.closed = true })
   let exited_proc = KeptPresenceProc::{
     id: "p1",
     command: "true",
     pid: 999999,
     started_at_ms: 1000L,
-    stdin_mu: Mutex::new(closed_stdin),
+    stdin_mu: closed_stdin,
     stdin_wake: RosterLatch::new(),
-    out_mu: Mutex::new(OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: true, exit_code: Some(0) }),
+    out_mu: Mutex::new(OutSnap::{ chunks: ImmArray::new(), base: 0, total: 0, exited: true, exit_code: Some(0) }),
     kill_mu: Mutex::new(true),
   }
   tools.procs.set("p1", exited_proc)

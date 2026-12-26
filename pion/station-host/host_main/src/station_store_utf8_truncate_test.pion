@@ -1,0 +1,105 @@
+// Failing-first regression tests for UTF-8 boundary preservation in station_store error truncation sites.
+import "base_codec"
+import "sql_db"
+import "station_common"
+import "station_store"
+
+fn ss_utf8_row_i64(row : Map[String, base_codec::Json], key : String) -> Int64 {
+  match row.get(key) {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => panic("missing int column " + key)
+  }
+}
+
+fn ss_utf8_row_str(row : Map[String, base_codec::Json], key : String) -> String {
+  match row.get(key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => panic("missing string column " + key)
+  }
+}
+
+test "cloud_delete_queue_fail and copy_deletions_failed preserve UTF-8 codepoint boundaries at 500 bytes" {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory: db failed: " + e.message)
+  }
+
+  let valid_origin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  match station_store::cloud_delete_queue_enqueue_one(
+    db,
+    "target-1",
+    "ws-1",
+    valid_origin,
+    "conv-1",
+    "arch-1",
+    "manifest-1",
+    "sha-1",
+    "chat-1",
+    "[]",
+    1000L,
+  ) {
+    Ok(()) => ()
+    Err(e) => panic("enqueue cloud delete failed: " + e.message)
+  }
+  let q_id = match db.first("SELECT id FROM cloud_delete_queue LIMIT 1", []) {
+    Ok(Some(row)) => ss_utf8_row_i64(row, "id")
+    Ok(None) => panic("missing cloud_delete_queue row")
+    Err(e) => panic("select cloud_delete_queue id failed: " + e.message)
+  }
+  let cjk_prefix = Array::make(499, "a").join("")
+  match station_store::cloud_delete_queue_fail(db, q_id, cjk_prefix + "中文错误") {
+    Ok(()) => ()
+    Err(e) => panic("cloud_delete_queue_fail failed: " + e.message)
+  }
+  let got_cloud_err = match db.first("SELECT last_error FROM cloud_delete_queue WHERE id = ?1", [sql_db::int64_to_json(q_id)]) {
+    Ok(Some(row)) => ss_utf8_row_str(row, "last_error")
+    Ok(None) => panic("missing updated cloud_delete_queue row")
+    Err(e) => panic("select cloud_delete_queue last_error failed: " + e.message)
+  }
+  if !station_common::is_valid_utf8(got_cloud_err.to_bytes()) {
+    panic("cloud_delete_queue_fail must keep last_error valid UTF-8")
+  }
+  if got_cloud_err != cjk_prefix {
+    panic("cloud_delete_queue_fail truncates before split CJK char")
+  }
+
+  match db.exec(station_store::COPY_DELETIONS_DDL) {
+    Ok(()) => ()
+    Err(e) => panic("create copy_deletions failed: " + e.message)
+  }
+  match db.run(
+    "INSERT INTO copy_deletions (ws, station, session_key, session_created_at) VALUES (?1, ?2, ?3, ?4)",
+    [
+      base_codec::json_str("ws-1"),
+      base_codec::json_str("st-2"),
+      base_codec::json_str("sess-1"),
+      sql_db::int64_to_json(1000L),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("insert copy_deletions failed: " + e.message)
+  }
+  let cd_id = match db.first("SELECT id FROM copy_deletions LIMIT 1", []) {
+    Ok(Some(row)) => ss_utf8_row_i64(row, "id")
+    Ok(None) => panic("missing copy_deletions row")
+    Err(e) => panic("select copy_deletions id failed: " + e.message)
+  }
+  let emoji_prefix = Array::make(498, "b").join("")
+  match station_store::copy_deletions_failed(db, [cd_id], emoji_prefix + "🚀失败") {
+    Ok(()) => ()
+    Err(e) => panic("copy_deletions_failed failed: " + e.message)
+  }
+  let got_copy_err = match db.first("SELECT last_error FROM copy_deletions WHERE id = ?1", [sql_db::int64_to_json(cd_id)]) {
+    Ok(Some(row)) => ss_utf8_row_str(row, "last_error")
+    Ok(None) => panic("missing updated copy_deletions row")
+    Err(e) => panic("select copy_deletions last_error failed: " + e.message)
+  }
+  if !station_common::is_valid_utf8(got_copy_err.to_bytes()) {
+    panic("copy_deletions_failed must keep last_error valid UTF-8")
+  }
+  if got_copy_err != emoji_prefix {
+    panic("copy_deletions_failed truncates before split emoji")
+  }
+
+  db.close()
+}

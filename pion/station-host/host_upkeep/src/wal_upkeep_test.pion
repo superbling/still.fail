@@ -125,4 +125,181 @@ test "host_upkeep wal_checkpoint_if_over_cap truncates the WAL on a connection j
   let _ = station_sys::rmdir(dir)
 }
 
+test "host_upkeep tracked_wal_truncate preserves ext_gen on pure in-process writes and invalidates on external write or overlap" (w : World) {
+  station_sys::set_world(w)
+  sql_db::clear_file_stamp_cache()
+  let dir = station_sys::tmpdir() + "/host-upkeep-wal-trk-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  fw_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let db_path = dir + "/stillfail.db"
+  let wal_path = dir + "/stillfail.db-wal"
+
+  let writer = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  match writer.set_journal_wal() { Ok(_) => (); Err(e) => panic("wal: " + e.message) }
+  match writer.exec("PRAGMA wal_autocheckpoint = 0; CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)") { Ok(_) => (); Err(e) => panic("schema: " + e.message) }
+  match writer.run("INSERT INTO items (id, body) VALUES (1, 'seed')", []) { Ok(_) => (); Err(e) => panic("seed: " + e.message) }
+  let reader = match sql_db::Db::attach(db_path) { Ok(d) => d; Err(e) => panic("attach reader: " + e.message) }
+  let ckpt_db = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open ckpt_db: " + e.message)
+  }
+
+  // Case 1: Pure in-process tracked commits followed by CKPT_TRUNCATE preserve ext_gen.
+  let (fk1, eg1) = match reader.external_write_token() { Some(t) => t; None => panic("token1") }
+  for i in 2..<20 {
+    match writer.run("INSERT INTO items (id, body) VALUES (?1, 'payload-in-proc-xxxxxxxxxxxxxxxxxxxxxxxx')", [base_codec::json_int(i)]) {
+      Ok(_) => ()
+      Err(e) => panic("in-proc insert: " + e.message)
+    }
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) > 0L, "wal non-empty before case 1")
+  let eg_before1 = sql_db::ext_gen_bump_counts()
+  match wal_checkpoint_if_over_cap(ckpt_db, dir, cap=1L, temp_busy_ms=100) {
+    Ok(ran) => fw_assert(ran, "case 1 truncated")
+    Err(e) => panic("case 1: " + e)
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(-1L) == 0L, "case 1 wal truncated to 0")
+  fw_assert(reader.external_unchanged(fk1, eg1), "case 1 pure truncate must keep ext_gen")
+  let eg_after1 = sql_db::ext_gen_bump_counts()
+  fw_assert(
+    eg_after1.forget == eg_before1.forget &&
+    eg_after1.untracked == eg_before1.untracked &&
+    eg_after1.failed == eg_before1.failed &&
+    eg_after1.cap == eg_before1.cap &&
+    eg_after1.mismatch == eg_before1.mismatch,
+    "case 1 must not bump any ext_gen counter",
+  )
+  // A subsequent tracked write after truncate stays valid under the updated stamp.
+  match writer.run("UPDATE items SET body = 'post-ckpt' WHERE id = 1", []) {
+    Ok(_) => ()
+    Err(e) => panic("post-ckpt write: " + e.message)
+  }
+  fw_assert(reader.external_unchanged(fk1, eg1), "post-truncate tracked write keeps ext_gen")
+
+  // Case 2: External bare connection commits 1 row immediately before CKPT_TRUNCATE -> MUST bump ext_gen.
+  let (fk2, eg2) = match reader.external_write_token() { Some(t) => t; None => panic("token2") }
+  let ext = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open ext: " + e.message)
+  }
+  fw_assert(ext.exec("UPDATE items SET body = 'external-row' WHERE id = 1;").is_ok(), "ext write")
+  ext.close()
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) > 0L, "wal non-empty before case 2")
+  let eg_before2 = sql_db::ext_gen_bump_counts()
+  match wal_checkpoint_if_over_cap(ckpt_db, dir, cap=1L, temp_busy_ms=100) {
+    Ok(ran) => fw_assert(ran, "case 2 truncated")
+    Err(e) => panic("case 2: " + e)
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(-1L) == 0L, "case 2 wal truncated to 0")
+  fw_assert(!reader.external_unchanged(fk2, eg2), "case 2 external write + truncate MUST bump ext_gen")
+  fw_assert(sql_db::ext_gen_bump_counts().mismatch > eg_before2.mismatch, "case 2 counted as mismatch")
+
+  // Case 3a: Overlapping real wal_checkpoint_if_over_cap (BUSY) where truncate exits first
+  // and the concurrent writer fails with a zero-page duplicate-key INSERT (SQLITE_CONSTRAINT)
+  // leaving the live 256-bit stamp unchanged -> !st.wave_had_truncate MUST prevent B2 rescue.
+  match writer.run("UPDATE items SET body = 'seed-overlap-3a' WHERE id = 2", []) {
+    Ok(_) => ()
+    Err(e) => panic("seed overlap 3a: " + e.message)
+  }
+  let (fk3a, eg3a) = match reader.external_write_token() { Some(t) => t; None => panic("token3a") }
+  fw_assert(reader.external_unchanged(fk3a, eg3a), "case 3a token valid before overlap")
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) > 0L, "wal non-empty before case 3a")
+  let pre_stamp_3a = sqlite_ffi::file_stamp(db_path)
+  fw_assert(pre_stamp_3a is Some(_), "case 3a pre_stamp readable")
+  let hold3a = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open hold3a: " + e.message)
+  }
+  fw_assert(hold3a.exec("BEGIN IMMEDIATE;").is_ok(), "hold3a lock")
+  let seq3a = sql_db::file_stamp_commit_seq()
+  let w2_dup_3a = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let w2 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic("w2 3a: " + e.message) }
+      match w2.run("INSERT INTO items (id, body) VALUES (1, 'dup')", []) {
+        Ok(_) => w2_dup_3a.store(0)
+        Err(e) => w2_dup_3a.store(if (e.code & 0xFF) == 19 { 1 } else { 0 })
+      }
+      w2.close()
+    })
+    let deadline = clock_monotonic_us() + 5000000L
+    while sql_db::file_stamp_commit_seq() < seq3a + 1 && clock_monotonic_us() < deadline { () }
+    fw_assert(sql_db::file_stamp_commit_seq() >= seq3a + 1, "writer entered commit wave 3a")
+    fw_assert(ckpt_db.exec("PRAGMA schema_version;").is_ok(), "case 3a schema_version probe ok")
+    match wal_checkpoint_if_over_cap(ckpt_db, dir, cap=1L, temp_busy_ms=20) {
+      Ok(_) => panic("case 3a busy truncate must not report Ok")
+      Err(msg) => fw_assert(msg.contains("wal checkpoint incomplete: rc=5 "), "case 3a expected SQLITE_BUSY (5), got: " + msg)
+    }
+    fw_assert(hold3a.exec("COMMIT;").is_ok(), "release hold3a")
+  })
+  hold3a.close()
+  fw_assert(w2_dup_3a.load() == 1, "case 3a w2 failed with SQLITE_CONSTRAINT")
+  fw_assert(sqlite_ffi::file_stamp(db_path) == pre_stamp_3a, "case 3a live 256-bit stamp unchanged")
+  fw_assert(!reader.external_unchanged(fk3a, eg3a), "case 3a truncate-first overlap must fail closed")
+
+  // Case 3b: Single with_tracked_wal_truncate bracket on a child-thread SQLite handle (strict
+  // thread affinity) hits real SQLITE_BUSY, holds in_flight while w2 enters and exits first,
+  // then exits last -> must fail closed and bump ext_gen.
+  let (fk3b, eg3b) = match reader.external_write_token() { Some(t) => t; None => panic("token3b") }
+  fw_assert(reader.external_unchanged(fk3b, eg3b), "case 3b token valid before overlap")
+  match writer.run("UPDATE items SET body = 'seed-overlap-3b' WHERE id = 2", []) {
+    Ok(_) => ()
+    Err(e) => panic("seed overlap 3b: " + e.message)
+  }
+  fw_assert(wal_file_size(wal_path).unwrap_or(0L) > 0L, "wal non-empty before case 3b")
+  let hold3b = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open hold3b: " + e.message)
+  }
+  fw_assert(hold3b.exec("BEGIN IMMEDIATE;").is_ok(), "hold3b lock")
+  let ckpt_ran_3b = AtomicInt::new(0)
+  let writer_done_3b = AtomicInt::new(0)
+  let w2_ok_3b = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let ckpt_db_3b = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+        Ok(d) => d
+        Err(e) => panic("open ckpt_db_3b: " + e.message)
+      }
+      sql_db::with_tracked_wal_truncate(db_path, fn() -> Unit {
+        fw_assert(ckpt_db_3b.exec("PRAGMA schema_version;").is_ok(), "case 3b schema_version probe ok")
+        let res = ckpt_db_3b.wal_checkpoint_hard(sqlite_ffi::CKPT_TRUNCATE, 20)
+        fw_assert((res.rc & 0xFF) == 5, "case 3b expected SQLITE_BUSY (5), got rc=" + res.rc.to_string())
+        ckpt_ran_3b.store(1)
+        let wait_end = clock_monotonic_us() + 5000000L
+        while writer_done_3b.load() == 0 && clock_monotonic_us() < wait_end { () }
+        fw_assert(writer_done_3b.load() == 1, "writer exited before truncate bracket exited")
+      })
+      ckpt_db_3b.close()
+    })
+    let dl1 = clock_monotonic_us() + 5000000L
+    while ckpt_ran_3b.load() == 0 && clock_monotonic_us() < dl1 { () }
+    fw_assert(ckpt_ran_3b.load() == 1, "real wal_checkpoint_hard ran inside single bracket")
+    let seq3b = sql_db::file_stamp_commit_seq()
+    spawn(s, fn() -> Unit {
+      let w2 = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => panic("w2 3b: " + e.message) }
+      match w2.run("UPDATE items SET body = 'concurrent-3b' WHERE id = 2", []) {
+        Ok(1) => w2_ok_3b.store(1)
+        _ => w2_ok_3b.store(0)
+      }
+      w2.close()
+      writer_done_3b.store(1)
+    })
+    let dl2 = clock_monotonic_us() + 5000000L
+    while sql_db::file_stamp_commit_seq() < seq3b + 1 && clock_monotonic_us() < dl2 { () }
+    fw_assert(sql_db::file_stamp_commit_seq() >= seq3b + 1, "writer entered commit wave 3b")
+    fw_assert(hold3b.exec("COMMIT;").is_ok(), "release hold3b")
+  })
+  hold3b.close()
+  fw_assert(w2_ok_3b.load() == 1, "case 3b w2 updated exactly 1 row")
+  fw_assert(!reader.external_unchanged(fk3b, eg3b), "case 3b writer-first overlap must fail closed")
+
+  ckpt_db.close()
+  reader.close()
+  writer.close()
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::unlink(wal_path)
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
 // The static STORAGE_MANIFEST coverage source guard lives in zero-dependency `host_static_guards/src/upkeep_source_guards_test.pion`.

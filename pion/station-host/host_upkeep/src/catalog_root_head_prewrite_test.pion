@@ -1,0 +1,733 @@
+// Prewritten C1 root and head object tests across ByoS3 and CloudBroker:
+// verifies 1-RTT steady-state live_publish_commit, stepped partial-claim branch,
+// contention fallback, sweep/expiry rejection with anti-key-collision proof,
+// uncertain fence failure vs pre-commit cleanup, and delete_batch/compact parity.
+import "crypto"
+import "host_runtime"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn rhp_sources(rig : LpuRig) -> (Array[String]) -> Result[Map[String, String], String] {
+  fn(hashes) {
+    let found : Map[String, String] = Map::new()
+    for h in hashes { if rig.paths.contains(h) { found.set(h, rig.paths[h]) } }
+    Ok(found)
+  }
+}
+
+fn rhp_snapshot_keys(objs : Map[String, Bytes]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for k in objs.keys() { out.set(k, true) }
+  out
+}
+
+fn rhp_assert_no_idx_head_orphans(
+  cat : Catalog,
+  objs : Map[String, Bytes],
+  label : String,
+  baseline : Map[String, Bool] = Map::new(),
+) -> Unit {
+  let held_idx : Map[String, Bool] = Map::new()
+  match cat.state {
+    Some(s) => match s.root { Some(r) => held_idx.set(cat.path(r), true); None => () }
+    None => ()
+  }
+  for p in cat.pages.keys() { held_idx.set(cat.path(cat.pages[p]), true) }
+  let held_heads : Map[String, Bool] = Map::new()
+  for pair in live_ok(cat.entries("h:")) {
+    if pair.1 != "-" { held_heads.set(pair.1, true) }
+  }
+  let idx_pfx = cat.base + "/idx/"
+  let head_pfx = cat.base + "/objects/head/"
+  for k in objs.keys() {
+    if baseline.contains(k) { continue }
+    if k.starts_with(idx_pfx) {
+      debug_assert(held_idx.contains(k), label + ": orphan idx object " + k)
+    } else if k.starts_with(head_pfx) {
+      debug_assert(held_heads.contains(k), label + ": orphan head object " + k)
+    }
+  }
+}
+
+fn rhp_seed_split_no_logs(rig : LpuRig) -> Unit {
+  let (old_files, _) = w8b_bucket_chunks(rig, "nl-old", 2)
+  let init_head = w8b_make_head(1L, old_files, [])
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let level = lpu_level(rig.target, base_send)
+  debug_assert(live_ok(lpu_publish(level, rig, init_head)) == 0, "no-log initial publish")
+  let cat = lpu_open(level.client)
+  let orig_page = live_ok(cat.page(""))
+  let groups : Map[String, Map[String, String]] = Map::new()
+  for k in orig_page.keys() {
+    let r = catalog_route(k)
+    let p = if r.starts_with("A") { "A" } else { r.slice(0, 2) }
+    let m = groups.get(p).unwrap_or(Map::new())
+    m.set(k, orig_page[k])
+    groups.set(p, m)
+  }
+  match cat.pages.get("") { Some(id) => cat.retired.set(cat.path(id), true); None => () }
+  cat.remove_page("")
+  cat.loaded.clear()
+  for p in groups.keys() {
+    let pid = live_ok(cat.write_page("P1", live_ok(catalog_pack_page(catalog_encode("P1", groups[p])))))
+    cat.set_page(p, pid)
+  }
+  cat.root_dirty = true
+  live_ok(cat.commit([], 1700000000000L))
+}
+
+struct RhpLockCounts {
+  mut head_put : Int
+  mut idx_put : Int
+  mut delete_op : Int
+  mut fence_put : Int
+  mut other_rtt : Int
+}
+
+fn RhpLockCounts::new() -> RhpLockCounts {
+  RhpLockCounts::{ head_put: 0, idx_put: 0, delete_op: 0, fence_put: 0, other_rtt: 0 }
+}
+
+fn RhpLockCounts::reset(self : RhpLockCounts) -> Unit {
+  self.head_put = 0
+  self.idx_put = 0
+  self.delete_op = 0
+  self.fence_put = 0
+  self.other_rtt = 0
+}
+
+fn rhp_wrap_broker_sink(
+  inner : station_replica::ReplicaSink,
+  counts : RhpLockCounts,
+  track : () -> Bool,
+) -> station_replica::ReplicaSink {
+  let note_put = fn(k : String) -> Unit {
+    if !track() { return }
+    if k.contains("/objects/head/") { counts.head_put += 1 }
+    else if w8b_is_idx_enc(k) { counts.idx_put += 1 }
+    else { counts.other_rtt += 1 }
+  }
+  station_replica::ReplicaSink::{
+    ..inner,
+    get_versioned: fn(k, max_b) {
+      if track() { counts.other_rtt += 1 }
+      (inner.get_versioned)(k, max_b)
+    },
+    get_range: fn(k, off, len, etag) {
+      if track() { counts.other_rtt += 1 }
+      (inner.get_range)(k, off, len, etag)
+    },
+    head_version: fn(k, etag) {
+      if track() { counts.other_rtt += 1 }
+      (inner.head_version)(k, etag)
+    },
+    head_object: fn(k) {
+      if track() { counts.other_rtt += 1 }
+      (inner.head_object)(k)
+    },
+    list_prefix: fn(p, delim, tok) {
+      if track() { counts.other_rtt += 1 }
+      (inner.list_prefix)(p, delim, tok)
+    },
+    put_immutable: fn(k, body) {
+      note_put(k)
+      (inner.put_immutable)(k, body)
+    },
+    put_control: fn(k, body) {
+      note_put(k)
+      (inner.put_control)(k, body)
+    },
+    put_conditional: fn(k, body, etag) {
+      note_put(k)
+      (inner.put_conditional)(k, body, etag)
+    },
+    publish_fence: fn(req) {
+      if track() { counts.fence_put += 1 }
+      (inner.publish_fence)(req)
+    },
+    delete_retired: fn(req) {
+      if track() { counts.delete_op += 1 }
+      (inner.delete_retired)(req)
+    },
+  }
+}
+
+fn rhp_seed_split_broker(
+  rig : LpuRig,
+  sink : station_replica::ReplicaSink,
+  poison_client : station_replica::S3Client,
+  mk_access : () -> CatalogAccess,
+) -> Unit {
+  let (old_files, _) = w8b_bucket_chunks(rig, "brk-old", 2)
+  let init_head = w8b_make_head(1L, old_files, [S3_BATCH])
+  let raw_key = match crypto::hex_to_bytes(sink.encryption_key) { Some(b) => b; None => panic("bad key") }
+  let level = S3Level::{
+    client: poison_client,
+    key: raw_key,
+    base: station_replica::s3_known_base(sink.prefix, raw_key, "w1", ORIGIN),
+    stop: host_runtime::CancelToken::new(),
+    sink: Some(sink),
+  }
+  let got = live_publish(level, rig.root, init_head, fn() { Catalog::open(poison_client, "w1", ORIGIN, Some(mk_access()), sink=Some(sink)) }, rhp_sources(rig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () })
+  match got { Ok(0) => (); Ok(n) => panic("broker seed publish missing=" + n.to_string()); Err(e) => panic("broker seed publish failed: " + e) }
+  let cat = live_ok(Catalog::open(poison_client, "w1", ORIGIN, Some(mk_access()), sink=Some(sink)))
+  let orig_page = live_ok(cat.page(""))
+  let groups : Map[String, Map[String, String]] = Map::new()
+  for k in orig_page.keys() {
+    let r = catalog_route(k)
+    let p = if r.starts_with("A") { "A" } else { r.slice(0, 2) }
+    let m = groups.get(p).unwrap_or(Map::new())
+    m.set(k, orig_page[k])
+    groups.set(p, m)
+  }
+  cat.remove_page("")
+  cat.loaded.clear()
+  for p in groups.keys() {
+    let pid = live_ok(cat.write_page("P1", live_ok(catalog_pack_page(catalog_encode("P1", groups[p])))))
+    cat.set_page(p, pid)
+  }
+  cat.root_dirty = true
+  live_ok(cat.commit([], 1700000000000L))
+  let check_cat = live_ok(Catalog::open(poison_client, "w1", ORIGIN, Some(mk_access()), sink=Some(sink)))
+  debug_assert(check_cat.pages.length() >= 16, "broker split into 16 B leaves")
+}
+
+test "rhp: steady-state live_publish (ByoS3 + CloudBroker) N=4 rounds use 1 locked RTT" (w : World) {
+  station_sys::set_world(w)
+  // Part A: ByoS3 N=4 consecutive rounds.
+  let rig = LpuRig::new("rhp-steady-s3")
+  let (_, _) = w8b_seed_split_live_16(rig)
+  let baseline_s3 = rhp_snapshot_keys(rig.bucket.objects_in(rig.target.bucket))
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let counts = RhpLockCounts::new()
+  let mut phase1_done = false
+  let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig.target.bucket, url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) { phase1_done = true }
+    if phase1_done && catalog_write_locks_held() > 0 {
+      if method == "PUT" && key.contains("/objects/head/") { counts.head_put += 1 }
+      else if method == "PUT" && w8b_is_idx_enc(key) { counts.idx_put += 1 }
+      else if method == "PUT" && key.ends_with("/fence.enc") { counts.fence_put += 1 }
+      else if method == "DELETE" || url.contains("?delete") { counts.delete_op += 1 }
+      else { counts.other_rtt += 1 }
+    }
+    base_send(method, url, h, body)
+  }
+  let level = lpu_level(rig.target, send)
+  // One warm-up publish primes sink capability probe and confirms prior split commit's deferred delete.
+  let (warm_files, _) = w8b_bucket_chunks(rig, "s3-warm", 1)
+  let warm_head = w8b_make_head(2L, warm_files, [S3_BATCH])
+  debug_assert(live_ok(lpu_publish(level, rig, warm_head)) == 0, "ByoS3 warm-up failed")
+  let mut last_cat : Option[Catalog] = None
+  let mut last_head = warm_head
+  for r in 1..<5 {
+    counts.reset()
+    phase1_done = false
+    let (files, _) = w8b_bucket_chunks(rig, "s3-r" + r.to_string(), 1)
+    let next = w8b_make_head((r + 2).to_int64(), files, [S3_BATCH])
+    let got = live_publish(level, rig.root, next, fn() {
+      let c = lpu_open(level.client)
+      last_cat = Some(c)
+      Ok(c)
+    }, rhp_sources(rig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () })
+    debug_assert(got == Ok(0), "ByoS3 round " + r.to_string() + " failed")
+    let cat = match last_cat { Some(c) => c; None => panic("no cat") }
+    debug_assert(cat.last_stats.pw_root == "hit", "ByoS3 r" + r.to_string() + " pw_root=" + cat.last_stats.pw_root)
+    debug_assert(cat.commit_detail().contains("pw_root=hit"), "commit_detail missing pw_root=hit")
+    debug_assert(counts.head_put == 0 && counts.idx_put == 0 && counts.delete_op == 0 && counts.other_rtt == 0 && counts.fence_put == 1,
+      "ByoS3 r" + r.to_string() + " expected 1 locked fence RTT only: head=" + counts.head_put.to_string() +
+      " idx=" + counts.idx_put.to_string() + " del=" + counts.delete_op.to_string() +
+      " fence=" + counts.fence_put.to_string() + " other=" + counts.other_rtt.to_string())
+    last_head = next
+  }
+  lpu_verify_all(lpu_level(rig.target, base_send).client, last_head)
+  rhp_assert_no_idx_head_orphans(lpu_open(lpu_level(rig.target, base_send).client), rig.bucket.objects_in(rig.target.bucket), "byos3-n4", baseline=baseline_s3)
+  brd_rm_rf(rig.root)
+
+  // Part B: CloudBroker N=4 consecutive rounds (distinct encryption key from ORIGIN so Broker leak guard allows headers).
+  let brig = LpuRig::new("rhp-steady-brk")
+  let brk_key_hex = "2222222222222222222222222222222222222222222222222222222222222222"
+  let target = ca_backup_cfg(true, true, 15, "kept").s3[0]
+  let poison = station_replica::S3Client::new(target, fn() { 1700000000000L }, fn(_m, _u, _h, _b) { Err("no direct S3 in Broker mode") })
+  let (broker, objs, _, assert_clean) = cb_make_broker("rhp-broker-domain", target.prefix, brk_key_hex, fn() { 1700000000000L })
+  let mut pinned : Option[station_replica::FencePin] = None
+  let mk_access = fn() -> CatalogAccess {
+    CatalogAccess::{ owner: ORIGIN, formerly: false, pin: pinned, check: fn() { Ok(()) }, save: fn(p, _c) { pinned = Some(p); Ok(()) }, replay: empty_catalog_replay }
+  }
+  let bcounts = RhpLockCounts::new()
+  let mut b_p1_done = false
+  let base_sink = broker.to_sink()
+  let sink = rhp_wrap_broker_sink(base_sink, bcounts, fn() { b_p1_done && catalog_write_locks_held() > 0 })
+  rhp_seed_split_broker(brig, base_sink, poison, mk_access)
+  let baseline_brk = rhp_snapshot_keys(objs)
+  let raw_key = match crypto::hex_to_bytes(sink.encryption_key) { Some(b) => b; None => panic("bad key") }
+  let blevel = S3Level::{
+    client: poison, key: raw_key,
+    base: station_replica::s3_known_base(sink.prefix, raw_key, "w1", ORIGIN),
+    stop: host_runtime::CancelToken::new(), sink: Some(sink),
+  }
+  // Wrap put_control on a separate prewrite-aware sink so `b_p1_done` flips on unlocked C1 PUT.
+  let p2_sink = station_replica::ReplicaSink::{
+    ..sink,
+    put_control: fn(k, body) {
+      if catalog_write_locks_held() == 0 && w8b_is_idx_enc(k) { b_p1_done = true }
+      if b_p1_done && catalog_write_locks_held() > 0 {
+        if k.contains("/objects/head/") { bcounts.head_put += 1 }
+        else if w8b_is_idx_enc(k) { bcounts.idx_put += 1 }
+        else { bcounts.other_rtt += 1 }
+      }
+      (base_sink.put_control)(k, body)
+    },
+  }
+  let blevel2 = S3Level::{ ..blevel, sink: Some(p2_sink) }
+  let (bwarm_files, _) = w8b_bucket_chunks(brig, "brk-warm", 1)
+  let bwarm_head = w8b_make_head(2L, bwarm_files, [S3_BATCH])
+  debug_assert(live_publish(blevel2, brig.root, bwarm_head, fn() { Catalog::open(poison, "w1", ORIGIN, Some(mk_access()), sink=Some(p2_sink)) }, rhp_sources(brig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () }) == Ok(0), "Broker warm-up failed")
+  let mut brk_last_head = bwarm_head
+  for r in 1..<5 {
+    bcounts.reset()
+    b_p1_done = false
+    let (files, _) = w8b_bucket_chunks(brig, "brk-r" + r.to_string(), 1)
+    let next = w8b_make_head((r + 2).to_int64(), files, [S3_BATCH])
+    let mut bcat : Option[Catalog] = None
+    let got = live_publish(blevel2, brig.root, next, fn() {
+      let c = Catalog::open(poison, "w1", ORIGIN, Some(mk_access()), sink=Some(p2_sink))?
+      bcat = Some(c)
+      Ok(c)
+    }, rhp_sources(brig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () })
+    debug_assert(got == Ok(0), "Broker r" + r.to_string() + " failed")
+    let c = match bcat { Some(v) => v; None => panic("no bcat") }
+    debug_assert(c.last_stats.pw_root == "hit", "Broker r" + r.to_string() + " pw_root=" + c.last_stats.pw_root)
+    debug_assert(bcounts.head_put == 0 && bcounts.idx_put == 0 && bcounts.delete_op == 0 && bcounts.other_rtt == 0 && bcounts.fence_put == 1,
+      "Broker r" + r.to_string() + " expected 1 locked fence RTT only: head=" + bcounts.head_put.to_string() +
+      " idx=" + bcounts.idx_put.to_string() + " del=" + bcounts.delete_op.to_string() +
+      " fence=" + bcounts.fence_put.to_string() + " other=" + bcounts.other_rtt.to_string())
+    brk_last_head = next
+  }
+  let (bview, bheld) = live_ok(live_restore(poison, "w1", ORIGIN, GEN, sink=Some(base_sink)))
+  debug_assert(!bheld.head.partial && bheld.head.to == brk_last_head.to, "Broker restore head matches")
+  for h in brk_last_head.files.keys() {
+    debug_assert(crypto::sha256_hex(live_ok(bview.read(bheld, "", h)).unwrap_or(Bytes::new(0))) == h, "Broker file body")
+  }
+  let vcat = live_ok(Catalog::open(poison, "w1", ORIGIN, Some(mk_access()), sink=Some(base_sink)))
+  rhp_assert_no_idx_head_orphans(vcat, objs, "broker-n4", baseline=baseline_brk)
+  assert_clean()
+  debug_assert(catalog_write_locks_held() == 0, "no lock leaked")
+  brd_rm_rf(brig.root)
+}
+
+test "rhp: stepped && !old.head.partial branch adopts prewritten head and C1 root" (w : World) {
+  station_sys::set_world(w)
+  let rig = LpuRig::new("rhp-stepped")
+  let (_, _) = w8b_seed_split_live_16(rig)
+  let baseline = rhp_snapshot_keys(rig.bucket.objects_in(rig.target.bucket))
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let mut p1_done = false
+  let mut locked_head_puts = 0
+  let mut locked_idx_puts = 0
+  let mut locked_fence_puts = 0
+  let mut locked_del_ops = 0
+  let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig.target.bucket, url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) { p1_done = true }
+    if p1_done && catalog_write_locks_held() > 0 {
+      if method == "PUT" && key.contains("/objects/head/") { locked_head_puts += 1 }
+      else if method == "PUT" && w8b_is_idx_enc(key) { locked_idx_puts += 1 }
+      else if method == "PUT" && key.ends_with("/fence.enc") { locked_fence_puts += 1 }
+      else if method == "DELETE" || url.contains("?delete") { locked_del_ops += 1 }
+    }
+    base_send(method, url, h, body)
+  }
+  let level = lpu_level(rig.target, send)
+  // One warm-up publish primes capability probe and confirms prior split commit's deferred delete.
+  let (warm_files, _) = w8b_bucket_chunks(rig, "step-warm", 1)
+  debug_assert(live_ok(lpu_publish(level, rig, w8b_make_head(2L, warm_files, [S3_BATCH]))) == 0, "stepped warm-up failed")
+  p1_done = false
+  locked_head_puts = 0
+  locked_idx_puts = 0
+  locked_fence_puts = 0
+  locked_del_ops = 0
+  let step_files = rig.parts("rhp-step-", 2, small=true)
+  let next = w8b_make_head(3L, step_files, [S3_BATCH])
+  let cats : Array[Catalog] = []
+  let got = live_publish(level, rig.root, next, fn() {
+    p1_done = false
+    let c = lpu_open(level.client)
+    cats.push(c)
+    Ok(c)
+  }, rhp_sources(rig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () }, step_ms=3600000L, step_staged=1L)
+  debug_assert(got == Ok(0), "stepped live_publish succeeded")
+  debug_assert(cats.length() >= 2, "expected stepped multi-pass publish, passes=" + cats.length().to_string())
+  let mut root_hits = 0
+  for c in cats { if c.last_stats.pw_root == "hit" { root_hits += 1 } }
+  debug_assert(root_hits >= 2, "expected pw_root=hit on stepped and final passes, got " + root_hits.to_string())
+  debug_assert(locked_head_puts == 0 && locked_idx_puts == 0 && locked_del_ops == 0 && locked_fence_puts >= 2,
+    "stepped branch locked RTTs: head=" + locked_head_puts.to_string() + " idx=" + locked_idx_puts.to_string() +
+    " del=" + locked_del_ops.to_string() + " fence=" + locked_fence_puts.to_string())
+  lpu_verify_all(lpu_level(rig.target, base_send).client, next)
+  rhp_assert_no_idx_head_orphans(lpu_open(lpu_level(rig.target, base_send).client), rig.bucket.objects_in(rig.target.bucket), "stepped", baseline=baseline)
+  brd_rm_rf(rig.root)
+}
+
+test "rhp: contended live_publish rejects prewritten C1 root and deletes unadopted C1" (w : World) {
+  station_sys::set_world(w)
+  let rig = LpuRig::new("rhp-contend-root")
+  let (_, _) = w8b_seed_split_live_16(rig)
+  let baseline = rhp_snapshot_keys(rig.bucket.objects_in(rig.target.bucket))
+  let (files, _) = w8b_bucket_chunks(rig, "cr", 1)
+  let next = w8b_make_head(2L, files, [S3_BATCH])
+  let base_send = rig.bucket.send(rig.target.bucket)
+  let plain_client = lpu_level(rig.target, base_send).client
+  let mut injected = false
+  let mut pw_root_key = ""
+  let mut unlocked_idx_n = 0
+  let mut locked_idx_puts = 0
+  let mut race_key = ""
+  let race_val = crypto::sha256_hex("root-race".to_bytes())
+  let mut last_cat : Option[Catalog] = None
+  let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig.target.bucket, url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      unlocked_idx_n += 1
+      let resp = base_send(method, url, h, body)
+      if !injected && unlocked_idx_n == 17 {
+        injected = true
+        pw_root_key = key
+        let other = lpu_open(plain_client)
+        let mut rn = 0
+        while race_key == "" {
+          let cand = "m:" + crypto::sha256_hex(("rhp-race-" + rn.to_string()).to_bytes()).slice(0, 32)
+          rn += 1
+          if catalog_route(cand).starts_with("A") { race_key = cand }
+        }
+        live_ok(other.set(race_key, Some(race_val)))
+        live_ok(other.commit([], 1700000000001L))
+      }
+      return resp
+    }
+    if injected && catalog_write_locks_held() > 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      locked_idx_puts += 1
+    }
+    base_send(method, url, h, body)
+  }
+  let level = lpu_level(rig.target, send)
+  let got = live_publish(level, rig.root, next, fn() {
+    let c = lpu_open(level.client)
+    last_cat = Some(c)
+    Ok(c)
+  }, rhp_sources(rig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () })
+  debug_assert(got == Ok(0) && injected && pw_root_key != "", "contended publish ran")
+  let cat = match last_cat { Some(c) => c; None => panic("no cat") }
+  debug_assert(cat.last_stats.pw_root == "miss", "expected pw_root=miss on contention, got " + cat.commit_detail())
+  debug_assert(locked_idx_puts == 1, "expected 1 fallback C1 PUT under lock, got " + locked_idx_puts.to_string())
+  let objs = rig.bucket.objects_in(rig.target.bucket)
+  debug_assert(!objs.contains(pw_root_key), "unadopted prewritten C1 root leaked: " + pw_root_key)
+  let vcat = lpu_open(plain_client)
+  debug_assert(live_ok(vcat.get(race_key)) == Some(race_val), "concurrent write survived")
+  lpu_verify_all(plain_client, next)
+  rhp_assert_no_idx_head_orphans(vcat, objs, "contend-root", baseline=baseline)
+  brd_rm_rf(rig.root)
+}
+
+test "rhp: sweep and expiry reject prewritten head and root without key collision" (w : World) {
+  station_sys::set_world(w)
+  // Run both subcases: 0 = concurrent sweep epoch bump, 1 = clock aged >= LIVE_SWEEP_VERIFY_MS.
+  for mode in 0..<2 {
+    let label = if mode == 0 { "sweep" } else { "expiry" }
+    let rig = LpuRig::new("rhp-" + label)
+    rhp_seed_split_no_logs(rig)
+    let (files, _) = w8b_bucket_chunks(rig, label, 1)
+    let next = w8b_make_head(2L, files, [])
+    let base_send = rig.bucket.send(rig.target.bucket)
+    let now_ref : Array[Int64] = [1700000000000L]
+    let mut pw_head_key = ""
+    let mut pw_root_key = ""
+    let mut fb_head_key = ""
+    let mut unlocked_idx_n = 0
+    let mut triggered = false
+    let mut locked_head_puts = 0
+    let mut locked_idx_puts = 0
+    let mut last_cat : Option[Catalog] = None
+    let send = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      let key = dcu_url_key(rig.target.bucket, url)
+      if catalog_write_locks_held() == 0 && method == "PUT" && key.contains("/objects/head/") {
+        pw_head_key = key
+      }
+      if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
+        unlocked_idx_n += 1
+        let resp = base_send(method, url, h, body)
+        if !triggered && unlocked_idx_n == 17 {
+          triggered = true
+          pw_root_key = key
+          if mode == 0 { catalog_note_sweep(rig.target, "w1", ORIGIN) }
+          else { now_ref[0] = now_ref[0] + LIVE_SWEEP_VERIFY_MS }
+        }
+        return resp
+      }
+      if triggered && catalog_write_locks_held() > 0 {
+        if method == "PUT" && key.contains("/objects/head/") {
+          locked_head_puts += 1
+          fb_head_key = key
+        }
+        if method == "PUT" && w8b_is_idx_enc(key) { locked_idx_puts += 1 }
+      }
+      base_send(method, url, h, body)
+    }
+    let client = station_replica::S3Client::new(rig.target, fn() { now_ref[0] }, send)
+    let raw_key = live_ok(ca_key_bytes(rig.target))
+    let level = S3Level::{
+      client: client, key: raw_key,
+      base: station_replica::s3_known_base(rig.target.prefix, raw_key, "w1", ORIGIN),
+      stop: host_runtime::CancelToken::new(), sink: None,
+    }
+    let got = live_publish(level, rig.root, next, fn() {
+      let c = lpu_open(client)
+      last_cat = Some(c)
+      Ok(c)
+    }, rhp_sources(rig), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () })
+    debug_assert(got == Ok(0) && triggered, label + " publish succeeded")
+    debug_assert(pw_head_key != "" && pw_root_key != "" && fb_head_key != "", label + " keys captured")
+    debug_assert(fb_head_key != pw_head_key, label + ": fallback head key collided with prewritten head key")
+    let cat = match last_cat { Some(c) => c; None => panic("no cat") }
+    debug_assert(cat.last_stats.pw_root == "none", label + " expected filtered pw_root=none, got " + cat.commit_detail())
+    debug_assert(cat.last_stats.pw_hit == 0 && cat.last_stats.pw_miss == 16, label + " expected pw_hit=0 pw_miss=16, got " + cat.commit_detail())
+    debug_assert(locked_head_puts == 1 && locked_idx_puts >= 1,
+      label + " expected locked head=1 idx>=1, got head=" + locked_head_puts.to_string() + " idx=" + locked_idx_puts.to_string())
+    let objs = rig.bucket.objects_in(rig.target.bucket)
+    debug_assert(!objs.contains(pw_head_key), label + ": rejected pw_head leaked")
+    debug_assert(!objs.contains(pw_root_key), label + ": rejected pw_root leaked")
+    debug_assert(objs.contains(fb_head_key), label + ": committed fallback head missing")
+    lpu_verify_all(lpu_level(rig.target, base_send).client, next)
+    rhp_assert_no_idx_head_orphans(lpu_open(lpu_level(rig.target, base_send).client), objs, label)
+    brd_rm_rf(rig.root)
+  }
+}
+
+test "rhp: uncertain fence.commit keeps adopted head and root while pre-commit error deletes all" (w : World) {
+  station_sys::set_world(w)
+  // Subcase A: uncertain fence.commit (S3 persisted fence.enc, response lost).
+  let rig_u = LpuRig::new("rhp-uncertain")
+  let (_, _) = w8b_seed_split_live_16(rig_u)
+  let (u_files, _) = w8b_bucket_chunks(rig_u, "unc", 1)
+  let u_head = w8b_make_head(2L, u_files, [S3_BATCH])
+  let base_u = rig_u.bucket.send(rig_u.target.bucket)
+  let mut u_pw_head = ""
+  let mut u_pw_root = ""
+  let mut u_idx_n = 0
+  let mut fence_dropped = false
+  let send_u = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig_u.target.bucket, url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && key.contains("/objects/head/") { u_pw_head = key }
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      u_idx_n += 1
+      if u_idx_n == 17 { u_pw_root = key }
+    }
+    if catalog_write_locks_held() > 0 && method == "PUT" && key.ends_with("/fence.enc") && !fence_dropped {
+      fence_dropped = true
+      let _ = base_u(method, url, h, body)
+      return Err("simulated lost fence response")
+    }
+    base_u(method, url, h, body)
+  }
+  let level_u = lpu_level(rig_u.target, send_u)
+  debug_assert(lpu_publish(level_u, rig_u, u_head).is_err() && fence_dropped, "uncertain fence returned Err")
+  debug_assert(u_pw_head != "" && u_pw_root != "", "captured adopted head and root")
+  let objs_u = rig_u.bucket.objects_in(rig_u.target.bucket)
+  debug_assert(objs_u.contains(u_pw_head), "uncertain fence must keep adopted pw_head")
+  debug_assert(objs_u.contains(u_pw_root), "uncertain fence must keep adopted pw_root")
+  lpu_verify_all(lpu_level(rig_u.target, base_u).client, u_head)
+  brd_rm_rf(rig_u.root)
+
+  // Subcase B: pre-commit failure via access.check before fence.commit deletes pw_head, pw_root, and all P1 leaves.
+  let rig_p = LpuRig::new("rhp-precommit-err")
+  let (_, _) = w8b_seed_split_live_16(rig_p)
+  let baseline_p = rhp_snapshot_keys(rig_p.bucket.objects_in(rig_p.target.bucket))
+  let (p_files, _) = w8b_bucket_chunks(rig_p, "pce", 1)
+  let p_head = w8b_make_head(2L, p_files, [S3_BATCH])
+  let base_p = rig_p.bucket.send(rig_p.target.bucket)
+  let mut p_pw_head = ""
+  let p_pw_idx : Array[String] = []
+  let mut p_saw_root = false
+  let send_p = fn(method : String, url : String, h : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+    let key = dcu_url_key(rig_p.target.bucket, url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && key.contains("/objects/head/") { p_pw_head = key }
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      p_pw_idx.push(key)
+      if p_pw_idx.length() == 17 { p_saw_root = true }
+    }
+    base_p(method, url, h, body)
+  }
+  let level_p = lpu_level(rig_p.target, send_p)
+  let open_fail = fn() -> Result[Catalog, String] {
+    let access = CatalogAccess::{
+      owner: ORIGIN, formerly: false, pin: None,
+      check: fn() {
+        if p_saw_root && catalog_write_locks_held() > 0 { return Err("simulated pre-commit check abort") }
+        Ok(())
+      },
+      save: fn(_, _) { Ok(()) },
+      replay: empty_catalog_replay,
+    }
+    Catalog::open(level_p.client, "w1", ORIGIN, Some(access))
+  }
+  let res_p = live_publish(level_p, rig_p.root, p_head, open_fail, rhp_sources(rig_p), fn(_) { () }, false, fn(_) { () }, None, "", fn(_) { () })
+  debug_assert(res_p.is_err() && p_saw_root && p_pw_head != "", "pre-commit abort ran")
+  debug_assert(p_pw_idx.length() == 17, "expected 16 P1 leaves + 1 C1 root prewritten, got " + p_pw_idx.length().to_string())
+  let objs_p = rig_p.bucket.objects_in(rig_p.target.bucket)
+  debug_assert(!objs_p.contains(p_pw_head), "pre-commit failure leaked pw_head")
+  for p in p_pw_idx { debug_assert(!objs_p.contains(p), "pre-commit failure leaked idx object: " + p) }
+  let prior_view = live_ok(live_restore(lpu_level(rig_p.target, base_p).client, "w1", ORIGIN, GEN))
+  debug_assert(prior_view.1.head.to == 1L, "prior head intact after pre-commit abort")
+  rhp_assert_no_idx_head_orphans(lpu_open(lpu_level(rig_p.target, base_p).client), objs_p, "precommit-err", baseline=baseline_p)
+  brd_rm_rf(rig_p.root)
+}
+
+test "rhp: delete_batch and compact steady-state hit pw_root and contended fallback cleans unadopted root" (w : World) {
+  station_sys::set_world(w)
+  // 1) delete_batch steady-state.
+  let rig1 = CaRig::new()
+  let (t1, _, _, _, _, _, _) = dcu_seed_split_fixture(rig1, true, false)
+  let base_objs1 = rhp_snapshot_keys(rig1.bucket.objects)
+  let r1 = ca_receipt(rig1, "s1")
+  cb_run(rig1.db, "DELETE FROM cloud_archives WHERE conversation_key='s1'")
+  live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(
+    rig1.db, t1.id, "ws", CA_ORIGIN, "s1", r1.archive_id, r1.manifest_key,
+    r1.manifest_sha256, "", "[]", rig1.now_ref[0], target_scope=delete_target_scope(t1),
+  )))
+  let mut d_pw_total = 0
+  let mut d_locked_idx = 0
+  let d_pw_keys : Array[String] = []
+  let base1 = rig1.bucket.send("kept")
+  let c1 = esu_cloud_with_hooks(rig1, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && w8b_is_idx_enc(key) {
+      if catalog_write_locks_held() == 0 { d_pw_total += 1; d_pw_keys.push(key) }
+      else { d_locked_idx += 1 }
+    }
+    base1(method, url, headers, body)
+  }, fn() {})
+  ca_round_must(live_ok(c1.drain_delete_queue(rig1.db)) == 1, "delete_batch steady drained s1")
+  ca_round_must(d_pw_total >= 2, "delete_batch prewrote leaves + C1 root")
+  ca_round_must(d_locked_idx == 0, "delete_batch steady locked /idx/ PUTs must be 0, got " + d_locked_idx.to_string())
+  let vc1 = live_ok(rig1.cloud().catalog(rig1.db, t1, "ws", CA_ORIGIN))
+  let root1 = vc1.path(match vc1.state { Some(s) => s.root.unwrap_or(""); None => "" })
+  ca_round_must(d_pw_keys.contains(root1), "delete_batch adopted prewritten C1 root")
+  rhp_assert_no_idx_head_orphans(vc1, rig1.bucket.objects, "del-steady", baseline=base_objs1)
+  rig1.db.close()
+  ca_cleanup(rig1.root)
+
+  // 2) delete_batch contended right after prewrite_root PUT.
+  let rig2 = CaRig::new()
+  let (t2, _, _, _, _, _, _) = dcu_seed_split_fixture(rig2, true, false)
+  let base_objs2 = rhp_snapshot_keys(rig2.bucket.objects)
+  let r2 = ca_receipt(rig2, "s1")
+  cb_run(rig2.db, "DELETE FROM cloud_archives WHERE conversation_key='s1'")
+  live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(
+    rig2.db, t2.id, "ws", CA_ORIGIN, "s1", r2.archive_id, r2.manifest_key,
+    r2.manifest_sha256, "", "[]", rig2.now_ref[0], target_scope=delete_target_scope(t2),
+  )))
+  let mut d2_pw_n = 0
+  let mut d2_pw_root = ""
+  let mut d2_injected = false
+  let mut d2_locked_idx = 0
+  let d2_race_k = "x:" + crypto::sha256_hex("rhp-del-race".to_bytes()).slice(0, 32)
+  let d2_race_v = crypto::sha256_hex("rhp-del-val".to_bytes())
+  let base2 = rig2.bucket.send("kept")
+  let c2 = esu_cloud_with_hooks(rig2, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      d2_pw_n += 1
+      d2_pw_root = key
+      let resp = base2(method, url, headers, body)
+      if !d2_injected && d2_pw_n == 2 {
+        d2_injected = true
+        let other = live_ok(rig2.cloud().catalog(rig2.db, t2, "ws", CA_ORIGIN))
+        live_ok(other.set(d2_race_k, Some(d2_race_v)))
+        live_ok(other.commit([], rig2.now_ref[0]))
+      }
+      return resp
+    }
+    if d2_injected && catalog_write_locks_held() > 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      d2_locked_idx += 1
+    }
+    base2(method, url, headers, body)
+  }, fn() {})
+  ca_round_must(live_ok(c2.drain_delete_queue(rig2.db)) == 1 && d2_injected, "delete_batch contended drained: pw_n=" + d2_pw_n.to_string() + " target=" + d_pw_total.to_string())
+  ca_round_must(d2_locked_idx >= 1, "delete_batch contended must rewrite C1 under lock, got " + d2_locked_idx.to_string())
+  ca_round_must(!rig2.bucket.objects.contains(d2_pw_root), "delete_batch unadopted pw_root leaked")
+  let vc2 = live_ok(rig2.cloud().catalog(rig2.db, t2, "ws", CA_ORIGIN))
+  ca_round_must(live_ok(vc2.get(d2_race_k)) == Some(d2_race_v), "delete_batch concurrent write survived")
+  rhp_assert_no_idx_head_orphans(vc2, rig2.bucket.objects, "del-contend", baseline=base_objs2)
+  rig2.db.close()
+  ca_cleanup(rig2.root)
+
+  // 3) compact steady-state.
+  let rig3 = CaRig::new()
+  let (t3, _, _, _, old_pack3, orphan3, _) = dcu_seed_split_fixture(rig3, true, true)
+  let base_objs3 = rhp_snapshot_keys(rig3.bucket.objects)
+  cb_run(rig3.db, "UPDATE cloud_catalog_upkeep SET swept_at=NULL")
+  let mut c_pw_total = 0
+  let mut c_locked_idx = 0
+  let c_pw_keys : Array[String] = []
+  let base3 = rig3.bucket.send("kept")
+  let c3 = esu_cloud_with_hooks(rig3, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if method == "PUT" && w8b_is_idx_enc(key) {
+      if catalog_write_locks_held() == 0 { c_pw_total += 1; c_pw_keys.push(key) }
+      else { c_locked_idx += 1 }
+    }
+    base3(method, url, headers, body)
+  }, fn() {})
+  live_ok(c3.compact(rig3.db, rig3.now_ref[0], false, workspace="ws"))
+  ca_round_must(!rig3.bucket.objects.contains(old_pack3) && !rig3.bucket.objects.contains(orphan3), "compact cleaned pack+orphan")
+  ca_round_must(c_pw_total >= 2, "compact prewrote leaves + C1 root")
+  ca_round_must(c_locked_idx == 0, "compact steady locked /idx/ PUTs must be 0, got " + c_locked_idx.to_string())
+  let vc3 = live_ok(rig3.cloud().catalog(rig3.db, t3, "ws", CA_ORIGIN))
+  let root3 = vc3.path(match vc3.state { Some(s) => s.root.unwrap_or(""); None => "" })
+  ca_round_must(c_pw_keys.contains(root3), "compact adopted prewritten C1 root")
+  rhp_assert_no_idx_head_orphans(vc3, rig3.bucket.objects, "cmp-steady", baseline=base_objs3)
+  rig3.db.close()
+  ca_cleanup(rig3.root)
+
+  // 4) compact contended right after prewrite_root PUT.
+  let rig4 = CaRig::new()
+  let (t4, _, _, _, _, _, _) = dcu_seed_split_fixture(rig4, true, true)
+  let base_objs4 = rhp_snapshot_keys(rig4.bucket.objects)
+  cb_run(rig4.db, "UPDATE cloud_catalog_upkeep SET swept_at=NULL")
+  let mut c4_pw_n = 0
+  let mut c4_pw_root = ""
+  let mut c4_injected = false
+  let mut c4_locked_idx = 0
+  let c4_race_k = "x:" + crypto::sha256_hex("rhp-cmp-race".to_bytes()).slice(0, 32)
+  let c4_race_v = crypto::sha256_hex("rhp-cmp-val".to_bytes())
+  let base4 = rig4.bucket.send("kept")
+  let c4 = esu_cloud_with_hooks(rig4, fn(method, url, headers, body) {
+    let key = dcu_url_key("kept", url)
+    if catalog_write_locks_held() == 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      c4_pw_n += 1
+      c4_pw_root = key
+      let resp = base4(method, url, headers, body)
+      if !c4_injected && c4_pw_n == 2 {
+        c4_injected = true
+        let other = live_ok(rig4.cloud().catalog(rig4.db, t4, "ws", CA_ORIGIN))
+        live_ok(other.set(c4_race_k, Some(c4_race_v)))
+        live_ok(other.commit([], rig4.now_ref[0]))
+      }
+      return resp
+    }
+    if c4_injected && catalog_write_locks_held() > 0 && method == "PUT" && w8b_is_idx_enc(key) {
+      c4_locked_idx += 1
+    }
+    base4(method, url, headers, body)
+  }, fn() {})
+  live_ok(c4.compact(rig4.db, rig4.now_ref[0], false, workspace="ws"))
+  ca_round_must(c4_injected, "compact contended injected: pw_n=" + c4_pw_n.to_string() + " target=" + c_pw_total.to_string())
+  ca_round_must(c4_locked_idx >= 1, "compact contended must rewrite C1 under lock, got " + c4_locked_idx.to_string())
+  ca_round_must(!rig4.bucket.objects.contains(c4_pw_root), "compact unadopted pw_root leaked")
+  let vc4 = live_ok(rig4.cloud().catalog(rig4.db, t4, "ws", CA_ORIGIN))
+  ca_round_must(live_ok(vc4.get(c4_race_k)) == Some(c4_race_v), "compact concurrent write survived")
+  rhp_assert_no_idx_head_orphans(vc4, rig4.bucket.objects, "cmp-contend", baseline=base_objs4)
+  rig4.db.close()
+  ca_cleanup(rig4.root)
+}

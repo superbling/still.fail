@@ -606,17 +606,16 @@ test("bin/stillfail.cmd runs stillfail-cli.exe itself, with no PowerShell", { sk
     removeTempDir(home);
   });
   const app = join(home, ".monoid", "app");
-  for (const d of ["bin", "station/src", "node"]) mkdirSync(join(app, d), { recursive: true });
+  for (const d of ["bin", "station", "node"]) mkdirSync(join(app, d), { recursive: true });
   const script = join(app, "bin", "stillfail.cmd");
   copyFileSync(join(root, "bin", "stillfail.cmd"), script);
   copyFileSync(stillfailCli, join(app, "station", "stillfail-cli.exe"));
-  // (a clone's source in the Pion station's place: scripts, which say what they were given)
+  // (a clone's admin CLI: a script, which says what it was given)
   writeFileSync(join(app, "bin", "admin-cli.ts"), reportJs("admin-cli.ts"));
-  writeFileSync(join(app, "station", "src", "main.ts"), reportJs("main.ts"));
-  // The launcher is Node, which takes its first argument (the launcher's command) for a script here to run.
+  // The launcher and the Pion station are Node, which takes its first argument (the command) for a script here to run.
   const cwd = join(home, "at");
   mkdirSync(cwd);
-  for (const file of ["status", "id", "enroll", "lock", "heap"]) writeFileSync(join(cwd, file), reportJs(file));
+  for (const file of ["status", "id", "enroll", "lock", "heap", "worktree", "admin"]) writeFileSync(join(cwd, file), reportJs(file));
   // What a station leaves running as it ends: a process of its own, answering on a port it says.
   writeDetachedLeftFixture(cwd, port);
   // (no PowerShell on the PATH, nor anything else)
@@ -633,24 +632,35 @@ test("bin/stillfail.cmd runs stillfail-cli.exe itself, with no PowerShell", { sk
   });
   const own = join(home, ".monoid");
   const told = ["--data", own];
-  const cases: { argv: string[]; who: string; args: string[]; cmd?: string; data?: string }[] = [
+  const held = async (cases: { argv: string[]; who: string; args: string[]; cmd?: string; data?: string }[]): Promise<void> => {
+    for (const c of cases) {
+      const r = await call(c.argv, { FAKE_EXIT: "7" });
+      assert.equal(r.code, 7, `${c.argv.join(" ")}: ${r.stderr}`);
+      assert.deepEqual(parseReport(r.stdout), { who: c.who, args: c.args, cmd: c.cmd ?? null, data: c.data ?? null }, c.argv.join(" "));
+      assert.equal(r.stderr, `to stderr from ${c.who}\n`, c.argv.join(" "));
+    }
+  };
+  const words = ["pre", "", "post", 'say "hi there"', "C:\\dir with space\\", "中 文", "x & y", "(p)"];
+  await held([
     { argv: ["status", "--json"], who: "status", args: ["--json", ...told] },
     { argv: ["STATION", "status"], who: "status", args: told },
     { argv: ["station", "id"], who: "id", args: told },
     { argv: ["station", "enroll", "https://cloud.example.test", "tok", "--rig", "a;b,c=d"], who: "enroll", args: ["https://cloud.example.test", "tok", "--rig", "a;b,c=d", ...told] },
     { argv: ["lock", "reset", "--workspace", "w 1"], who: "lock", args: ["reset", "--workspace", "w 1", ...told] },
     { argv: ["heap"], who: "heap", args: told },
-    { argv: ["worktree", "add", "a path"], who: "main.ts", args: ["worktree", "add", "a path"] },
-    { argv: ["-C", "r r", "worktree", "add"], who: "main.ts", args: ["worktree", "-C", "r r", "add"] },
-    { argv: ["-Cr", "worktree", "add"], who: "main.ts", args: ["worktree", "-C", "r", "add"] },
-    { argv: ["admin", "pre", "", "post", 'say "hi there"', "C:\\dir with space\\", "中 文", "x & y", "(p)"], who: "admin-cli.ts", args: ["pre", "", "post", 'say "hi there"', "C:\\dir with space\\", "中 文", "x & y", "(p)"], cmd: "monoid", data: own },
-  ];
-  for (const c of cases) {
-    const r = await call(c.argv, { FAKE_EXIT: "7" });
-    assert.equal(r.code, 7, `${c.argv.join(" ")}: ${r.stderr}`);
-    assert.deepEqual(parseReport(r.stdout), { who: c.who, args: c.args, cmd: c.cmd ?? null, data: c.data ?? null }, c.argv.join(" "));
-    assert.equal(r.stderr, `to stderr from ${c.who}\n`, c.argv.join(" "));
-  }
+    { argv: ["admin", ...words], who: "admin-cli.ts", args: words, cmd: "monoid", data: own },
+  ]);
+  // Only the Pion station has a `worktree`, and its own admin CLI comes before the clone's.
+  const pion = join(app, "station", "stillfail-station-pion.exe");
+  const without = await call(["worktree", "add"]);
+  assert.equal(without.code === 1 ? without.stderr.trim() : "", `stillfail worktree: ${pion} cannot be run; reinstall still.fail`);
+  copyFileSync(process.execPath, pion);
+  await held([
+    { argv: ["worktree", "add", "a path"], who: "worktree", args: ["add", "a path"] },
+    { argv: ["-C", "r r", "worktree", "add"], who: "worktree", args: ["-C", "r r", "add"] },
+    { argv: ["-Cr", "worktree", "add"], who: "worktree", args: ["-C", "r", "add"] },
+    { argv: ["admin", ...words], who: "admin", args: words, cmd: "monoid", data: own },
+  ]);
   const usage = await call([]);
   assert.equal(usage.code, 2);
   assert.match(usage.stderr, /^usage: stillfail start .* \| stillfail screen-service install\|uninstall\|status \| /);

@@ -9,15 +9,31 @@ import "signals"
 // till the core's first answer. What a structure is switched by holds what it last read meanwhile, so nothing of the
 // page is let go and made again for that moment; what was never read (a page opened cold) is as the topic says.
 
+fn topic_auth_ws(params : collections::OrderedMap[String, codec::Json]) -> String {
+  match collections::ordered_map_get_mapkey(params, "station") {
+    Some(codec::Json::String(s)) if s != "" => settings::workspace_of(s)
+    _ => match collections::ordered_map_get_mapkey(params, "workspace") {
+      Some(codec::Json::String(w)) => w
+      _ => ""
+    }
+  }
+}
+
 ///|
 /// Topic `name` with `params` as `src` reads it, its value: what it last was while it is asked again (no value, no
-/// error), read as it changes.
+/// error) within the same auth epoch (`workspace_auth_epoch`), read as it changes.
 pub fn topic_value_held(src : Source, name : String, params : collections::OrderedMap[String, codec::Json]) -> signals::Computed[Option[codec::Json]] {
+  let ws = topic_auth_ws(params)
+  let held_epoch = signals::ref_new(-1)
   signals::computed(fn(was) {
+    let epoch = workspace_auth_epoch(ws)
     let t = src.topic(name, params).get()
     match (t.value, t.error, was) {
-      (None, None, Some(Some(v))) => Some(v)
-      _ => t.value
+      (None, None, Some(Some(v))) if epoch == held_epoch.v => Some(v)
+      _ => {
+        held_epoch.v = if t.value is Some(_) && t.error is Option::None { epoch } else { -1 }
+        t.value
+      }
     }
   }, same=fn(a, b) {
     match (a, b) {
@@ -26,6 +42,43 @@ pub fn topic_value_held(src : Source, name : String, params : collections::Order
       _ => false
     }
   }, loc="src/sfbase/asked_again.pion@stillfail")
+}
+
+///|
+/// Typed topic `name` with `params` as `src` reads it via `read`, holding the decoded struct across `(None, None)`
+/// re-asks within the same auth epoch (`workspace_auth_epoch`) rather than caching an evictable native `"view N"` mark.
+pub fn topic_typed_held[T : Eq](
+  src : Source,
+  name : String,
+  params : collections::OrderedMap[String, codec::Json],
+  read : (Option[codec::Json]) -> Option[T],
+) -> signals::Computed[Option[T]] {
+  let ws = topic_auth_ws(params)
+  let held_epoch = signals::ref_new(-1)
+  signals::computed(fn(was) {
+    let epoch = workspace_auth_epoch(ws)
+    let t = src.topic(name, params).get()
+    match (t.value, t.error, was) {
+      (None, None, Some(Some(prev))) if epoch == held_epoch.v => Some(prev)
+      _ => {
+        let next = read(t.value)
+        held_epoch.v = if next is Some(_) && t.error is Option::None { epoch } else { -1 }
+        next
+      }
+    }
+  }, same=fn(a, b) {
+    match (a, b) {
+      (Some(x), Some(y)) => physical_equal(x, y) || x == y
+      (None, None) => true
+      _ => false
+    }
+  }, loc="src/sfbase/asked_again.pion@stillfail")
+}
+
+///|
+/// Chat `r`'s `chatFeedback` view held across re-asks as its struct.
+pub fn chat_feedback_held(src : Source, r : ChatRef) -> signals::Computed[Option[core_bus::TypedChatFeedbackView]] {
+  topic_typed_held(src, "chatFeedback", chat_params(r), chat_feedback_of)
 }
 
 ///|

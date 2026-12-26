@@ -146,8 +146,9 @@
 //    (`sf::menu_item_of`) shuts the menu as it is pressed, so one whose call (or a `let … = fn` of its file it hands
 //    on, a `confirm` in it too) names a `server` write shows that write where it acts instead: a page or row of the
 //    app's shipped sources shows that write on its way (its name, or a `let` naming it, in a doing mark, ring or bar,
-//    a `busy=`, or words under `if`), else it opens what acts (`further=`) or says at once (`toast_later(`). None shows
-//    it nowhere (`R18_MENU_OWED` is empty and `R18_MENU_OWED_MOST` 0, which only fall).
+//    a `busy=`, the `going=` of a row leading to it, or words under `if`), else it opens what acts (`further=`) or says
+//    at once (`toast_later(`). None shows it nowhere (`R18_MENU_OWED` is empty and `R18_MENU_OWED_MOST` 0, which only
+//    fall).
 //
 // 19. Every event `ClientCore::station_memory_told` (`packages/sync/src/cc_station_reads.pion`) takes by its name
 //    (`name == "…"`) is one `is_memory_event` (`packages/sync/src/station_events.pion`) hands it, but those the stream
@@ -200,6 +201,13 @@
 //    before it (`packages/store/AGENTS.md`) before the list here is changed. A change of the list that also touches
 //    a file of a gate's bounds fails `engine-bounds.mjs` (`scripts/check.sh`).
 //
+// 26. Every call the app's shipped sources (rule 6's) wait for by its name on `doing` is one the core puts there: not
+//    `Silent` in `call_doing_written`, or in `call_doing_asked` (rule 10's tables). A name is read of the list handed
+//    to `is_doing(`, `failed_of(`, `refused_of(`, `core_doing(`, `core_failed(` or `debug_doing(`, written there or in
+//    a `let` it names, and of `.asker(`'s second argument; one another helper is handed as its parameter is not
+//    followed. A ring bound to a call never put there never turns, and the page's own tests pass all the same: they say
+//    its row themselves.
+//
 //   node pion/client-core/scripts/check-structure.mjs [--self-test]
 
 import fs from "node:fs";
@@ -224,6 +232,10 @@ const DOING_ROW_CALL = /(?<![A-Za-z0-9_])doing\.(start|fail)\s*\(/g;
 const CALL_DOING = "packages/sync/src/cc_call_doing.pion";
 const WRITE_KINDS = ["put", "overlay", "carried", "outbox", "server"];
 const DOING_POLICIES = ["TrackInFlight", "OptimisticFailOnly", "Silent"];
+// Rule 26: what of the app reads `doing` by calls' names (its second argument), and the fewest names it reads now
+// (fewer: they were not read, as a reader's name moved).
+const DOING_READERS = /(?<!\bfn )\b(?:is_doing|failed_of|refused_of|core_doing|core_failed|debug_doing)\(|\.asker\(/g;
+const DOING_READ_LEAST = 150;
 
 const ACCOUNT_DOC_CALL = /\b(get|put)_account_doc(?:_json)?\s*\(/g;
 const DEBUG_ASSERT_CALL = /(?<![A-Za-z0-9_])debug_assert\s*\(/g;
@@ -357,14 +369,14 @@ const R21_WIDE_WITHOUT_ROWID = new Set([
 // Rule 22: the topics that go on the core bus as untyped JSON, no `core_bus::TypedView` of theirs, which only fall.
 const R22_UNTYPED_TOPICS = new Set([
   "accounts", "adbCard", "adbShare", "agentCard", "agentRates",
-  "boardDrafts", "chatFeedback", "chatJobs", "chatPeek", "chatRow",
+  "boardDrafts", "chatJobs", "chatPeek", "chatRow",
   "chatSubchats", "chatWatch", "composer",
   "connection", "devices", "draft", "driveBrowse", "drivePlace",
   "driveTransfers", "filePeek", "filesTabs", "folder", "folders", "fonts",
-  "imageNear", "job", "jobs", "joinable", "letters", "link", "linkPreview", "live", "lock", "lockDraft",
+  "imageNear", "job", "jobs", "letters", "link", "linkPreview", "live", "lock", "lockDraft",
   "lockLive", "lockPrompts", "loginSessions", "longJobs", "machineLogin", "machineLoginScreen", "machineLogins",
   "memory", "messagePeek", "net", "newChat", "notify",
-  "overview", "passwords", "pick", "plugin", "plugins", "prefs", "previewLoad", "profile",
+  "overview", "passwords", "pick", "plugin", "plugins", "prefs", "profile",
   "profileDetail", "profileModels", "profilePlaces", "profiles",
   "project", "projects", "releases", "resources", "rigs", "screenCard", "screens", "session", "sessions",
   "settings", "shareIn", "slackApp",
@@ -373,13 +385,13 @@ const R22_UNTYPED_TOPICS = new Set([
   "vaultGrants", "vaults", "way", "workspace", "workspaceMarks", "workspaceWays",
 ]);
 // How many those are, held exactly: a topic added there fails, and one made typed lowers it.
-const R22_UNTYPED_MOST = 85;
+const R22_UNTYPED_MOST = 82;
 // How many functions of `core_bus` still read a view's struct back out of JSON (`typed_*_from_base`), held exactly.
 const R22_BRIDGE_MOST = 0;
 // Honest R3 drop-only ratchets (1:1 aligned with tools/r3-pr-gate.py's honest_r3_scoreboard()).
-const R22_CB_JSON_FN_MOST = 76;
+const R22_CB_JSON_FN_MOST = 47;
 const R22_CB_PUB_BRIDGE_MOST = 1;
-const R22_TV_DECODE_MOST = 12;
+const R22_TV_DECODE_MOST = 8;
 const R22_APP_ROUNDTRIP_MOST = 1;
 const R22_CB_JSON_FN = /^\s*(?:pub )?fn [A-Za-z0-9_]+.*base_codec::Json/;
 const R22_CB_PUB_RET = /-> (?:Typed|Option\[Typed|Rows\[Typed|Array\[Typed)/;
@@ -528,7 +540,7 @@ const R18_CONTROLS = [
   "press_chip_node", "float_button_node", "float_pill_item_node", "card_link_node", "setting_link_node",
   "link_node", "link_opens_node",
   "note_link_node", "card_select_node", "card_choice_node", "panel_select_row_node", "seg_node", "chooser_button_node",
-  "foot_chooser_node", "row_box_node", "fixed_row_node", "segmented_node", "switch_node", "select_node", "action_node", "check_row_node", "toggle_chip_node", "setting_switch_node", "card_switch_node", "setting_choice_node", "chip_node", "icon_action_node", "page_action_node", "send_button_node", "quiet_action_node", "panel_link_button_node", "words_button_node", "capsule_chooser_node", "chooser_node", "radio_rows_node", "check_node", "row_corner_button_node",
+  "foot_chooser_node", "row_box_node", "fixed_row_node", "segmented_node", "switch_node", "select_node", "action_node", "check_row_node", "toggle_chip_node", "setting_switch_node", "card_switch_node", "setting_choice_node", "chip_node", "icon_action_node", "page_action_node", "send_button_node", "quiet_action_node", "panel_link_button_node", "words_button_node", "capsule_chooser_node", "chooser_node", "radio_rows_node", "check_node",
 ];
 // Rule 18: where a control's press stands among its arguments not named, where it is not the last (-1: `press=` alone).
 const R18_PRESS_AT = { action_box_node: 2, choice_row_node: -1, row_box_node: -1, fixed_row_node: -1, switch_node: 2, check_node: 2, radio_rows_node: 4 };
@@ -540,14 +552,13 @@ const R18_OPENS = /\b(?:sf::panel_nodes|open_dialog_nodes|sf::dialog_nodes|sf::s
 const R18_INFLIGHT = /(?<![A-Za-z0-9_])(?:[a-z0-9]+_)*(?:busy|doing|saving|checking|testing|stopping|updating|sending|submitting|removing|deleting|installing|switching|working|retiring|restoring|joining|signing|verifying|connecting|uploading|approving|pending)(?:_[a-z0-9]+)*(?![A-Za-z0-9_])|\bis_doing\s*\(/g;
 const R18_COMPANION = /"[a-zA-Z0-9-]+(?:\.[A-Za-z0-9]+)*\.(?:cancel|close|clear|back|notNow|later|skip|dismiss)"/;
 const R18_ELSEWHERE = {
-  "sfpages/src/profiles_batch.pion#web-pages.profiles.manage.more": "opens the batch's menu; the share or delete it asked turns on its own button",
   "sfpages/src/publish.pion#web-pages.chat.publish.deselectAll": "chooses here alone; publishing turns on its own button",
   "sfpages/src/station_copies_node.pion#web-pages.stations.copies.s3Edit": "opens the target's form; its delete beside it and the form's save turn",
   "sfpages/src/news_node.pion#web-main.restartInterrupted.resumeAll": "shown at once: the card leaves as pressed (restart_interrupted_gone), back with why where refused",
   "sfpages/src/news_node.pion#web-main.restartInterrupted.dismissAll": "shown at once: the card leaves as pressed (restart_interrupted_gone), back with why where refused",
   "sfpages/src/connect.pion#web-pages.connect.moveDo": "goes back to the connects at once, where the connect is the other station's",
 };
-const R18_ELSEWHERE_MOST = 6;
+const R18_ELSEWHERE_MOST = 5;
 // Rule 18: the menus' items naming a `server` write the app shows nowhere on its way (`<package>/src/<file>#<write>`:
 // what it owes), which only fall.
 const R18_MENU_OWED = {};
@@ -1812,6 +1823,32 @@ function checkCallDoing(classes, text) {
   return errors;
 }
 
+/// Rule 26: each call the app's shipped production sources (`files`, read by `read`) wait for on `doing` by its name
+/// that `text` (cc_call_doing.pion) never puts there; and that at least `least` names were read.
+function checkDoingWaited(files, read, text, least = DOING_READ_LEAST) {
+  const errors = [];
+  const written = new Set(armsOf(fnBodyOf(text ?? "", "call_doing_written") ?? "").map(([n]) => n));
+  const asked = new Set(armsOf(fnBodyOf(text ?? "", "call_doing_asked") ?? "").map(([n]) => n));
+  const silent = silentWrites(text);
+  const names = (s) => [...s.matchAll(/"([\w-]+(?:\.[\w-]+)+)"/g)].map((m) => m[1]);
+  const seen = new Set();
+  const env = r18BuildEnv(files, read);
+  for (const f of env.parsed) {
+    for (const m of f.code.matchAll(DOING_READERS)) {
+      const open = m.index + m[0].length - 1;
+      const calls = callArgs(f.str, f.code, open)[1] ?? "";
+      const lets = [...(callArgs(f.code, f.code, open)[1] ?? "").matchAll(/(?<![\w.:])[a-z_]\w*(?![\w(:])/g)].map(([id]) => r18LookupLet(f, id, m.index, env)?.str ?? "");
+      for (const n of new Set([calls, ...lets].flatMap(names))) {
+        seen.add(n);
+        if (written.has(n) ? !silent.has(n) : asked.has(n)) continue;
+        errors.push(`rule 26: pion/app/packages/${f.rel}:${lineCount(f.code.slice(0, m.index + 1))}: waits for \`${n}\` on \`doing\`, where the core never puts it (${written.has(n) ? "`Silent` in call_doing_written" : "in neither call_doing_written nor call_doing_asked"}): its ring never turns, its failure is never said. Decide it in ${CALL_DOING}, or answer its press by what it does at once`);
+      }
+    }
+  }
+  if (seen.size < least) errors.push(`rule 26: ${seen.size} calls' names read of the app's waits on \`doing\`, fewer than DOING_READ_LEAST (${least}): one of DOING_READERS goes by another name now`);
+  return errors;
+}
+
 /// Rule 14: the topics `text` (protocol.pion) addresses to a session, sorted, or none where `topic_spec_fields` is not found.
 function sessionTopicsOf(text) {
   const fn = /fn topic_spec_fields\(name : String\)[\s\S]*?\n\}/.exec(text);
@@ -2495,7 +2532,7 @@ function r18MenuShownOf(env, server) {
         }
       }
     }
-    for (const m of code.matchAll(/\bbusy\s*=(?!=)/g)) {
+    for (const m of code.matchAll(/\b(?:busy|going)\s*=(?!=)/g)) {
       if (/\blet(?:\s+mut)?\s+$/.test(code.slice(Math.max(0, m.index - 16), m.index))) continue;
       let at = m.index + m[0].length;
       while (at < code.length && (code[at] === " " || code[at] === "\t")) at++;
@@ -3069,7 +3106,7 @@ function checkBridgeMost(files, read, most = R22_BRIDGE_MOST) {
 }
 
 /// Rule 22 honest scoreboard (1:1 with tools/r3-pr-gate.py): core_bus functions naming `base_codec::Json` in their
-/// signature line (includes return-only `bp_parse`), `pub fn` implicit typed bridges, and `tv_decode` calls outside defs.
+/// signature line (parameter or return type), `pub fn` implicit typed bridges, and `tv_decode` calls outside defs.
 function honestCoreCounts(files, read) {
   let cbJsonFn = 0;
   let cbPubBridge = 0;
@@ -3774,6 +3811,8 @@ debug_assert(z, "w")`).join() === "2,4", "an interpolation over lines is code un
     assert(menu(item).length === 1, "rule 18: a menu's item asking a server write shown nowhere fails");
     assert(menu(item, 'doing_mark_node(row, fn() { is_doing(core, ["x.remove"], on()) }, failed)').length === 0, "rule 18: a doing mark of its write in another file passes");
     assert(menu(item, 'sf::button_node(v, label, go, busy=fn() { is_doing(core, ["x.remove"], on()) })').length === 0, "rule 18: a busy= of its write passes");
+    assert(menu(item, 'sf::link_row_node(v, label, go, going=fn() { is_doing(core, ["x.remove"], on()) })').length === 0, "rule 18: the going= of a row leading to its write passes");
+    assert(menu(item, 'sf::link_row_node(v, label, go, going=fn() { is_doing(core, ["x.other"], on()) })').length === 1, "rule 18: the going= of a row leading to another write fails");
     assert(menu(item, 'let calls : Array[String] = ["x.remove"]\nlet busy = fn() { core_doing(src, calls, on) }\nsf::spinner_node(a) |> ignore\nk.show(busy, fn(s) { sf::spinner_node(s) })').length === 0, "rule 18: its write shown through lets naming it passes");
     assert(menu(item, 'doing_mark_node(row, fn() { is_doing(core, ["x.other"], on()) }, failed)').length === 1, "rule 18: a doing mark of another write fails");
     assert(menu(item, '// doing_mark_node(row, fn() { is_doing(core, ["x.remove"], on()) }, failed)').length === 1, "rule 18: a doing mark in a comment alone fails");
@@ -3853,6 +3892,19 @@ debug_assert(z, "w")`).join() === "2,4", "an interpolation over lines is code un
     assert(checkCallDoing(classes, good.replace('"r.get" | "x.y"', '"r.get" | "s.go"')).length === 1, "rule 10: a write named among the asked fails");
     assert(checkCallDoing(classes, good.replace("Some(CallDoingPolicy::Silent)", "Some(CallDoingPolicy::Quiet)")).length === 4, "rule 10: no such policy fails, and leaves its writes undecided");
     assert(checkCallDoing(classes, "fn other() {}").length === 1, "rule 10: no table fails");
+    const waited = (src, least = 0, other = "") => checkDoingWaited(["sfpages/src/a.pion", "sfpages/src/b.pion"], (rel) => (rel.endsWith("a.pion") ? src : other), good, least);
+    for (const n of ["s.go", "a.put", "r.get"]) assert(waited(`fn a() { settings::is_doing(core, ["${n}"], on()) }`, 1).length === 0, "rule 26: a call tracked, one shown at once and one asked pass");
+    for (const n of ["c.send", "z.z"]) {
+      for (const reads of [`settings::is_doing(core, ["s.go", "${n}"], on())`, `failed_of(core, ["${n}"], [])`, `refused_of(core, ["${n}"], [])`, `sfbase::core_doing(src, [if yes { "s.go" } else { "${n}" }], on)`, `core_failed(src, ["${n}"], on)`, `debug_doing(s, ["${n}"])`, `core.asker(by, "${n}", fn() { on })`]) {
+        assert(waited(`fn a() {\n  ${reads}\n}`).length === 1, `rule 26: ${n} waited for by ${reads} fails`);
+      }
+      assert(waited(`fn a() {\n  let calls = ["${n}"]\n  let busy = fn() { is_doing(core, calls, on) }\n}`).length === 1, "rule 26: a list its let names fails");
+      assert(waited("fn a() { core_failed(src, row_calls, on) }", 0, `let row_calls : Array[String] = ["${n}"]\n`).length === 1, "rule 26: a list the package's let names fails");
+      assert(waited(`fn a() {\n  // is_doing(core, ["${n}"], on)\n  let s = "is_doing(core, [x], on)"\n  act(core, "w", "${n}", obj)\n}`).length === 0, "rule 26: a comment, a string and the ask itself wait for nothing");
+      assert(waited(`fn a(call : String) { is_doing(core, [call], [("id", "${n}")]) }\n`).length === 0, "rule 26: a helper's parameter, and what a call is on, name no call");
+    }
+    assert(waited('pub fn is_doing(core : Core, calls : Array[String]) -> Bool { core.any(["c.send"]) }').length === 0, "rule 26: the reader itself waits for nothing");
+    assert(waited('fn a() { is_doing(core, ["s.go"], on) }', 2).length === 1, "rule 26: fewer names than known of fails");
   }
   assert(checkRuntimes(kinds, 'let PP_RUNTIMES : Array[String] = ["a"]').length === 1, "rule 8: one left out fails");
   assert(checkRuntimes(kinds, 'let X = 1').length === 1, "rule 8: no list fails");
@@ -4453,7 +4505,7 @@ if (process.argv.includes("--self-test")) {
     ...checkPersonCrypto(files, read),
     ...checkWorkspaceLockCrypto(files, read),
     ...checkRuntimes(need("shared/shapes/common.ts", 8), read("packages/present/src/present_profile.pion")),
-    ...checkDoingRows(files, read), ...checkCallDoing(classes, read(CALL_DOING)),
+    ...checkDoingRows(files, read), ...checkCallDoing(classes, read(CALL_DOING)), ...checkDoingWaited(shipped, appRead, read(CALL_DOING)),
     ...checkCountedWrites(files, read, countedTablesOf(read("packages/store/src/transcript_room.pion")), triggeredTablesOf(files.filter((f) => f.startsWith("packages/store/src/")).map(read))),
     ...checkStationRowWriters(files, read),
     ...checkSessionTopics(read(PROTOCOL_SRC)),
@@ -4482,5 +4534,5 @@ if (process.argv.includes("--self-test")) {
   const bus = busTopicCounts(read(PROTOCOL_SRC));
   const honest = honestCoreCounts(files, read);
   const appRt = appRoundtripHits(appProdFiles, appProdRead).length;
-  console.log(`check-structure: ${files.length} production .pion files within ${MAX_LINES} lines (${listed} listed in OVER), no plain vault_secrets reads, no debug_assert in ${every.length} .pion files (pion/rules' among them), no closure kept in a cell naming itself in ${cells.length} .pion files, bounded views reading what is kept alone, every gated read asked by the app (${shipped.length} shipped sources) and the list read of what is kept, ${names.size} operations and calls each classed once (${(classes.todo ?? []).length} todo), rows on doing put by cc_call_doing.pion alone and its policy of every write decided, no counted row kept by an ignored insert, a person's lock verified through the core's cache and no lock's signatures checked with the workspace crypto made without it, ${SESSION_TOPICS.length} topics addressed to a session, no route no station serves in ${routed.length} .pion, .c and .h files, a chat's title said by ${TITLES_SRC} alone and a row's named read by ${NAMED_READERS.length} sources, every shipped control showing a write of its own on its way, every event the stream's memory takes let through to it, no INSERT OR REPLACE past R20_REPLACE_MOST (${Object.keys(R20_REPLACE_MOST).length} file tables), no wide WITHOUT ROWID table past R21_WIDE_WITHOUT_ROWID (${R21_WIDE_WITHOUT_ROWID.size}), no untyped bus topic past R22_UNTYPED_TOPICS (${bus.typed} typed, ${bus.untyped} untyped of ${bus.known}), ${R22_BRIDGE_MOST} typed_*_from_base bridges in core_bus (honest: cb_json_fn ${honest.cbJsonFn}/${R22_CB_JSON_FN_MOST}, cb_pub_bridge ${honest.cbPubBridge}/${R22_CB_PUB_BRIDGE_MOST}, tv_decode ${honest.tvDecode}/${R22_TV_DECODE_MOST}, app_roundtrip ${appRt}/${R22_APP_ROUNDTRIP_MOST}), no hand-written .table_generation( past R23_TABLE_GEN_MOST (${Object.keys(R23_TABLE_GEN_MOST).length} files, ${Object.values(R23_TABLE_GEN_MOST).reduce((a, b) => a + b, 0)} calls), no unguarded ON CONFLICT DO UPDATE past R24_UNGUARDED_UPSERT_MOST (${Object.keys(R24_UNGUARDED_UPSERT_MOST).length} file tables, ${Object.values(R24_UNGUARDED_UPSERT_MOST).reduce((a, b) => a + b, 0)} writes), the apps' SQLite the one R25_ENGINE says (${R25_ENGINE.sqlite})`);
+  console.log(`check-structure: ${files.length} production .pion files within ${MAX_LINES} lines (${listed} listed in OVER), no plain vault_secrets reads, no debug_assert in ${every.length} .pion files (pion/rules' among them), no closure kept in a cell naming itself in ${cells.length} .pion files, bounded views reading what is kept alone, every gated read asked by the app (${shipped.length} shipped sources) and the list read of what is kept, ${names.size} operations and calls each classed once (${(classes.todo ?? []).length} todo), rows on doing put by cc_call_doing.pion alone, its policy of every write decided and every call the app waits for there put there, no counted row kept by an ignored insert, a person's lock verified through the core's cache and no lock's signatures checked with the workspace crypto made without it, ${SESSION_TOPICS.length} topics addressed to a session, no route no station serves in ${routed.length} .pion, .c and .h files, a chat's title said by ${TITLES_SRC} alone and a row's named read by ${NAMED_READERS.length} sources, every shipped control showing a write of its own on its way, every event the stream's memory takes let through to it, no INSERT OR REPLACE past R20_REPLACE_MOST (${Object.keys(R20_REPLACE_MOST).length} file tables), no wide WITHOUT ROWID table past R21_WIDE_WITHOUT_ROWID (${R21_WIDE_WITHOUT_ROWID.size}), no untyped bus topic past R22_UNTYPED_TOPICS (${bus.typed} typed, ${bus.untyped} untyped of ${bus.known}), ${R22_BRIDGE_MOST} typed_*_from_base bridges in core_bus (honest: cb_json_fn ${honest.cbJsonFn}/${R22_CB_JSON_FN_MOST}, cb_pub_bridge ${honest.cbPubBridge}/${R22_CB_PUB_BRIDGE_MOST}, tv_decode ${honest.tvDecode}/${R22_TV_DECODE_MOST}, app_roundtrip ${appRt}/${R22_APP_ROUNDTRIP_MOST}), no hand-written .table_generation( past R23_TABLE_GEN_MOST (${Object.keys(R23_TABLE_GEN_MOST).length} files, ${Object.values(R23_TABLE_GEN_MOST).reduce((a, b) => a + b, 0)} calls), no unguarded ON CONFLICT DO UPDATE past R24_UNGUARDED_UPSERT_MOST (${Object.keys(R24_UNGUARDED_UPSERT_MOST).length} file tables, ${Object.values(R24_UNGUARDED_UPSERT_MOST).reduce((a, b) => a + b, 0)} writes), the apps' SQLite the one R25_ENGINE says (${R25_ENGINE.sqlite})`);
 }

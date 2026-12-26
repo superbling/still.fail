@@ -1,8 +1,8 @@
 // What a station's overview says of a chat's agent, 1:1 with `client/core-ts/src/views/views.ts` `agent(…, forChat)`
 // (`#chatOverviewFor`: the overview with its one profile, that of the agent), `client/core-ts/src/views/models.ts`
 // `runnableOn` / `attention` and `client/core-ts/src/choose.ts` `sessionSpeedMarkText`: the connect that started it,
-// its profile, the account it runs on and what is worth a look about it, as the chat's page has them (its times in
-// words, `decorate` of the `chat` topic, then `ChatAgent`'s shapes).
+// its profile, the account it runs on and what is worth a look about it (all returned directly as `core_bus::Typed*`
+// values inside `views::ChatAgentParts`).
 
 import "base_codec"
 import "core_bus"
@@ -130,15 +130,14 @@ fn agent_attention_with_profile(overview : base_codec::Json, session : base_code
   core_bus::Rows::of(out)
 }
 
-fn pa_shaped(name : String, v : base_codec::Json, c : PresentClock) -> base_codec::Json {
-  match conform_ty(SchTy::Opt(SchTy::Named(name)), present_times(v, c)) {
-    Some(x) => x
-    None => base_codec::Json::Null
-  }
+fn pa_quota(q : base_codec::Json, c : PresentClock) -> Option[core_bus::TypedQuota] {
+  if !cj_is_obj(q) { return None }
+  let t = present_times(q, c)
+  if conforms_shape("Quota", t) { core_bus::tp_quota_of(Some(t)) } else { None }
 }
 
 /// `agent(…, forChat)`'s parts of the overview: of the station's overview as it said it (`overview`, null: not read),
-/// the agent its row lists (`raw`) and the row's connect, the fields `ChatAgent` has of them.
+/// the agent its row lists (`raw`) and the row's connect, the typed fields `ChatAgent` has of them.
 pub fn chat_agent_overview_parts(
   overview : base_codec::Json,
   raw : base_codec::Json,
@@ -150,47 +149,51 @@ pub fn chat_agent_overview_parts(
   let (session, part, own) = chat_agent_part(overview, raw, connect)
   let connect_shown = present_connect(pa_find(cj_at(part, "connects"), cj_get(session, "connect")), c.lang)
   let profile = present_profile(own, c.lang)
-  let runnable = if cj_is_obj(part) { runnable_on(part, session, c.now, c.lang) } else { [] }
-  let mut account = base_codec::Json::Null
-  for i in 0..<runnable.length() {
-    if cj_none(account) && cj_true(runnable[i], "current") {
-      account = runnable[i]
-    }
-  }
-  if cj_none(account) && cj_is_obj(profile) {
-    let runtime = cj_string(profile, "runtime")
-    let m = match cj_string(session, "model") {
-      Some(x) => Some(x)
-      None => cj_string(profile, "model")
-    }
-    let fields : Array[(String, base_codec::Json)] = [
-      ("id", base_codec::json_str(match cj_string(profile, "id") { Some(s) => s; None => "" })),
-      ("name", base_codec::json_str(profile_name_of(profile))),
-      ("current", base_codec::json_bool(true)),
-      ("kind", cj_opt_str(cj_string(cj_at(profile, "access"), "kind"))),
-      ("runtime", match runtime { Some(r) => if r != "" { base_codec::json_str(r) } else { base_codec::Json::Null }; None => base_codec::Json::Null }),
-      ("quota", quota_known(quota_for(profile_quota(profile), m), c.now)),
-    ]
-    match cj_string(profile, "providerMark") {
-      Some(mark) => fields.push(("mark", base_codec::json_str(mark)))
-      None => ()
-    }
-    match cj_text(profile, "planText") {
-      Some(plan) => fields.push(("planText", base_codec::json_str(plan)))
-      None => ()
-    }
-    account = base_codec::json_obj(fields)
-  }
-  let out : Array[(String, base_codec::Json)] = []
+  let rt_s = cj_string(session, "runtime").unwrap_or("")
+  let sess_model = cj_string(session, "model")
+  let has_runnable = cj_is_obj(own) && profiles_running_raw(part, rt_s, sess_model).length() > 0
+  let acct_src = if has_runnable { own } else { profile }
   let read_speed_profile = profile_by_id.unwrap_or(fn(id : String) -> base_codec::Json { overview_profile(overview, id) })
-  match session_speed_mark_text(session, account, read_speed_profile) {
-    Some(f) => out.push(("fastText", base_codec::json_str(f)))
-    None => ()
+  let fast_text = session_speed_mark_text(session, acct_src, read_speed_profile)
+  let connect_out = match cj_string(connect_shown, "name") { Some(name) => Some(core_bus::TypedAgentConnect::{ name }); None => None }
+  let profile_q = cj_at(profile, "quota")
+  let profile_quota_out = pa_quota(profile_q, c)
+  let profile_out = match cj_string(profile, "name") { Some(name) => Some(core_bus::TypedAgentProfile::{ name, quota: profile_quota_out }); None => None }
+  let account_out = if cj_is_obj(acct_src) {
+    let kind = pp_access_kind(cj_string(cj_at(acct_src, "access"), "kind"))
+    let runtime = match cj_string(acct_src, "runtime") { Some(r) if op_runtime_kind(r) => Some(r); _ => None }
+    let m = match sess_model { Some(x) => Some(x); None => cj_string(acct_src, "model") }
+    let acct_q = quota_known(quota_for(profile_quota(acct_src), m), c.now)
+    let acct_quota_out = if physical_equal(acct_q, profile_q) { profile_quota_out } else { pa_quota(acct_q, c) }
+    let efforts = if has_runnable { Some(core_bus::Rows::of(profile_efforts(own, rt_s, sess_model))) } else { None }
+    let spent = if has_runnable && acct_quota_out is Some(_) {
+      match spent_until(acct_q, c.now) { Some(at) => Some(spent_view_typed(at, c.now, c.lang)); None => None }
+    } else {
+      None
+    }
+    let plan_text = if has_runnable {
+      let pt = profile_plan_text(own, c.lang)
+      if pt.length() > 0 { Some(pt) } else { None }
+    } else {
+      cj_text(profile, "planText")
+    }
+    Some(core_bus::TypedRunnableProfile::{
+      efforts,
+      id: cj_string(acct_src, "id").unwrap_or(""),
+      name: profile_name_of(acct_src),
+      plan_text,
+      current: true,
+      spent,
+      kind,
+      mark: cj_string(acct_src, "providerMark"),
+      runtime,
+      quota: acct_quota_out,
+      quota_line: if has_runnable && acct_quota_out is Some(_) { quota_line_typed(acct_q, c.lang) } else { None },
+    })
+  } else {
+    None
   }
-  out.push(("connect", pa_shaped("AgentConnect", connect_shown, c)))
-  out.push(("profile", pa_shaped("AgentProfile", profile, c)))
-  out.push(("account", pa_shaped("RunnableProfile", account, c)))
-  views::ChatAgentParts::{ fields: out, attention: chat_agent_attention_of(part, session, own, c, attention_now) }
+  views::ChatAgentParts::{ fast_text, connect: connect_out, profile: profile_out, account: account_out, attention: chat_agent_attention_of(part, session, own, c, attention_now) }
 }
 
 /// `agent(…, forChat)`'s session and part of the overview (`#chatOverviewFor`): its row with the row's connect, and of

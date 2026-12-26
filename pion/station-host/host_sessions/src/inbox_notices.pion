@@ -11,6 +11,8 @@ struct InboxNotice {
   text : String
   // (the job run it woke, "" none: bound to the turn it is handed to, job_runs `job_runs_bind_turn`)
   run : String
+  // (what it is owed by, until the turn it is handed to is over; none: kept in memory alone)
+  owes : Option[OwedToOpener]
 }
 
 // The sessions thread alone owns this queue. Notices never become chat entries.
@@ -24,10 +26,17 @@ struct InboxNotices {
   mut moved : Array[MovedCall]
   mut moves : Int
   bell : host_runtime::WakeBell
+  // What leaders are owed is to be looked through again (opener_owed.pion `tell_owed`): as the station starts, and as a
+  // chat came here or went.
+  mut look : Bool
+  // The owed ones the process before handed on as not given to their agents yet, by id: told as new, no repeat.
+  unread : Map[String, Bool]
+  // The sessions whose agent went, till what it kept was looked in for what it had read (written_held.pion).
+  looked_in : Map[String, HeldRunner]
 }
 
-fn InboxNotices::new() -> InboxNotices {
-  InboxNotices::{pending:Map::new(),serial:0L,waking:"",moved:[],moves:0,bell:host_runtime::WakeBell::new()}
+fn InboxNotices::new(looked_in~ : Map[String, HeldRunner] = Map::new()) -> InboxNotices {
+  InboxNotices::{pending:Map::new(),serial:0L,waking:"",moved:[],moves:0,bell:host_runtime::WakeBell::new(),look:true,unread:Map::new(),looked_in}
 }
 
 // Whether session `key` takes notices here: live, and not handed to another station.
@@ -35,15 +44,16 @@ fn notices_live(db : sql_db::Db, key : String) -> Result[Bool,sql_db::SqlError] 
   Ok(db.first("SELECT 1 FROM sessions s WHERE s.key=? AND "+INBOX_SESSION_LIVE,[base_codec::json_str(key)])?.is_some())
 }
 
-fn InboxNotices::push(self : InboxNotices, db : sql_db::Db, key : String, text : String, at : Int64) -> Result[Bool,sql_db::SqlError] {
+fn InboxNotices::push(self : InboxNotices, db : sql_db::Db, key : String, text : String, at : Int64, owes~ : Option[OwedToOpener] = None) -> Result[Bool,sql_db::SqlError] {
   if !notices_live(db,key)? { return Ok(false) }
   let batch = self.pending.get(key).unwrap_or([])
   // (a run told once however often it is told: one waiting already, from a hand-over or before, is that one)
   if self.waking != "" {
     for note in batch { if note.run == self.waking { return Ok(true) } }
   }
+  match owes { Some(o) => { for note in batch { if note.owes is Some(had) && had.id() == o.id() { return Ok(true) } } }; None => () }
   self.serial += 1L
-  batch.push(InboxNotice::{id:self.serial,at:at,text:text,run:self.waking})
+  batch.push(InboxNotice::{id:self.serial,at:at,text:text,run:self.waking,owes})
   self.pending.set(key,batch)
   Ok(true)
 }
@@ -52,12 +62,31 @@ fn InboxNotices::push(self : InboxNotices, db : sql_db::Db, key : String, text :
 fn InboxNotices::keep(self : InboxNotices, key : String, text : String, at : Int64) -> Unit {
   let batch = self.pending.get(key).unwrap_or([])
   self.serial += 1L
-  batch.push(InboxNotice::{ id: self.serial, at, text, run: "" })
+  batch.push(InboxNotice::{ id: self.serial, at, text, run: "", owes: None })
   self.pending.set(key, batch)
 }
 
 fn InboxNotices::clear(self : InboxNotices, key : String) -> Unit {
   let _ = self.pending.remove(key)
+}
+
+fn InboxNotices::holds(self : InboxNotices, key : String, owed : String) -> Bool {
+  for note in self.pending.get(key).unwrap_or([]) { if note.owes is Some(o) && o.id() == owed { return true } }
+  false
+}
+
+/// Session `key` reads nothing here any more: what it is owed is told where it is now.
+fn InboxNotices::let_go_owed(self : InboxNotices, key : String) -> Unit {
+  let left : Array[InboxNotice] = []
+  for note in self.pending.get(key).unwrap_or([]) { if note.owes.is_none() { left.push(note) } }
+  if left.length() == 0 { self.clear(key) } else { self.pending.set(key, left) }
+}
+
+/// Let go of but what is owed, which only its being read (or its reader gone) ends.
+fn InboxNotices::clear_told(self : InboxNotices, key : String) -> Unit {
+  let left : Array[InboxNotice] = []
+  for note in self.pending.get(key).unwrap_or([]) { if note.owes.is_some() { left.push(note) } }
+  if left.length() == 0 { self.clear(key) } else { self.pending.set(key, left) }
 }
 
 /// The job runs session `key`'s notices through `through` woke (bound to the turn they are handed to before they are

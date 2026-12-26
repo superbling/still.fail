@@ -425,3 +425,90 @@ test "station folder batch limit and atomic move, dissolve, undo with 320 member
   wsr_must(wsr_ids(mine).split(",").length() == 321, "restored")
   p.hub.records.store.close()
 }
+
+test "records: a write while wsRecords.put is in flight is not marked level when the reply lands first" (w : World) {
+  station_sys::set_world(w)
+  let a = wsr_plane(97, 98, "put-inflight-a")
+  let b = wsr_plane(98, 97, "put-inflight-b")
+  let ana = wsr_viewer("member", "ana@x")
+  let (s1, _) = a.ws_records_route(ana, "POST", "/ws-records/batch", "{\"ops\":[" + wsr_folder("t1", "One", "team") + "]}")
+  wsr_must(s1 == 200, "first write")
+  let asked : Array[(Int64, base_codec::Json)] = []
+  let methods : Array[String] = []
+  let dispatch = fn(_ws : String, _peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+    methods.push(hub_text(req, "method"))
+    asked.push((token, req))
+    Ok(())
+  }
+  a.records_step_with(1000L, 1000L, dispatch)
+  wsr_must(methods.join(",") == "wsRecords.digest", "initial digest")
+  let digest_ans = match b.ws_records_peer(WSR_WS, asked[0].1) { Some(r) => r; None => Err("unknown method") }
+  a.records_reply(asked[0].0, digest_ans, 1000L, dispatch)
+  wsr_must(methods.join(",") == "wsRecords.digest,wsRecords.put", "put in flight")
+  // A local write advances rev while `wsRecords.put` is still in flight.
+  let (s2, _) = a.ws_records_route(ana, "POST", "/ws-records/batch", "{\"ops\":[" + wsr_folder("t2", "Two", "team") + "]}")
+  wsr_must(s2 == 200 && a.hub.records.store.rev(WSR_WS) == 2L, "second write while put in flight")
+  // Production `sync_records_tick` drains replies before calling `records_step_with`.
+  let put_ans = match b.ws_records_peer(WSR_WS, asked[1].1) { Some(r) => r; None => Err("unknown method") }
+  a.records_reply(asked[1].0, put_ans, 1001L, dispatch)
+  let k = records_key(WSR_WS, b.client.key.id)
+  wsr_must(a.hub.records.level.get(k) is None && a.hub.records.dirty, "not marked level at new rev")
+  a.records_step_with(1002L, 1000L, dispatch)
+  let mut i = 2
+  while i < asked.length() {
+    let (token, req) = asked[i]
+    i += 1
+    let ans = match b.ws_records_peer(WSR_WS, req) { Some(r) => r; None => Err("unknown method") }
+    a.records_reply(token, ans, 1002L, dispatch)
+  }
+  let (_, rb) = b.ws_records_route(ana, "GET", "/ws-records", "")
+  wsr_must(wsr_ids(rb) == "t1,t2", "second write reached peer: " + rb)
+  wsr_must(a.hub.records.level.get(k) == Some(2L) && a.hub.records.again.length() == 0, "level after resync")
+  a.hub.records.store.close()
+  b.hub.records.store.close()
+}
+
+test "records: a Get merge marks other in-flight peers again without re-syncing the sender" (w : World) {
+  station_sys::set_world(w)
+  let rig = srs_rig(99, 100, "get-marks-other")
+  let p = rig.plane
+  let peer2 = md_id(md_seed(101))
+  rig.roster([rig.me, rig.peer, peer2])
+  match p.hub.records.store.merge(WSR_WS, [wsr_wire("t0", "team", "", 10)]) {
+    Ok((n, _)) => wsr_must(n == 1, "seed t0")
+    Err(e) => panic(e)
+  }
+  let st = p.hub.records
+  let asks : Array[(String, Int64, String)] = []
+  let dispatch = fn(_ws : String, peer : String, req : base_codec::Json, token : Int64) -> Result[Unit, String] {
+    asks.push((peer, token, hub_text(req, "method")))
+    Ok(())
+  }
+  p.records_step_with(1000L, SRS_SECS, dispatch)
+  wsr_must(asks.length() == 2, "two initial digests")
+  let mut tok1 = 0L
+  let mut tok2 = 0L
+  for a in asks {
+    if a.0 == rig.peer { tok1 = a.1 } else if a.0 == peer2 { tok2 = a.1 }
+  }
+  wsr_must(tok1 > 0L && tok2 > 0L, "both peers asked")
+  // Peer 1 already has t0 and also has newer t1 -> p starts wsRecords.get to peer 1.
+  let d1 = wsr_parsed("{\"rows\":[[\"remote_folder\",\"team\",\"\",\"t0\",10,\"zz\",false],[\"remote_folder\",\"team\",\"\",\"t1\",20,\"zz\",false]]}")
+  p.records_reply(tok1, Ok(d1), 1001L, dispatch)
+  // Peer 2 has nothing -> p starts wsRecords.put([t0]) to peer 2.
+  p.records_reply(tok2, Ok(wsr_parsed("{\"rows\":[]}")), 1001L, dispatch)
+  wsr_must(asks.length() == 4 && asks[2].0 == rig.peer && asks[2].2 == "wsRecords.get" && asks[3].0 == peer2 && asks[3].2 == "wsRecords.put", "get and put in flight")
+  // Peer 1's Get delivers t1 and bumps rev to 2; peer 1 becomes level without resync while peer 2 is marked again.
+  let g1 = base_codec::json_obj([("rows", base_codec::json_arr([wsr_wire("t1", "team", "", 20)]))])
+  p.records_reply(asks[2].1, Ok(g1), 1002L, dispatch)
+  let k1 = records_key(WSR_WS, rig.peer)
+  let k2 = records_key(WSR_WS, peer2)
+  wsr_must(st.level.get(k1) == Some(2L) && !st.again.contains(k1), "sender marked level without extra resync")
+  wsr_must(st.again.contains(k2), "other in-flight peer marked again")
+  // Peer 2's Put finishes before records_step_with (exact sync_records_tick order).
+  p.records_reply(asks[3].1, Ok(wsr_parsed("{}")), 1002L, dispatch)
+  wsr_must(st.level.get(k2) is None && st.dirty, "peer 2 not marked level at rev 2")
+  p.records_step_with(1003L, SRS_SECS, dispatch)
+  wsr_must(asks.length() == 5 && asks[4].0 == peer2 && asks[4].2 == "wsRecords.digest", "only peer 2 resyncs")
+  st.store.close()
+}

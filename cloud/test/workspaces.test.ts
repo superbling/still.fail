@@ -270,16 +270,18 @@ test("an account over its requests a minute is told to wait until the minute end
   }
 });
 
-test("the locks kept for the stations from before use up none of an account's requests a minute, and have a minute of their own", async () => {
-  // (the locks' end to end, 2026-11-10: what a person's devices signed was sent here too, not waited on, 44 requests
-  // of the account's 123 that minute, and the owner's next change, a member added, was refused, 429)
+test("the locks have a minute of their own, as wide as the credentials': their asks use up none of the account's requests, and the account's used up keep none of them", async () => {
+  // (the locks' end to end. 2026-11-10: 44 lock requests of the account's 123 that minute had the owner's next change,
+  // a member added, refused. 2026-12-26: past 120 on their own, 155 within a minute, each device reading each lock
+  // again after each change, had the removal of a device refused)
   const h = await harness();
   try {
     const alice = h.as(await h.login("alice"));
     const ws = (await (await alice("POST", "/v1/workspaces", { name: "Home" })).json() as any).id as string;
-    let lock = await alice("GET", "/v1/me/personal-lock");
-    for (let i = 0; i < 130 && lock.status === 200; i++) lock = await alice("GET", "/v1/me/personal-lock");
-    assert.equal(lock.status, 429);
+    const asks = [`/v1/workspaces/${ws}/lock`, `/v1/workspaces/${ws}/lock/requests`, "/v1/me/personal-lock"];
+    const statuses: number[] = [];
+    for (let i = 0; i < 361; i++) statuses.push((await alice("GET", asks[i % asks.length]!)).status);
+    assert.deepEqual([statuses.slice(0, 360).every((s) => s === 200), statuses[360]], [true, 429], "360 of the three together");
     assert.deepEqual([(await alice("GET", `/v1/workspaces/${ws}/lock`)).status, (await alice("GET", `/v1/workspaces/${ws}/devices`)).status], [429, 429], "the workspace's lock and its devices in the same minute");
     assert.equal((await alice("GET", "/v1/me")).status, 200);
     assert.equal((await alice("POST", `/v1/workspaces/${ws}/members`, { emails: ["bob@example.test"] })).status, 200);
@@ -625,9 +627,11 @@ test("deleteAccount's email sweeps and createInviteCode's read of its one code s
       ["invitations", "invitations_by_lower_email"],
       ["added_mail_retries", "added_mail_retries_by_lower_email"],
     ] as const) {
-      const detail = plan(`DELETE FROM ${table} WHERE lower(email) = lower(?)`, "A@B.c");
+      const detail = plan(`DELETE FROM ${table} WHERE lower(email) IN (?, lower(?))`, "ö@b.c", "Ö@B.c");
       assert.match(detail, new RegExp(`SEARCH ${table} USING (?:COVERING )?INDEX ${index}`), `${table}: ${detail}`);
     }
+    const otherUser = plan("SELECT 1 AS x FROM users WHERE email_lower = ? AND sub != ? LIMIT 1", "ö@b.c", "sub-1");
+    assert.match(otherUser, /SEARCH users USING (?:COVERING )?INDEX users_by_email_lower/, otherUser);
     const one = plan("SELECT c.code FROM invite_codes c WHERE c.code IN (SELECT value FROM json_each(?))", JSON.stringify(["abc"]));
     assert.match(one, /SEARCH c USING (?:COVERING )?INDEX sqlite_autoindex_invite_codes_1/, one);
     assert.doesNotMatch(one, /SCAN c\b/, one);

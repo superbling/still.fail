@@ -222,6 +222,7 @@ export const PARAMS: Record<string, string> = {
   "workspace.connectGarden": "workspace:string",
   "workspace.finishGarden": "workspace:string",
   "workspace.deleteGarden": "workspace:string",
+  "workspace.setGardenFiles": "workspace:string files:boolean",
   "workspace.addServerless": "workspace:string size?:string",
   "workspace.deleteServerless": "workspace:string id:string force?:boolean",
   "workspace.setRelays": "workspace:string relays?:strings",

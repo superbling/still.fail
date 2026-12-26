@@ -1,0 +1,144 @@
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+fn mr_desc_addrs(seed : Bytes, sid : String, ips : Array[String], relays : Array[String] = []) -> base_codec::Json {
+  let base = md_descriptor(seed, sid, 1L)
+  let addr = base_codec::json_get(base, "address").unwrap_or(base_codec::json_null())
+  let nid = station_common::json_str_field(addr, "id").unwrap_or("")
+  let addrs : Array[base_codec::Json] = []
+  for r in relays { addrs.push(base_codec::json_obj([("Relay", base_codec::json_str(r))])) }
+  for ip in ips { addrs.push(base_codec::json_obj([("Ip", base_codec::json_str(ip))])) }
+  base_codec::json_obj([
+    ("binding", base_codec::json_get(base, "binding").unwrap_or(base_codec::json_null())),
+    ("address", base_codec::json_obj([("id", base_codec::json_str(nid)), ("addrs", base_codec::json_arr(addrs))])),
+  ])
+}
+
+test "a held IP-only change whose write fails is asked again after the pause, never at once" (w : World) {
+  station_sys::set_world(w)
+  let a = md_station(96, "mesh-dir-retry")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "roster applied")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000"]), now=1000L)
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000", "192.168.1.11:5000"]), now=6000L)
+  a.dir.said.clear()
+  let _ = a.dir.db.exec("PRAGMA query_only=ON")
+  a.dir.flush_pending_publishes(31000L)
+  debug_assert(a.dir.said.length() == 1, "the failed write is told once")
+  debug_assert(a.dir.delay(31000L) == IP_PUBLISH_COOLDOWN_MS, "and asked again after the pause")
+  let _ = a.dir.db.exec("PRAGMA query_only=OFF")
+  a.dir.flush_pending_publishes(61000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "then it goes out")
+  a.dir.db.close()
+}
+
+test "failed immediate relay publish replaces held IP-only pending and resets retry deadline" (w : World) {
+  station_sys::set_world(w)
+  let a = md_station(97, "mesh-dir-retry-relay")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "roster applied")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000"]), now=1000L)
+  // Queue an overlapping IP-only change due at 31000L.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000", "10.0.0.2:5000"]), now=6000L)
+  debug_assert(a.dir.delay(6000L) == 25000L, "IP-only change held until 31000L")
+  // Immediate relay change fails to write: it must overwrite the stale IP-only pending and pause 30s from now (40000L).
+  let _ = a.dir.db.exec("PRAGMA query_only=ON")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.11:5000"], relays=["https://relay-a.example/"]), now=10000L)
+  debug_assert(a.dir.delay(10000L) == IP_PUBLISH_COOLDOWN_MS, "retry delayed 30s from failed immediate write")
+  let _ = a.dir.db.exec("PRAGMA query_only=OFF")
+  a.dir.flush_pending_publishes(31000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 1L, "old IP-only deadline must not fire early")
+  a.dir.flush_pending_publishes(40000L)
+  let recs = a.dir.records(sid)
+  debug_assert(recs[0].number("revision") == 2L && recs[0].body.contains("relay-a.example"), "relay descriptor published, not stale IP-only")
+  // Removing the scope drops any pending gate.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.11:5000", "10.0.0.3:5000"], relays=["https://relay-a.example/"]), now=41000L)
+  debug_assert(a.dir.publish_gates.contains(sid), "gate held while scope active")
+  a.dir.last_rosters = base_codec::json_obj([("station", base_codec::json_str(a.dir.id)), ("current", base_codec::json_bool(true)), ("scopes", base_codec::json_arr([]))])
+  debug_assert(a.dir.apply_rosters().is_ok(), "empty roster applied")
+  debug_assert(!a.dir.publish_gates.contains(sid), "pending gate cleared on scope removal")
+  a.dir.db.close()
+}
+
+test "initial failed publish without existing gate is retried after cooldown" (w : World) {
+  station_sys::set_world(w)
+  let a = md_station(98, "mesh-dir-retry-init")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "roster applied")
+  let _ = a.dir.db.exec("PRAGMA query_only=ON")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000"]), now=1000L)
+  debug_assert(a.dir.delay(1000L) == IP_PUBLISH_COOLDOWN_MS, "initial failure retries after 30s")
+  let _ = a.dir.db.exec("PRAGMA query_only=OFF")
+  a.dir.flush_pending_publishes(31000L)
+  let recs = a.dir.records(sid)
+  debug_assert(recs.length() == 1 && recs[0].number("revision") == 1L, "initial announcement published on retry")
+  a.dir.db.close()
+}
+
+test "relay-less direct IP replacement publishes immediately while overlapping or relay-backed flaps coalesce" (w : World) {
+  station_sys::set_world(w)
+  let a = md_station(99, "mesh-dir-direct-replace")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "roster applied")
+  // (a) No relay: empty -> first usable direct IP publishes immediately.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, []), now=1000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 1L, "empty initial published")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.1:5000"]), now=2000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "first direct IP without relay publishes immediately")
+  // (b) No relay: 3 consecutive disjoint replacements, 1s apart, all publish immediately.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.2:5001"]), now=3000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 3L, "replacement 1 immediate")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.3:5002"]), now=4000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 4L, "replacement 2 immediate")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.4:5003"]), now=5000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 5L, "replacement 3 immediate")
+  // Overlapping IP change without relay continues to coalesce.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.4:5003", "10.0.0.9:5003"]), now=6000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 5L, "overlapping IP change coalesced")
+  debug_assert(a.dir.delay(6000L) == 29000L, "waits remaining 30s cooldown")
+  // With relay fallback, even a disjoint IP replacement stays coalesced.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.10:6000"], relays=["https://relay-a.example/"]), now=7000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 6L, "relay addition publishes immediately")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["203.0.113.11:6001"], relays=["https://relay-a.example/"]), now=8000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 6L, "relay-backed IP replacement still coalesced")
+  debug_assert(a.dir.delay(8000L) == 29000L, "waits 30s cooldown with relay fallback")
+  a.dir.db.close()
+}
+
+test "failed relay publish followed by revert to old relay restores full cooldown deadline without 0ms spin" (w : World) {
+  station_sys::set_world(w)
+  let a = md_station(100, "mesh-dir-relay-revert-due")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "roster applied")
+  // Initial rev 1 at 1000L (cooldown 30s).
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000"], relays=["https://relay-a.example/"]), now=1000L)
+  // Overlapping IP change flushed at 31000L -> rev 2, cooldown doubles to 60s (until 91000L).
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000", "10.0.0.2:5000"], relays=["https://relay-a.example/"]), now=2000L)
+  a.dir.flush_pending_publishes(31000L)
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "rev 2 published at 31000L")
+  // Relay change at 35000L fails to write, temporarily setting due = 65000L.
+  let _ = a.dir.db.exec("PRAGMA query_only=ON")
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000", "10.0.0.2:5000"], relays=["https://relay-b.example/"]), now=35000L)
+  debug_assert(a.dir.delay(35000L) == IP_PUBLISH_COOLDOWN_MS, "failed relay write scheduled at 65000L")
+  // Revert to relay-a with a new overlapping IP at 36000L: due must move back out to 91000L.
+  a.dir.publish(sid, mr_desc_addrs(a.seed, sid, ["192.168.1.10:5000", "10.0.0.3:5000"], relays=["https://relay-a.example/"]), now=36000L)
+  let _ = a.dir.db.exec("PRAGMA query_only=OFF")
+  a.dir.flush_pending_publishes(65000L)
+  debug_assert(a.dir.delay(65000L) == 26000L, "delay at 65000ms must be 26000ms, never 0ms")
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "not published early at 65000ms")
+  a.dir.flush_pending_publishes(65001L)
+  debug_assert(a.dir.delay(65001L) == 25999L, "delay at 65001ms must be 25999ms, never 0ms")
+  a.dir.flush_pending_publishes(90999L)
+  debug_assert(a.dir.delay(90999L) == 1L, "delay at 90999ms must be 1ms, never 0ms")
+  debug_assert(a.dir.records(sid)[0].number("revision") == 2L, "still held at 90999ms")
+  a.dir.flush_pending_publishes(91000L)
+  let recs = a.dir.records(sid)
+  debug_assert(recs[0].number("revision") == 3L && recs[0].body.contains("10.0.0.3:5000"), "published at 91000ms")
+  a.dir.db.close()
+}

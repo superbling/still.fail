@@ -54,7 +54,9 @@ fn handoff_chat_put_opened(
   } else {
     return Ok(0)
   }
-  t.run_opened_view_link(
+  // (what it left owed here as it went, if it was here before)
+  let was = station_store::opener_owed_kept(t, child_station, child, parent)?
+  let put = t.run_opened_view_link(
     "INSERT OR REPLACE INTO opened_chats(child_station,child,parent_station,parent,key,title,link,state,created_at,opener_title,led) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
     [
       base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(parent_station),
@@ -65,7 +67,9 @@ fn handoff_chat_put_opened(
     parent,
     child,
     true,
-  )
+  )?
+  station_store::opener_owed_take(t, child_station, child, parent, was)?
+  Ok(put)
 }
 
 /// As the chat handed here from `from` becomes this station's (`session_key`): the row this station kept of it as its
@@ -74,6 +78,10 @@ fn handoff_chat_put_opened(
 fn handoff_chat_home_opened(t : sql_db::Db, session_key : String, from : String) -> Result[Unit, sql_db::SqlError] {
   let k = base_codec::json_str(session_key)
   if from != "" {
+    for r in t.all("SELECT parent FROM opened_chats WHERE child_station='' AND child=?1 AND parent_station=''", [k])? {
+      let parent = text_column(r, "parent")
+      station_store::opener_owed_take(t, "", session_key, parent, station_store::opener_owed_kept(t, from, session_key, parent)?)?
+    }
     let _ = t.run_opened_view_child(
       "DELETE FROM opened_chats WHERE child_station=?1 AND child=?2 AND parent_station='' AND EXISTS (SELECT 1 FROM opened_chats o WHERE o.child_station='' AND o.child=?2 AND o.parent_station='' AND o.parent=opened_chats.parent)",
       [base_codec::json_str(from), k],
@@ -229,18 +237,17 @@ fn handoff_handle_chat_prepare(
   // Conflict check + bounce-back (`handed:<ws>`) detection.
   let mut was_handed = false
   let mut prev_session = base_codec::json_null()
-  let mut prev_listed : Array[String] = []
   match db.first("SELECT ws, runtime, profile, profile_pinned, profiles, fast, tui, came_from, archived_at, began_on, title, model, effort, speed, context, runtime_session_id, afresh FROM sessions WHERE key=?1", [base_codec::json_str(session_key)]) {
     Ok(Some(existing)) => {
       let ex_ws = text_column(existing, "ws")
       if ex_ws == "handed:" + ws {
         was_handed = true
-        prev_listed = parse_session_profiles(existing)
         prev_session = base_codec::json_obj([
           ("ws", sql_db::row_val(existing, "ws")),
           ("runtime", sql_db::row_val(existing, "runtime")),
           ("profile", sql_db::row_val(existing, "profile")),
           ("profile_pinned", sql_db::row_val(existing, "profile_pinned")),
+          ("profiles", sql_db::row_val(existing, "profiles")),
           ("fast", sql_db::row_val(existing, "fast")),
           ("tui", sql_db::row_val(existing, "tui")),
           ("came_from", sql_db::row_val(existing, "came_from")),
@@ -290,10 +297,21 @@ fn handoff_handle_chat_prepare(
   // (handed back with no turn run elsewhere: the account it had here before any other, for its runtime session is that
   // account's)
   let own = field(prev_session, "profile")
+  // (the accounts it was kept to here bind every way back, a person's or its own: another is never picked for it)
+  let bound = handoff_kept_to(prev_session)
   let keeps = was_handed && !exact && handoff_goes_on_here(prev_session, last_ran, here, rt_in, own) &&
-  field(prev_session, "model") == field(sess, "model") && (prev_listed.length() == 0 || prev_listed.contains(own))
+  field(prev_session, "model") == field(sess, "model") && (bound.length() == 0 || bound.contains(own))
   let kept = if keeps { admit([own]) } else { Err("") }
-  let (admit_rt, admit_prof) = match (if kept.is_ok() { kept } else { admit([]) }) {
+  let admitted = match (if kept.is_ok() { kept } else { admit(bound) }) {
+    Err(e) if bound.length() > 0 => {
+      let waits = if field(request, "reason") == "manual" {
+        handoff_kept_waits(w_opt, db, owner, cfg, home, now_ms, rt_in, model_opt, ws, field(sess, "speed"), own, bound)
+      } else { None }
+      match waits { Some(p) => Ok((rt_in, p)); None => Err(handoff_kept_refusal(e)) }
+    }
+    r => r
+  }
+  let (admit_rt, admit_prof) = match admitted {
     Ok(v) => v
     Err(e) => {
       if w_opt.is_some() {
@@ -349,8 +367,8 @@ fn handoff_handle_chat_prepare(
     if was_handed {
       let ctx_int_opt = match context_opt { Some(c) => Some(c.to_int()); None => None }
       match station_store::set_session_runtime(
-        t, session_key, admit_rt, admit_prof.id, false, model_opt, optional(effort), None, ctx_int_opt,
-        profiles=Some(None), allow_pinned=true,
+        t, session_key, admit_rt, admit_prof.id, handoff_was_pinned(prev_session), model_opt, optional(effort), None, ctx_int_opt,
+        profiles=Some(json_profiles(prop(prev_session, "profiles"))), allow_pinned=true,
       ) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
@@ -425,6 +443,10 @@ fn handoff_handle_chat_prepare(
         handoff_json_opt_val(th, "created_by"), sql_db::int64_to_json(created_at), sql_db::int64_to_json(tid_out),
       ],
     )
+    match station_store::take_agent_numbers_in_tx(t, tid_out, field(th, "agent_numbers")) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
     // (the stations it may be handed to by itself, as its origin kept them: none from a station from before)
     match session_stations_write_in_tx(t, session_key, session_stations_of_wire(prop(request, "stationScope"))) {
       Ok(_) => ()
@@ -812,6 +834,7 @@ fn handoff_chat_self_activate(
       for pin in handoff_pin_events(db, session_key) { evs.push(pin) }
       r.events.changed(evs)
       r.notified = true
+      r.notices.look = true
     }
     None => ()
   }
@@ -844,12 +867,12 @@ fn handoff_chat_cleanup_prepared(
       let prev_rt = field(prev, "runtime")
       let prev_prof = field(prev, "profile")
       if prev_rt != "" && prev_prof != "" {
-        let prev_pinned = match base_codec::json_get(prev, "profile_pinned") { Some(Num(n, _)) => n != 0.0; _ => false }
+        let prev_list = match handoff_kept_list(t, session_key, prev) { Ok(v) => v; Err(e) => return Err(e.message) }
         let prev_fast = match base_codec::json_get(prev, "fast") { Some(Num(n, _)) => Some(n != 0.0); _ => None }
         let prev_ctx = match base_codec::json_get(prev, "context") { Some(Num(n, _)) => Some(n.to_int()); _ => None }
         let _ = station_store::set_session_runtime(
-          t, session_key, prev_rt, prev_prof, prev_pinned, optional(field(prev, "model")),
-          optional(field(prev, "effort")), prev_fast, prev_ctx, allow_pinned=true,
+          t, session_key, prev_rt, prev_prof, handoff_was_pinned(prev), optional(field(prev, "model")),
+          optional(field(prev, "effort")), prev_fast, prev_ctx, profiles=prev_list, allow_pinned=true,
         )
       }
       let _ = t.run_opened_view_session(

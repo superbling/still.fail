@@ -1,5 +1,6 @@
 import "codec"
 import "collections"
+import "core_bus"
 import "motion"
 import "sf"
 import "sfbase"
@@ -12,8 +13,14 @@ import "view"
 // - Bug B: `CacheCold` / `Archived` / `Feedback` missing predecessor-change rekeying.
 
 ///|
-fn policy_test_feedback_json() -> codec::Json {
-  codec::Json::Object(({ let pairs : Array[(String, codec::Json)] = [("reports", codec::Json::Array([codec::Json::Object(({ let entries : Array[(String, codec::Json)] = [("id", codec::Json::String("fb-1")), ("number", codec::Json::Number(42.0, Option::None)), ("latestId", codec::Json::String("rep-1")), ("dismissed", codec::Json::False), ("replies", codec::Json::Array([codec::Json::Object(({ let pairs2 : Array[(String, codec::Json)] = [("id", codec::Json::String("rep-1")), ("from", codec::Json::String("team")), ("text", codec::Json::String("已修复"))]; collections::ordered_map_from_array(pairs2) }))]))]; collections::ordered_map_from_array(entries) }))]))]; collections::ordered_map_from_array(pairs) }))
+fn policy_test_feedback() -> core_bus::TypedChatFeedbackView {
+  let reply = core_bus::TypedChatFeedbackReply::{ id: "rep-1", from: "team", who: "Team", text: "已修复", when: "10:00" }
+  let report = core_bus::TypedChatFeedbackReport::{
+    id: "fb-1", workspace: "ws1", account: "u1", number: 42L, label: "FB-42", title: "Bug",
+    heading: "Team replied to FB-42", latest: "已修复", latest_id: "rep-1", dismissed: false,
+    replies: core_bus::Rows::of([reply]),
+  }
+  core_bus::TypedChatFeedbackView::{ reports: core_bus::Rows::of([report]) }
 }
 
 ///|
@@ -97,7 +104,7 @@ test "chat_entry_policy covers all 14 Entry variants accurately" {
     sfbase::Entry::State("ok", "", ""),
     sfbase::Entry::CacheCold("s1", "cold", "", false),
     sfbase::Entry::MoveFailed("st-2", "Cedar", "disk full", 100.0),
-    sfbase::Entry::SwitchStation(sfbase::ChatSwitchStation::{ session: "s1", reason: "limit", at: 100.0, targets: [] }),
+    sfbase::Entry::SwitchStation(sfbase::chat_switch_none),
     sfbase::Entry::Archived,
     sfbase::Entry::Feedback,
   ] {
@@ -116,13 +123,13 @@ test "chat_entry_policy covers all 14 Entry variants accurately" {
   if !(chat_entry_policy(sfbase::Entry::State("", "", "")).hide_on_online_send) { panic("assertion failed at chat_entry_policy_wbtest.mbt:122: expected true") }
   if !(chat_entry_policy(sfbase::Entry::CacheCold("", "", "", false)).hide_on_online_send) { panic("assertion failed at chat_entry_policy_wbtest.mbt:123: expected true") }
   if chat_entry_policy(sfbase::Entry::MoveFailed("", "", "", 0.0)).hide_on_online_send { panic("assertion failed at chat_entry_policy_wbtest.mbt:124: expected false") }
-  if chat_entry_policy(sfbase::Entry::SwitchStation(sfbase::ChatSwitchStation::{ session: "", reason: "", at: 0.0, targets: [] })).hide_on_online_send { panic("SwitchStation should stay visible on online send") }
+  if chat_entry_policy(sfbase::Entry::SwitchStation(sfbase::chat_switch_none)).hide_on_online_send { panic("SwitchStation should stay visible on online send") }
   if !(chat_entry_policy(sfbase::Entry::Archived).hide_on_online_send) { panic("assertion failed at chat_entry_policy_wbtest.mbt:125: expected true") }
   if chat_entry_policy(sfbase::Entry::Feedback).hide_on_online_send { panic("assertion failed at chat_entry_policy_wbtest.mbt:126: expected false") }
   if chat_entry_policy(sfbase::Entry::Away).hide_on_online_send { panic("its station not reached: said while it is, whatever is sent") }
 
   // Key-based helpers align bidirectionally with policy table across all 15 Entry variants
-  let all_entries : Array[sfbase::Entry] = [sfbase::Entry::Top, sfbase::Entry::Older(""), sfbase::Entry::Empty, sfbase::Entry::Line, sfbase::Entry::Said(msg_mine), sfbase::Entry::Sent(sent_else), sfbase::Entry::Newer, sfbase::Entry::Out(chat_body_no_out), sfbase::Entry::State("ok", "", ""), sfbase::Entry::Working(ag_started), sfbase::Entry::CacheCold("s1", "cold", "", false), sfbase::Entry::MoveFailed("st-2", "Cedar", "disk full", 100.0), sfbase::Entry::SwitchStation(sfbase::ChatSwitchStation::{ session: "s1", reason: "limit", at: 100.0, targets: [] }), sfbase::Entry::Archived, sfbase::Entry::Away, sfbase::Entry::Feedback, sfbase::Entry::Foot]
+  let all_entries : Array[sfbase::Entry] = [sfbase::Entry::Top, sfbase::Entry::Older(""), sfbase::Entry::Empty, sfbase::Entry::Line, sfbase::Entry::Said(msg_mine), sfbase::Entry::Sent(sent_else), sfbase::Entry::Newer, sfbase::Entry::Out(chat_body_no_out), sfbase::Entry::State("ok", "", ""), sfbase::Entry::Working(ag_started), sfbase::Entry::CacheCold("s1", "cold", "", false), sfbase::Entry::MoveFailed("st-2", "Cedar", "disk full", 100.0), sfbase::Entry::SwitchStation(sfbase::chat_switch_none), sfbase::Entry::Archived, sfbase::Entry::Away, sfbase::Entry::Feedback, sfbase::Entry::Foot]
   for e in all_entries {
     let p = chat_entry_policy(e)
     let id = e.id()
@@ -143,7 +150,7 @@ test "Bug A regression: Feedback arriving mid-flight is held until send lands" {
 
       let view = signals::signal(v0)
       let entries = signals::signal(read0)
-      let fb_sig : signals::Signal[Option[codec::Json]] = signals::signal(Option::None)
+      let fb_sig : signals::Signal[Option[core_bus::TypedChatFeedbackView]] = signals::signal(Option::None)
       let fb_held = signals::computed(fn(_) { fb_sig.get() }, loc="src/sfpages/chat_entry_policy_wbtest.mbt:165:17-165:58@stillfail")
       let made_keys : Array[String] = []
       let views : collections::OrderedMap[String, view::View] = collections::ordered_map_new()
@@ -186,7 +193,7 @@ test "Bug A regression: Feedback arriving mid-flight is held until send lands" {
       t.run_for(mid_flight_ms)
 
       // Mid-flight (well before flight_desk_ms): chatFeedback arrives
-      fb_sig.set(Some(policy_test_feedback_json()))
+      fb_sig.set(Some(policy_test_feedback()))
       t.run_for(mid_flight_ms)
       let mid_has_feedback = collections::arr_iter(views.keys()).any(fn(k) {
         (k == "feedback" || k.starts_with("feedback:")) && collections::opt_unwrap(collections::ordered_map_get_mapkey(views, k)).alive() && !collections::opt_unwrap(collections::ordered_map_get_mapkey(views, k)).shown_nowhere()
@@ -223,7 +230,7 @@ test "Bug B regression: State, CacheCold, Archived, and Feedback rekey on predec
 
       let view = signals::signal(v0)
       let entries = signals::signal(init_entries)
-      let fb_sig : signals::Signal[Option[codec::Json]] = signals::signal(Some(policy_test_feedback_json()))
+      let fb_sig : signals::Signal[Option[core_bus::TypedChatFeedbackView]] = signals::signal(Some(policy_test_feedback()))
       let fb_held = signals::computed(fn(_) { fb_sig.get() }, loc="src/sfpages/chat_entry_policy_wbtest.mbt:265:17-265:58@stillfail")
       let list_ref : signals::Ref[Option[ChatBodyList]] = signals::ref_new(Option::None)
       let made_keys : Array[String] = []

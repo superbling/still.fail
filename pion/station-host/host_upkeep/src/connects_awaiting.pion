@@ -57,15 +57,12 @@ fn awaiting_read(data : String) -> Awaiting {
   out
 }
 
-// What waits at `data`, read once a process (`f` under the lock).
-fn in_awaiting(data : String, f : (Awaiting) -> Unit) -> Unit {
-  AWAITING.with_lock(fn(m : Map[String, Awaiting]) -> Unit {
-    let a = match m.get(data) {
-      Some(a) => a
-      None => { let a = awaiting_read(data); m.set(data, a); a }
-    }
-    f(a)
-  })
+// What waits at `data`, read once a process (`m` is `AWAITING`'s, its lock held).
+fn awaiting_at(m : Map[String, Awaiting], data : String) -> Awaiting {
+  match m.get(data) {
+    Some(a) => a
+    None => { let a = awaiting_read(data); m.set(data, a); a }
+  }
 }
 
 // awaiting.json written whole, in the connects' order (workspace.ts `saveAwaiting`: a file beside it put in its place).
@@ -89,13 +86,14 @@ fn awaiting_save(data : String, a : Awaiting) -> Result[Unit, String] {
 // Connect `id` keeps what it says for chats `keys` until each is here, returning the exact subset of keys
 // newly added by this call so a failed take can remove ONLY those keys while preserving pre-existing entries.
 pub fn awaiting_add_exact(data : String, id : String, keys : Array[String]) -> Result[Array[String], String] {
-  let mut out : Result[Array[String], String] = Ok([])
-  in_awaiting(data, fn(a : Awaiting) -> Unit {
+  let added : Array[String] = []
+  let mut failed : Option[String] = None
+  AWAITING.with_lock(fn(m) {
+    let a = awaiting_at(m, data)
     if id == "" { return }
     let had = a.waits.get(id)
     let merged : Array[String] = []
     for k in had.unwrap_or([]) { merged.push(k) }
-    let added : Array[String] = []
     for k in keys {
       if k != "" && !merged.contains(k) {
         merged.push(k)
@@ -105,15 +103,12 @@ pub fn awaiting_add_exact(data : String, id : String, keys : Array[String]) -> R
     if added.length() == 0 { return }
     a.waits.set(id, merged)
     if !a.ids.contains(id) { a.ids.push(id) }
-    out = match awaiting_save(data, a) {
-      Ok(_) => Ok(added)
-      Err(e) => {
-        match had { Some(ks) => a.waits.set(id, ks); None => { let _ = a.waits.remove(id) } }
-        Err(e)
-      }
+    if let Err(e) = awaiting_save(data, a) {
+      match had { Some(ks) => a.waits.set(id, ks); None => { let _ = a.waits.remove(id) } }
+      failed = Some(e)
     }
   })
-  out
+  match failed { Some(e) => Err(e); None => Ok(added) }
 }
 
 // Removes ONLY `keys_to_remove` from connect `id`'s awaiting list, preserving any pre-existing awaiting keys.
@@ -121,7 +116,8 @@ pub fn awaiting_add_exact(data : String, id : String, keys : Array[String]) -> R
 pub fn awaiting_remove_keys(data : String, id : String, keys_to_remove : Array[String]) -> Result[Unit, String] {
   if id == "" || keys_to_remove.length() == 0 { return Ok(()) }
   let mut out : Result[Unit, String] = Ok(())
-  in_awaiting(data, fn(a : Awaiting) -> Unit {
+  AWAITING.with_lock(fn(m) {
+    let a = awaiting_at(m, data)
     let cur = match a.waits.get(id) { Some(ks) => ks; None => return }
     let kept : Array[String] = []
     for k in cur { if !keys_to_remove.contains(k) { kept.push(k) } }
@@ -151,14 +147,15 @@ pub fn awaiting_remove_keys(data : String, id : String, keys_to_remove : Array[S
 // Whether connect `id` waits for chats on their way here.
 pub fn awaiting_has(data : String, id : String) -> Bool {
   let mut has = false
-  in_awaiting(data, fn(a : Awaiting) -> Unit { has = a.waits.contains(id) })
+  AWAITING.with_lock(fn(m) { has = awaiting_at(m, data).waits.contains(id) })
   has
 }
 
 // Every session key a connect here waits for, once each.
 pub fn awaiting_keys(data : String) -> Array[String] {
   let out : Array[String] = []
-  in_awaiting(data, fn(a : Awaiting) -> Unit {
+  AWAITING.with_lock(fn(m) {
+    let a = awaiting_at(m, data)
     for id in a.ids { match a.waits.get(id) { Some(ks) => { for k in ks { if !out.contains(k) { out.push(k) } } }; None => () } }
   })
   out
@@ -169,7 +166,8 @@ pub fn awaiting_keys(data : String) -> Array[String] {
 // where it waits but the line could not be written (not taken: its platform gives it again).
 pub fn awaiting_keep_event(data : String, id : String, event : base_codec::Json) -> Result[Bool, String] {
   let mut out : Result[Bool, String] = Ok(false)
-  in_awaiting(data, fn(a : Awaiting) -> Unit {
+  AWAITING.with_lock(fn(m) {
+    let a = awaiting_at(m, data)
     if !a.waits.contains(id) { return }
     if !station_sys::mkdir_p(data + "/replica/awaiting") { out = Err("cannot make " + data + "/replica/awaiting"); return }
     // (the file whole again with the line after what it had: never a line half written)
@@ -192,7 +190,8 @@ pub fn awaiting_arrived(data : String, keys : Array[String]) -> Array[(String, A
   let ks : Array[String] = []
   for k in keys { if k != "" { ks.push(k) } }
   if ks.length() == 0 { return out }
-  in_awaiting(data, fn(a : Awaiting) -> Unit {
+  AWAITING.with_lock(fn(m) {
+    let a = awaiting_at(m, data)
     let mut changed = false
     for id in a.ids.copy() {
       let had = match a.waits.get(id) { Some(ks) => ks; None => continue }

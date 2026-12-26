@@ -133,12 +133,12 @@ struct WalkQueueItem {
 // a copy of the content: the same answer as `contains_all_words` on `ascii_lower` of the three put together.
 fn file_search_matches_entry_and_bytes(lower_name : String, bytes : Bytes, words : Array[String]) -> Bool {
   let blen = bytes.length()
-  let bptr = bytes_data_ptr(bytes)
+  let bptr = unsafe { bytes_data_ptr(bytes) }
   for w in words {
     if w == "" { continue }
     if lower_name.contains(w) { continue }
     let wlen = w.length()
-    if blen >= wlen && upkeep_ascii_folded_contains(bptr, blen.to_int64(), w.as_cstr(), wlen.to_int64()) != 0 {
+    if blen >= wlen && (unsafe { upkeep_ascii_folded_contains(bptr, blen.to_int64(), w.as_cstr(), wlen.to_int64()) }) != 0 {
       continue
     }
     if !w.contains("\n") { return false }
@@ -154,7 +154,7 @@ fn file_search_matches_entry_and_bytes(lower_name : String, bytes : Bytes, words
       }
       if blen >= slen {
         let suffix = w.slice(k + 1, wlen)
-        if upkeep_ascii_folded_contains(bptr, slen.to_int64(), suffix.as_cstr(), slen.to_int64()) != 0 {
+        if (unsafe { upkeep_ascii_folded_contains(bptr, slen.to_int64(), suffix.as_cstr(), slen.to_int64()) }) != 0 {
           boundary_ok = true
           break
         }
@@ -497,7 +497,7 @@ struct FileSearchWaiter {
   turn_tok : host_runtime::CancelToken
   // 0 = queued, 1 = granted (slot ownership transferred), 2 = cancelled/withdrawn.
   // Read and mutated exclusively under `slots.lock()`.
-  mut state : Int
+  state : AtomicInt
 }
 
 struct FileSearchSlots {
@@ -530,14 +530,14 @@ fn FileSearchState::release_slot_locked(s : FileSearchSlots) -> (Array[Channel[B
   while idx < s.queue.length() {
     let w = s.queue[idx]
     idx += 1
-    if w.state != 0 {
+    if w.state.load() != 0 {
       continue
     }
     if host_runtime::cancelled(w.stop) || host_runtime::cancelled(w.turn_tok) {
-      w.state = 2
+      w.state.store(2)
       dropped.push(w.wake)
     } else {
-      w.state = 1
+      w.state.store(1)
       granted = Some(w.wake)
       break
     }
@@ -560,8 +560,8 @@ fn FileSearchState::cancel_queued_waiters(self : FileSearchState, ids : Array[In
   self.slots.with_lock(fn(s) {
     let kept : Array[FileSearchWaiter] = []
     for w in s.queue {
-      if ids.contains(w.id) && w.state == 0 {
-        w.state = 2
+      if ids.contains(w.id) && w.state.load() == 0 {
+        w.state.store(2)
         wakes.push(w.wake)
       } else {
         kept.push(w)
@@ -577,16 +577,16 @@ fn FileSearchState::withdraw_waiter(self : FileSearchState, waiter : FileSearchW
   let mut dropped : Array[Channel[Bool]] = []
   let mut granted : Option[Channel[Bool]] = None
   self.slots.with_lock(fn(s) {
-    if waiter.state == 0 {
-      waiter.state = 2
+    if waiter.state.load() == 0 {
+      waiter.state.store(2)
       let kept : Array[FileSearchWaiter] = []
       for w in s.queue {
         if w.id != waiter.id { kept.push(w) }
       }
       s.queue.clear()
       for k in kept { s.queue.push(k) }
-    } else if waiter.state == 1 {
-      waiter.state = 2
+    } else if waiter.state.load() == 1 {
+      waiter.state.store(2)
       let (d, g) = FileSearchState::release_slot_locked(s)
       for ch in d { dropped.push(ch) }
       granted = g
@@ -607,7 +607,7 @@ fn FileSearchState::try_acquire_or_enqueue(
 ) -> Option[FileSearchWaiter] {
   // (0 cancelled, 1 a slot taken, 2 queued as `waiter`)
   let wake : Channel[Bool] = Channel::new(1)
-  let waiter = FileSearchWaiter::{ id: turn_id, wake: wake, stop: stop, turn_tok: turn_tok, state: 0 }
+  let waiter = FileSearchWaiter::{ id: turn_id, wake: wake, stop: stop, turn_tok: turn_tok, state: AtomicInt::new(0) }
   let outcome = self.slots.with_lock(fn(s) {
     if host_runtime::cancelled(stop) || host_runtime::cancelled(turn_tok) {
       0
@@ -622,7 +622,7 @@ fn FileSearchState::try_acquire_or_enqueue(
   if outcome == 0 {
     let dead : Channel[Bool] = Channel::new(1)
     let _ = dead.send(false)
-    return Some(FileSearchWaiter::{ id: turn_id, wake: dead, stop: stop, turn_tok: turn_tok, state: 2 })
+    return Some(FileSearchWaiter::{ id: turn_id, wake: dead, stop: stop, turn_tok: turn_tok, state: AtomicInt::new(2) })
   }
   if outcome == 1 { return None }
   Some(waiter)

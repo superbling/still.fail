@@ -112,17 +112,17 @@ test "retry kept: what 取消 left waits for a person as the station starts agai
       if more { rk_said_since(db, clock) }
       let owner = rk_next(base, clock)
       br_ready(owner)
-      let look = fn() -> Bool { deliver_pending(w, s, engine, db, owner, only_keys=if how == "alone" { Some(["s1"]) } else { None }).is_ok() }
+      let look = fn(s : Scope) -> Bool { deliver_pending(w, s, engine, db, owner, only_keys=if how == "alone" { Some(["s1"]) } else { None }).is_ok() }
       match how {
         "started" => owner.failover.catch_up.begin(owner.mono_ms())
         "unread" => {
           let started : Array[String] = []
           jno_must_run(db, "ALTER TABLE turns RENAME COLUMN outcome TO outcome_away", [])
-          debug_assert(pt_deliver(db, owner, "s1", [], started, owner.wall_ms(w)).is_ok() && started.length() == 0, at + ": nothing given meanwhile: " + started.join("|"))
+          debug_assert(pt_deliver(w, db, owner, "s1", [], started, owner.wall_ms(w)).is_ok() && started.length() == 0, at + ": nothing given meanwhile: " + started.join("|"))
           jno_must_run(db, "ALTER TABLE turns RENAME COLUMN outcome_away TO outcome", [])
         }
         "account" => {
-          debug_assert(look(), at)
+          debug_assert(look(s), at)
           let _ = profiles_came(Some(w), db, owner)
           rn_other_account(db, owner)
           let _ = profiles_came(Some(w), db, owner)
@@ -131,7 +131,7 @@ test "retry kept: what 取消 left waits for a person as the station starts agai
         "shown" => debug_assert(show_again_at(db, owner, rk_remote(w, engine, db, owner).events, "s1", owner.wall_ms(w)).is_ok(), at)
         _ => ()
       }
-      if how != "unlooked" { for _ in 0..<2 { debug_assert(look(), at + ": looked at") } }
+      if how != "unlooked" { for _ in 0..<2 { debug_assert(look(s), at + ": looked at") } }
       if !more {
         debug_assert(bpr_launched(told).length() == 0 && owner.failed_input.contains("s1") == (how != "unlooked"), at + ": not given by itself")
         let said = rn_press(w, s, engine, db, owner, rn_notice(db))
@@ -262,18 +262,18 @@ test "retry kept: a chat held to be moved that stays, or held for its account to
       debug_assert(rk_held(db, jobs, owner, how) && owner.waiting.contains("s1") && owner.waiting["s1"].due_mono_ms == 30000L, at + ": held, its wait with it")
       debug_assert(!owner.failover.in_flight_claims.contains("s1"), at + ": no place on its account kept from others")
       br_ready(owner)
-      let due = fn() -> Unit {
+      let due = fn(s : Scope) -> Unit {
         clock.advance(30000L)
         fire_due_waiting(w, s, engine, db, owner, clock.now_mono())
       }
       if when == "while" {
-        due()
+        due(s)
         debug_assert(bpr_launched(told).length() == 0 && owner.waiting.contains("s1"), at + ": nothing begins while it is held")
       }
       if how == "one" || how == "all" { handle_release(w, s, engine, db, jobs, owner, "s1", true, None, None, None) } else { handle_release_stopped(w, s, engine, db, jobs, owner, "s1", true, None, None, None) }
       if when == "before" {
         debug_assert(bpr_launched(told).length() == 0 && owner.waiting["s1"].due_mono_ms == 30000L, at + ": not due yet")
-        due()
+        due(s)
       }
       rk_begun(w, owner, told, at)
     })
@@ -380,9 +380,10 @@ test "retry kept: a chat archived while it waits is stopped, and shown again say
     rk_unwritten(db)
     debug_assert(rk_archive(w, s, engine, db, owner) != 409 && session_archived(db, "s1") && !rn_own_try(owner), "unwritten: archived")
     rk_written(db)
-    debug_assert(show_again_at(db, owner, rk_remote(w, engine, db, owner).events, "s1", owner.wall_ms(w)).is_ok(), "unwritten: shown again")
+    debug_assert(show_again_at(db, owner, rk_remote(w, engine, db, owner).events, "s1", owner.wall_ms(w)).is_ok() && net_try_of(owner, "s1") is Some(_), "unwritten: shown again, waiting for its model as any other")
     br_ready(owner)
-    clock.advance(30000L)
+    // (told in whole seconds after its turn ended)
+    clock.advance(31000L)
     fire_due_waiting(w, s, engine, db, owner, clock.now_mono())
     rk_begun(w, owner, told, "unwritten")
   })
@@ -518,7 +519,7 @@ test "retry kept: a stop ends the turn whose own try came due and waits for its 
       }
       rk_stop(w, s, engine, db, owner, by, at)
       // (what was kept is let go of in the actor's next round)
-      if how == "kept" { drain_waiting_login_starts(w, owner, fn(_, _, _, _) { panic(at + ": no turn of it to end") }) }
+      if how == "kept" { drain_waiting_login_starts(w, s, owner, fn(_ : Scope, _, _, _, _) { panic(at + ": no turn of it to end") }) }
       debug_assert(!rn_place(owner) && !owner.failover.cap_queue.is_queued("s1") && !owner.failover.turn_ends.kept_waits.contains("s1"), at + ": no place asked for either")
       rk_room(w, owner)
       if how == "kept" { bpr_answered(w, s, engine, db, owner, Ok("")) } else { br_ready(owner) }
@@ -680,7 +681,7 @@ test "retry kept: a chat whose station is back in its workspace waits on to the 
       debug_assert(waiting_delay_ms(owner, clock.now_mono()) == (if started && left > 0L { left } else { -1L }), at + ": nor wakes the station")
       rk_back(w, s, engine, db, owner, how)
       debug_assert(owner.waiting.contains("s1") && owner.waiting["s1"].due_mono_ms == away + left && !owner.waiting.contains("s2"), at + ": waits on, and a chat of another workspace not")
-      debug_assert(!net_redeliver_held(owner, "s1") && borrow_retry_delay_ms(owner, 0L) == -1L, at + ": one way")
+      debug_assert(borrow_retry_delay_ms(owner, 0L) == -1L, at + ": one way")
       debug_assert((what != "borrow" && what != "unreached") || owner.retries.count_of(RetryCountKind::BorrowRetries, "s1") == 2, at + ": as often as it was tried")
       debug_assert(deliver_pending(w, s, engine, db, owner).is_ok() && bpr_launched(told).length() == 0, at + ": by that try, not a look at its inbox")
       // (its allowance is there again by then)
@@ -740,8 +741,10 @@ test "retry kept: a chat whose station is back in its workspace waits on to the 
     let owner = br_clock_owner(base, clock)
     rk_tries(w, s, engine, db, owner, clock, "start")
     jno_must_run(db, "UPDATE sessions SET ws='W0' WHERE key='s1'", [])
+    let due = owner.waiting["s1"].due_mono_ms
+    clock.advance(10000L)
     rk_leaves(w, db, owner, "one")
     rk_back(w, s, engine, db, owner, "one")
-    debug_assert(net_redeliver_held(owner, "s1") && !owner.waiting.contains("s1") && bpr_launched(told).length() == 0, "stayed: its start to be made again, by one way")
+    debug_assert(owner.waiting["s1"].due_mono_ms == due && borrow_retry_delay_ms(owner, 0L) == -1L && bpr_launched(told).length() == 0, "stayed: its start to be made again, by one way, at the same time")
   })
 }

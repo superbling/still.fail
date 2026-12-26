@@ -201,6 +201,10 @@ export function initSchema(db: DirectoryDb, runMigrations: { freePlan(): void; s
       db.run(`ALTER TABLE workspace_garden DROP COLUMN ${column}`);
     }
   }
+  // (whether attachments are uploaded there: null until a manager answers)
+  if (!db.rows("PRAGMA table_info(workspace_garden)").some((r) => r.name === "files")) {
+    db.run("ALTER TABLE workspace_garden ADD COLUMN files INTEGER");
+  }
   db.run(`CREATE TABLE IF NOT EXISTS garden_grants (
     workspace TEXT PRIMARY KEY, sub TEXT NOT NULL, origin TEXT NOT NULL, device_code TEXT NOT NULL,
     user_code TEXT NOT NULL, expires_at INTEGER NOT NULL

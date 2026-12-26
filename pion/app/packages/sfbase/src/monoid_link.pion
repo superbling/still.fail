@@ -12,15 +12,17 @@ import "utf16"
 import "view"
 
 /// Native host callbacks registered by `sflink_native::install`.
-/// Every callback must be a cheap no-op when no `monoid.link` runtime is currently active.
+/// Asking about previous chats never starts the runtime.
 pub struct MonoidLinkHostHooks {
   pub mount : (view::View, Source, MonoidLinkFrame) -> Unit
   pub account_changed : (String, String, String) -> Unit
   pub shutdown : () -> Unit
   pub system_wake : () -> Unit
   pub active_runtimes : () -> Int
-  /// A chat's link to open in the plugin's page, once it is up (`monoid_link_waiting_take`).
-  pub link_waits : () -> Unit
+  /// The current account, only if it has chats on this device.
+  pub previous : () -> Option[String]
+  /// Remember the first visit on this device for someone who has previous chats.
+  pub first_visit : () -> Bool
   /// Whether the person lets this device send reports, told as it is read and as it changes, with the plugin on or off.
   pub reports_allowed : (Bool) -> Unit
   /// Window `wid` is being made for the plugin's page alone: a Mac's own buttons onto the line of its top row.
@@ -52,49 +54,59 @@ pub fn monoid_link_has_hooks() -> Bool {
   monoid_link_hooks.v is Some(_)
 }
 
-/// What a chat's link begins with, on whichever of the cloud's hosts it was opened.
-let monoid_link_join_prefix : String = "https://app.monoid.build/join#"
+let monoid_link_home : String = "https://monoid.link"
 
-// monoid-process-global: a chat's link not handed to the plugin yet. It holds a key: in memory alone, never logged.
-let monoid_link_waiting : signals::Ref[String] = signals::ref_new("")
-
-/// `url` as the plugin reads a chat's link, where it is one (`<cloud>/join#<its key>`).
+/// Old app links may also come back from a browser with web=1. Only change the origin
+/// and path, and pass the fragment straight to the browser without decoding it.
 fn monoid_link_join_of(url : String) -> Option[String] {
-  if web_scheme_of(url) != Some("https") || !cloud_app_hosts.contains(web_host_name(url)) {
-    return None
-  }
-  match url.index_of("/join#") {
-    n if n >= 0 && utf16::to_lower(url.slice(0, n)) == "https://" + utf16::to_lower(web_host(url)) && url.length() > n + 6 => Some(monoid_link_join_prefix + url.slice(n + 6, url.length()))
-    _ => None
+  if web_scheme_of(url) != Some("https") { return None }
+  let authority = utf16::to_lower(web_host(url))
+  let (host, _) = web_authority_parts(authority)
+  if host != "monoid.link" && !cloud_app_hosts.contains(host) { return None }
+  if authority != host && authority != host + ":443" { return None }
+  let n = url.index_of("#")
+  if n < 0 || n + 1 == url.length() { return None }
+  let prefix = "https://" + authority + "/join"
+  let before = utf16::to_lower(url.slice(0, n))
+  if before != prefix && before != prefix + "?web=1" { return None }
+  Some(monoid_link_home + "/join" + url.slice(n, url.length()))
+}
+
+/// Handle invitations before the sign-in queue, link.parse, logging or any page history.
+pub fn monoid_link_opens(url : String) -> Bool {
+  if ui::platform() == 4 { return false }
+  guard monoid_link_join_of(url) is Some(link) else { return false }
+  open_in_system(link)
+  true
+}
+
+/// The previous-chats window gives the host + and pasted invitations.
+pub fn monoid_link_new(link : Option[String]) -> Unit {
+  match link {
+    None => open_in_system(monoid_link_home)
+    Some(url) => if !monoid_link_opens(url) { toast_later(sf::t("web-pages.webPage.refused")) }
   }
 }
 
-/// Opens `url` in the plugin's page where it is a chat's link. With the plugin off here, the person is asked first, and
-/// Open turns it on; on a channel without it they are told what they need. Until then nothing of it starts, and a link
-/// not opened is kept nowhere. Whether `url` is one, taken here: on the web none is, whose own page says it (`/join`).
-pub fn monoid_link_opens(src : Source, url : String) -> Bool {
-  match monoid_link_join_of(url) {
-    Some(link) if ui::platform() != 4 => {
-      if signals::untracked(monoid_link_available) {
-        monoid_link_open_now(link)
-      } else if monoid_link_offered(src) {
-        sf::confirm(sf::t("web-pages.experimental.monoidLink.ask.title"), sf::t("web-pages.experimental.monoidLink.ask.words"), sf::t("web-pages.experimental.monoidLink.ask.open"), fn() {
-          monoid_link_turn_on(src)
-          monoid_link_open_now(link)
-        })
-      } else {
-        toast_later(sf::t("web-pages.experimental.monoidLink.needsBeta"))
-      }
-      true
+/// A menu or toast can outlive the account it was shown to. Check again at the press.
+pub fn monoid_link_previous() -> Option[() -> Unit] {
+  guard monoid_link_available() && monoid_link_hooks.v is Some(h) && (h.previous)() is Some(sub) else { return None }
+  Some(fn() {
+    guard monoid_link_available() && (h.previous)() == Some(sub) else { return }
+    if monoid_link_windowed() {
+      monoid_link_window_open() |> ignore
+    } else if app.nav.top() != .Place("monoid-link") {
+      open_page_here(.Place("monoid-link"))
     }
-    _ => false
-  }
+  })
 }
 
-fn monoid_link_open_now(link : String) -> Unit {
-  monoid_link_waiting.v = link
-  go_place("monoid-link", kept=true) |> ignore
-  match monoid_link_hooks.v { Some(h) => (h.link_waits)(), Option::None => () }
+/// Every normal press goes to the browser, including the first one on a device with old chats.
+pub fn monoid_link_visit() -> Unit {
+  open_in_system(monoid_link_home)
+  if monoid_link_previous() is Some(run) && monoid_link_hooks.v is Some(h) && (h.first_visit)() {
+    toast_later(sf::t("web-pages.experimental.monoidLink.moved"), action=sf::t("web-pages.experimental.monoidLink.showPrevious"), run=run)
+  }
 }
 
 /// Whether the plugin's page goes to a window of its own here, never into the app's: a desktop, whose run opens windows.
@@ -137,41 +149,9 @@ pub fn monoid_link_window_keys_middle() -> Double {
   match monoid_link_hooks.v { Some(h) => (h.window_keys_middle)(), None => 27.0 }
 }
 
-/// Whether this channel has the plugin among its experiments (before the prefs are read, whether it is the test one).
-fn monoid_link_offered(src : Source) -> Bool {
-  signals::untracked(fn() {
-    let prefs = src.topic("prefs", collections::ordered_map_new()).get().value
-    if prefs is None { return is_test_channel() }
-    for item in settings::experimental_items_from(prefs) { if item.0 == "monoidLink" { return true } }
-    false
-  })
-}
-
-/// Its experiment's switch turned on, as pressed in the settings, and the page there at once: the frame that reads the
-/// prefs finds it told already. Refused by the core, that frame turns it off again.
-fn monoid_link_turn_on(src : Source) -> Unit {
-  let ws = signals::untracked(fn() { workspace_in_view(src).0 }).unwrap_or(Workspace::{ id: "", name: "", emoji: "", icon: "", email: "" })
-  settings::set_experimental(settings_core(src, ws), "monoidLink", true)
-  monoid_link_told.v = true
-  monoid_link_feature.set(true)
-}
-
-/// `text` as it is given to someone else: a chat's link on the host of this app's own channel, so that a browser hands
-/// it back to an app that has the plugin. Any other text, and a link where the cloud is one of its own, as it is.
+/// Share an old invitation on the same site as a new one.
 pub fn monoid_link_given(text : String) -> String {
-  let origin = browser_link_origin()
-  if web_scheme_of(origin) == Some("https") && cloud_app_hosts.contains(web_host_name(origin)) && text.starts_with(monoid_link_join_prefix) {
-    origin + "/join#" + text.slice(monoid_link_join_prefix.length(), text.length())
-  } else {
-    text
-  }
-}
-
-/// The link that waits, given once.
-pub fn monoid_link_waiting_take() -> Option[String] {
-  let link = monoid_link_waiting.v
-  monoid_link_waiting.v = ""
-  if link == "" { None } else { Some(link) }
+  monoid_link_join_of(text).unwrap_or(text)
 }
 
 /// `url` as the log may say it: without what is after its `#`, which holds a key in a link that lets someone in.
@@ -303,7 +283,6 @@ pub fn monoid_link_reports_allowed(on : Bool) -> Unit {
 
 /// Shut down any active native `monoid.link` runtime (preserves local identity and keystore files).
 pub fn monoid_link_shutdown() -> Unit {
-  monoid_link_waiting.v = ""
   match monoid_link_hooks.v {
     Some(h) => (h.shutdown)()
     Option::None => ()

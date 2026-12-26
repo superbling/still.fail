@@ -18,7 +18,7 @@ fn pnt_setup_store(tag : String) -> (DevicesStore, String) {
   let ddl =
   "CREATE TABLE IF NOT EXISTS threads (id INTEGER PRIMARY KEY, surface TEXT NOT NULL DEFAULT 'web', channel TEXT NOT NULL DEFAULT 'CHAT', thread_ts TEXT NOT NULL DEFAULT '1.0', title TEXT, auto_title TEXT);" +
   "CREATE TABLE IF NOT EXISTS thread_sessions (session TEXT NOT NULL, thread INTEGER NOT NULL, left_at INTEGER, PRIMARY KEY (session, thread));" +
-  "CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, card TEXT);"
+  "CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, card TEXT);"
   debug_assert(store.db.exec(ddl).is_ok(), "create chat tables")
   (store, path)
 }
@@ -101,13 +101,14 @@ fn pnt_control_decide(
   ws : String,
   scope_json : String,
   now_ms : Int64,
-  on_granted : () -> Unit = fn() -> Unit { () },
+  s_opt : Option[Scope] = None,
+  on_granted : (Option[Scope]) -> Unit = fn(_ : Option[Scope]) -> Unit { () },
 ) -> PhoneControlReply {
   let reply : Channel[PhoneControlReply] = Channel::new(1)
   let head = "{\"adb\":{\"op\":\"decide\",\"request\":\"" + req_id + "\",\"scope\":" + scope_json + "}}"
   handle_phone_control_op(
     store, Map::new(), Map::new(), subs, station_ops::stillfail_product(),
-    now_ms, now_ms / 1000L, owner, ws, head, reply, on_granted=on_granted,
+    now_ms, now_ms / 1000L, owner, ws, head, reply, s_opt=s_opt, on_granted=on_granted,
   )
   match reply.recv() {
     Some(r) => r
@@ -135,19 +136,28 @@ fn pnt_control_revoke(
   }
 }
 
-fn pnt_active_phone(key : String, owner : String, ws : String, adb_state : String) -> ActivePhone {
+fn pnt_active_phone(
+  key : String,
+  owner : String,
+  ws : String,
+  adb_state : String,
+  offer_id : Int64 = 1L,
+  adbd : Bool = true,
+  package_name : String = "surf.stillfail.app",
+  wake_cap : Int = 4,
+) -> ActivePhone {
   let st = adb_proto::AdbStateEvent::{ serial: "127.0.0.1:5555", adb: adb_state, message: "", screens: None }
-  let wake_res : Result[host_runtime::Mailbox[Int], String] = host_runtime::Mailbox::new(4)
+  let wake_res : Result[host_runtime::Mailbox[Int], String] = host_runtime::Mailbox::new(wake_cap)
   let state_wake = match wake_res { Ok(m) => m; Err(e) => panic(e) }
   ActivePhone::{
     key: key,
-    offer_id: 1L,
+    offer_id: offer_id,
     workspace: ws,
     owner_email: owner,
     owner_name: owner,
     device_name: "Pixel",
     android: "15",
-    package_name: "surf.stillfail.app",
+    package_name: package_name,
     pair_open: false,
     serial: "127.0.0.1:5555",
     listen_port: 0,
@@ -160,7 +170,7 @@ fn pnt_active_phone(key : String, owner : String, ws : String, adb_state : Strin
     token: host_runtime::CancelToken::new(),
     alive: AtomicInt::new(1),
     tunnel_tokens: Mutex::new([]),
-    link: new_phone_link_state(station_ops::Lang::En, true, Some(5555), host_runtime::CancelToken::new()),
+    link: new_phone_link_state(station_ops::Lang::En, adbd, Some(5555), host_runtime::CancelToken::new()),
   }
 }
 
@@ -203,7 +213,7 @@ test "phone notices: control decide emits exact grant/deny wording and actor dec
   let c_ok : Channel[Result[String, String]] = Channel::new(1)
   handle_decide_phone_grant(store, t0 + 3000L, s0 + 3L, grant_proto::PhoneDecideRequest::{
     request_id: "p-act", email: "lin@example.com", workspace: "ws-a", grant_scope: Some(grant_proto::GrantScope::Idle), thread: None, card_n: None,
-  }, c_ok, event_subs=subs, on_granted=fn() -> Unit { fired.store(fired.load() + 1) })
+  }, c_ok, event_subs=subs, on_granted=fn(_ : Option[Scope]) -> Unit { fired.store(fired.load() + 1) })
   debug_assert(pnt_recv_str(c_ok).is_ok(), "actor decide ok")
   debug_assert(fired.load() == 1, "on_granted fired once")
   let act_notes = q.drain_notices()
@@ -212,7 +222,7 @@ test "phone notices: control decide emits exact grant/deny wording and actor dec
   let c_stale : Channel[Result[String, String]] = Channel::new(1)
   handle_decide_phone_grant(store, t0 + 4000L, s0 + 4L, grant_proto::PhoneDecideRequest::{
     request_id: "p-act", email: "lin@example.com", workspace: "ws-a", grant_scope: Some(grant_proto::GrantScope::Hour), thread: None, card_n: None,
-  }, c_stale, event_subs=subs, on_granted=fn() -> Unit { fired.store(fired.load() + 1) })
+  }, c_stale, event_subs=subs, on_granted=fn(_ : Option[Scope]) -> Unit { fired.store(fired.load() + 1) })
   debug_assert(pnt_recv_str(c_stale).is_err(), "stale decide fails")
   debug_assert(fired.load() == 1, "on_granted skipped on failure")
   debug_assert(q.drain_notices().length() == 0, "no notice on failed decide")
@@ -221,7 +231,7 @@ test "phone notices: control decide emits exact grant/deny wording and actor dec
   let c_deny : Channel[Result[String, String]] = Channel::new(1)
   handle_decide_phone_grant(store, t0 + 5000L, s0 + 5L, grant_proto::PhoneDecideRequest::{
     request_id: "p-act-deny", email: "lin@example.com", workspace: "ws-a", grant_scope: None, thread: None, card_n: None,
-  }, c_deny, event_subs=subs, on_granted=fn() -> Unit { fired.store(fired.load() + 1) })
+  }, c_deny, event_subs=subs, on_granted=fn(_ : Option[Scope]) -> Unit { fired.store(fired.load() + 1) })
   debug_assert(pnt_recv_str(c_deny).is_ok(), "actor deny ok")
   debug_assert(fired.load() == 1, "on_granted skipped on deny")
   let ad_notes = q.drain_notices()
@@ -289,8 +299,8 @@ test "phone notices: told_link deduplicates linkSaid and already-connected regra
     let mb_res : Result[host_runtime::Mailbox[DeviceCommand], String] = host_runtime::Mailbox::new(4)
     let mb = match mb_res { Ok(m) => m; Err(e) => panic(e) }
     let tcp_asked : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
-    let rep = pnt_control_decide(store, subs, "g2", "pat@example.com", "ws-a", "\"chat\"", t0 + 9000L, on_granted=fn() -> Unit {
-      regrant_owner_phones_in_actor(w, s, store, mb, phones, subs, tcp_asked, station_ops::stillfail_product(), "pat@example.com", "ws-a", t0 + 9000L)
+    let rep = pnt_control_decide(store, subs, "g2", "pat@example.com", "ws-a", "\"chat\"", t0 + 9000L, s_opt=Some(s), on_granted=fn(within : Option[Scope]) -> Unit {
+      if let Some(s) = within { regrant_owner_phones_in_actor(w, s, store, mb, phones, subs, tcp_asked, station_ops::stillfail_product(), "pat@example.com", "ws-a", t0 + 9000L) }
     })
     debug_assert(rep.status == 200, "decide g2 ok")
   })

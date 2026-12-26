@@ -9,7 +9,7 @@ import { coordinatePersonal, extendReplacedRevoke, personalHead, PersonalLockRef
 import { CLASSIC_SWITCH_IDS, type ClassicPrefs, type ClassicState, type ExperimentalPrefs, type ExperimentalState, type LockHead } from "./types";
 import { ACCESS_TTL_SEC, REFRESH_RETRY_SEC, clock, SESSION_IDLE_SEC, SESSION_TTL_SEC, bearerToken, denied, digest, limited, minuteLeft, nowSeconds, randomSecret, readJson, reply, seal, signToken, unseal, validId, verifyToken, type Claims, type EmailProof, type Identity, type Tokens } from "./auth";
 
-const LIMITS = { sessions: 16, requestsPerMinute: 120, credentialsPerMinute: 360 };
+const LIMITS = { sessions: 16, requestsPerMinute: 120, locksPerMinute: 360, credentialsPerMinute: 360 };
 /** What of an account moves into another cloud (moveExport). */
 const MOVED_KEYS = ["account", "personal-lock", "personal-lock-external-retired", "beta", "user-classic", "user-experimental"];
 const CLASSIC_KEY_SET: ReadonlySet<string> = new Set(CLASSIC_SWITCH_IDS);
@@ -142,17 +142,18 @@ export class Account extends DurableObject<Env> {
     return data && !data.blocked && data.sub === claims.sub ? data.sessions.find((s) => s.id === claims.sid && s.expires > now && s.idle > now) : undefined;
   }
   /**
-   * One request more this minute, unless the minute's are used up. `quota-lock` is the minute of the locks kept here
-   * for the stations and devices from before (api.ts `LOCK_ROUTE`), apart from the account system's own: a device is
-   * sent what it signs there without waiting on it, as many as a person's devices sign, and that used up the minute
-   * their next change to a workspace (a member added) was refused in (the locks' end to end, 2026-11-10: 44 of an
-   * account's 123). `quota-credential` is the minute of member credentials (api.ts `CREDENTIAL_ROUTE`): each device asks
-   * one for every endpoint of every workspace's stations, which used up the account system's minute (2026-11-23: 379
-   * refused in 4 minutes, starving `GET /v1/workspaces/:id`).
+   * One request more this minute, unless the minute's are used up. `quota-lock` is the minute of the locks (api.ts
+   * `LOCK_ROUTE`), apart from the account system's own: they used up the minute a person's next change to a workspace
+   * (a member added) was refused in (the locks' end to end, 2026-11-10: 44 of an account's 123). Each device reads a
+   * lock again after every change to it, so what a few changes ask grows with a person's devices and workspaces: at 120
+   * a minute too, a device's removal was refused (the same run, 2026-12-26: 155 asks within a minute, 125 of them those
+   * reads, a few devices open in two workspaces). `quota-credential` is the minute of member credentials (api.ts
+   * `CREDENTIAL_ROUTE`): each device asks one for every endpoint of every workspace's stations, which used up the
+   * account system's minute (2026-11-23: 379 refused in 4 minutes, starving `GET /v1/workspaces/:id`).
    */
   private charge(of: Quota = "quota", requestId?: string): boolean {
     const minute = Math.floor(nowSeconds() / 60);
-    const limit = of === "quota-credential" ? LIMITS.credentialsPerMinute : LIMITS.requestsPerMinute;
+    const limit = of === "quota-credential" ? LIMITS.credentialsPerMinute : of === "quota-lock" ? LIMITS.locksPerMinute : LIMITS.requestsPerMinute;
     const old = this.#quotas.get(of);
     const quota =
       old?.minute === minute

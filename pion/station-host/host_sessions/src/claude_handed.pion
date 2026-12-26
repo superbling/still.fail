@@ -247,10 +247,10 @@ fn without_renewal_env(spec : station_drivers::DriverLaunchSpec) -> station_driv
 // generation, and what waits on it gone on with (`read`: the starts held, what was kept), else asked again by the round
 // (`unread`, what waits on it kept); the messages held for it given either way (`deliver`). What was stopped meanwhile
 // is let go of first (`drain`: the round's own `drain_waiting_login_starts`), never gone on with.
-fn claude_handed_arrived(owner : TurnOwner, profile : String, generation : Int64, got : Result[HandedToken, String], now : Int64, drain : () -> Unit, read : () -> Unit, unread : () -> Unit, deliver : () -> Unit) -> Unit {
-  drain()
-  if owner.borrow.claude_read(profile, generation, got, now) { read() } else { unread() }
-  deliver()
+fn claude_handed_arrived(s : Scope, owner : TurnOwner, profile : String, generation : Int64, got : Result[HandedToken, String], now : Int64, drain : (Scope) -> Unit, read : (Scope) -> Unit, unread : () -> Unit, deliver : (Scope) -> Unit) -> Unit {
+  drain(s)
+  if owner.borrow.claude_read(profile, generation, got, now) { read(s) } else { unread() }
+  deliver(s)
 }
 
 // The local Claude login session row `row`'s process would start on now (`claude_login`, its TUI's if it is one), None
@@ -325,17 +325,17 @@ fn kimi_waiting_core(owner : TurnOwner, profile : String, home : String, base : 
 // A start's Kimi sign-in made current on the wait pool (`kimi_waiting`): every start held for it goes on - a turn's
 // start (`resume_login_starts`), a retry, compaction or resume kept (`replay_parked`) - and reads the file as it is now.
 // One that could not be made current goes on too, failing in `plan` with the words to sign in again.
-fn kimi_handed_arrived(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : String, settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+fn kimi_handed_arrived(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : String, settle : (Scope, String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
   // Stamp the arrival time too so a slow/timed-out renewal (>KIMI_ASK_AGAIN_MS) never re-queues held starts immediately.
   owner.failover.kimi_asked.set(profile, clock_now_ms(w))
-  kimi_handed_arrived_with(owner, profile, fn() { resume_login_starts(w, s, e, db, owner, Some(profile), settle) }, fn() { replay_parked(w, s, e, db, owner, profile) })
+  kimi_handed_arrived_with(s, owner, profile, fn(s : Scope) { resume_login_starts(w, s, e, db, owner, Some(profile), settle) }, fn(s : Scope) { replay_parked(w, s, e, db, owner, profile) })
 }
 
 // `kimi_handed_arrived`, what goes on with a held start and what was kept given: the one arrived at, never by another.
-fn kimi_handed_arrived_with(owner : TurnOwner, profile : String, resume : () -> Unit, replay : () -> Unit) -> Unit {
+fn kimi_handed_arrived_with(s : Scope, owner : TurnOwner, profile : String, resume : (Scope) -> Unit, replay : (Scope) -> Unit) -> Unit {
   let _ = owner.failover.kimi_renewing.remove(profile)
-  resume()
-  replay()
+  resume(s)
+  replay(s)
 }
 
 // What asked for a process while its login was being read or lent, done as it is (`replay_parked`) by the entry that
@@ -473,7 +473,7 @@ fn settle_login_holds_for_handover(db : sql_db::Db, owner : TurnOwner, at : Int6
   owner.failover.unbound_resumes.clear()
   let keys : Array[String] = []
   let queue = owner.failover.cap_queue
-  queue.state.with_lock(fn(st) { for k in st.order { keys.push(k) } })
+  for k in queue.order { keys.push(k) }
   for key in keys {
     if queue.get(key) is Some(info) && info.turn == "" && info.queued_auto is Some(ResumeWake(_, _, _, _, restart)) && restart != "" {
       let _ = queue.remove(key)
@@ -511,29 +511,29 @@ fn ready_login_starts(owner : TurnOwner, local : Option[String]) -> Array[String
 // The starts held for `profile`'s login, gone on with now it was read: each whose opening run is still its own and not
 // stopped, from its login on; one failing (its login refused, its launch not made) ends as a launch failing ends
 // (`settle`, as runner_copies.pion `handle_runner_ready`'s).
-fn resume_login_starts(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : Option[String], settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+fn resume_login_starts(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : Option[String], settle : (Scope, String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
   if owner.leaving() { return }
   for key in ready_login_starts(owner, profile) {
     let st = match owner.failover.login_starts.get(key) { Some(start) => start; None => continue }
     let _ = owner.failover.login_starts.remove(key)
     let cur = match owner.active.get(key) { Some(r) if r.turn == st.turn && r.opening => r; _ => continue }
-    if host_runtime::cancelled(cur.stop) { cur.input.release(w); settle(key, st.turn, None, TurnFailKind::Other); continue }
+    if host_runtime::cancelled(cur.stop) { cur.input.release(w); settle(s, key, st.turn, None, TurnFailKind::Other); continue }
     let failure = [TurnFailKind::Other]
     match start_runner_from_login(w, s, e, db, owner, st, None, Some(cur), failure~) {
       Ok(_) => ()
       // (a sign-in that cannot be made current is a login over here: rechecked and gone on from, as on another runtime)
-      Err(err) => settle(key, st.turn, Some(err), if failure[0] is TurnFailKind::RuntimeMissing(_) { failure[0] } else if is_open_auth_error(err) { TurnFailKind::Auth } else { TurnFailKind::Other })
+      Err(err) => settle(s, key, st.turn, Some(err), if failure[0] is TurnFailKind::RuntimeMissing(_) { failure[0] } else if is_open_auth_error(err) { TurnFailKind::Auth } else { TurnFailKind::Other })
     }
   }
 }
 
 // The held starts stopped meanwhile, ended as stopped (`settle`), each round as the Windows launches waiting for their
 // runner are (runner_copies.pion `drain_cancelled_deferred_launches`).
-fn drain_waiting_login_starts(w : World, owner : TurnOwner, settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
-  drain_waiting_login_starts_with(owner, fn(m : host_runtime::Mailbox[String]) -> Unit { m.release(w) }, settle)
+fn drain_waiting_login_starts(w : World, s : Scope, owner : TurnOwner, settle : (Scope, String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+  drain_waiting_login_starts_with(s, owner, fn(m : host_runtime::Mailbox[String]) -> Unit { m.release(w) }, settle)
 }
 
-fn drain_waiting_login_starts_with(owner : TurnOwner, release : (host_runtime::Mailbox[String]) -> Unit, settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+fn drain_waiting_login_starts_with(s : Scope, owner : TurnOwner, release : (host_runtime::Mailbox[String]) -> Unit, settle : (Scope, String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
   let keys : Array[String] = []
   for k in owner.failover.login_starts.keys() { keys.push(k) }
   for key in keys {
@@ -542,7 +542,7 @@ fn drain_waiting_login_starts_with(owner : TurnOwner, release : (host_runtime::M
       Some(cur) if cur.turn == st.turn && cur.opening => if host_runtime::cancelled(cur.stop) {
         let _ = owner.failover.login_starts.remove(key)
         release(cur.input)
-        settle(key, st.turn, None, TurnFailKind::Other)
+        settle(s, key, st.turn, None, TurnFailKind::Other)
       }
       _ => { let _ = owner.failover.login_starts.remove(key) }
     }
@@ -607,7 +607,7 @@ fn Borrowing::read_unread(self : Borrowing, pool : Option[WaitPool], data : Stri
 // What was asked of `profile`'s processes while its login was read, done now (the actor, `Request::ClaudeHanded`):
 // each as it would have been, its failure told as its own would be (a turn's start ends the turn with why).
 fn replay_parked(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : String) -> Unit {
-  replay_parked_with(owner, profile, fn(m : host_runtime::Mailbox[String]) -> Unit { m.release(w) }, fn(p : Parked) -> Unit {
+  replay_parked_with(s, owner, profile, fn(m : host_runtime::Mailbox[String]) -> Unit { m.release(w) }, fn(s : Scope, p : Parked) -> Unit {
     match p {
       ParkedRetry(key, body) => match retry_failed(w, s, e, db, owner, key, body, replayed=true) { Err((_, why)) => io_eprintln(w, "retry " + key + ": " + why); _ => () }
       ParkedHubRetry(key, body, hk, seq_idx, target_turn_id) => {
@@ -710,11 +710,11 @@ fn replay_parked(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner
 
 // `replay_parked`'s order: each kept for `profile` asked again by `ask` (its entry), the place its session held let go
 // of just before (nothing between: the run that entry starts takes the place, one that starts none leaves it free).
-fn replay_parked_with(owner : TurnOwner, profile : String, release : (host_runtime::Mailbox[String]) -> Unit, ask : (Parked) -> Unit) -> Unit {
+fn replay_parked_with(s : Scope, owner : TurnOwner, profile : String, release : (host_runtime::Mailbox[String]) -> Unit, ask : (Scope, Parked) -> Unit) -> Unit {
   for p in owner.borrow.parked_for(profile) {
     let key = parked_key(p)
     let_go_login_hold(owner, key, release)
-    ask(p)
+    ask(s, p)
     // (one that started nothing leaves its session free: those waiting for it told, as a stop's drain tells them)
     if !owner.active.contains(key) { wake_turn_waiters(owner, key) }
   }

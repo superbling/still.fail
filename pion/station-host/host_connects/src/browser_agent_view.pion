@@ -6,40 +6,57 @@
 // Ownership safety: `abort()` only cancels `abort_token` to wake any in-flight I/O without freeing
 // the underlying socket/WebSocket handle; `close()` is called solely by the exclusive owner once
 // no I/O is in flight.
+//
+// A session is a handle several threads hold (its slot, the pool thread it is lent to), so what changes on it is in cells
+// of their own; none is held over I/O. One caller at a time talks to the browser: whoever lends it sees to that.
 
 import "base_codec"
 import "host_native"
 import "host_runtime"
 import "station_common"
 
+/// A page's title and address as last said, each kept while what is said next is empty.
+struct AgentPage {
+  said : Mutex[(String, String)]
+}
+
+fn AgentPage::new(title : String, url : String) -> AgentPage { AgentPage::{ said: Mutex::new((title, url)) } }
+
+fn AgentPage::get(self : AgentPage) -> (String, String) { self.said.with_lock(fn(p) { p }) }
+
+fn AgentPage::say(self : AgentPage, title : String, url : String) -> Unit {
+  let _ = self.said.replace_with(fn(p) { ((if title != "" { title } else { p.0 }, if url != "" { url } else { p.1 }), ()) })
+}
+
 struct FarviewAgentLink {
   sock : Int64
-  mut received : String
-  mut viewport : BrowserViewFit
-  mut supports_jpeg : Bool
-  mut url : String
-  mut title : String
+  // What came past the last frame taken.
+  received : Mutex[String]
+  viewport : Mutex[BrowserViewFit]
+  // 1 once the host gave no JPEG.
+  no_jpeg : AtomicInt
+  page : AgentPage
 }
 
 struct ChromeAgentLink {
   conn : Int64
   sid : String
-  mut call : Int
-  mut width : Int
-  mut height : Int
-  mut scale : Double
+  calls : AtomicInt
+  viewport : Mutex[BrowserViewFit]
 }
+
+fn ChromeAgentLink::next_call(self : ChromeAgentLink) -> Int { self.calls.fetch_add(1) + 1 }
 
 pub struct BrowserAgentSession {
   pub owner : String
   pub target : String
-  pub mut title : String
-  pub mut url : String
+  page : AgentPage
   engine : String
   abort_token : host_runtime::CancelToken
   stop : host_runtime::CancelToken
-  mut closed : Bool
-  mut broken : Bool
+  // 0 while its handles are open; whoever moves it off 0 frees them.
+  closed : AtomicInt
+  broken : AtomicInt
   farview : Option[FarviewAgentLink]
   chrome : Option[ChromeAgentLink]
 }
@@ -49,26 +66,27 @@ fn farview_view_write(link : FarviewAgentLink, wake : Int, key : String, value :
   host_native::sock_write(link.sock, line.to_bytes(), wake, 5000)
 }
 
-fn farview_view_read(link : FarviewAgentLink, wake : Int, deadline : Int64) -> Result[Unit, String] {
+fn farview_view_read(link : FarviewAgentLink, wake : Int, deadline : Int64) -> Result[String, String] {
   let ms = ((deadline - clock_monotonic_us() + 999L) / 1000L).to_int()
   if ms <= 0 { return Err("Farview's frame port did not answer") }
   let chunk = host_native::sock_read(link.sock, wake, ms)?
   if chunk.length() == 0 { return Err("Farview closed its frame port") }
-  link.received = link.received + chunk.to_string()
-  Ok(())
+  Ok(chunk.to_string())
 }
 
 fn farview_view_frame(link : FarviewAgentLink, wake : Int, format : String, quality : Int) -> Result[(Bytes, Int, Int), String] {
   let ask = base_codec::json_obj([input_word("format", format), input_int("quality", quality)])
   farview_view_write(link, wake, "frame", ask)?
   let deadline = clock_monotonic_us() + 5000000L
+  // (taken out for the read: one that fails ends the view, so what it had read is not put back)
+  let mut received = link.received.replace("")
   let mut count = -1
   let mut width = 0
   let mut height = 0
   while count < 0 {
-    match farview_line_from(link.received)? {
+    match farview_line_from(received)? {
       Some((raw, rest)) => {
-        link.received = rest
+        received = rest
         if let Ok(doc) = base_codec::json_parse(raw) {
           if let Some(frame) = base_codec::json_get(doc, "frame") {
             count = station_common::json_int_field(frame, "bytes").unwrap_or(-1)
@@ -81,37 +99,35 @@ fn farview_view_frame(link : FarviewAgentLink, wake : Int, format : String, qual
             let rw = station_common::json_int_field(reported, "width").unwrap_or(0)
             let rh = station_common::json_int_field(reported, "height").unwrap_or(0)
             if rw > 0 && rw <= 8192 && rh > 0 && rh <= 8192 {
-              link.viewport = BrowserViewFit::{ width: rw, height: rh, scale: link.viewport.scale }
+              let _ = link.viewport.replace_with(fn(v) { (BrowserViewFit::{ width: rw, height: rh, scale: v.scale }, ()) })
             }
           } else if let Some(page) = base_codec::json_get(doc, "page") {
-            let u = tab_string(page, "url").trim()
-            let t = tab_string(page, "title").trim()
-            if u != "" { link.url = u }
-            if t != "" { link.title = t }
+            link.page.say(tab_string(page, "title").trim(), tab_string(page, "url").trim())
           }
         }
       }
-      None => farview_view_read(link, wake, deadline)?
+      None => received = received + farview_view_read(link, wake, deadline)?
     }
   }
   let body = StringBuilder()
   while count > 0 {
-    if link.received == "" {
-      farview_view_read(link, wake, deadline)?
+    if received == "" {
+      received = farview_view_read(link, wake, deadline)?
       continue
     }
-    let take = if count < link.received.length() { count } else { link.received.length() }
-    body.write_string(link.received.slice(0, take))
-    link.received = link.received.slice(take, link.received.length())
+    let take = if count < received.length() { count } else { received.length() }
+    body.write_string(received.slice(0, take))
+    received = received.slice(take, received.length())
     count -= take
   }
+  link.received.set(received)
   Ok((body.to_string().to_bytes(), width, height))
 }
 
-fn open_farview_agent(w : World, source : BrowserViewOpen, stop : host_runtime::CancelToken) -> Result[FarviewAgentLink, String] {
+fn open_farview_agent(w : World, frame_port : Int, stop : host_runtime::CancelToken) -> Result[FarviewAgentLink, String] {
   let wake = host_runtime::subscribe(stop)
   if wake < 0 { return Err("the browser is stopping") }
-  let dialed = host_native::sock_dial("127.0.0.1", source.frame_port, wake, 5000)
+  let dialed = host_native::sock_dial("127.0.0.1", frame_port, wake, 5000)
   let sock = match dialed {
     Ok(h) => h
     Err(_) => {
@@ -120,7 +136,7 @@ fn open_farview_agent(w : World, source : BrowserViewOpen, stop : host_runtime::
     }
   }
   let size = BrowserViewFit::{ width: 1280, height: 800, scale: 1.0 }
-  let link = FarviewAgentLink::{ sock, received: "", viewport: size, supports_jpeg: true, url: "", title: "" }
+  let link = FarviewAgentLink::{ sock, received: Mutex::new(""), viewport: Mutex::new(size), no_jpeg: AtomicInt::new(0), page: AgentPage::new("", "") }
   let sent = farview_view_write(link, wake, "size", base_codec::json_obj([
     input_int("width", size.width),
     input_int("height", size.height),
@@ -137,8 +153,7 @@ fn open_farview_agent(w : World, source : BrowserViewOpen, stop : host_runtime::
 }
 
 fn chrome_agent_refresh(link : ChromeAgentLink, wake : Int) -> Result[(Double, Double, String, String), String] {
-  link.call += 1
-  let metrics = chrome_cdp_exchange(link.conn, wake, "Page.getLayoutMetrics", base_codec::json_obj([]), call_id=link.call, session=link.sid)?
+  let metrics = chrome_cdp_exchange(link.conn, wake, "Page.getLayoutMetrics", base_codec::json_obj([]), call_id=link.next_call(), session=link.sid)?
   let viewport = base_codec::json_get(metrics, "cssVisualViewport").unwrap_or(base_codec::json_null())
   let width = screen_view_bound(viewport, "clientWidth", 1280)
   let height = screen_view_bound(viewport, "clientHeight", 900)
@@ -148,7 +163,6 @@ fn chrome_agent_refresh(link : ChromeAgentLink, wake : Int) -> Result[(Double, D
   let x_scale = base.max_width.to_double() / width.to_double()
   let y_scale = base.max_height.to_double() / height.to_double()
   let reduced = if x_scale < y_scale { x_scale } else { y_scale }
-  link.call += 1
   let eval_doc = chrome_cdp_exchange(
     link.conn,
     wake,
@@ -157,7 +171,7 @@ fn chrome_agent_refresh(link : ChromeAgentLink, wake : Int) -> Result[(Double, D
       input_word("expression", "({dpr:window.devicePixelRatio||1,title:document.title||'',url:location.href||''})"),
       ("returnByValue", base_codec::json_bool(true)),
     ]),
-    call_id=link.call,
+    call_id=link.next_call(),
     session=link.sid,
   )?
   let ev_val = base_codec::json_get(base_codec::json_get(eval_doc, "result").unwrap_or(base_codec::json_null()), "value").unwrap_or(base_codec::json_null())
@@ -167,16 +181,13 @@ fn chrome_agent_refresh(link : ChromeAgentLink, wake : Int) -> Result[(Double, D
     _ => 1.0
   }
   let dpr = if ratio > 0.0 { ratio } else { 1.0 }
-  link.width = width
-  link.height = height
-  link.scale = (if reduced < 1.0 { reduced } else { 1.0 }) / dpr
+  link.viewport.set(BrowserViewFit::{ width, height, scale: (if reduced < 1.0 { reduced } else { 1.0 }) / dpr })
   let title = match ev_val { Obj(_) => tab_string(ev_val, "title").trim(); _ => "" }
   let url = match ev_val { Obj(_) => tab_string(ev_val, "url").trim(); _ => "" }
   Ok((page_x, page_y, title, url))
 }
 
 fn chrome_agent_page_info(link : ChromeAgentLink, wake : Int) -> Result[(String, String), String] {
-  link.call += 1
   let eval_doc = chrome_cdp_exchange(
     link.conn,
     wake,
@@ -185,7 +196,7 @@ fn chrome_agent_page_info(link : ChromeAgentLink, wake : Int) -> Result[(String,
       input_word("expression", "({title:document.title||'',url:location.href||''})"),
       ("returnByValue", base_codec::json_bool(true)),
     ]),
-    call_id=link.call,
+    call_id=link.next_call(),
     session=link.sid,
   )?
   let ev_val = base_codec::json_get(base_codec::json_get(eval_doc, "result").unwrap_or(base_codec::json_null()), "value").unwrap_or(base_codec::json_null())
@@ -195,12 +206,12 @@ fn chrome_agent_page_info(link : ChromeAgentLink, wake : Int) -> Result[(String,
 }
 
 fn open_chrome_agent(w : World, source : BrowserViewOpen, stop : host_runtime::CancelToken) -> Result[(ChromeAgentLink, String, String), String] {
-  let conn = hc_ws_connect(source.ws.as_cstr(), 5000)
+  let conn = unsafe { hc_ws_connect(source.ws.as_cstr(), 5000) }
   let _ = source.ws.length()
   if conn == 0L { return Err("the browser's DevTools did not answer") }
   let wake = host_runtime::subscribe(stop)
   if wake < 0 {
-    hc_ws_close(conn)
+    unsafe { hc_ws_close(conn) }
     return Err("the browser is stopping")
   }
   let opened : Result[(ChromeAgentLink, String, String), String] = (fn() -> Result[(ChromeAgentLink, String, String), String] {
@@ -215,13 +226,40 @@ fn open_chrome_agent(w : World, source : BrowserViewOpen, stop : host_runtime::C
       Some(id) => id
       None => return Err("Chrome did not attach to the browser tab")
     }
-    let link = ChromeAgentLink::{ conn, sid, call: 1, width: 1280, height: 900, scale: 1.0 }
+    let link = ChromeAgentLink::{ conn, sid, calls: AtomicInt::new(1), viewport: Mutex::new(BrowserViewFit::{ width: 1280, height: 900, scale: 1.0 }) }
     let (_, _, title, url) = chrome_agent_refresh(link, wake)?
     Ok((link, title, url))
   })()
   host_runtime::unsubscribe(w, stop, wake)
-  if opened.is_err() { hc_ws_close(conn) }
+  if opened.is_err() { unsafe { hc_ws_close(conn) } }
   opened
+}
+
+/// A session of its own on the frame port of a Farview tab that `owner` (a chat) has open, until `source_stop`.
+pub fn BrowserAgentSession::on_frame_port(
+  w : World,
+  frame_port : Int,
+  owner : String,
+  target : String,
+  title : String,
+  url : String,
+  source_stop : host_runtime::CancelToken,
+) -> Result[BrowserAgentSession, String] {
+  let abort_token = host_runtime::CancelToken::new()
+  let stop = host_runtime::CancelToken::any(source_stop, abort_token)
+  let link = open_farview_agent(w, frame_port, stop)?
+  Ok(BrowserAgentSession::{
+    owner,
+    target,
+    page: AgentPage::new(title, url),
+    engine: "farview",
+    abort_token,
+    stop,
+    closed: AtomicInt::new(0),
+    broken: AtomicInt::new(0),
+    farview: Some(link),
+    chrome: None,
+  })
 }
 
 pub fn BrowserAgentSession::open(
@@ -245,49 +283,38 @@ pub fn BrowserAgentSession::open(
     return Err(missing)
   }
   before_open()?
+  if source.frame_port > 0 {
+    return BrowserAgentSession::on_frame_port(w, source.frame_port, source.owner, source.target, source.title, source.url, source.stop)
+  }
   let abort_token = host_runtime::CancelToken::new()
   let stop = host_runtime::CancelToken::any(source.stop, abort_token)
-  if source.frame_port > 0 {
-    let link = open_farview_agent(w, source, stop)?
-    Ok(BrowserAgentSession::{
-      owner: source.owner,
-      target: source.target,
-      title: source.title,
-      url: source.url,
-      engine: "farview",
-      abort_token,
-      stop,
-      closed: false,
-      broken: false,
-      farview: Some(link),
-      chrome: None,
-    })
-  } else {
-    let (link, live_title, live_url) = open_chrome_agent(w, source, stop)?
-    let title = if live_title != "" { live_title } else { source.title }
-    let url = if live_url != "" { live_url } else { source.url }
-    Ok(BrowserAgentSession::{
-      owner: source.owner,
-      target: source.target,
-      title,
-      url,
-      engine: "chrome",
-      abort_token,
-      stop,
-      closed: false,
-      broken: false,
-      farview: None,
-      chrome: Some(link),
-    })
-  }
+  let (link, live_title, live_url) = open_chrome_agent(w, source, stop)?
+  let page = AgentPage::new(source.title, source.url)
+  page.say(live_title, live_url)
+  Ok(BrowserAgentSession::{
+    owner: source.owner,
+    target: source.target,
+    page,
+    engine: "chrome",
+    abort_token,
+    stop,
+    closed: AtomicInt::new(0),
+    broken: AtomicInt::new(0),
+    farview: None,
+    chrome: Some(link),
+  })
 }
 
+pub fn BrowserAgentSession::title(self : BrowserAgentSession) -> String { self.page.get().0 }
+
+pub fn BrowserAgentSession::url(self : BrowserAgentSession) -> String { self.page.get().1 }
+
 pub fn BrowserAgentSession::alive(self : BrowserAgentSession) -> Bool {
-  !self.closed && !host_runtime::cancelled(self.stop)
+  self.closed.load() == 0 && !host_runtime::cancelled(self.stop)
 }
 
 pub fn BrowserAgentSession::reusable(self : BrowserAgentSession) -> Bool {
-  self.alive() && !self.broken
+  self.alive() && self.broken.load() == 0
 }
 
 /// Signals any in-flight I/O to wake and abort immediately without freeing native handles.
@@ -298,10 +325,9 @@ pub fn BrowserAgentSession::abort(self : BrowserAgentSession) -> Unit {
 /// Releases native handles; MUST only be called by the sole owner once no I/O is in flight.
 pub fn BrowserAgentSession::close(self : BrowserAgentSession) -> Unit {
   host_runtime::cancel(self.abort_token)
-  if self.closed { return }
-  self.closed = true
+  if self.closed.fetch_add(1) != 0 { return }
   if let Some(link) = self.farview { host_native::sock_close(link.sock) }
-  if let Some(link) = self.chrome { hc_ws_close(link.conn) }
+  if let Some(link) = self.chrome { unsafe { hc_ws_close(link.conn) } }
 }
 
 pub fn BrowserAgentSession::picture(self : BrowserAgentSession, w : World) -> Result[DesktopPicture, String] {
@@ -310,14 +336,16 @@ pub fn BrowserAgentSession::picture(self : BrowserAgentSession, w : World) -> Re
   if wake < 0 { return Err("the browser screen has ended") }
   let mut abort_on_err = true
   let result = if let Some(link) = self.farview {
-    let width = (link.viewport.width.to_double() * link.viewport.scale + 0.5).to_int()
-    let height = (link.viewport.height.to_double() * link.viewport.scale + 0.5).to_int()
-    let first = if link.supports_jpeg { farview_view_frame(link, wake, "jpeg", JPEG_BASE_QUALITY) } else { Ok((Bytes::new(0), 0, 0)) }
+    let viewport = link.viewport.with_lock(fn(v) { v })
+    let width = (viewport.width.to_double() * viewport.scale + 0.5).to_int()
+    let height = (viewport.height.to_double() * viewport.scale + 0.5).to_int()
+    let first = if link.no_jpeg.load() == 0 { farview_view_frame(link, wake, "jpeg", JPEG_BASE_QUALITY) } else { Ok((Bytes::new(0), 0, 0)) }
     match first {
       Err(e) => Err(e)
       Ok((native, native_w, native_h)) => {
-        if native.length() == 0 { link.supports_jpeg = false }
-        let fetched = if link.supports_jpeg {
+        let jpeg_native = native.length() > 0
+        if !jpeg_native { link.no_jpeg.store(1) }
+        let fetched = if jpeg_native {
           Ok((native, native_w, native_h))
         } else {
           farview_view_frame(link, wake, "png", JPEG_BASE_QUALITY)
@@ -325,13 +353,13 @@ pub fn BrowserAgentSession::picture(self : BrowserAgentSession, w : World) -> Re
         match fetched {
           Err(e) => Err(e)
           Ok((raw, _, _)) => {
-            let encoded = if link.supports_jpeg { Ok(raw) } else { host_native::image_jpeg_fit(raw, width, height, wake) }
+            let encoded = if jpeg_native { Ok(raw) } else { host_native::image_jpeg_fit(raw, width, height, wake) }
             match encoded {
               Err(e) => Err(e)
               Ok(jpeg) => match farview_validate_jpeg(jpeg, wake) {
                 Ok((jw, jh, valid_jpeg)) => {
-                  if link.url != "" { self.url = link.url }
-                  if link.title != "" { self.title = link.title }
+                  let (title, url) = link.page.get()
+                  self.page.say(title, url)
                   Ok(DesktopPicture::{ width: jw, height: jh, jpeg: valid_jpeg })
                 }
                 Err(e) => Err(e)
@@ -345,17 +373,16 @@ pub fn BrowserAgentSession::picture(self : BrowserAgentSession, w : World) -> Re
     match chrome_agent_refresh(link, wake) {
       Err(e) => Err(e)
       Ok((x, y, live_title, live_url)) => {
-        if live_title != "" { self.title = live_title }
-        if live_url != "" { self.url = live_url }
-        let before_key = page_key_of_browser_url(self.url)
+        self.page.say(live_title, live_url)
+        let before_key = page_key_of_browser_url(self.url())
+        let viewport = link.viewport.with_lock(fn(v) { v })
         let clip = base_codec::json_obj([
           input_num("x", x),
           input_num("y", y),
-          input_int("width", link.width),
-          input_int("height", link.height),
-          input_num("scale", link.scale),
+          input_int("width", viewport.width),
+          input_int("height", viewport.height),
+          input_num("scale", viewport.scale),
         ])
-        link.call += 1
         match chrome_cdp_exchange(
           link.conn,
           wake,
@@ -366,7 +393,7 @@ pub fn BrowserAgentSession::picture(self : BrowserAgentSession, w : World) -> Re
             ("captureBeyondViewport", base_codec::json_bool(false)),
             ("clip", clip),
           ]),
-          call_id=link.call,
+          call_id=link.next_call(),
           session=link.sid,
         ) {
           Err(e) => Err(e)
@@ -377,9 +404,8 @@ pub fn BrowserAgentSession::picture(self : BrowserAgentSession, w : World) -> Re
               Some(dims) => match chrome_agent_page_info(link, wake) {
                 Err(e) => Err(e)
                 Ok((after_title, after_url)) => {
-                  if after_title != "" { self.title = after_title }
-                  if after_url != "" { self.url = after_url }
-                  let after_key = page_key_of_browser_url(self.url)
+                  self.page.say(after_title, after_url)
+                  let after_key = page_key_of_browser_url(self.url())
                   if before_key != "" && after_key != "" && before_key != after_key {
                     abort_on_err = false
                     Err("the page on browser:" + self.target + " navigated from " + before_key + " to " + after_key + " during screenshot capture: take a screenshot again")
@@ -406,16 +432,16 @@ fn BrowserAgentSession::send_portal(self : BrowserAgentSession, w : World, porta
   let wake = host_runtime::subscribe(self.stop)
   if wake < 0 { return Err("the browser screen has ended") }
   let result = if let Some(link) = self.farview {
-    match farview_input_message(portal, link.viewport) {
+    match farview_input_message(portal, link.viewport.with_lock(fn(v) { v })) {
       Some((key, value)) => farview_view_write(link, wake, key, value)
       None => Ok(())
     }
   } else if let Some(link) = self.chrome {
     let request = fn(method : String, params : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
-      link.call += 1
-      chrome_cdp_exchange(link.conn, wake, method, base_codec::json_obj(params), call_id=link.call, session=link.sid)
+      chrome_cdp_exchange(link.conn, wake, method, base_codec::json_obj(params), call_id=link.next_call(), session=link.sid)
     }
-    match chrome_screen_input(request, portal, link.width, link.height) {
+    let viewport = link.viewport.with_lock(fn(v) { v })
+    match chrome_screen_input(request, portal, viewport.width, viewport.height) {
       Ok(_) => Ok(())
       Err(e) => Err(e)
     }
@@ -423,7 +449,7 @@ fn BrowserAgentSession::send_portal(self : BrowserAgentSession, w : World, porta
     Err("the browser screen has ended")
   }
   host_runtime::unsubscribe(w, self.stop, wake)
-  if result.is_err() { self.broken = true }
+  if result.is_err() { self.broken.store(1) }
   result
 }
 

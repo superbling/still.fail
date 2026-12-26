@@ -1,12 +1,12 @@
 # Station 11-Runtime Golden Corpus (G2 Oracle)
 
-100% synthetic, deterministic JSONL golden corpus for cross-checking Node (`station/src/`, `station/test/reference/`) and Pion (`pion/station/packages/parse_*`, `pion/station/packages/sessions_*`) runtime parsers, actor steer/unread/chat_post semantics, and `dirsync` invariants.
+100% synthetic, deterministic JSONL golden corpus holding the Pion runtime parsers (`pion/station/packages/parse_*`, `pion/station/packages/sessions_*`), actor steer/unread/chat_post semantics, and `dirsync` invariants to what the Node station they took over from did.
 
 ## Sanitization Policy
 
 - **Zero real data**: no real employee emails, real accounts, real session IDs, real workspace IDs, or real tokens.
 - Use only synthetic identifiers such as `lin@example.com`, `alex@example.com`, `test-ws-01`, `s-test-01`, `tok_synthetic_01`, and `https://api.example.invalid/v1`.
-- `station/test/golden-corpus.test.ts` runs an automated sanitization scanner over `station/test/golden-corpus.test.ts`, every file in `station/test/golden-corpus/`, and `station/side/pion-scale-gate.test.ts` on every test run.
+- `station/test/golden-corpus-gates.test.ts` runs an automated sanitization scanner over itself, every file in `station/test/golden-corpus/`, and `station/side/pion-scale-gate.test.ts` on every test run.
 
 ## Normalization Rules
 
@@ -22,12 +22,14 @@ When comparing actual parser/actor output against expected golden events:
 
 ## Running
 
+The corpus's own rules (sanitization, a case for every runtime, the comparison itself):
+
 ```bash
-node --test station/test/golden-corpus.test.ts
+node --test station/test/golden-corpus-gates.test.ts
 ```
 
-Or with the live `pion/station` (`stillfail-pion --sessions`) authoritative parsers:
+The Pion station's parsers and actors against it, `golden_corpus_parity_test.pion` and `golden_corpus_sanitize_parity_test.pion` in `pion/station-host/host_sessions/src/`:
 
 ```bash
-STILLFAIL_READER_SESSIONS=pion node scripts/native.ts run runner pion-reader -- node --test station/test/golden-corpus.test.ts
+pionc test --json pion/station-host
 ```

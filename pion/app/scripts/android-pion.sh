@@ -60,7 +60,9 @@ OUT=${ANDROID_PION_OUT:-$A/out/pion-ui/android}
 apk=$OUT/apk
 jni=$apk/jniLibs/arm64-v8a
 APK_FILE=$OUT/app-$VARIANT.apk
-T0=$(now)
+if [ "$STAGE_ONLY" != 1 ]; then
+  T0=$(now)
+fi
 rm -rf "${apk:?}" "$OUT/java" "$OUT/res-invar"
 mkdir -p "$OUT"
 if [ "$STAGE_ONLY" != 1 ]; then

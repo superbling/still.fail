@@ -92,11 +92,12 @@ pub fn connect_workspace(item : base_codec::Json) -> String {
 }
 
 // What the cache keeps of a config.json's connects: each connect's item as text, its `connects_of_config` read again
-// from that (a `Json` is never kept under a lock other threads take), and the first of each `kind\u{00}id`.
+// from that (a `Json` is never kept under a lock other threads take), and its `kind\u{00}id` in the same place.
+// Never changed once made, so threads share one.
 struct CachedConnects {
   stamp : String
-  items : Array[String]
-  by_kind_id : Map[String, Int]
+  items : ImmArray[String]
+  kind_ids : ImmArray[String]
 }
 
 let CONNECTS_CACHE : Mutex[Map[String, CachedConnects]] = Mutex::new(Map::new())
@@ -112,81 +113,63 @@ fn cached_connect(item : String, include_empty_id : Bool) -> Option[LiveConnectC
   }
 }
 
-// The connects of `data`'s config.json, handed to `read` as kept: from the cache under its lock for a hit, else as
-// read now, kept after.
-fn load_connects_cached(data : String, include_empty_id : Bool, read : (CachedConnects) -> Unit) -> Result[Unit, String] {
+// The connects of `data`'s config.json: the cache's for a hit, else as read now, kept after.
+fn load_connects_cached(data : String, include_empty_id : Bool) -> Result[CachedConnects, String] {
   let snap = match host_native::config_snapshot(data) {
     Ok(s) => s
-    Err(station_sys::StrictReadErr::NotFound) => {
-      read(CachedConnects::{ stamp: "", items: [], by_kind_id: Map::new() })
-      return Ok(())
-    }
+    Err(station_sys::StrictReadErr::NotFound) => return Ok(CachedConnects::{ stamp: "", items: [], kind_ids: [] })
     Err(_) => return Err("cannot read config.json")
   }
   let cache_key = (if include_empty_id { "1:" } else { "0:" }) + data
   if snap.stamp != "" {
-    let hit = CONNECTS_CACHE.with_lock(fn(slots) {
-      match slots.get(cache_key) {
-        Some(entry) if entry.stamp == snap.stamp => {
-          read(entry)
-          true
-        }
-        _ => false
-      }
-    })
-    if hit { return Ok(()) }
+    let kept = CONNECTS_CACHE.with_lock(fn(slots) { slots.get(cache_key) })
+    if let Some(entry) = kept {
+      if entry.stamp == snap.stamp { return Ok(entry) }
+    }
   }
   let cfg = match base_codec::json_parse(snap.raw) {
     Ok(j) => j
     Err(e) => return Err("invalid config.json: " + e)
   }
   let items : Array[String] = []
-  let by_kind_id : Map[String, Int] = Map::new()
+  let kind_ids : Array[String] = []
   match base_codec::json_get(cfg, "connects") {
     Some(Arr(xs)) => {
       for item in xs {
         let one = connects_of_config(base_codec::json_obj([("connects", base_codec::json_arr([item]))]), include_empty_id=include_empty_id)
         if one.length() == 0 { continue }
-        let k = one[0].kind + "\u{00}" + one[0].id
-        if !by_kind_id.contains(k) {
-          by_kind_id.set(k, items.length())
-        }
+        kind_ids.push(one[0].kind + "\u{00}" + one[0].id)
         items.push(base_codec::json_stringify(item))
       }
     }
     _ => ()
   }
-  let entry = CachedConnects::{ stamp: snap.stamp, items: items, by_kind_id: by_kind_id }
-  read(entry)
+  let entry = CachedConnects::{ stamp: snap.stamp, items: items.take_imm(), kind_ids: kind_ids.take_imm() }
   if snap.stamp != "" && snap.raw.length() <= 1048576 {
     CONNECTS_CACHE.with_lock(fn(slots) {
       if slots.length() >= 16 && slots.get(cache_key).is_none() { slots.clear() }
       slots.set(cache_key, entry)
     })
   }
-  Ok(())
+  Ok(entry)
 }
 
 /// Reads connects from `<data>/config.json`, distinguishing `ENOENT` (`Ok([])`) from non-`ENOENT`
 /// I/O, permission, or JSON parse errors (`Err(...)`) so callers can fail closed.
 pub fn read_connects_config_path_strict(data : String, include_empty_id : Bool = false) -> Result[Array[LiveConnectConfig], String] {
-  let items : Array[String] = []
-  load_connects_cached(data, include_empty_id, fn(entry) { for it in entry.items { items.push(it) } })?
+  let kept = load_connects_cached(data, include_empty_id)?
   let out : Array[LiveConnectConfig] = []
-  for it in items {
+  for it in kept.items {
     match cached_connect(it, include_empty_id) { Some(c) => out.push(c); None => () }
   }
   Ok(out)
 }
 
-/// O(1) indexed lookup for the first connect matching `(kind, id)` in `<data>/config.json`.
+/// The first connect matching `(kind, id)` in `<data>/config.json`.
 pub fn find_connect_by_kind_id_strict(data : String, kind : String, id : String) -> Result[Option[LiveConnectConfig], String] {
-  let mut found : Option[String] = None
-  load_connects_cached(data, false, fn(entry) {
-    found = match entry.by_kind_id.get(kind + "\u{00}" + id) { Some(i) => Some(entry.items[i]); None => None }
-  })?
-  match found {
-    Some(it) => Ok(cached_connect(it, false))
+  let kept = load_connects_cached(data, false)?
+  match kept.kind_ids.index_of(kind + "\u{00}" + id) {
+    Some(i) => Ok(cached_connect(kept.items[i], false))
     None => Ok(None)
   }
 }
@@ -806,8 +789,8 @@ pub fn build_connects_overview(
     }
   }
   let raw_by_id : Map[String, base_codec::Json] = Map::new()
-  let _ = load_connects_cached(data, true, fn(entry) {
-    for it in entry.items {
+  if let Ok(kept) = load_connects_cached(data, true) {
+    for it in kept.items {
       match base_codec::json_parse(it) {
         Ok(j) => {
           let cid = j_str(j, "id").trim()
@@ -816,12 +799,12 @@ pub fn build_connects_overview(
         Err(_) => ()
       }
     }
-  })
+  }
   let out : Array[base_codec::Json] = []
   for cfg in read_connects_config(w, data, include_empty_id=true) {
     let raw_item = raw_by_id.get(cfg.id).unwrap_or(base_codec::json_null())
-    // (Node `connects/connections.ts` `state`: a connect without its credentials is `no_tokens` at once, not once
-    // the connects actor has reloaded it)
+    // (Node `connects/connections.ts` `state`: a connect without its credentials is `no_tokens` at once, not once it is
+    // registered anew)
     let cstate = if !cfg.enabled {
       "disabled"
     } else if !connect_has_credentials(cfg) {

@@ -173,7 +173,7 @@ test("the plan runs the station's tests for a change to CI only where it reaches
   }));
   const mixed = await plan([FILE, "station/test/a.test.ts"], `${base}..${elsewhere}`, pr);
   assert.deepEqual([mixed.station_tests, mixed.station_tests_pr], ["false", "true"], "a PR's own station tests still run");
-  assert.equal((await plan([FILE, "station/src/cli.ts"], `${base}..${elsewhere}`)).station_tests, "true", "the station's own change in the queue");
+  assert.equal((await plan([FILE, "station/assets/agents/repo-rules-hook.mjs"], `${base}..${elsewhere}`)).station_tests, "true", "the station's own change in the queue");
   const sourced = await run("bash", ["-c", `PLAN_SOURCE=1; . "$0"; changed=${FILE}; range=${base}..${elsewhere}; decide; echo "$station_tests"`, join(root, "scripts/plan.sh")],
     { GITHUB_EVENT_NAME: "merge_group", GITHUB_REF: "refs/heads/gh-readonly-queue/main/pr-1" });
   assert.equal(sourced.stdout, "true\n", "one path at a time (scripts/plan-covers.ts) there is nothing to compare");
@@ -338,7 +338,7 @@ test("a run by hand smokes the release for what the queue does, and always on a 
   const range = `${base}..${elsewhere}`;
   for (const env of [queue, byHand]) {
     for (const [changed, expected] of [
-      [["docs/a.md"], "false"], [["station/src/cli.ts", "pion/app/pion.toml"], "false"], [[FILE, "docs/a.md"], "false"],
+      [["docs/a.md"], "false"], [["station/assets/agents/repo-rules-hook.mjs", "pion/app/pion.toml"], "false"], [[FILE, "docs/a.md"], "false"],
       [[".github/deploy.sh"], "true"], [["scripts/release.sh"], "true"], [[FILE, ".github/actions/setup/action.yml"], "true"],
       [[".github/actions/natives/action.yml"], "true"], [[".github/actions/setup-mac/action.yml"], "true"], [[".github/actions/pion-ui/action.yml"], "true"],
     ] as const) assert.equal(await smoke([...changed], range, env), expected, `${env.GITHUB_EVENT_NAME} ${changed.join(" ")}`);

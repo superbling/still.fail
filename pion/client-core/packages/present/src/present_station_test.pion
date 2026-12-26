@@ -321,7 +321,6 @@ fn pst_agent_overview(check : String) -> base_codec::Json {
 test "chat_agent_overview_parts: an agent on a profile that does not run its runtime runs on that profile still; its sign-in, quota and disk worth a look" {
   let session = pst_parse("{\"key\":\"k\",\"runtime\":\"codex\",\"profile\":\"p\",\"connect\":\"ember\",\"model\":\"gpt-6-astra\",\"process\":\"cold\",\"pending\":0}")
   let parts_res = chat_agent_overview_parts(pst_agent_overview("{\"state\":\"login\",\"plan\":\"max_20x\"}"), session, None, pst_clock())
-  let parts = base_codec::json_obj(parts_res.fields)
   let att = pst_atts_json(parts_res.attention)
   pst_must(
     cj_eq(
@@ -332,13 +331,45 @@ test "chat_agent_overview_parts: an agent on a profile that does not run its run
     ),
     "attention: " + base_codec::json_stringify(att),
   )
-  pst_has(cj_at(parts, "account"), "{\"id\":\"p\",\"name\":\"Lin's Max\",\"current\":true,\"kind\":\"subscription\",\"mark\":\"anthropic\",\"runtime\":\"claude\",\"planText\":null}", "its account, as its profile says it")
-  pst_must(cj_none(cj_at(parts, "connect")), "no such connect")
+  let acct = match parts_res.account { Some(a) => pst_parse(core_bus::strip_null_fields(json::to_string(a))); None => panic("missing fallback account") }
+  pst_has(acct, "{\"id\":\"p\",\"name\":\"Lin's Max\",\"current\":true,\"kind\":\"subscription\",\"mark\":\"anthropic\",\"runtime\":\"claude\",\"planText\":null}", "its account, as its profile says it")
+  pst_must(parts_res.connect is None, "no such connect")
+  pst_must(match parts_res.account { Some(a) => a.efforts is None && a.spent is None && a.quota_line is None; None => false }, "fallback account leaves runnable-only fields unset")
   // its check passed: its tier said
   let ok_res = chat_agent_overview_parts(pst_agent_overview("{\"state\":\"ok\",\"plan\":\"max_20x\"}"), session, None, pst_clock())
-  let ok = base_codec::json_obj(ok_res.fields)
-  pst_has(cj_at(ok, "account"), "{\"id\":\"p\",\"planText\":\"Max 20x\"}", "its tier")
+  let ok_acct = match ok_res.account { Some(a) => pst_parse(core_bus::strip_null_fields(json::to_string(a))); None => panic("missing ok fallback account") }
+  pst_has(ok_acct, "{\"id\":\"p\",\"planText\":\"Max 20x\"}", "its tier")
   pst_must(ok_res.attention.items.length() == 2, "no sign-in asked: " + base_codec::json_stringify(pst_atts_json(ok_res.attention)))
+  // runnable_on path: spent, efforts, quota_line, mark, plan_text and quota all preserved directly without tv_decode
+  let run_ov = pst_parse(
+    "{\"viewer\":{\"via\":\"m\"},\"connects\":[{\"id\":\"ember\",\"name\":\"Ember\",\"state\":\"connected\"}],\"processes\":[],\"counts\":{\"sessions\":0,\"running\":0,\"warm\":0},\"slackUsers\":[],\"slackTeams\":[],\"logins\":[],\"profiles\":[{\"id\":\"p\",\"name\":\"Lin's Max\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-4-6\"],\"providerMark\":\"anthropic\",\"access\":{\"kind\":\"subscription\",\"key\":\"\"},\"check\":{\"state\":\"ok\",\"plan\":\"max_20x\",\"modelEfforts\":{\"claude\":{\"claude-opus-4-6\":[\"low\",\"high\"]}}},\"quota\":{\"state\":\"ok\",\"checkedAt\":1,\"plan\":\"max_20x\",\"windows\":[{\"label\":\"5 小时\",\"usedPercent\":100,\"resetsAt\":1795445600000}]}}]}",
+  )
+  let run_s = pst_parse("{\"key\":\"k\",\"runtime\":\"claude\",\"profile\":\"p\",\"connect\":\"ember\",\"model\":\"claude-opus-4-6\",\"process\":\"cold\",\"pending\":0}")
+  let run_parts = chat_agent_overview_parts(run_ov, run_s, None, pst_clock())
+  pst_must(run_parts.connect == Some(core_bus::TypedAgentConnect::{ name: "Ember" }), "connect typed directly")
+  pst_must(match run_parts.profile { Some(p) => p.name == "Lin's Max" && p.quota is Some(_); None => false }, "profile typed directly")
+  match run_parts.account {
+    Some(a) => {
+      pst_must(a.id == "p" && a.current && a.kind == Some("subscription") && a.runtime == Some("claude") && a.mark == Some("anthropic") && a.plan_text == Some("Max 20x"), "runnable account scalars")
+      pst_must(a.efforts == Some(core_bus::Rows::of(["low", "high"])), "runnable efforts")
+      pst_must(match a.spent { Some(sp) => sp.until == Some(1795445600000.0) && sp.back is Some(_) && sp.text.length() > 0; None => false }, "runnable spent")
+      pst_must(match a.quota_line { Some(ql) => ql.level == Some("red") && ql.text.length() > 0; None => false }, "runnable quota_line")
+      pst_must(match a.quota { Some(q) => q.state == "ok" && q.checked_at == 1L && q.plan == Some("max_20x") && q.windows.items.length() == 1 && q.windows.items[0].left == 0L && q.windows.items[0].mark == "5H" && q.windows.items[0].level == "red"; None => false }, "runnable quota fields")
+      pst_must(match run_parts.profile { Some(p) => p.quota == a.quota; None => false }, "profile and runnable quota match")
+    }
+    None => panic("missing runnable account")
+  }
+  // invalid AccessKind, unknown RuntimeKind, and quota missing checkedAt drop cleanly without losing valid sibling fields (fallback + runnable paths)
+  let bad_ov = pst_parse(
+    "{\"viewer\":{\"via\":\"m\"},\"connects\":[],\"processes\":[],\"counts\":{\"sessions\":0,\"running\":0,\"warm\":0},\"slackUsers\":[],\"slackTeams\":[],\"logins\":[],\"profiles\":[{\"id\":\"p\",\"name\":\"Custom\",\"runtime\":\"nova\",\"runtimes\":[\"nova\"],\"models\":[\"nova-1\"],\"access\":{\"kind\":\"bogus\",\"key\":\"\"},\"check\":{\"state\":\"ok\"},\"quota\":{\"state\":\"ok\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":50}]}}]}",
+  )
+  let bad_s = pst_parse("{\"key\":\"k\",\"runtime\":\"codex\",\"profile\":\"p\",\"model\":\"gpt-6-astra\",\"process\":\"cold\",\"pending\":0}")
+  let bad_parts = chat_agent_overview_parts(bad_ov, bad_s, None, pst_clock())
+  pst_must(match bad_parts.profile { Some(p) => p.name == "Custom" && p.quota is None; None => false }, "quota missing checkedAt dropped while keeping profile.name")
+  pst_must(match bad_parts.account { Some(a) => a.id == "p" && a.name == "Custom" && a.kind is None && a.runtime is None && a.quota is None; None => false }, "fallback: invalid kind/runtime/quota dropped on account")
+  let bad_run_s = pst_parse("{\"key\":\"k\",\"runtime\":\"nova\",\"profile\":\"p\",\"model\":\"nova-1\",\"process\":\"cold\",\"pending\":0}")
+  let bad_run_parts = chat_agent_overview_parts(bad_ov, bad_run_s, None, pst_clock())
+  pst_must(match bad_run_parts.account { Some(a) => a.id == "p" && a.name == "Custom" && a.current && a.kind is None && a.runtime is None && a.quota is None && a.efforts is Some(_); None => false }, "runnable: unknown runtime and invalid kind/quota dropped without losing account")
 }
 
 test "agent_attention: a disk worth a look by its share free as much as by its bytes free" {
@@ -745,5 +776,34 @@ test "a listed row keeps what was last read as it is, said of now as the row is 
     let later = PresentClock::{ ..pst_clock(), now: now + 120000L }
     let after = quota_row_last_said(kept, later, [])
     pst_must(cj_arr(cj_at(after, "last"), "windows").length() == 1 && cj_string(cj_at(after, "last"), "ago") == Some("14 min ago"), "two minutes on: " + base_codec::json_stringify(after))
+  }
+}
+
+test "chat_agent_overview_parts: a quota not of its shape is none, never read as one with all of it left" {
+  let s = pst_parse("{\"key\":\"k\",\"runtime\":\"claude\",\"profile\":\"p\",\"model\":\"claude-opus-4-6\",\"process\":\"cold\",\"pending\":0}")
+  for w in ["{\"label\":\"5h\",\"usedPercent\":40,\"resetsAt\":null}", "{\"label\":\"5h\",\"resetsAt\":null}", "{\"label\":\"5h\",\"usedPercent\":\"40\",\"resetsAt\":null}", "5"] {
+    let ov = pst_parse(
+      "{\"viewer\":{\"via\":\"m\"},\"connects\":[],\"processes\":[],\"counts\":{\"sessions\":0,\"running\":0,\"warm\":0},\"slackUsers\":[],\"slackTeams\":[],\"logins\":[],\"profiles\":[{\"id\":\"p\",\"name\":\"Work\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-4-6\"],\"access\":{\"kind\":\"subscription\",\"key\":\"\"},\"check\":{\"state\":\"ok\"},\"quota\":{\"state\":\"ok\",\"checkedAt\":1,\"windows\":[" + w + ",{\"label\":\"7d\",\"usedPercent\":95,\"resetsAt\":null}]}}]}",
+    )
+    let good = w.contains("40,")
+    let parts = chat_agent_overview_parts(ov, s, None, pst_clock())
+    let said = match parts.profile { Some(p) => match p.quota { Some(q) => q.windows.items[0].left.to_string() + "% left"; None => "no quota" }; None => "no profile" }
+    let quota = pst_parse("{\"state\":\"ok\",\"checkedAt\":1,\"windows\":[" + w + "]}")
+    let why = "window " + w + ": the chat's agent says " + said + "; the shape check says " + (if conforms_shape("Quota", present_times(quota, pst_clock())) { "it fits" } else { "it does not fit" })
+    pst_must(match parts.profile { Some(p) => p.name == "Work" && p.quota is Some(_) == good; None => false }, why)
+    pst_must(match parts.account { Some(a) => a.name == "Work" && a.quota is Some(_) == good && a.quota_line is Some(_) == good; None => false }, "account, " + why)
+  }
+}
+
+test "pp_access_kind matches AccessKind shape" {
+  match shape_of("AccessKind") {
+    Some(Shape::Words(words, _, _)) => {
+      let expected = ["subscription", "opencode-go", "anthropic-api", "env", "api-provider", "service"]
+      pst_must(words.length() == expected.length() && pp_access_kind(Some("unknown")) is None && pp_access_kind(None) is None, "AccessKind count or unknown")
+      for i in 0..<words.length() {
+        pst_must(words[i] == expected[i] && pp_access_kind(Some(words[i])) == Some(words[i]), "AccessKind " + words[i])
+      }
+    }
+    _ => panic("expected AccessKind words")
   }
 }

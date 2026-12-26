@@ -861,7 +861,12 @@ export class DirectorySockets {
   #waysPut(station: string, workspace: string, body: Record<string, unknown>): void {
     const { at, station: by } = body;
     if (!Number.isSafeInteger(at) || (at as number) < 0 || typeof by !== "string" || by.length > 128 || !Array.isArray(body.relays) || !Array.isArray(body.off)) return;
-    if (this.#db.one("SELECT rig FROM station_members WHERE station = ? AND workspace = ?", station, workspace)?.rig === 1) return;
+    const member = this.#db.one(
+      `SELECT rig${this.#db.enterprise.hasOrgSchema ? ", access" : ""} FROM station_members WHERE station = ? AND workspace = ?`,
+      station,
+      workspace,
+    );
+    if (!member || member.rig === 1 || member.access === "oneway") return;
     const row = this.#db.one("SELECT relays, ways_off, ways_at, ways_station FROM workspaces WHERE id = ?", workspace);
     if (!row) return;
     const was = { at: row.ways_at as number | null, station: (row.ways_station as string | null) ?? "" };

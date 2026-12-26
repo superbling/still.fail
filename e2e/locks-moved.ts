@@ -549,11 +549,11 @@ try {
       await yDev.restart();
     }
     for (const id of both()) await inThree(qDev, id, (s) => s.state === "online");
-    // Both stations were SIGKILL'd & restarted above (`second-stop` + `freeze`/`thaw`); wait until A's core
-    // drops its pre-restart QUIC sockets and completes its reconnect refresh on both new station processes
-    // before the next round writes vault rekeys to them.
+    // Both stations are new processes (`thaw` killed the first, `second-stop` ended the second): wait until A's core
+    // is off its links to the old ones and has read what it reads on a new one, before the next round writes vault
+    // rekeys to them. The first, killed, tells from a new start, so A reads its chats again too. The second goes on
+    // from what it told before it stopped (its `run/events.json`), so A reads no chats there.
     await vDev.answered(fifthId, "/chats", frozenAt, 60_000, true);
-    await vDev.answered(sixthId, "/chats", secondRestartedAt, 60_000, true);
     await vDev.answered(fifthId, "/lock/heads", frozenAt, 60_000, true);
     await vDev.answered(sixthId, "/lock/heads", secondRestartedAt, 60_000, true);
     for (const id of both()) await inThree(vDev, id, (s) => s.state === "online");

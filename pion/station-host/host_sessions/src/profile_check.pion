@@ -1,7 +1,9 @@
 import "base_codec"
 import "host_connects"
+import "host_plugins"
 import "host_runtime"
 import "host_upkeep"
+import "host_vault"
 import "proc"
 import "station_common"
 import "station_drivers"
@@ -610,9 +612,12 @@ fn check_profile_with_quota(
   prior_models~ : Option[Array[String]] = None,
   prev_check~ : Option[base_codec::Json] = None,
   keep_models_on_codex_err~ : Bool = true,
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+  ws~ : String = "",
 ) -> (base_codec::Json, Option[base_codec::Json]) {
   let quota : Array[base_codec::Json] = []
-  let check = check_profile_into(w, stop, data, profile, recheck, quota, share=share, assets=assets, prior_models=prior_models, prev_check=prev_check, keep_models_on_codex_err=keep_models_on_codex_err)
+  let check = check_profile_into(w, stop, data, profile, recheck, quota, share=share, assets=assets, prior_models=prior_models, prev_check=prev_check, keep_models_on_codex_err=keep_models_on_codex_err, plugins=plugins, vault=vault, ws=ws)
   (check, if quota.length() > 0 { Some(quota[0]) } else { None })
 }
 
@@ -628,8 +633,11 @@ fn check_profile_into(
   prior_models~ : Option[Array[String]] = None,
   prev_check~ : Option[base_codec::Json] = None,
   keep_models_on_codex_err~ : Bool = true,
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+  ws~ : String = "",
 ) -> base_codec::Json {
-  let mut check = check_profile_checked(w, stop, data, profile, recheck, quota_out, share=share, assets=assets, prior_models=prior_models, prev_check=prev_check)
+  let mut check = check_profile_checked(w, stop, data, profile, recheck, quota_out, share=share, assets=assets, prior_models=prior_models, prev_check=prev_check, plugins=plugins, vault=vault, ws=ws)
   // Codex capabilities kept for each account, including providers whose model ids came from their API
   // (`station/src/accounts/index.ts:2615-2641`, `codex_catalog.pion`).
   let state = field(check, "state")
@@ -742,13 +750,16 @@ fn check_profile_checked(
   assets~ : String = "",
   prior_models~ : Option[Array[String]] = None,
   prev_check~ : Option[base_codec::Json] = None,
+  plugins~ : Option[host_plugins::PluginTools] = None,
+  vault~ : Option[host_vault::VaultDoor] = None,
+  ws~ : String = "",
 ) -> base_codec::Json {
   let words = host_upkeep::config_lang(w, data)
   let access = prop(profile, "access")
   let kind = { let k = field(access, "kind"); if k == "" { "env" } else { k } }
   let runtime = field(profile, "runtime")
   if runtime == "acp" {
-    return match generic_probe(w,stop,data,profile,prev_check=prev_check,refresh=recheck) {
+    return match generic_probe(w,stop,data,profile,prev_check=prev_check,refresh=recheck,plugins=plugins,vault=vault,ws=ws) {
       Ok((_,check)) => check
       Err(detail) => check_result(w,if detail == words.tr("station.profile.signedOut",[]) { "login" } else { "failed" },detail,None,None)
     }
@@ -819,11 +830,11 @@ fn check_profile_checked(
     let bridge_path = copilot_bridge_path(w, data, assets)
     let lend_opt : Option[(station_drivers::Profile, Option[String]) -> Result[CopilotLease, String]] = match share {
       Some(sh) => Some(fn(p : station_drivers::Profile, rejected : Option[String]) -> Result[CopilotLease, String] {
-        let ch : Channel[Result[host_upkeep::CopilotLease, String]] = Channel::new(1)
+        let ch : host_runtime::WaitChan[Result[host_upkeep::CopilotLease, String]] = host_runtime::WaitChan::new(1)
         if !sh.send(host_upkeep::ShareMsg::CopilotLease(p.id, rejected.unwrap_or(""), ch)) {
           return Err("station stopping")
         }
-        match (match host_runtime::wait_unless(ch, stop) { Got(r) => r; _ => Err("station stopping") }) {
+        match (match ch.recv_unless(stop) { Got(r) => r; _ => Err("station stopping") }) {
           Ok(l) => Ok(CopilotLease::{ token: l.token, api: l.api })
           Err(e) => Err(e)
         }

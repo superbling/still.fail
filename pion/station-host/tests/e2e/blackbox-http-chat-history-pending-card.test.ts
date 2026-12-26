@@ -212,6 +212,11 @@ test("blackbox MCP: chat_history says which card is still pending (the latest un
     assert.equal((after.match(/Answer card: no longer pending/g) ?? []).length, 2, after);
     // (the agent's answer to that message in first, so the card below is the chat's latest)
     await given("the agent answered", async () => ((await history(5)).includes("a-reply-1") ? true : null), station.err);
+    // (and its turn over: a card posted and closed while it goes on is told to it, and it answers once more, last again)
+    const turns = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+    try {
+      await given("its turn over", async () => ((turns.prepare("SELECT COUNT(*) AS n FROM turns WHERE ended_at IS NULL").get() as { n: number }).n === 0 ? true : null), station.err);
+    } finally { turns.close(); }
     // One a person closed with its closing choice (PUT /threads/:id/closed-card) is no longer pending either.
     assert.equal((await tool("chat_post", { to, text: "closable", card: { type: "options", options: [{ label: "Done", action: "close" }] } })).error, false);
     await given("the new card pending", async () => ((await history(1)).includes("Answer card: pending") ? true : null), station.err);
@@ -227,8 +232,14 @@ test("blackbox MCP: chat_history says which card is still pending (the latest un
     // A malformed card (as an old station kept one) is no card pending.
     const w = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
     try {
+      // The station may still write to this thread: read MAX(n) and insert in one transaction.
+      w.exec("BEGIN IMMEDIATE");
       const n = (w.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread) as { n: number }).n + 1;
       w.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(?,?,'message',?,'agent','worker','invalid','{',?)").run(thread, n, `${Date.now()}.9`, Date.now());
+      w.exec("COMMIT");
+    } catch (e) {
+      try { w.exec("ROLLBACK"); } catch {}
+      throw e;
     } finally { w.close(); }
     const bad = await history(2);
     assert.match(bad, /invalid/);
@@ -236,19 +247,27 @@ test("blackbox MCP: chat_history says which card is still pending (the latest un
     // One of an older station's, its choices in the options column beside a malformed card, is a card waiting.
     const w2 = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
     try {
+      w2.exec("BEGIN IMMEDIATE");
       const n = (w2.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread) as { n: number }).n + 1;
       w2.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(?,?,'message',?,'agent','worker','old options','{',?,?)").run(thread, n, `${Date.now()}.8`, JSON.stringify([{ label: "Old" }]), Date.now());
+      w2.exec("COMMIT");
+    } catch (e) {
+      try { w2.exec("ROLLBACK"); } catch {}
+      throw e;
     } finally { w2.close(); }
     assert.match(await history(1), /old options[\s\S]*Answer card: pending/);
     // An old message edited 150 times (edits kept as rows of their own, as an older station wrote them): the card the
     // history says pending is still that message's, the edits read for none of it.
     const w3 = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
     try {
+      w3.exec("BEGIN IMMEDIATE");
       const target = (w3.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ? AND kind = 'message'").get(thread) as { n: number }).n;
       const edit = w3.prepare("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?,?,'edit',?,'agent','worker','old options',?)");
-      w3.exec("BEGIN IMMEDIATE");
       for (let i = 1; i <= 150; i++) edit.run(thread, target + i, target, Date.now());
       w3.exec("COMMIT");
+    } catch (e) {
+      try { w3.exec("ROLLBACK"); } catch {}
+      throw e;
     } finally { w3.close(); }
     const edited = await history(1);
     assert.match(edited, /old options[\s\S]*Answer card: pending/, edited);

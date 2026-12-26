@@ -367,7 +367,20 @@ class Hand(Dir):
         if not name:
             self.skipTest("no program for this machine")
         d, report = self.programs()
-        for script, good in (("[ $1 = --version ] && echo cli 1.2.3 && exit; echo 'error [invalid_token]'; exit 2", True),
+        strict = (
+            '[ "$1" = --version ] && echo cli 1.2.3 && exit\n'
+            'seen_room=0\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    room) seen_room=1 ;;\n'
+            '    --server|--server=*|--home|--home=*|--profile|--profile=*)\n'
+            '      [ "$seen_room" = 1 ] && echo "error: flag after room" && exit 2 ;;\n'
+            '  esac\n'
+            'done\n'
+            '[ "$*" = "--server https://monoid.link room join --name check" ] || { echo "error: unexpected args"; exit 2; }\n'
+            'echo "error [invalid_token]"; exit 2'
+        )
+        for script, good in ((strict, True),
                              ("[ $1 = --version ] && echo cli 1.2.30 && exit; echo 'error [invalid_token]'; exit 2", False),
                              ("[ $1 = --version ] && echo cli 1.2.3 && exit; exit 0", False),
                              ("kill -9 $$", False)):
@@ -375,6 +388,12 @@ class Hand(Dir):
             (d / name).chmod(0o755)
             said, stopped = quietly(cli.main, ["run", "--dir", str(d), "--version", "1.2.3", "--report", str(report)])
             self.assertEqual(stopped, not good, said)
+        (d / name).write_text(f"#!/bin/sh\n{strict}\n", "utf-8")
+        (d / name).chmod(0o755)
+        old = subprocess.run([str(d / name), "room", "join", "--server", "https://monoid.link", "--name", "check"],
+                             input=b"mlk1_AAAA\n", capture_output=True)
+        self.assertNotEqual(old.returncode, 0)
+        self.assertNotIn(b"invalid_token", old.stdout + old.stderr)
 
     def test_a_trial_opens_only_with_its_own_key(self):
         d, report = self.programs()
@@ -491,6 +510,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("not code-signed yet", notes)
         self.assertIn('"$DEST/$OUT"', notes)
         self.assertIn("UTF8Encoding", notes)
+        self.assertIn("--server https://link.monoid.build room join", notes)
         self.assertIn("room send <number> -", notes)
         ps_blocks = re.findall(r"```powershell\n(.*?)```", notes, re.S)
         self.assertEqual(len(ps_blocks), 2)

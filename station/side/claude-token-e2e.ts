@@ -9,7 +9,8 @@
 // is handed to a turn Claude Code found expired, and with none newer that turn fails; the allowance told of the first
 // token is not the second's, which is probed at once.
 //
-//   node station/side/claude-token-e2e.ts    (from a worktree with `pnpm run build:node` done in station/, an iroh relay
+//   node scripts/native.ts run station-pion -- node station/side/claude-token-e2e.ts
+//                                            (from a worktree with `pnpm run build` done in station/, an iroh relay
 //                                             (`node scripts/native.ts run iroh-relay -- iroh-relay --dev`, on :3340);
 //                                             PORT, default 8917, and PORT+1..+5 free; PORT+5 is the fake Anthropic's)
 //   STILLFAIL_MB_STATION_BIN=<host> node station/side/claude-token-e2e.ts
@@ -168,7 +169,7 @@ const env = (dump: string) => ({
   // (the host's reader is STILLFAIL_MB_READER: the launcher takes STILLFAIL_PION_READER for a mesh front's program)
   ...(HOST !== ""
     ? { STILLFAIL_PION_READER: "", STILLFAIL_MB_READER: process.env.STILLFAIL_MB_READER?.trim() || native("pion-reader") }
-    : { STILLFAIL_STATION_PION: stationProgram, STILLFAIL_PION_READER: process.env.STILLFAIL_PION_READER?.trim() || native("pion-reader") }),
+    : { STILLFAIL_STATION_PION: stationProgram(), STILLFAIL_PION_READER: process.env.STILLFAIL_PION_READER?.trim() || native("pion-reader") }),
   STILLFAIL_ANTHROPIC_API: `http://127.0.0.1:${ANTHROPIC_PORT}`,
   FAKE_DUMP: dump,
   // (what the fake tells a probe of a token login's allowance: 5 hours 3%, the week 12%)

@@ -22,7 +22,7 @@ fn log_key(st : String, job : String, lines : Int) -> String {
 
 /// A preview's resources by its page (`Loads`' `Page`).
 struct PreviewPage {
-  rows : Array[base_codec::Json]
+  rows : Array[core_bus::TypedPreviewResource]
   mut total : Int
   mut finished : Int
   mut failed : Int
@@ -657,16 +657,8 @@ pub fn ClientCore::preview_load_start(self : ClientCore, st : String, port : Int
   self.station_cards.next_load += 1
   let id = self.station_cards.next_load
   if self.station_cards.pages.get(key).is_none() && self.station_cards.page_order.length() >= 32 {
-    let first = self.station_cards.page_order[0]
+    let first = self.station_cards.page_order.remove(0)
     self.station_cards.pages.remove(first)
-    let rest : Array[String] = []
-    for i in 1..<self.station_cards.page_order.length() {
-      rest.push(self.station_cards.page_order[i])
-    }
-    self.station_cards.page_order.clear()
-    for k in rest {
-      self.station_cards.page_order.push(k)
-    }
   }
   let header = fn(name : String) -> Option[String] {
     for h in headers {
@@ -690,45 +682,29 @@ pub fn ClientCore::preview_load_start(self : ClientCore, st : String, port : Int
   self.station_cards.pages.set(key, page)
   page.total += 1
   if page.rows.length() >= 200 {
-    let mut at = -1
     for i in 0..<page.rows.length() {
-      match base_codec::json_get(page.rows[i], "ended") {
-        Some(base_codec::Json::Num(_, _)) => {
-          at = i
-          break
-        }
-        _ => ()
-      }
-    }
-    if at >= 0 {
-      let rest : Array[base_codec::Json] = []
-      for i in 0..<page.rows.length() {
-        if i != at {
-          rest.push(page.rows[i])
-        }
-      }
-      page.rows.clear()
-      for r in rest {
-        page.rows.push(r)
+      if page.rows[i].ended.is_some() {
+        let _ = page.rows.remove(i)
+        break
       }
     }
   }
-  page.rows.push(base_codec::json_obj([
-    ("id", base_codec::json_int(id)),
-    ("method", base_codec::json_str(method)),
-    ("path", base_codec::json_str(path)),
-    ("since", base_codec::json_int64(self.choose_now())),
-    ("status", base_codec::json_null()),
-    ("ended", base_codec::json_null()),
-    ("error", base_codec::json_null()),
-  ]))
+  page.rows.push(core_bus::TypedPreviewResource::{
+    id,
+    method,
+    path,
+    since: self.choose_now(),
+    status: None,
+    ended: None,
+    error: None,
+  })
   self.station_cards.touch("previewLoad")
   (key, id)
 }
 
 fn sc_row_at(page : PreviewPage, id : Int) -> Int {
   for i in 0..<page.rows.length() {
-    if present::cj_num(page.rows[i], "id") == Some(id.to_double()) {
+    if page.rows[i].id == id {
       return i
     }
   }
@@ -737,34 +713,26 @@ fn sc_row_at(page : PreviewPage, id : Int) -> Int {
 
 /// A resource's answer's status came (`Loads.head`).
 pub fn ClientCore::preview_load_head(self : ClientCore, load : (String, Int), status : Int) -> Unit {
-  match self.station_cards.pages.get(load.0) {
-    Some(page) => {
-      let at = sc_row_at(page, load.1)
-      if at >= 0 {
-        page.rows[at] = present::cj_with(page.rows[at], "status", base_codec::json_int(status))
-      }
+  if let Some(page) = self.station_cards.pages.get(load.0) {
+    let at = sc_row_at(page, load.1)
+    if at >= 0 {
+      page.rows[at] = core_bus::TypedPreviewResource::{ ..page.rows[at], status: Some(status) }
     }
-    None => ()
   }
   self.station_cards.touch("previewLoad")
 }
 
 /// A resource ended (`Loads.end`): failed where it said why or its status was 400 or more.
 pub fn ClientCore::preview_load_end(self : ClientCore, load : (String, Int), error : Option[String]) -> Unit {
-  let page = match self.station_cards.pages.get(load.0) {
-    Some(p) => p
-    None => return
-  }
+  guard self.station_cards.pages.get(load.0) is Some(page) else { return }
   let at = sc_row_at(page, load.1)
-  if at < 0 || present::cj_num(page.rows[at], "ended").is_some() {
+  if at < 0 || page.rows[at].ended.is_some() {
     return
   }
-  let mut row = present::cj_with(page.rows[at], "ended", base_codec::json_int64(self.choose_now()))
-  row = present::cj_with(row, "error", match error { Some(e) => base_codec::json_str(e); None => base_codec::json_null() })
+  let row = core_bus::TypedPreviewResource::{ ..page.rows[at], ended: Some(self.choose_now()), error }
   page.rows[at] = row
   page.finished += 1
-  let status = present::cj_num(row, "status")
-  if error.is_some() || (match status { Some(s) => s >= 400.0; None => false }) {
+  if error.is_some() || row.status.unwrap_or(0) >= 400 {
     page.failed += 1
   }
   self.station_cards.touch("previewLoad")
@@ -781,30 +749,22 @@ fn ClientCore::evaluate_preview_load_topic(self : ClientCore, id : Int64, topic 
     _ => 0
   }
   let v = match self.station_cards.pages.get(st + "\u{1}" + port.to_string()) {
-    Some(p) => base_codec::json_obj([
-      ("percent", base_codec::json_int(if p.total == 0 { 0 } else { p.finished * 100 / p.total })),
-      ("total", base_codec::json_int(p.total)),
-      ("finished", base_codec::json_int(p.finished)),
-      ("failed", base_codec::json_int(p.failed)),
-      ("resources", base_codec::json_arr(sc_copy(p.rows))),
-    ])
-    None => base_codec::json_obj([
-      ("percent", base_codec::json_int(0)),
-      ("total", base_codec::json_int(0)),
-      ("finished", base_codec::json_int(0)),
-      ("failed", base_codec::json_int(0)),
-      ("resources", base_codec::json_arr([])),
-    ])
+    Some(p) => core_bus::TypedPreviewLoadView::{
+      percent: if p.total == 0 { 0 } else { p.finished * 100 / p.total },
+      total: p.total,
+      finished: p.finished,
+      failed: p.failed,
+      resources: core_bus::Rows::of(p.rows.copy()),
+    }
+    None => core_bus::TypedPreviewLoadView::{
+      percent: 0,
+      total: 0,
+      finished: 0,
+      failed: 0,
+      resources: core_bus::Rows::of([]),
+    }
   }
-  Some(protocol::CoreEvent::Value(id, v, None))
-}
-
-fn sc_copy(xs : Array[base_codec::Json]) -> Array[base_codec::Json] {
-  let out : Array[base_codec::Json] = []
-  for x in xs {
-    out.push(x)
-  }
-  out
+  Some(protocol::CoreEvent::View(id, core_bus::TypedView::PreviewLoad(v)))
 }
 
 /// `station.preview {station, port, method, path, headers, stream}` (`station/calls.ts` `handlers.stationPreview`): a

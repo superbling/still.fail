@@ -7,6 +7,7 @@ import "host_upkeep"
 import "station_common"
 import "station_mesh"
 import "station_sys"
+import "station_store"
 
 // Outbound `connect.event` cross-station routing aligned with Node `station/src/connects/workspace.ts:121-129, 1053-1199`
 // and `shared/station-busy.ts`:
@@ -146,11 +147,11 @@ fn thread_route_try_enter(key : String, item : PendingInboundItem) -> Bool {
 }
 
 fn thread_route_finish(key : String) -> Array[PendingInboundItem] {
-  let mut drained : Array[PendingInboundItem] = []
+  let drained : Array[PendingInboundItem] = []
   THREAD_ROUTE_GATES.with_lock(fn(m : Map[String, Array[PendingInboundItem]]) -> Unit {
     match m.get(key) {
       Some(q) => {
-        drained = q
+        for item in q { drained.push(item) }
         let _ = m.remove(key)
       }
       None => ()
@@ -424,6 +425,10 @@ fn decide_fresh_fallback(auto_mode : Bool, pool : Array[String], here : String) 
 // A thread's away notice is told once by its workspace, connect, channel and thread: a connect id or channel alike in
 // two workspaces never stands for the other's.
 fn away_key_of(ws : String, connect_id : String, channel : String, thread_ts : String) -> String {
+  // A forwarded plugin route carries the workspace suffix, a local event does not.
+  let connect_id = if thread_ts == station_store::WORKSPACE_THREAD && connect_id.starts_with("plugin:") {
+    "plugin:" + plugin_of_connect(connect_id).unwrap_or("")
+  } else { connect_id }
   ws + "\u{0}" + connect_id + "\u{0}" + channel + "\u{0}" + thread_ts
 }
 
@@ -518,8 +523,10 @@ fn post_connect_route_notice(
   thread_ts : String,
   text : String,
   groups : Option[host_connects::GroupBridge],
+  refused~ : Bool = false,
 ) -> Unit {
-  let _ = post_connect_route_notice_told(w, stop, data, home_ws, ws, connect_id, kind, channel, thread_ts, text, groups)
+  if kind == "plugin" && thread_ts == station_store::WORKSPACE_THREAD && !away_told_should_post(away_key_of(ws, connect_id, channel, thread_ts), false) { return }
+  let _ = post_connect_route_notice_told(w, stop, data, home_ws, ws, connect_id, kind, channel, thread_ts, text, groups, refused~)
 }
 
 // `post_connect_route_notice`, telling a Telegram notice's failure (a durable cursor waits for it: connects_live.pion).
@@ -535,10 +542,24 @@ fn post_connect_route_notice_told(
   thread_ts : String,
   text : String,
   groups : Option[host_connects::GroupBridge],
+  refused~ : Bool = false,
 ) -> Result[Unit, RouteNoticeFail] {
   if channel == "" || thread_ts == "" || text == "" { return Ok(()) }
   let marked = "\u{200b}" + text
-  if kind == "slack" {
+  if kind == "plugin" && thread_ts == station_store::WORKSPACE_THREAD {
+    let id = plugin_of_connect(connect_id).unwrap_or("")
+    let away = away_key_of(ws, connect_id, channel, thread_ts)
+    let words = host_upkeep::config_lang(w, data)
+    let notice = if refused { words.tr("station.connect.pluginRefused", []) } else { words.tr("station.connect.pluginAway", []) }
+    if !station_store::plugin_workspace_open(ws, id) { away_told_clear(away); return Ok(()) }
+    match plugin_connect_post(ws, "plugin:" + id, channel, notice, None) {
+      Ok(_) => ()
+      Err(e) => {
+        away_told_clear(away)
+        io_eprintln(w, "connect.notice: failed to notify plugin " + id + ": " + e)
+      }
+    }
+  } else if kind == "slack" {
     match host_connects::slack_post_message(w, data, connect_id, ws, home_ws, channel, thread_ts, marked) {
       Ok(_) => ()
       Err(e) => io_eprintln(w, "connect.notice: failed to post " + kind + " route notice for " + connect_id + ": " + e)

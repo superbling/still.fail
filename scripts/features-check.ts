@@ -3,7 +3,7 @@
 // (pion/app/packages/sffixture `fixture_experimental_features`, `fixture_beta_features`) says the same
 // experimental ids in the same order with the same `betaOnly`, and the same beta ids of the device's own. Every id
 // is read where the product decides by it (not a switch nothing reads), each the way its kind is decided: a
-// station's (`station: true`) by the station's channel (`stationFeature`) and its overview (`station_feature`), the
+// station's (`station: true`) by the station's channel (`feature_on_channel`) and its overview (`station_feature`), the
 // device's own by the prefs (`featureEnabled`, `feature_from`, …); no code asks for an id the registry no longer has
 // (a feature graduated or dropped leaves no branch behind); each experimental one has its title and description in
 // both catalogs, and the catalogs keep no words of one gone. Prints what is not so, and fails then.
@@ -50,17 +50,18 @@ else {
   }
 }
 
-// The code the product is made of: TypeScript, and the app's and its core's Pion (pion/app, pion/ui, pion/client-core)
-// tracked, but tests, checks, the gate driver and the registries themselves.
+// The code the product is made of: TypeScript, and the app's, its core's and the station's Pion (pion/app, pion/ui,
+// pion/client-core, pion/station-host, pion/station-main) tracked, but tests, checks, the gate driver and the registries
+// themselves.
 const SKIP = /(^|\/)test\/|_test\.pion$|\.test\.ts$|(^|\/)scripts\/features-check\.ts$|^shared\/features\.ts$|^pion\/client-core\/packages\/(store\/src\/features\.pion$|core_gate\/)|^pion\/app\/packages\/(sffixture|sfrealsize|sfkept|sfapptest)\//;
-const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.ts", "pion/app/*.pion", "pion/ui/*.pion", "pion/client-core/*.pion"], { cwd: root, encoding: "utf8" })
+const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.ts", "pion/app/*.pion", "pion/ui/*.pion", "pion/client-core/*.pion", "pion/station-host/*.pion", "pion/station-main/*.pion"], { cwd: root, encoding: "utf8" })
   .split("\0")
   .filter((f) => f !== "" && !f.includes("node_modules/") && !SKIP.test(f));
 
 // 2. and 3. What asks for a feature by its id, and what it asks for.
-const ASK = /\b(featureEnabled|feature_enabled|stationFeature|featureOnChannel|station_feature|feature_on|feature_from|experimental_on|set_experimental)\(([^"()]*?)"([^"]+)"/g;
+const ASK = /\b(featureEnabled|feature_enabled|feature_on_channel|station_feature|feature_on|feature_from|experimental_on|set_experimental)\(([^"()]*?)"([^"]+)"/g;
 /// What asks for a feature the station decides; everything else asks for the device's own.
-const STATION_ASKS = new Set(["stationFeature", "featureOnChannel", "station_feature"]);
+const STATION_ASKS = new Set(["feature_on_channel", "station_feature"]);
 const asked = new Map<string, string[]>();
 for (const file of files) {
   let text: string;
@@ -73,12 +74,12 @@ for (const file of files) {
     const id = m[3]!;
     const line = text.slice(0, m.index).split("\n").length;
     if (!(id in registry)) faults.push(`${file}:${line}: ${m[1]}(… "${id}") asks for a feature the registry does not have (graduated or dropped: take the branch out)`);
-    else if (STATION_ASKS.has(m[1]!) !== (registry[id]!.station === true)) faults.push(`${file}:${line}: ${m[1]}(… "${id}") asks ${registry[id]!.station === true ? "the device for a feature its station decides (station_feature, stationFeature)" : "a station for a feature of the device's own (feature_from, featureEnabled)"}`);
+    else if (STATION_ASKS.has(m[1]!) !== (registry[id]!.station === true)) faults.push(`${file}:${line}: ${m[1]}(… "${id}") asks ${registry[id]!.station === true ? "the device for a feature its station decides (station_feature, feature_on_channel)" : "a station for a feature of the device's own (feature_from, featureEnabled)"}`);
     asked.set(id, [...(asked.get(id) ?? []), `${file}:${line}`]);
   }
 }
 for (const id of ids) {
-  if (!asked.has(id)) faults.push(`"${id}" is registered but nothing decides by it (no featureEnabled/feature_enabled/stationFeature/station_feature/feature_on/feature_from of it outside tests): a switch that does nothing`);
+  if (!asked.has(id)) faults.push(`"${id}" is registered but nothing decides by it (no featureEnabled/feature_enabled/feature_on_channel/station_feature/feature_on/feature_from of it outside tests): a switch that does nothing`);
 }
 
 // 4. Each experimental one's words in both catalogs, none of one gone.

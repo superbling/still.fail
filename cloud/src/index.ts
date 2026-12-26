@@ -34,6 +34,7 @@ import { authConfigured, bearerToken, clock, denied, digest, nowSeconds, readJso
 import { devicePage, googleStart, consumeLoginRate, signedInPage } from "./login";
 import { CHECK_ICON, escape, identityPage } from "./page";
 import { mailConfigured } from "./mail";
+import { privacyPage } from "./privacy";
 import { passwordAccounts, passwordSignIn } from "./password";
 import { adminOrigins, betaOrigin, header, publicOrigins } from "./compat";
 import { asOrigin, forward, guestOrigins, served } from "./guests";
@@ -144,6 +145,9 @@ export default createCloudWorker();
 async function reach(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   setCloud(env.PUBLIC_ORIGIN);
   request = onLongOrigin(request, env);
+  // (before anything is forwarded: each cloud answers its own hosts, with the page of its own deploy)
+  const privacy = privacyPage(request);
+  if (privacy) return privacy;
   // A cloud that moved into another (guests.ts): what reaches it goes there, but for its releases, which stay here.
   if (env.FORWARD_TO && !new URL(request.url).pathname.startsWith("/releases/")) return forward(request, env);
   // A request a guest forwarded is answered as made on its origin, as its product (guests.ts); this Worker's own

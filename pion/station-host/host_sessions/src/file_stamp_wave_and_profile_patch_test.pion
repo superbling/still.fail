@@ -1,9 +1,14 @@
 import "base_codec"
+import "builders_core"
+import "builders_index"
 import "crypto"
+import "host_plugins"
 import "host_runtime"
 import "host_upkeep"
 import "sql_db"
 import "sqlite_ffi"
+import "station_jobs"
+import "station_store"
 import "station_sys"
 
 fn patch_raw(file : String) -> sqlite_ffi::Db {
@@ -265,4 +270,424 @@ test "profile_status patch T7 ring overflow and multiple point reads" (w : World
   patch_oracle(db, oracle, 0, 1)
   oracle.close()
   db.close()
+}
+
+test "file_stamp_zero_write: solo/overlap zero-write waves and ext_gen buckets" (w : World) {
+  station_sys::set_world(w)
+  sql_db::clear_file_stamp_cache()
+  let dir = ot_dir("file-stamp-zero-write")
+  let path = dir + "/zw.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  // Start in DELETE mode (mode 1) and verify switching to WAL calls forget.
+  fst_ok(db.exec("CREATE TABLE unrelated(i INTEGER PRIMARY KEY, v INTEGER)"), "create")
+  fst_ok(db.run("INSERT INTO unrelated VALUES(1, 0)", []), "seed")
+  let (fk_del, eg_del) = fst_token(db, "delete mode")
+  let f0 = sql_db::ext_gen_bump_counts()
+  fst_ok(db.set_journal_wal(), "switch to wal")
+  sched_must(!db.external_unchanged(fk_del, eg_del), "DELETE -> WAL must forget")
+  sched_must(sql_db::ext_gen_bump_counts().forget == f0.forget + 1, "forget bucket incremented")
+
+  // Before any stamp baseline is established (has_stamp == false), with_tracked_wal_truncate skips ext_gen bump counts.
+  let pre_base = sql_db::ext_gen_bump_counts()
+  let _ = sql_db::with_tracked_wal_truncate(path, fn() -> Bool { true })
+  let post_base = sql_db::ext_gen_bump_counts()
+  sched_must(
+    post_base.forget == pre_base.forget &&
+    post_base.untracked == pre_base.untracked &&
+    post_base.failed == pre_base.failed &&
+    post_base.cap == pre_base.cap &&
+    post_base.mismatch == pre_base.mismatch,
+    "truncate without baseline stamp does not pollute ext_gen buckets",
+  )
+  // One write initializes the WAL -shm header (is_init=1) after the DELETE -> WAL transition.
+  fst_ok(db.run("INSERT INTO unrelated VALUES(2, 0)", []), "wal init write")
+  let (fk_wal, eg_wal) = fst_token(db, "wal mode")
+
+  // Solo zero-page deterministic failed tracked DML preserves ext_gen.
+  match db.run("INSERT INTO unrelated VALUES(1, 9)", []) {
+    Ok(_) => panic("expected solo duplicate-key failure")
+    Err(e) => sched_must((e.code & 0xFF) == 19, "solo failure must be SQLITE_CONSTRAINT")
+  }
+  sched_must(db.external_unchanged(fk_wal, eg_wal), "solo zero-page deterministic failed DML preserves ext_gen")
+
+  // Overlapping zero-page deterministic failed tracked DML wave preserves ext_gen:
+  // hold the write lock until both c1 and c2 enter begin_file_commit, then release so both fail with SQLITE_CONSTRAINT.
+  let hold = patch_raw(path)
+  sched_must(raw_exec_ok(hold, "BEGIN IMMEDIATE"), "lock overlap")
+  let seq0 = sql_db::file_stamp_commit_seq()
+  let c1_failed_constraint = AtomicInt::new(0)
+  let c2_failed_constraint = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c1 = pspc_attach(path)
+      match c1.run("INSERT INTO unrelated VALUES(1, 9)", []) {
+        Ok(_) => c1_failed_constraint.store(0)
+        Err(e) => c1_failed_constraint.store(if (e.code & 0xFF) == 19 { 1 } else { 0 })
+      }
+      c1.close()
+    })
+    spawn(s, fn() -> Unit {
+      let c2 = pspc_attach(path)
+      match c2.run("INSERT INTO unrelated VALUES(1, 10)", []) {
+        Ok(_) => c2_failed_constraint.store(0)
+        Err(e) => c2_failed_constraint.store(if (e.code & 0xFF) == 19 { 1 } else { 0 })
+      }
+      c2.close()
+    })
+    let deadline = clock_monotonic_us() + 5000000L
+    while sql_db::file_stamp_commit_seq() < seq0 + 2 && clock_monotonic_us() < deadline { () }
+    sched_must(sql_db::file_stamp_commit_seq() >= seq0 + 2, "c1 and c2 entered commit wave")
+    sched_must(raw_exec_ok(hold, "COMMIT"), "unlock overlap")
+  })
+  let _ = hold.close()
+  sched_must(c1_failed_constraint.load() == 1 && c2_failed_constraint.load() == 1, "c1 and c2 failed with SQLITE_CONSTRAINT")
+  sched_must(db.external_unchanged(fk_wal, eg_wal), "overlapping zero-page deterministic failed DML preserves ext_gen")
+
+  // Zero-page CREATE TEMP TABLE (untracked) MUST invalidate ext_gen and bump untracked bucket.
+  let ut0 = sql_db::ext_gen_bump_counts()
+  let u = pspc_attach(path)
+  fst_ok(u.exec("CREATE TEMP TABLE scratch_zw(x)"), "temp table")
+  u.close()
+  sched_must(!db.external_unchanged(fk_wal, eg_wal), "zero-page untracked TEMP MUST invalidate ext_gen")
+  sched_must(sql_db::ext_gen_bump_counts().untracked > ut0.untracked, "untracked bucket bumped on zero-page TEMP")
+
+  // Real page-writing untracked exec MUST bump ext_gen and the untracked bucket.
+  let (fk_un, eg_un) = fst_token(db, "before page-writing untracked")
+  let u0 = sql_db::ext_gen_bump_counts()
+  fst_ok(db.exec("UPDATE unrelated SET v=1 WHERE i=1; UPDATE unrelated SET v=2 WHERE i=1"), "untracked write")
+  sched_must(!db.external_unchanged(fk_un, eg_un), "page-writing untracked bumps ext_gen")
+  sched_must(sql_db::ext_gen_bump_counts().untracked > u0.untracked, "untracked bucket bumped")
+
+  // Real external write bumps ext_gen and the mismatch bucket.
+  let (fk_ext, eg_ext) = fst_token(db, "before ext")
+  let m0 = sql_db::ext_gen_bump_counts()
+  let ext = patch_raw(path)
+  sched_must(raw_exec_ok(ext, "UPDATE unrelated SET v=77 WHERE i=1"), "ext write")
+  let _ = ext.close()
+  sched_must(!db.external_unchanged(fk_ext, eg_ext), "external write bumps ext_gen")
+  sched_must(sql_db::ext_gen_bump_counts().mismatch > m0.mismatch, "mismatch bucket bumped")
+
+  db.close()
+  ot_rm(dir)
+}
+
+fn raw_exec_ok(db : sqlite_ffi::Db, sql : String) -> Bool {
+  db.exec(sql).is_ok()
+}
+
+test "upjobs_no_temp: workspace_up and job_name_first keep outflow gen, ext_gen, and outflowAll silent" (w : World) {
+  station_sys::set_world(w)
+  sql_db::clear_file_stamp_cache()
+  let dir = ot_dir("upjobs-no-temp")
+  let path = dir + "/upjobs.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  fst_ok(db.set_journal_wal(), "wal")
+  fst_ok(station_store::init_schema(db), "schema")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  // Seed running + exited-with-port jobs spanning phase 0, phase 1, and guard_scan (> 8 port batches at limit=4).
+  fst_ok(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('s-ok','chat','thread','claude','cc','/w','tok-ok','ws1',1,1)", []), "s-ok")
+  fst_ok(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('s-null','chat','thread','claude','cc','/w','tok-null',NULL,1,1)", []), "s-null")
+  for i in 0..<10 {
+    let sk = if i % 2 == 0 { "s-ok" } else { "s-null" }
+    fst_ok(
+      db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log) VALUES(?1,?2,'j','c','/',NULL,?3,'running',1,'')",
+        [base_codec::json_str("r-" + i.to_string()), base_codec::json_str(sk), base_codec::json_str("tr-" + i.to_string())],
+      ),
+      "running job",
+    )
+  }
+  for i in 0..<45 {
+    let sk = if i % 2 == 0 { "s-ok" } else { "s-null" }
+    let port = if i < 40 { base_codec::json_int(3000 + i) } else { base_codec::json_null() }
+    fst_ok(
+      db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log) VALUES(?1,?2,'j','c','/',?3,?4,'exited',1,'')",
+        [base_codec::json_str("e-" + i.to_string()), base_codec::json_str(sk), port, base_codec::json_str("te-" + i.to_string())],
+      ),
+      "exited job",
+    )
+  }
+  // Seed thread_sessions for job_name_first with negative/positive integer joined_at and a NUL-byte session key.
+  fst_ok(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(10,'chat','CHAT','t','T',1,'s-ok')", []), "thread")
+  for i in 0..<20 {
+    let j = if i == 17 { base_codec::json_int(-100) } else { base_codec::json_int(100 - i) }
+    fst_ok(
+      db.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,?1,'chat',?2)",
+        [base_codec::json_str("m-" + (100 + i).to_string()), j],
+      ),
+      "member",
+    )
+  }
+  fst_ok(db.exec("INSERT INTO thread_sessions(rowid,thread,session,connect,joined_at) VALUES(9007199254741001,10,CAST(X'610078' AS TEXT),'chat',-50)"), "nul member")
+
+  // Reset workspace_up_* installed by init_schema so install_workspace_up_jobs starts a full multi-batch backfill.
+  let ws_trigs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'workspace_up_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for tr in ws_trigs {
+    fst_ok(db.exec("DROP TRIGGER " + text_column(tr, "name")), "drop trig")
+  }
+  fst_ok(db.exec("DROP TABLE IF EXISTS workspace_up_session_replaced; DROP TABLE IF EXISTS workspace_up_sessions; DROP TABLE IF EXISTS workspace_up_meta; DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0;"), "mark stale")
+  fst_ok(station_store::install_workspace_up_jobs(db), "install workspace up")
+  fst_ok(station_store::install_job_name_first(db), "install job_name_first")
+
+  let reader = pspc_attach(path)
+  let (fk, eg) = fst_token(reader, "before upjobs")
+  let g0 = sql_db::outflow_chats_write_gen()
+  let oa0 = sql_db::outflow_all_counts()
+  let mut ws_steps = 0
+  let mut ws_done = false
+  while !ws_done && ws_steps < 64 {
+    ws_steps += 1
+    match builders_index::workspace_up_jobs_step(db, limit=4) {
+      Ok(d) => ws_done = d
+      Err(_) => panic("workspace_up_jobs_step failed")
+    }
+    sched_must(sql_db::outflow_chats_write_gen() == g0, "workspace_up step must not bump outflow_chats_write_gen")
+    let oa = sql_db::outflow_all_counts()
+    sched_must(oa.shared == oa0.shared && oa.unscoped == oa0.unscoped && oa.cap == oa0.cap && oa.evict == oa0.evict, "workspace_up step must not bump outflowAll")
+    if !ws_done {
+      sched_must(reader.external_unchanged(fk, eg), "non-final workspace_up step must keep ext_gen")
+    }
+  }
+  sched_must(ws_done && ws_steps >= 10, "workspace_up completed across phases and guard_scan")
+  let row_count = match db.first("SELECT COUNT(*) AS n FROM session_up_job_rows", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  sched_must(row_count == 50, "expected 50 up jobs (10 running + 40 exited with port), got " + row_count.to_string())
+  let trig_left = match db.first("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='workspace_up_copy_moved'", []) {
+    Ok(opt) => opt.is_some()
+    Err(e) => panic(e.message)
+  }
+  sched_must(!trig_left, "workspace_up_copy_moved dropped")
+
+  // Run multi-batch job_name_first_step (with NUL session key and NULL joined_at).
+  let (fk_jnf, eg_jnf) = fst_token(reader, "before jnf")
+  let mut jnf_steps = 0
+  let mut jnf_done = false
+  while !jnf_done && jnf_steps < 32 {
+    jnf_steps += 1
+    match builders_index::job_name_first_step(db, "s-ok", 10L, limit=4) {
+      Ok(d) => jnf_done = d
+      Err(_) => panic("job_name_first_step failed")
+    }
+    sched_must(sql_db::outflow_chats_write_gen() == g0, "jnf step must not bump outflow_chats_write_gen")
+    sched_must(reader.external_unchanged(fk_jnf, eg_jnf), "jnf step must keep ext_gen")
+  }
+  sched_must(jnf_done && jnf_steps >= 5, "jnf completed across multiple batches")
+  let best_is_earliest = match db.first("SELECT t.session AS s FROM job_name_first j JOIN thread_sessions t ON t.rowid = j.best WHERE j.owner = 's-ok' AND j.ready = 1", []) {
+    Ok(Some(r)) => text_column(r, "s") == "m-117"
+    _ => false
+  }
+  sched_must(best_is_earliest, "earliest integer joined_at selected as best")
+
+  // Verify NULL-first and mixed-type (REAL/TEXT) joined_at ordering in job_name_first_step.
+  let db_null = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  fst_ok(
+    db_null.exec(
+      "CREATE TABLE thread_sessions(thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at, PRIMARY KEY(thread, session));" +
+      "CREATE TABLE session_up_job_rows(session TEXT NOT NULL, job_rowid INTEGER NOT NULL, PRIMARY KEY(session, job_rowid));" +
+      "INSERT INTO session_up_job_rows VALUES('o', 1);" +
+      "INSERT INTO thread_sessions VALUES(7,'s1','chat',10),(7,'s2','chat','early'),(7,'s3','chat',3.5),(7,'s4','chat',NULL),(7,'s5','chat',-999);",
+    ),
+    "nullable schema",
+  )
+  fst_ok(station_store::install_job_name_first(db_null), "install jnf nullable")
+  let mut nd = false
+  let mut ns = 0
+  while !nd && ns < 10 {
+    ns += 1
+    match builders_index::job_name_first_step(db_null, "o", 7L, limit=2) {
+      Ok(d) => nd = d
+      Err(_) => panic("nullable jnf step failed")
+    }
+  }
+  sched_must(nd && ns >= 2, "nullable jnf finished in multiple batches")
+  let null_won = match db_null.first("SELECT t.session AS s FROM job_name_first j JOIN thread_sessions t ON t.rowid = j.best WHERE j.owner = 'o' AND j.ready = 1", []) {
+    Ok(Some(r)) => text_column(r, "s") == "s4"
+    _ => false
+  }
+  sched_must(null_won, "NULL joined_at sorts first over integer, real, and text")
+  db_null.close()
+
+  // Repeated calls to the 4 startup/read-path schema guards run zero DDL and keep
+  // outflow_chats_write_gen, outflowAll, and ext_gen unchanged.
+  match install_start_schema(db) { Ok(_) => (); Err(e) => panic(e) }
+  match sched_policy_ensure(db) { Ok(_) => (); Err(e) => panic(e) }
+  match host_plugins::ensure_asks_schema(db) { Ok(_) => (); Err(e) => panic(e) }
+  let asks_map : Map[String, station_jobs::JobResourceLimits] = Map::new()
+  match hydrate_job_asks(db, asks_map) { Ok(_) => (); Err(e) => panic(e) }
+
+  let (fk_s, eg_s) = fst_token(reader, "after schema init")
+  let gs0 = sql_db::outflow_chats_write_gen()
+  let oas0 = sql_db::outflow_all_counts()
+  let mark = db.meter_mark()
+  match install_start_schema(db) { Ok(_) => (); Err(e) => panic(e) }
+  match sched_policy_ensure(db) { Ok(_) => (); Err(e) => panic(e) }
+  match host_plugins::ensure_asks_schema(db) { Ok(_) => (); Err(e) => panic(e) }
+  match hydrate_job_asks(db, asks_map) { Ok(_) => (); Err(e) => panic(e) }
+  sched_must(occ_ran(db, mark, "CREATE TABLE") == 0, "has_schema guards skip CREATE TABLE")
+  sched_must(sql_db::outflow_chats_write_gen() == gs0, "has_schema guards keep outflow gen")
+  sched_must(reader.external_unchanged(fk_s, eg_s), "has_schema guards keep ext_gen")
+  let oas1 = sql_db::outflow_all_counts()
+  sched_must(oas1.shared == oas0.shared && oas1.unscoped == oas0.unscoped && oas1.cap == oas0.cap && oas1.evict == oas0.evict, "has_schema guards bump no outflowAll")
+
+  reader.close()
+  db.close()
+  ot_rm(dir)
+}
+
+fn stamp_ichg_of(path : String) -> Int64 {
+  match sqlite_ffi::file_stamp(path) {
+    Some(t) => t.0 & ((1L << 32L) - 1L)
+    None => panic("expected readable file stamp for " + path)
+  }
+}
+
+test "file_stamp_wal_rebuild_overlap detects external WAL rebuild without setter" (w : World) {
+  station_sys::set_world(w)
+  sql_db::clear_file_stamp_cache()
+  let (seed_db, path) = pspc_store("wal-rebuild-overlap", 2)
+  patch_seed(seed_db)
+  seed_db.close()
+
+  let db1 = pspc_attach(path)
+  fst_ok(db1.run(PATCH_WRITE, []), "A1 commit")
+  let ichg_a1 = stamp_ichg_of(path)
+  let _ = pspc_rows(db1)
+  let tok = fst_token(db1, "A1 token")
+  db1.close()
+
+  let ext = patch_raw(path)
+  sched_must(raw_exec_ok(ext, "UPDATE profile_status SET check_json='ext-rebuild-overlap' WHERE profile='p0'"), "B1 ext")
+  patch_overlap(w, path, [PATCH_WRITE, "INSERT INTO unrelated VALUES(1,1)"], "", fn() { () })
+  let db2 = pspc_attach(path)
+  sched_must(stamp_ichg_of(path) == ichg_a1 + 1L, "collision exercised: B2 i_change == A1 i_change + 1")
+  sched_must(!db2.external_unchanged(tok.0, tok.1), "rebuilt WAL via overlap MUST invalidate old token")
+  sched_must(pspc_rows(db2).contains("ext-rebuild-overlap"), "external profile_status immediately visible")
+  db2.close()
+  let _ = ext.close()
+}
+
+test "upjobs_wal_rebuild_invalidates catches external WAL rebuild inside BEGIN IMMEDIATE" (w : World) {
+  station_sys::set_world(w)
+  sql_db::clear_file_stamp_cache()
+  let dir = ot_dir("upjobs-wal-rebuild")
+  let path = dir + "/uwr.db"
+  let seed = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  fst_ok(seed.set_journal_wal(), "wal")
+  fst_ok(station_store::init_schema(seed), "schema")
+  match read_indexes(seed) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  fst_ok(seed.exec("CREATE TABLE unrelated(i INTEGER PRIMARY KEY, v INTEGER); INSERT INTO unrelated VALUES(1, 0);"), "unrelated")
+  fst_ok(seed.run("INSERT INTO profile_status(profile,check_json) VALUES('p0','old')", []), "profile seed")
+  fst_ok(seed.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('s-uwr','chat','thread','claude','cc','/w','tok-uwr','ws1',1,1)", []), "s-uwr")
+  for i in 0..<10 {
+    fst_ok(
+      seed.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log) VALUES(?1,'s-uwr','j','c','/',NULL,?2,'running',1,'')",
+        [base_codec::json_str("uwr-" + i.to_string()), base_codec::json_str("tuwr-" + i.to_string())],
+      ),
+      "seed job",
+    )
+  }
+  let ws_trigs = match seed.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'workspace_up_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for tr in ws_trigs {
+    fst_ok(seed.exec("DROP TRIGGER " + text_column(tr, "name")), "drop trig")
+  }
+  fst_ok(seed.exec("DROP TABLE IF EXISTS workspace_up_session_replaced; DROP TABLE IF EXISTS workspace_up_sessions; DROP TABLE IF EXISTS workspace_up_meta; DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0;"), "mark stale")
+  fst_ok(station_store::install_workspace_up_jobs(seed), "install workspace up")
+  seed.close()
+
+  let db1 = pspc_attach(path)
+  fst_ok(db1.run(PATCH_WRITE, []), "A1 commit")
+  let ichg_a1 = stamp_ichg_of(path)
+  let _ = pspc_rows(db1)
+  let tok = fst_token(db1, "A1 token")
+  db1.close()
+
+  let ext = patch_raw(path)
+  sched_must(raw_exec_ok(ext, "UPDATE profile_status SET check_json='ext-upjobs-rebuild' WHERE profile='p0'"), "B1 ext")
+  let db2 = pspc_attach(path)
+  fst_ok(db2.set_writer_wal_pragmas(), "writer wal pragmas")
+  match builders_index::workspace_up_jobs_step(db2, limit=4) {
+    Ok(d) => sched_must(!d, "first batch not done yet")
+    Err(_) => panic("workspace_up_jobs_step failed")
+  }
+  sched_must(stamp_ichg_of(path) == ichg_a1 + 1L, "collision exercised: B2 i_change == A1 i_change + 1")
+  sched_must(!db2.external_unchanged(tok.0, tok.1), "upjobs on rebuilt WAL MUST invalidate old token")
+  sched_must(pspc_rows(db2).contains("ext-upjobs-rebuild"), "external profile_status immediately visible")
+  db2.close()
+  let _ = ext.close()
+  ot_rm(dir)
+}
+
+test "upjobs_batch_cap clamps large limits cleanly without hitting SQLite parameter cap" (w : World) {
+  station_sys::set_world(w)
+  let dir = ot_dir("upjobs-batch-cap")
+  let path = dir + "/cap.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  fst_ok(db.set_journal_wal(), "wal")
+  fst_ok(station_store::init_schema(db), "schema")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  fst_ok(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at) VALUES('s-cap','chat','thread','claude','cc','/w','tok-cap','ws1',1,1)", []), "s-cap")
+  fst_ok(db.exec("BEGIN"), "begin seed")
+  for i in 0..<520 {
+    fst_ok(
+      db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,log) VALUES(?1,'s-cap','j','c','/',NULL,?2,'running',1,'')",
+        [base_codec::json_str("rc-" + i.to_string()), base_codec::json_str("tc-" + i.to_string())],
+      ),
+      "seed job",
+    )
+  }
+  fst_ok(db.exec("COMMIT"), "commit seed")
+  let ws_trigs = match db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'workspace_up_%'", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for tr in ws_trigs {
+    fst_ok(db.exec("DROP TRIGGER " + text_column(tr, "name")), "drop trig")
+  }
+  fst_ok(db.exec("DROP TABLE IF EXISTS workspace_up_session_replaced; DROP TABLE IF EXISTS workspace_up_sessions; DROP TABLE IF EXISTS workspace_up_meta; DELETE FROM session_up_job_rows; UPDATE session_up_job_meta SET fresh=0;"), "mark stale")
+  fst_ok(station_store::install_workspace_up_jobs(db), "install workspace up")
+
+  // First call passes limit=40000 (> SQLite 32,766 param limit) on 520 rows: clamps to 512 in phase 0.
+  match builders_index::workspace_up_jobs_step(db, limit=40000) {
+    Ok(d) => sched_must(!d, "first clamped batch of 512 not done yet")
+    Err(_) => panic("workspace_up_jobs_step initial limit=40000 failed")
+  }
+  let mid_count = match db.first("SELECT COUNT(*) AS n FROM session_up_job_rows", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  let mid_phase = match db.first("SELECT phase FROM workspace_up_meta WHERE id = 1", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "phase") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  sched_must(mid_count == 512 && mid_phase == 0, "first limit=40000 clamped to 512 in phase 0")
+  // Continue with limit=40000 until phase 0 -> phase 1 completes all 520 rows.
+  let mut done = false
+  let mut steps = 0
+  while !done && steps < 6 {
+    steps += 1
+    match builders_index::workspace_up_jobs_step(db, limit=40000) {
+      Ok(d) => done = d
+      Err(_) => panic("workspace_up_jobs_step follow-up limit=40000 failed")
+    }
+  }
+  sched_must(done, "clamped oversized limit completed cleanly")
+  let row_count = match db.first("SELECT COUNT(*) AS n FROM session_up_job_rows", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  sched_must(row_count == 520, "expected 520 up jobs, got " + row_count.to_string())
+  db.close()
+  ot_rm(dir)
 }

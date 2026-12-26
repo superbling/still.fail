@@ -332,3 +332,103 @@ test "sdk: a plugin with a view and tools reads long lists as text only where it
     ck(said.contains("\"" + x.2 + "\""), x.1.slice(0, 40) + ": " + said)
   }
 }
+
+fn runtime_plugin() -> Plugin {
+  Plugin::new().with_runtime(RuntimePlugin::{
+    open: fn(_ : Ctx, req : proto::Json) {
+      let fx = effects()
+      let _ = fx.runtime_io_write("open:" + proto::jstr_or(req, "sessionId", ""))
+      fx.finish()
+    },
+    turn_start: fn(_ : Ctx, req : proto::Json) {
+      let fx = effects()
+      let _ = fx.timer(100L)
+      fx.then("turn:" + proto::jstr_or(req, "turnId", ""))
+    },
+    steer: fn(_ : Ctx, req : proto::Json) { done(proto::obj([("op", proto::js("steer")), ("input", proto::js(proto::jstr_or(req, "input", "")))])) },
+    cancel: fn(_ : Ctx, req : proto::Json) { done(proto::obj([("op", proto::js("cancel")), ("turnId", proto::js(proto::jstr_or(req, "turnId", "")))])) },
+    compact: fn(_ : Ctx, _ : proto::Json) { done(proto::obj([("op", proto::js("compact"))])) },
+    close: fn(_ : Ctx, _ : proto::Json) { done(proto::obj([("op", proto::js("close"))])) },
+    chunk_raw: fn(raw : String) {
+      let fx = effects()
+      let _ = fx.runtime_emit(proto::obj([("type", proto::js("text_delta")), ("text", proto::js(raw))]))
+      fx.finish()
+    },
+    chunk_batch: fn(batch : String) {
+      let fx = effects()
+      let _ = fx.runtime_emit(proto::obj([("type", proto::js("text_delta")), ("text", proto::js(batch))]))
+      fx.finish()
+    },
+    stream_eof: fn(_ : Ctx, stream : Int64, err : String) {
+      done(proto::obj([("eof", proto::ji(stream)), ("error", proto::js(err))]))
+    },
+    timer: fn(_ : Ctx, tid : Int64) { done(proto::obj([("timer", proto::ji(tid))])) },
+    resume: fn(_ : Ctx, state : String, _ : Array[proto::AsyncResult]) { done(proto::obj([("resumed", proto::js(state))])) },
+  })
+}
+
+test "sdk: runtime raw and batch bypass outer JSON parsing" {
+  let p = runtime_plugin()
+  // Deliberately non-JSON payloads must pass straight through to chunk_raw and chunk_batch.
+  match answer(p, proto::OP_RUNTIME_CHUNK_RAW, "not-json{{{") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => ck(proto::jstr_or(ev, "text", "") == "not-json{{{", "raw preserved")
+      _ => ck(false, "expected runtime_emit")
+    }
+    _ => ck(false, "expected pending")
+  }
+  match answer(p, proto::OP_RUNTIME_CHUNK_BATCH, "line-1\nline-2") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) => ck(proto::jstr_or(ev, "text", "") == "line-1\nline-2", "batch preserved")
+      _ => ck(false, "expected runtime_emit")
+    }
+    _ => ck(false, "expected pending")
+  }
+  ck(err_code(p.dispatch(proto::OP_RUNTIME_CHUNK_RAW, proto::obj([]))) == "bad_request", "dispatch rejects raw op")
+  ck(err_code(answer(tool_plugin(), proto::OP_RUNTIME_CHUNK_RAW, "x")) == "unsupported_op", "missing runtime surface")
+  // Control ops + continuation tagging.
+  match answer(p, proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s1\"}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeIoWrite(_, data) => ck(data == "open:s1", "open io write")
+      _ => ck(false, "expected runtime_io_write")
+    }
+    _ => ck(false, "expected pending")
+  }
+  match answer(p, proto::OP_RUNTIME_TURN_START, "{\"turnId\":\"t1\"}") {
+    proto::InvokeResult::Pending(_, st) => ck(st == "runtime:turn:t1", "tagged state: " + st)
+    _ => ck(false, "expected pending")
+  }
+  match answer(p, proto::OP_ASYNC_COMPLETE, "{\"state\":\"runtime:turn:t1\",\"results\":[{\"id\":1,\"kind\":\"ack\"}]}") {
+    proto::InvokeResult::Done(d) => ck(proto::jstr_or(d, "resumed", "") == "turn:t1", "resumed bare state")
+    _ => ck(false, "expected done")
+  }
+  ck(answer(p, proto::OP_RUNTIME_TIMER, "{\"timer\":7}") is proto::InvokeResult::Done(_), "timer")
+  ck(answer(p, proto::OP_RUNTIME_STEER, "{\"input\":\"hi\"}") is proto::InvokeResult::Done(_), "steer")
+  ck(answer(p, proto::OP_RUNTIME_CANCEL, "{\"turnId\":\"t1\"}") is proto::InvokeResult::Done(_), "cancel")
+  ck(answer(p, proto::OP_RUNTIME_COMPACT, "{\"turnId\":\"t1\"}") is proto::InvokeResult::Done(_), "compact")
+  ck(answer(p, proto::OP_RUNTIME_CLOSE, "{}") is proto::InvokeResult::Done(_), "close")
+  match answer(p, proto::OP_RUNTIME_STREAM_EOF, "{\"sessionId\":\"s1\",\"stream\":42,\"error\":\"eof_err\",\"nowMs\":1,\"config\":{}}") {
+    proto::InvokeResult::Done(d) => ck(proto::jint_or(d, "eof", 0L) == 42L && proto::jstr_or(d, "error", "") == "eof_err", "stream_eof dispatched")
+    _ => ck(false, "expected done for stream_eof")
+  }
+  let fx = effects()
+  let sid = fx.runtime_http_stream_post_json("https://runtime.example.com/v1/stream", proto::obj([("q", proto::js("hi"))]), "tok")
+  let cid = fx.runtime_http_stream_close(9L)
+  ck(sid == 1L && cid == 2L, "stream effect ids")
+  match fx.then("s") {
+    proto::InvokeResult::Pending(es, _) => {
+      ck(es[0] is proto::Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/stream", _, _, "tok", _), "post json stream effect")
+      ck(es[1] is proto::Effect::RuntimeHttpStreamClose(2L, 9L), "close stream effect")
+    }
+    _ => ck(false, "expected pending")
+  }
+  let opened = [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 7L, 200, [proto::Header::{ name: "X-A", value: "b" }])]
+  match runtime_http_stream_opened(opened, 1L) {
+    Some((stream, st, hs)) => ck(stream == 7L && st == 200 && hs.length() == 1 && hs[0].name == "X-A", "stream opened helper")
+    None => ck(false, "expected stream opened")
+  }
+  ck(runtime_http_stream_opened(opened, 2L) is None, "absent stream id")
+}

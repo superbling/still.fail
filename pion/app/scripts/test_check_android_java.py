@@ -2,6 +2,8 @@
 """Unit and integration tests for `pion/app/scripts/check-android-java.py` and `android-pion.sh` stage-only mode."""
 from __future__ import annotations
 
+import atexit
+import base64
 import functools
 import hashlib
 import http.server
@@ -27,6 +29,217 @@ SPEC = importlib.util.spec_from_file_location("check_android_java", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
+
+
+_WARM_JVM_SOURCE = r"""
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+
+public final class WarmJvm {
+    private static volatile ByteArrayOutputStream activeOut;
+    private static volatile ByteArrayOutputStream activeErr;
+
+    private static String b64(byte[] data) {
+        return Base64.getEncoder().encodeToString(data);
+    }
+
+    private static String dec(String s) {
+        return new String(Base64.getDecoder().decode(s), StandardCharsets.UTF_8);
+    }
+
+    public static void main(String[] args) throws Exception {
+        PrintStream protoOut = System.out;
+        PrintStream protoErr = System.err;
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            ByteArrayOutputStream o = activeOut;
+            ByteArrayOutputStream e = activeErr;
+            if (o != null && o.size() > 0) protoErr.print(o.toString(StandardCharsets.UTF_8));
+            if (e != null && e.size() > 0) protoErr.print(e.toString(StandardCharsets.UTF_8));
+            protoErr.flush();
+        }));
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String line;
+        while ((line = in.readLine()) != null) {
+            if (line.isEmpty()) continue;
+            String[] parts = line.split(" ");
+            String op = parts[0];
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            int rc = 0;
+            if ("C".equals(op)) {
+                if (compiler == null) {
+                    errBuf.write("ToolProvider.getSystemJavaCompiler() returned null".getBytes(StandardCharsets.UTF_8));
+                    rc = 2;
+                } else {
+                    String[] cargs = new String[parts.length - 1];
+                    for (int i = 1; i < parts.length; i++) cargs[i - 1] = dec(parts[i]);
+                    rc = compiler.run(null, outBuf, errBuf, cargs);
+                }
+            } else if ("R".equals(op) && parts.length == 3) {
+                String cp = dec(parts[1]);
+                String mainClass = dec(parts[2]);
+                String[] entries = cp.split(java.util.regex.Pattern.quote(File.pathSeparator));
+                URL[] urls = new URL[entries.length];
+                for (int i = 0; i < entries.length; i++) urls[i] = new File(entries[i]).toURI().toURL();
+                PrintStream capOut = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+                PrintStream capErr = new PrintStream(errBuf, true, StandardCharsets.UTF_8);
+                ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
+                activeOut = outBuf;
+                activeErr = errBuf;
+                System.setOut(capOut);
+                System.setErr(capErr);
+                try (URLClassLoader cl = new URLClassLoader(urls, WarmJvm.class.getClassLoader())) {
+                    Thread.currentThread().setContextClassLoader(cl);
+                    Class<?> cls = Class.forName(mainClass, true, cl);
+                    Method m = cls.getMethod("main", String[].class);
+                    m.invoke(null, (Object) new String[0]);
+                } catch (InvocationTargetException e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    cause.printStackTrace(capErr);
+                    rc = 1;
+                } catch (Throwable t) {
+                    t.printStackTrace(capErr);
+                    rc = 1;
+                } finally {
+                    capOut.flush();
+                    capErr.flush();
+                    Thread.currentThread().setContextClassLoader(prevCl);
+                    System.setOut(protoOut);
+                    System.setErr(protoErr);
+                    activeOut = null;
+                    activeErr = null;
+                }
+            } else {
+                errBuf.write(("bad command: " + line).getBytes(StandardCharsets.UTF_8));
+                rc = 2;
+            }
+            protoOut.println(rc + " " + b64(outBuf.toByteArray()) + " " + b64(errBuf.toByteArray()));
+            protoOut.flush();
+        }
+    }
+}
+"""
+
+
+class _WarmJvm:
+    """Single reusable C2 JVM for in-process javac (`ToolProvider`) and isolated `URLClassLoader` test runs."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        self._java: str | None = None
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._src: Path | None = None
+
+    def _ensure_started(self, java_bin: str) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None and self._java == java_bin:
+            return self._proc
+        self.close()
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="warm-jvm-")
+        self._src = Path(self._tmpdir.name) / "WarmJvm.java"
+        self._src.write_text(_WARM_JVM_SOURCE, encoding="utf-8")
+        # Strip JAVA_TOOL_OPTIONS so test_end_to_end's C1 flag never slows MasterPairTest's RSA loops.
+        env = dict(os.environ)
+        env.pop("JAVA_TOOL_OPTIONS", None)
+        self._proc = subprocess.Popen(
+            [java_bin, str(self._src)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        self._java = java_bin
+        return self._proc
+
+    def _request(self, java_bin: str, op: str, args: list[str]) -> tuple[int, str, str]:
+        proc = self._ensure_started(java_bin)
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        encoded = " ".join(base64.b64encode(a.encode("utf-8")).decode("ascii") for a in args)
+        try:
+            proc.stdin.write(f"{op} {encoded}\n" if encoded else f"{op}\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            resp = ""
+        else:
+            resp = proc.stdout.readline()
+        if not resp:
+            err_tail = proc.stderr.read()
+            rc = proc.wait(timeout=5)
+            self.close()
+            return (rc or 1, "", err_tail or f"WarmJvm exited unexpectedly ({rc})")
+        parts = resp.rstrip("\r\n").split(" ", 2)
+        if len(parts) != 3:
+            self.close()
+            return (1, "", f"WarmJvm bad response: {resp!r}")
+        rc = int(parts[0])
+        out = base64.b64decode(parts[1]).decode("utf-8", errors="replace")
+        err = base64.b64decode(parts[2]).decode("utf-8", errors="replace")
+        return (rc, out, err)
+
+    def compile(self, java_bin: str, args: list[str]) -> tuple[int, str, str]:
+        return self._request(java_bin, "C", args)
+
+    def run_main(self, java_bin: str, classpath: str, main_class: str) -> tuple[int, str, str]:
+        return self._request(java_bin, "R", [classpath, main_class])
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._java = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+            self._src = None
+
+
+_WARM_JVM = _WarmJvm()
+atexit.register(_WARM_JVM.close)
+
+
+def tearDownModule() -> None:
+    _WARM_JVM.close()
+
+
+def _find_jdk_bin(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        cand = Path(java_home) / "bin" / name
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def make_zip_bytes(entries: dict[str, bytes]) -> bytes:
@@ -489,11 +702,12 @@ class CheckAndroidJavaTest(unittest.TestCase):
             self.skipTest("Android compileSdk 36 + aapt2 + javac not installed on this host")
 
         # Each javac exits after a handful of sources. Limit HotSpot compilation
-        # to its first tier for these short-lived JVMs only.
+        # to its first tier with SerialGC for the real javac CLI call only.
+        java_bin = _find_jdk_bin("java") or str(javac_bin.resolve().parent / "java")
         release = javac_bin.resolve().parents[1] / "release"
         if release.is_file() and 'JVM_VARIANT="Hotspot"' in release.read_text(encoding="utf-8"):
             options = os.environ.get("JAVA_TOOL_OPTIONS", "")
-            env = patch.dict(os.environ, JAVA_TOOL_OPTIONS=f"{options} -XX:TieredStopAtLevel=1")
+            env = patch.dict(os.environ, JAVA_TOOL_OPTIONS=f"{options} -XX:TieredStopAtLevel=1 -XX:+UseSerialGC")
             env.start()
             self.addCleanup(env.stop)
 
@@ -509,11 +723,10 @@ class CheckAndroidJavaTest(unittest.TestCase):
             def compile_to_jar(srcs: list[Path], out_jar: Path) -> bytes:
                 cls_dir = root / f"cls-{out_jar.stem}"
                 cls_dir.mkdir(parents=True, exist_ok=True)
-                subprocess.run(
-                    [str(javac_bin), "-source", "17", "-target", "17", "-d", str(cls_dir), *(str(s) for s in srcs)],
-                    check=True,
-                    capture_output=True,
+                rc_c, out_c, err_c = _WARM_JVM.compile(
+                    java_bin, ["-source", "17", "-target", "17", "-d", str(cls_dir), *(str(s) for s in srcs)]
                 )
+                self.assertEqual(rc_c, 0, out_c + err_c)
                 entries: dict[str, bytes] = {}
                 for cf in sorted(cls_dir.rglob("*.class")):
                     entries[str(cf.relative_to(cls_dir))] = cf.read_bytes()
@@ -578,6 +791,12 @@ class CheckAndroidJavaTest(unittest.TestCase):
                     def skip_aapt2_link(cmd: list[str], what: str, env: dict[str, str] | None = None) -> None:
                         if cmd and cmd[0] == str(aapt2_bin):
                             return
+                        if cmd and cmd[0] == str(javac_bin):
+                            rc_j, out_j, err_j = _WARM_JVM.compile(java_bin, cmd[1:])
+                            if rc_j != 0:
+                                detail = (out_j + "\n" + err_j).strip()
+                                raise MOD.GateError(f"{what} failed (exit {rc_j}):\n{detail}")
+                            return
                         orig_run_checked(cmd, what, env=env)
 
                     lock_file.write_text("", encoding="utf-8")
@@ -612,12 +831,8 @@ class PlainJvmTest(unittest.TestCase):
     def run_jvm(
         self, name: str, *, source_name: str | None = None, javac_args: tuple[str, ...] = (),
     ) -> None:
-        javac = shutil.which("javac")
-        java = shutil.which("java")
-        if (not javac or not java) and os.environ.get("JAVA_HOME"):
-            jh = Path(os.environ["JAVA_HOME"]) / "bin"
-            javac = javac or (str(jh / "javac") if (jh / "javac").is_file() else None)
-            java = java or (str(jh / "java") if (jh / "java").is_file() else None)
+        javac = _find_jdk_bin("javac")
+        java = _find_jdk_bin("java")
         if not javac or not java:
             if os.environ.get("CI"):
                 self.fail(f"javac/java required in CI for {name}Test")
@@ -639,19 +854,13 @@ class PlainJvmTest(unittest.TestCase):
                     "static native void said(byte[] json, byte[] pcm);",
                     "static void said(byte[] json, byte[] pcm) { SpeechCaptureTest.said(json); }",
                 ), encoding="utf-8")
-            comp = subprocess.run(
-                [javac, "-source", "17", "-target", "17", *javac_args, "-d", str(out), str(src), str(test_src)],
-                capture_output=True,
-                text=True,
+            rc_c, out_c, err_c = _WARM_JVM.compile(
+                java, ["-source", "17", "-target", "17", *javac_args, "-d", str(out), str(src), str(test_src)]
             )
-            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
-            run = subprocess.run(
-                [java, "-cp", str(out), f"dev.mbui.{name}Test"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn(f"{name}Test: ok", run.stdout)
+            self.assertEqual(rc_c, 0, out_c + err_c)
+            rc_r, out_r, err_r = _WARM_JVM.run_main(java, str(out), f"dev.mbui.{name}Test")
+            self.assertEqual(rc_r, 0, out_r + err_r)
+            self.assertIn(f"{name}Test: ok", out_r)
 
     def test_speech_capture_jvm_suite(self) -> None:
         self.run_jvm("SpeechCapture")

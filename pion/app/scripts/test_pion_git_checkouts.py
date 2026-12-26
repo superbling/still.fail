@@ -454,12 +454,12 @@ class WorkflowTest(unittest.TestCase):
     def test_split_keys_and_release_consumer(self) -> None:
         for key, path in (("invar", "win-invar.tar"), ("deps", "win-deps.tar")):
             pair = "path: ~/.cache/pion/" + path + r"\s+key: pion-ui-git-win-" + key + r"-v2-\$\{\{ steps.pin.outputs\." + key + r" \}\}"
-            self.assertEqual(len(re.findall(pair, self.wf)), 3)
+            self.assertEqual(len(re.findall(pair, self.wf)), 5)
             self.assertEqual(len(re.findall(pair, self.action)), 1)
             self.assertNotRegex(self.action, pair + r"\s+restore-keys:")
             if key == "invar":
                 self.assertNotRegex(self.wf, pair + r"\s+restore-keys:")
-        self.assertEqual(self.wf.count("restore-keys: |\n            pion-ui-git-win-deps-v2-"), 2)
+        self.assertEqual(self.wf.count("restore-keys: |\n            pion-ui-git-win-deps-v2-"), 4)
         self.assertIn("win_git_cache.py unpack", self.action)
         self.assertIn("win_git_cache.py publish", self.action)
         for step in ("invar", "git-win", "git"):

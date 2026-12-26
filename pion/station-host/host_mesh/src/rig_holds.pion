@@ -18,12 +18,12 @@ let RIG_ADDS_RECHECK_MS : Int64 = 15000L
 struct RigAddsWsEntry {
   at_ms : Int64
   seq : Int
-  rows : Map[String, String]
+  rows : ImmArray[(String, String)]
 }
 
 struct RigAddsFile {
   gen : Int
-  seq : Int
+  mut seq : Int
   by_ws : Map[String, RigAddsWsEntry]
 }
 
@@ -39,15 +39,13 @@ fn rig_adds_own_str(s : String) -> String {
   sb.to_string()
 }
 
-fn rig_adds_copy_map(src : Map[String, String]) -> Map[String, String] {
-  let dst : Map[String, String] = Map::new()
+// The rows as pairs of strings of their own, never changed: what the cache keeps and hands out is one.
+fn rig_adds_pairs(src : Map[String, String]) -> ImmArray[(String, String)] {
+  let out : Array[(String, String)] = []
   for k in src.keys() {
-    match src.get(k) {
-      Some(v) => dst.set(rig_adds_own_str(k), rig_adds_own_str(v))
-      None => ()
-    }
+    if let Some(v) = src.get(k) { out.push((rig_adds_own_str(k), rig_adds_own_str(v))) }
   }
-  dst
+  out.take_imm()
 }
 
 /// Drops all cached `rig_adds` entries across files.
@@ -84,7 +82,7 @@ fn rig_adds_cache_ws_count(db_path : String) -> Int {
 }
 
 fn rig_adds_cache_put(db_path : String, ws : String, gen : Int, now_ms : Int64, rows : Map[String, String]) -> Unit {
-  let stored = rig_adds_copy_map(rows)
+  let stored = rig_adds_pairs(rows)
   let seq = RIG_ADDS_SEQ.fetch_add(1)
   RIG_ADDS_CACHE.with_lock(fn(m : Map[String, RigAddsFile]) -> Unit {
     match m.get(db_path) {
@@ -106,7 +104,7 @@ fn rig_adds_cache_put(db_path : String, ws : String, gen : Int, now_ms : Int64, 
           }
         }
         file.by_ws.set(rig_adds_own_str(ws), RigAddsWsEntry::{ at_ms: now_ms, seq, rows: stored })
-        m.set(rig_adds_own_str(db_path), RigAddsFile::{ gen, seq, by_ws: file.by_ws })
+        file.seq = seq
       }
       _ => {
         if !m.contains(db_path) && m.length() >= RIG_ADDS_MAX_FILES {
@@ -127,7 +125,7 @@ fn rig_adds_cache_put(db_path : String, ws : String, gen : Int, now_ms : Int64, 
         }
         let by_ws : Map[String, RigAddsWsEntry] = Map::new()
         by_ws.set(rig_adds_own_str(ws), RigAddsWsEntry::{ at_ms: now_ms, seq, rows: stored })
-        m.set(rig_adds_own_str(db_path), RigAddsFile::{ gen, seq, by_ws })
+        m.set(rig_adds_own_str(db_path), RigAddsFile::{ gen, seq, by_ws: move by_ws })
       }
     }
   })
@@ -145,15 +143,15 @@ fn read_persisted_rig_adds_for_ws_at(
   let gen0 = if cache_on { sql_db::rig_adds_cache_gen() } else { None }
   match gen0 {
     Some(g) => {
-      let mut hit : Option[Map[String, String]] = None
+      let mut hit : Option[ImmArray[(String, String)]] = None
       RIG_ADDS_CACHE.with_lock(fn(m : Map[String, RigAddsFile]) -> Unit {
         match m.get(db_path) {
           Some(file) if file.gen == g => match file.by_ws.get(ws) {
             Some(entry) if now_ms >= entry.at_ms && now_ms - entry.at_ms < RIG_ADDS_RECHECK_MS => {
               let seq = RIG_ADDS_SEQ.fetch_add(1)
               file.by_ws.set(rig_adds_own_str(ws), RigAddsWsEntry::{ at_ms: entry.at_ms, seq, rows: entry.rows })
-              m.set(rig_adds_own_str(db_path), RigAddsFile::{ gen: file.gen, seq, by_ws: file.by_ws })
-              hit = Some(rig_adds_copy_map(entry.rows))
+              file.seq = seq
+              hit = Some(entry.rows)
             }
             _ => ()
           }
@@ -163,7 +161,9 @@ fn read_persisted_rig_adds_for_ws_at(
       match hit {
         Some(rows) => {
           let _ = RIG_ADDS_HITS.fetch_add(1)
-          return Ok(rows)
+          let kept : Map[String, String] = Map::new()
+          for kv in rows { kept.set(rig_adds_own_str(kv.0), rig_adds_own_str(kv.1)) }
+          return Ok(kept)
         }
         None => ()
       }

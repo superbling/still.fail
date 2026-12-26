@@ -109,7 +109,7 @@ fn handle_runtime_auth_boundary(sess : RuntimeSession, ev : sync::AuthBoundaryEv
       let began = sess.sh.rt.now()
       let mark = turn_mark(sess)
       mark.sample_opening(sub.opening)
-      match evaluate_runtime_topic(sess, sub.id, sub.topic) {
+      match evaluate_runtime_topic(sess, sub.id, sub.topic, wait_opening=sub.opening) {
         Some(raw_ev) => {
           if !runtime_current(sess, sub) { continue }
           let sev = runtime_wire_view(sub, raw_ev)
@@ -164,6 +164,18 @@ fn release_opening(sub : RuntimeSub) -> Unit {
   }
 }
 
+/// Detach `sub` on a `Same` hit without cancelling or retiring a shared opening still held by waiting subscribers.
+/// When `sub` was the sole holder, retire `read_parent` and export no `chat.open` span.
+fn drop_opening_on_same(sub : RuntimeSub) -> Unit {
+  if sub.opening is Some(opening) {
+    sub.opening = None
+    opening.holders.drop(sub.id)
+    if opening.holders.length() == 0 {
+      match opening.read_parent { Some(p) => p.retire(); None => () }
+    }
+  }
+}
+
 fn runtime_chat_opening(sess : RuntimeSession, id : Int64, topic : protocol::Topic, began : Int64, ahead : Bool) -> Option[ChatOpeningTrace] {
   if topic.name != "chat" || !sess.core.client_tracing() {
     return None
@@ -189,7 +201,7 @@ fn runtime_chat_opening(sess : RuntimeSession, id : Int64, topic : protocol::Top
   // (read ahead of its page, as its row is pressed: one no page took has no `ui.chat_open` of the same `open_id`)
   if ahead { (span.own_fn)("ahead", mesh::SpanValue::Flag(true)) }
   // (how long it waited on the core thread before it was taken: the app asked it that much before `began`)
-  let waited = mb_core_taken_wait_ms()
+  let waited = unsafe { mb_core_taken_wait_ms() }
   (span.own_fn)("queued_ms", mesh::SpanValue::Int(waited))
   // (and which step of the core's thread held it longest meanwhile, by the program's name for it: `core_steps.pion`)
   match sess.telemetry.steps.longest_before(waited) {
@@ -212,6 +224,8 @@ fn runtime_chat_opening(sess : RuntimeSession, id : Int64, topic : protocol::Top
     generation,
     computes: 0L,
     work_ms: 0L,
+    waiting_reason: "",
+    waiting_last: "",
     cpu_us: 0L,
     cpu_known: true,
     sql_n: 0L,
@@ -278,7 +292,11 @@ fn runtime_subscribe(
   mark.sample_opening(opening)
   // (read ahead, what follows a page shown waits for it: `runtime_chat_shown`)
   if ahead { sess.core.chat_ahead_began(id) } else { sess.core.note_fresh_chat_subscribe(topic) }
-  match evaluate_runtime_topic(sess, id, topic, shown=true, opening=opening) {
+  let is_chat = topic.name == "chat"
+  let make_from = if is_chat { unsafe { pion_core_mono_us() } } else { 0L }
+  let eval_opt = evaluate_runtime_topic(sess, id, topic, shown=true, opening=opening)
+  if is_chat { sess.telemetry.steps.note_part("chat", "make", make_from, unsafe { pion_core_mono_us() }) }
+  match eval_opt {
     Some(ev) => {
       let val_opt : Option[base_codec::Json] = match ev {
         protocol::CoreEvent::Value(_, v, _) => Some(v)
@@ -334,10 +352,12 @@ fn runtime_subscribe(
       }
       if opening is Some(t) { t.holders.append(id) }
       // (what the stations' streams and ways are asked for follows what is shown: `stations` reads their machines)
+      let shown_from = if is_chat { unsafe { pion_core_mono_us() } } else { 0L }
       sess.core.host_topics_moved(topic)
       // (a station shown now is active at once: its mesh's idle steer woken, `topics.ts` `start`)
       // (and a chat opened by its session with no thread here, an archived one's: its detail read, `views.ts` `#sources`)
       if !ahead { sess.core.chat_topic_shown(topic) }
+      if is_chat { sess.telemetry.steps.note_part("chat", "shown", shown_from, unsafe { pion_core_mono_us() }) }
       if err_opt.is_some() {
         sess.core.router.kept.forget(topic)
         sess.core.router.clear_active_kept_tokens(topic)
@@ -345,11 +365,26 @@ fn runtime_subscribe(
       }
       let (first_opening, emitted_same) = match ev {
         protocol::CoreEvent::View(_, core_bus::TypedView::Chat(now_view)) => {
-          let fo = if waiting { None } else { take_runtime_chat_opening(sess, sub) }
+          let mut fo : Option[ChatOpeningTrace] = None
+          let mut same = false
+          let on_emit = if waiting {
+            None
+          } else {
+            Some(fn(is_same : Bool) -> Unit {
+              same = is_same
+              if is_same {
+                drop_opening_on_same(sub)
+              } else {
+                fo = take_runtime_chat_opening(sess, sub)
+              }
+            })
+          }
           let emit_from = sess.core.spent_from()
-          let _ = emit_runtime_chat_view(sess, sub, now_view, changed=false, asked=Some((have, from_id)))
+          let emit_step_from = if is_chat { unsafe { pion_core_mono_us() } } else { 0L }
+          let _ = emit_runtime_chat_view(sess, sub, now_view, changed=false, asked=Some((have, from_id)), before_emit=on_emit)
+          if is_chat { sess.telemetry.steps.note_part("chat", "emit", emit_step_from, unsafe { pion_core_mono_us() }) }
           sess.core.spent_to("chat.emit", emit_from)
-          (fo, have.is_some() && sub.kept_token == have)
+          (fo, same)
         }
         _ => {
           let out_ev = match view_opt {
@@ -369,9 +404,19 @@ fn runtime_subscribe(
               None => ev
             }
           }
-          let fo = if waiting { None } else { take_runtime_chat_opening(sess, sub) }
+          let same = out_ev is protocol::CoreEvent::Same(_)
+          let fo = if waiting {
+            None
+          } else if same {
+            drop_opening_on_same(sub)
+            None
+          } else {
+            take_runtime_chat_opening(sess, sub)
+          }
+          let emit_step_from = if is_chat { unsafe { pion_core_mono_us() } } else { 0L }
           emit_runtime(sess, sub, out_ev)
-          (fo, out_ev is protocol::CoreEvent::Same(_))
+          if is_chat { sess.telemetry.steps.note_part("chat", "emit", emit_step_from, unsafe { pion_core_mono_us() }) }
+          (fo, same)
         }
       }
       if waiting {

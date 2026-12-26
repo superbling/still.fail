@@ -488,6 +488,12 @@ int rr_signal(int which, int group) {
 }
 int rr_code(void) { return (int)code; }
 int rr_signaled(void) { return ended != 0; }
+// (no signal is sent as Windows shuts down)
+int rr_mark_stop(const char *path, const char *run) {
+  (void)path;
+  (void)run;
+  return -1;
+}
 const char *rr_sig(void) { return ended == 1 ? "TERM" : ended == 2 ? "KILL" : "INT"; }
 // Worker threads own only a pipe and a single slot. The event loop owns
 // the terminal, offsets, job, and all client generations.

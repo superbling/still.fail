@@ -316,6 +316,51 @@ fn run_stt(h : SttPlugin, op : Int, ctx : Ctx, req : proto::Json) -> proto::Invo
   }
 }
 
+/// A `provider.runtime` (`contributes.provider` of kind `runtime`) resident session adapter.
+/// Hot-path ops (`chunk_raw`, `chunk_batch`) skip outer JSON parsing in `Plugin::handle`.
+pub struct RuntimePlugin {
+  pub open : (Ctx, proto::Json) -> proto::InvokeResult
+  pub turn_start : (Ctx, proto::Json) -> proto::InvokeResult
+  pub steer : (Ctx, proto::Json) -> proto::InvokeResult
+  pub cancel : (Ctx, proto::Json) -> proto::InvokeResult
+  pub compact : (Ctx, proto::Json) -> proto::InvokeResult
+  pub close : (Ctx, proto::Json) -> proto::InvokeResult
+  /// Raw single frame line from the external runtime (no outer JSON envelope). String values over 32 KiB arrive as
+  /// session-unique `$monoid_blob:<nonce>:<seq>$` placeholders that the host restores only inside the same call's
+  /// `runtime_emit` events; never persist them across calls or write them to external I/O or HTTP.
+  pub chunk_raw : (String) -> proto::InvokeResult
+  /// Up to 16 `\n`-separated raw frame lines (no outer JSON envelope). Same `$monoid_blob:<nonce>:<seq>$` rule as
+  /// `chunk_raw`: single-call `runtime_emit` restoration only, never persisted or sent to external I/O or HTTP.
+  pub chunk_batch : (String) -> proto::InvokeResult
+  /// `(ctx, stream, error)`: the active HTTP stream ended (`error == ""` for clean EOF).
+  pub stream_eof : (Ctx, Int64, String) -> proto::InvokeResult
+  /// `(ctx, timer id)`: a `SetTimer` of the session fell due.
+  pub timer : (Ctx, Int64) -> proto::InvokeResult
+  pub resume : (Ctx, String, Array[proto::AsyncResult]) -> proto::InvokeResult
+}
+
+fn run_runtime(h : RuntimePlugin, op : Int, ctx : Ctx, req : proto::Json) -> proto::InvokeResult {
+  if op == proto::OP_RUNTIME_OPEN {
+    (h.open)(ctx, req)
+  } else if op == proto::OP_RUNTIME_TURN_START {
+    (h.turn_start)(ctx, req)
+  } else if op == proto::OP_RUNTIME_STEER {
+    (h.steer)(ctx, req)
+  } else if op == proto::OP_RUNTIME_CANCEL {
+    (h.cancel)(ctx, req)
+  } else if op == proto::OP_RUNTIME_COMPACT {
+    (h.compact)(ctx, req)
+  } else if op == proto::OP_RUNTIME_CLOSE {
+    (h.close)(ctx, req)
+  } else if op == proto::OP_RUNTIME_STREAM_EOF {
+    (h.stream_eof)(ctx, proto::jint_or(req, "stream", 0L), proto::jstr_or(req, "error", ""))
+  } else if op == proto::OP_RUNTIME_TIMER {
+    (h.timer)(ctx, proto::jint_or(req, "timer", 0L))
+  } else {
+    err("bad_request", "raw runtime chunk ops must be sent through Plugin::handle")
+  }
+}
+
 pub struct Plugin {
   pub sched : Option[SchedPlugin]
   pub ui : Option[UiPlugin]
@@ -325,6 +370,10 @@ pub struct Plugin {
   pub cred : Option[CredPlugin]
   pub stt : Option[SttPlugin]
   pub chat : Option[ChatPlugin]
+  pub runtime : Option[RuntimePlugin]
+  runtime_raw : Option[(Int, String) -> String]
+  runtime_op : Option[(Int, Ctx, proto::Json) -> proto::InvokeResult]
+  runtime_resume : Option[(Ctx, String, Array[proto::AsyncResult]) -> proto::InvokeResult]
   /// Whether its view reads the long lists of its state as text (`with_lists_as_text`).
   pub lists_as_text : Bool
   /// Runs on `monoid_plugin_init` with the public configuration; its `Done` data is answered.
@@ -332,7 +381,22 @@ pub struct Plugin {
 }
 
 pub fn Plugin::new() -> Plugin {
-  Plugin::{ sched: None, ui: None, tool: None, connect: None, hook: None, cred: None, stt: None, chat: None, lists_as_text: false, init: None }
+  Plugin::{
+    sched: None,
+    ui: None,
+    tool: None,
+    connect: None,
+    hook: None,
+    cred: None,
+    stt: None,
+    chat: None,
+    runtime: None,
+    runtime_raw: None,
+    runtime_op: None,
+    runtime_resume: None,
+    lists_as_text: false,
+    init: None,
+  }
 }
 
 pub fn Plugin::with_sched(self : Plugin, h : SchedPlugin) -> Plugin {
@@ -372,6 +436,27 @@ pub fn Plugin::with_stt(self : Plugin, h : SttPlugin) -> Plugin {
 
 pub fn Plugin::with_chat(self : Plugin, h : ChatPlugin) -> Plugin {
   Plugin::{ ..self, chat: Some(h) }
+}
+
+pub fn Plugin::with_runtime(self : Plugin, h : RuntimePlugin) -> Plugin {
+  Plugin::{
+    ..self,
+    runtime: Some(h),
+    runtime_raw: Some(fn(op : Int, req_text : String) -> String {
+      let res = if op == proto::OP_RUNTIME_CHUNK_RAW {
+        (h.chunk_raw)(req_text)
+      } else {
+        (h.chunk_batch)(req_text)
+      }
+      proto::result_text(tag_state("runtime", res))
+    }),
+    runtime_op: Some(fn(op : Int, ctx : Ctx, req : proto::Json) -> proto::InvokeResult {
+      tag_state("runtime", run_runtime(h, op, ctx, req))
+    }),
+    runtime_resume: Some(fn(ctx : Ctx, inner : String, results : Array[proto::AsyncResult]) -> proto::InvokeResult {
+      tag_state("runtime", (h.resume)(ctx, inner, results))
+    }),
+  }
 }
 
 pub fn Plugin::with_init(self : Plugin, f : (proto::Json) -> proto::InvokeResult) -> Plugin {
@@ -571,6 +656,11 @@ fn resume(p : Plugin, ctx : Ctx, req : proto::Json) -> proto::InvokeResult {
       Some(h) => tag_state("chat", (h.resume)(ctx, inner, results))
       None => err("bad_state", "no chat surface")
     }
+  } else if tag == "runtime" {
+    match p.runtime_resume {
+      Some(f) => f(ctx, inner, results)
+      None => err("bad_state", "no runtime surface")
+    }
   } else {
     err("bad_state", "unknown surface `" + tag + "`")
   }
@@ -649,6 +739,11 @@ pub fn Plugin::dispatch(self : Plugin, op : Int, req : proto::Json) -> proto::In
       Some(h) => tag_state("chat", run_chat(h, op, ctx, req))
       None => unsupported(op)
     }
+    proto::OpClass::Runtime =>
+    match self.runtime_op {
+      Some(f) => f(op, ctx, req)
+      None => unsupported(op)
+    }
     proto::OpClass::Unknown => unsupported(op)
   }
 }
@@ -659,6 +754,13 @@ pub fn Plugin::dispatch(self : Plugin, op : Int, req : proto::Json) -> proto::In
 let SCHED_MEMO : proto::JsonMemo = proto::JsonMemo::new()
 
 pub fn Plugin::handle(self : Plugin, op : Int, req_text : String) -> String {
+  // Fast path: raw runtime frames bypass outer JSON parsing completely.
+  if op == proto::OP_RUNTIME_CHUNK_RAW || op == proto::OP_RUNTIME_CHUNK_BATCH {
+    return match self.runtime_raw {
+      Some(f) => f(op, req_text)
+      None => proto::result_text(unsupported(op))
+    }
+  }
   let text = if req_text.length() == 0 { "{}" } else { req_text }
   let parsed = if proto::op_class(op) is proto::OpClass::Sched {
     proto::parse_json_memo(text, SCHED_MEMO)

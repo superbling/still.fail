@@ -342,6 +342,94 @@ pub fn failed_of(core : Core, calls : Array[String], on : Array[(String, String)
 }
 
 ///|
+/// Which failure of one of `calls` about what `on` names is the last one still told: when it was asked, so another each
+/// time (a switch's `refused`: @sf.switch_node); 0 for none.
+pub fn refused_of(core : Core, calls : Array[String], on : Array[(String, String)]) -> Int64 {
+  let mut last = 0L
+  for d in doing_items(core) {
+    if d.stage == "failed" && doing_matches(d, calls, on) { last = if d.since > 0L { d.since } else { 1L } }
+  }
+  last
+}
+
+///|
+/// One of several controls that ask one call about one thing, each for a setting of its own. `doing` says the call and
+/// what it is about, never what it sets, so whose it is is noted as it is asked: the one pressed alone shows it on its
+/// way, and that it was refused.
+pub struct Asker {
+  /// The core as this control asks it.
+  pub core : Core
+  /// Whether what it asked is on its way.
+  pub busy : () -> Bool
+  /// Whether what any of them asked is: for one that waits for the others' answer, as what each writes is the whole of
+  /// what they share (a list, the revision it was read at), or only one of them is taken.
+  pub held : () -> Bool
+  /// Which failure (refused_of) was its own and the last, till any of them is asked anew; 0 for none.
+  pub refused : () -> Int64
+  /// Why that one failed.
+  pub failed : () -> Option[String]
+}
+
+///|
+/// The control `by` names, of those that ask `call` about what `on` names.
+pub fn Core::asker(self : Core, by : String, call : String, on : () -> Array[(String, String)]) -> Asker {
+  let noted = fn(refused : Bool) { asked_now.get().contains(AskedBy::{ by, call, on: on(), refused }) }
+  Asker::{
+    core: Core::{ ..self, call: fn(name, params, done) {
+      if name != call {
+        (self.call)(name, params, done)
+        return
+      }
+      // (what it is about as its own params say it, as `doing` will: a dialog may ask of what its page shows no more)
+      let about = collections::arr_map(signals::untracked(on), fn(o) { (o.0, text(Some(params), o.0)) })
+      let mine = AskedBy::{ by, call, on: about, refused: false }
+      let another = fn(a : AskedBy) { a.call != call || a.on != about }
+      // (what was refused is told no more as one is asked anew; nor is one kept of which nothing is on its way, its
+      // answer never heard: the window it was asked in closed)
+      let going = signals::untracked(fn() { is_doing(self, [call], about) })
+      let now = collections::arr_filter(asked_now.untracked(), fn(a) { another(a) || (going && !a.refused) })
+      now.push(mine)
+      asked_now.set(now)
+      (self.call)(name, params, fn(r) {
+        // (one of its own let go of alone: it may have been asked again since)
+        let refused = r is Err(_)
+        let mut own = false
+        let left : Array[AskedBy] = []
+        for a in asked_now.untracked() {
+          if !own && a == mine {
+            own = true
+          } else if another(a) || !refused || !a.refused {
+            left.push(a)
+          }
+        }
+        if refused { left.push(AskedBy::{ ..mine, refused: true }) }
+        asked_now.set(left)
+        done(r)
+      })
+    } },
+    busy: fn() { noted(false) && is_doing(self, [call], on()) },
+    held: fn() { is_doing(self, [call], on()) },
+    refused: fn() { if noted(true) { refused_of(self, [call], on()) } else { 0L } },
+    failed: fn() { if noted(true) { failed_of(self, [call], on()) } else { Option::None } },
+  }
+}
+
+///|
+/// A call that the control `by` names asked about what `on` names (Core::asker): not answered yet, or `refused` last.
+#derive(Eq)
+struct AskedBy {
+  by : String
+  call : String
+  on : Array[(String, String)]
+  refused : Bool
+}
+
+///|
+/// Those: the app's, not a page's, so one made again while its call is on its way shows whose it is.
+// kept across runs: put back as a run begins (reset)
+let asked_now : signals::Signal[Array[AskedBy]] = signals::signal([])
+
+///|
 fn doing_items(core : Core) -> ImmArray[core_bus::TypedDoing] {
   (doing_read.v)((core.topic)("doing", collections::ordered_map_new()).get().value)
 }
@@ -403,7 +491,7 @@ pub fn act_answer(core : Core, what : String, r : Result[codec::Json, codec::Jso
         "" =>
         if done != "" {
           (core.say)(done)
-          ui::haptic(ui::Haptic::Confirm)
+          if !answer_window_gone.v { ui::haptic(ui::Haptic::Confirm) }
         }
         waits => (core.say)(waits)
       }
@@ -415,7 +503,7 @@ pub fn act_answer(core : Core, what : String, r : Result[codec::Json, codec::Jso
       if text(Some(e), "code") == "user_cancelled" {
         return
       }
-      ui::haptic(.Reject)
+      if !answer_window_gone.v { ui::haptic(.Reject) }
       (core.say)(
         fill(if text(Some(e), "code") == "unconfirmed" {
           "android-misc.act.unconfirmed"
@@ -596,6 +684,7 @@ pub fn place_left(name : String) -> Unit {
 /// As at the start: nothing chosen, no sheet (tests).
 pub fn reset() -> Unit {
   second_device_dismissed.set([])
+  asked_now.set([])
   local_said_kept.v = Option::None
   local_parsed_kept.v = Option::None
   browser_tabs_seen.clear()
@@ -828,3 +917,10 @@ pub fn Core::quiet(self : Core) -> Core {
 /// compiled by.
 // kept across runs: the app's, said once as it starts
 // moved to 00_init_order.pion: open_terminal_of
+
+///|
+/// What is on a station's screen opened as itself, by station, screen id and title ("" for none): a display, a device,
+/// a tab of its browser. Not `Core`'s `open_screen`, a sign-in's page, which goes as the sign-in ends and is listed as
+/// one. Set as open_terminal_of is.
+// kept across runs: the app's, said once as it starts
+// moved to 00_init_order.pion: open_screen_of

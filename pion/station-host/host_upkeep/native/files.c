@@ -339,18 +339,6 @@ int upkeep_pool_lock(const char *path) {
     return ok ? 1 : -1;
 }
 
-int upkeep_pid_gone(int pid) {
-    if (pid <= 0) return 0;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
-    if (!h) {
-        return GetLastError() == ERROR_INVALID_PARAMETER ? 1 : 0;
-    }
-    DWORD code = 0;
-    BOOL ok = GetExitCodeProcess(h, &code);
-    CloseHandle(h);
-    return (ok && code != STILL_ACTIVE) ? 1 : 0;
-}
-
 int upkeep_disk_space(const char *path, int64_t *free_out, int64_t *total_out) {
     if (!path || !path[0] || !free_out || !total_out) return -1;
     wchar_t *wp = wf_utf8_to_wide(path);
@@ -1229,12 +1217,7 @@ int upkeep_pool_lock(const char *path) {
     return ok ? 1 : -1;
 }
 
-#include <signal.h>
 #include <sys/statvfs.h>
-int upkeep_pid_gone(int pid) {
-    return pid > 0 && kill(pid,0) < 0 && errno == ESRCH;
-}
-
 int upkeep_disk_space(const char *path, int64_t *free_out, int64_t *total_out) {
     struct statvfs st;
     if (statvfs(path, &st) != 0) return -1;

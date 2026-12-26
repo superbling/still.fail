@@ -105,6 +105,10 @@ the same.
   - src/stillfail.rs: what the socket and lookups went through (failed reads, their kind and errno, the backoff, binding
     anew, reads back; each lookup of an endpoint asked, first answered, done), lines per DHT kept for the app's
     performance record while it is on (client/shell's `dht.said`), bounded and rate-limited. Ours alone.
+  - Left as upstream has it: `core.rs` keeps the new public address before it compares it with the old one, so the node
+    never pings itself, stays `firewalled` and never turns to server mode. Before this is fixed (here or by a newer
+    version), change the privacy policy (web/public/privacy.html and its English page): machines that can be reached
+    from the internet would then answer strangers' lookups, which it does not say.
 
 - **netwatch 0.19.3** (Cargo.toml, src/interfaces/windows.rs, src/interfaces/netdev_impl.rs): on Windows, the
   default-route interface and the home router come from the routing table (`GetBestRoute2`, a local lookup that sends
@@ -115,7 +119,9 @@ the same.
   gateway's neighbor entry and resolving it again (ETW TCPIP 1592), dropping the machine's outbound packets meanwhile;
   never turn that feature on for Windows. On Linux and Android (`Cargo.toml`), the netlink crates are aligned to
   upstream 0.20.0 (`netlink-packet-core 0.9`, `netlink-packet-route 0.33`, `netlink-proto 0.13`, `netlink-sys 0.9`,
-  matching `netdev 0.46`) so only one copy is linked.
+  matching `netdev 0.46`) so only one copy is linked. `local_addresses` and `is_usable_v4` (`src/interfaces/netdev_impl.rs`)
+  skip RFC 2544 benchmarking addresses (`198.18.0.0/15`, commonly assigned to local fake-IP proxy TUN adapters) so iroh
+  does not advertise them as peer-to-peer direct candidates or run futile QNT probes against them.
 
 - **noq-udp 1.3.0** (src/linux.rs): no UDP segmentation offload (GSO) on Android, each datagram sent on its own. An
   Android emulator's network accepts a segmented burst and drops all of it; QUIC on a direct path then got nothing

@@ -120,6 +120,7 @@ test("WeChat live worker E2E on compiled Pion host_main (inbound/outbound AES me
   const fakeClaude = join(fakeBin, "claude");
   const promptLog = join(dir, "prompts.jsonl");
   const mcpInfoLog = join(dir, "mcp-info.jsonl");
+  const chatPostLog = join(dir, "chat-posts.jsonl");
   writeFileSync(
     fakeClaude,
     `#!/usr/bin/env node
@@ -153,7 +154,7 @@ async function handleLine(line) {
   fs.writeFileSync(path.join(process.cwd(), "sub", "reply.png"), replyBytes);
   if (mcp && to) {
     fs.appendFileSync(${JSON.stringify(mcpInfoLog)}, JSON.stringify({ url: mcp.url, authHdr: mcp.authHdr, to, cwd: process.cwd() }) + "\\n");
-    await fetch(mcp.url, {
+    const postRes = await fetch(mcp.url, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(mcp.authHdr ? { Authorization: mcp.authHdr } : {}) },
       body: JSON.stringify({
@@ -166,6 +167,8 @@ async function handleLine(line) {
         },
       }),
     });
+    const postBody = await postRes.text();
+    fs.appendFileSync(${JSON.stringify(chatPostLog)}, JSON.stringify({ to, status: postRes.status, body: postBody }) + "\\n");
   }
   process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sid || "wx-sid" }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: sid || "wx-sid" }) + "\\n");
@@ -444,6 +447,23 @@ setTimeout(() => { if (!handled) process.exit(0); }, 10000);
     const histBeforeText = String(histBefore.result?.content?.[0]?.text ?? "");
     const goodFileId = /- id=(\S+)/.exec(histBeforeText)?.[1] ?? "";
     assert.ok(goodFileId && firstPrompt.includes(`id=${goodFileId}`), `expected deferred file_id in prompt & history: ${histBeforeText}`);
+
+    // Wait for bot-1's chat_post RPC to return (which guarantees host_main committed the outbound entry and
+    // attachments snapshot to stillfail.db) rather than racing mock iLink's sendmessage receipt.
+    const bot1Post = await waitFor("bot-1 chat_post committed", () => {
+      if (!existsSync(chatPostLog)) return null;
+      const lines = readFileSync(chatPostLog, "utf8").split("\n");
+      lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const row = JSON.parse(line) as { to: string; status: number; body: string };
+        if (row.to === bot1Mcp.to) return row;
+      }
+      return null;
+    });
+    assert.equal(bot1Post.status, 200, `bot-1 chat_post HTTP status: ${bot1Post.body}`);
+    const bot1PostJson = JSON.parse(bot1Post.body) as Json;
+    assert.ok(!bot1PostJson.result?.isError, `bot-1 chat_post failed: ${bot1Post.body}`);
 
     // Platform threads have home = NULL and link to sessions through thread_sessions.
     let sessionKey = "";

@@ -29,31 +29,31 @@ pub struct ConnectInboundEvent {
 }
 
 fn ws_read_once(handle : Int64, cancel_fd : Int, timeout_ms : Int) -> (Int, Bytes) {
-  let op_ptr = ptr_alloc(4L)
-  let len_ptr = ptr_alloc(4L)
-  ptr_write_i32(op_ptr, 0L, -3)
-  ptr_write_i32(len_ptr, 0L, 0)
-  let raw = hc_ws_read_frame(handle, cancel_fd, timeout_ms, op_ptr, len_ptr)
-  let op = ptr_read_i32(op_ptr, 0L)
-  let n = ptr_read_i32(len_ptr, 0L)
-  ptr_free(op_ptr)
-  ptr_free(len_ptr)
+  let op_ptr = unsafe { ptr_alloc(4L) }
+  let len_ptr = unsafe { ptr_alloc(4L) }
+  unsafe { ptr_write_i32(op_ptr, 0L, -3) }
+  unsafe { ptr_write_i32(len_ptr, 0L, 0) }
+  let raw = unsafe { hc_ws_read_frame(handle, cancel_fd, timeout_ms, op_ptr, len_ptr) }
+  let op = unsafe { ptr_read_i32(op_ptr, 0L) }
+  let n = unsafe { ptr_read_i32(len_ptr, 0L) }
+  unsafe { ptr_free(op_ptr) }
+  unsafe { ptr_free(len_ptr) }
   if ptr_is_null(raw) {
     return (op, Bytes::new(0))
   }
-  let out = if n > 0 { bytes_from_ptr(raw, n) } else { Bytes::new(0) }
-  ptr_free(raw)
+  let out = if n > 0 { unsafe { bytes_from_ptr(raw, n) } } else { Bytes::new(0) }
+  unsafe { ptr_free(raw) }
   (op, out)
 }
 
 fn ws_write_bytes_cancel(handle : Int64, opcode : Int, data : Bytes, cancel_fd : Int, timeout_ms : Int) -> Bool {
   let s = data.to_string()
-  hc_ws_write_frame_ex(handle, opcode, s.as_cstr(), data.length(), cancel_fd, timeout_ms) == 0
+  unsafe { hc_ws_write_frame_ex(handle, opcode, s.as_cstr(), data.length(), cancel_fd, timeout_ms) } == 0
 }
 
 fn ws_write_bytes(handle : Int64, opcode : Int, data : Bytes) -> Bool {
   let s = data.to_string()
-  hc_ws_write_frame(handle, opcode, s.as_cstr(), data.length()) == 0
+  unsafe { hc_ws_write_frame(handle, opcode, s.as_cstr(), data.length()) } == 0
 }
 
 fn sleep_cancellable(w : World, stop : host_runtime::CancelToken, ms : Int64) -> Unit {
@@ -171,7 +171,7 @@ fn run_slack_worker(w : World, s : Scope, data : String, cfg : LiveConnectConfig
       pool.close()
     })
     if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
-    hc_ws_close(ws)
+    unsafe { hc_ws_close(ws) }
     if !host_runtime::cancelled(stop) {
       let _ = handle.apply_socket_event(cfg.id, SocketEvent::Closed("disconnected"))
       let _ = on_change.try_send(true)
@@ -219,14 +219,14 @@ pub fn start_live_connects(
   group_shell : Option[GroupShellTransport] = None,
 ) -> Unit {
   let started : Channel[Bool] = Channel::new(1)
-  spawn(s, fn() -> Unit { host_upkeep::sessions_thread("connects", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "connects", fn(s : Scope) -> Unit {
     let kept : Map[String, Worker] = Map::new()
     let held : Map[String, Bool] = Map::new()
     let comma = CommaRun::{bridge:comma_bridge,host:comma_host,stop:stop}
     run_connects(w, s, data, handle, inbound, on_change, kept, held, Some(comma))
     let _ = started.send(true)
     // (config.json read again: one gone from it or whose identity/config changed stopped and restarted; those paused stay so)
-    let reload = fn(wait_removed : Bool) -> Bool {
+    let reload = fn(s : Scope, wait_removed : Bool) -> Bool {
       let mut all_stopped = true
       let parsed_cfgs = match read_connects_config_path_strict(data) {
         Ok(xs) => xs
@@ -301,21 +301,21 @@ pub fn start_live_connects(
     }
     while !host_runtime::cancelled(stop) {
       match ctl.recv() {
-        Some(Reload) => if !host_runtime::cancelled(stop) { let _ = reload(false) }
+        Some(Reload) => if !host_runtime::cancelled(stop) { let _ = reload(s, false) }
         Some(ReloadSync(done)) => {
-          let ok = if !host_runtime::cancelled(stop) { reload(true) } else { true }
+          let ok = if !host_runtime::cancelled(stop) { reload(s, true) } else { true }
           let _ = done.send(ok)
         }
         Some(Resume) => if !host_runtime::cancelled(stop) {
           // (those paused started again where config.json still has them, as new)
           for id in held.keys() { let _ = kept.remove(id) }
           held.clear()
-          let _ = reload(false)
+          let _ = reload(s, false)
         }
         Some(ResumeOne(id)) => if !host_runtime::cancelled(stop) && held.contains(id) {
           let _ = held.remove(id)
           let _ = kept.remove(id)
-          let _ = reload(false)
+          let _ = reload(s, false)
         }
         Some(Reconnect(id)) => if !host_runtime::cancelled(stop) && !held.contains(id) {
           match kept.get(id) {
@@ -329,7 +329,7 @@ pub fn start_live_connects(
           handle.unregister_channel(id)
           // (the ended run stays recorded until the reload has made the next: a call in between is stopped, not unlimited)
           // (only a reload that read config.json, and a connect neither running nor moving away, is gone)
-          if reload(false) && !kept.contains(id) && !moving_away(w, data).contains(id) { connect_run_gone(data, id) }
+          if reload(s, false) && !kept.contains(id) && !moving_away(w, data).contains(id) { connect_run_gone(data, id) }
         }
         Some(Pause(ids, token)) => {
           let mut all = true
@@ -369,7 +369,7 @@ pub fn start_live_connects(
       let sup_h = handle.clone()
       let sup_b = bridge.clone()
       let sup_hi = comma_host.unwrap_or(CommaHostInfo::default())
-      spawn(s, fn() -> Unit { host_upkeep::sessions_thread("comma_supervisor", fn() -> Unit {
+      spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "comma_supervisor", fn(s : Scope) -> Unit {
         let mut seen_ver = sup_b.reconcile_ver.load()
         let mut cfg_err_backoff = 100L
         let mut cfg_err_logged = false
@@ -412,7 +412,7 @@ pub fn start_live_connects(
                     let wb = sup_b.clone()
                     let whi = sup_hi
                     let wc = c.snapshot()
-                    spawn(inner, fn() -> Unit { host_upkeep::sessions_thread("connect:comma", fn() -> Unit {
+                    spawn(inner, fn() -> Unit { host_upkeep::sessions_thread(inner, "connect:comma", fn(inner : Scope) -> Unit {
                       run_comma_worker(w, data, wc.local(), move whi, move wh, move wb, on_change, stop)
                     }) })
                   }
@@ -431,7 +431,7 @@ pub fn start_live_connects(
       let sup_h = handle.clone()
       let sup_gb = gbridge.clone()
       let sup_gs = gshell.clone()
-      spawn(s, fn() -> Unit { host_upkeep::sessions_thread("group_supervisor", fn() -> Unit {
+      spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "group_supervisor", fn(s : Scope) -> Unit {
         // Start with seen_ver = -1 so initial connects are reconciled immediately on startup,
         // and track per-connect `(enabled, sig)` so unchanged connects keep their live state (P2-1).
         let mut seen_ver = -1
@@ -498,7 +498,7 @@ pub fn start_live_connects(
                   let wb = sup_gb.clone()
                   let wtr = sup_gs.clone()
                   let wc = c.snapshot()
-                  spawn(inner, fn() -> Unit { host_upkeep::sessions_thread("connect:group", fn() -> Unit {
+                  spawn(inner, fn() -> Unit { host_upkeep::sessions_thread(inner, "connect:group", fn(inner : Scope) -> Unit {
                     run_group_worker(w, data, wc.local(), move wh, move wb, move wtr, on_change, stop)
                   }) })
                 }
@@ -679,7 +679,7 @@ fn run_connects(
       Some(done) => {
         let h = handle.clone()
         let c = cfg.snapshot()
-        spawn(s, fn() -> Unit { host_upkeep::sessions_thread(if slack { "connect:slack" } else if weixin { "connect:weixin" } else if telegram { "connect:telegram" } else { "connect:feishu" }, fn() -> Unit {
+        spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, if slack { "connect:slack" } else if weixin { "connect:weixin" } else if telegram { "connect:telegram" } else { "connect:feishu" }, fn(s : Scope) -> Unit {
           if slack {
             run_slack_worker(w, s, data, c.local(), move h, inbound, on_change, own)
           } else if weixin {
@@ -704,7 +704,7 @@ fn run_connects(
             let b = bridge.clone()
             let hi = run.host.unwrap_or(CommaHostInfo::default())
             let stop = run.stop
-            spawn(s, fn() -> Unit { host_upkeep::sessions_thread("connect:comma", fn() -> Unit {
+            spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "connect:comma", fn(s : Scope) -> Unit {
               run_comma_worker(w, data, c.local(), move hi, move h, move b, on_change, stop)
             }) })
           }

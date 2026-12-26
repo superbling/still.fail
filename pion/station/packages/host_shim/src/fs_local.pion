@@ -173,10 +173,10 @@ fn quiesce_local() -> Unit {
     k.draining = true
     k.busy
   })
-  let started = sth_now_ms()
+  let started = unsafe { sth_now_ms() }
   if busy > 0 {
     while old.work.with_lock(fn(k : Work) -> Int { k.busy }) > 0 {
-      let left = QUIESCE_MOST_MS - (sth_now_ms() - started)
+      let left = QUIESCE_MOST_MS - (unsafe { sth_now_ms() } - started)
       if left <= 0L {
         break
       }
@@ -256,8 +256,8 @@ fn codec(epoch : Epoch) -> station_fs_ops::Codec {
     unpack: fn(input : Bytes) -> Result[Bytes, String] { zstd_bytes(epoch, "zstd.unpack", "{\"most\":9223372036854775806}", input) },
     open: fn() -> Result[Int64, String] { id_in(zstd_call(epoch, "zstd.open", "{}", None)?.json) },
     // What the next piece holds, `TEXT_PART` at most a call (`more`: there is more of it, asked with an empty piece).
-    push: fn(id : Int64, input : Bytes) -> Result[(Bytes, Bool), String] {
-      let d = zstd_call(epoch, "zstd.push", "{\"id\":" + id.to_string() + ",\"chunk\":" + station_fs_ops::TEXT_PART.to_string() + "}", Some(input))?
+    push: fn(id : Int64, input : ImmBytes) -> Result[(ImmBytes, Bool), String] {
+      let d = zstd_call(epoch, "zstd.push", "{\"id\":" + id.to_string() + ",\"chunk\":" + station_fs_ops::TEXT_PART.to_string() + "}", Some(input.to_bytes()))?
       let more = match base_codec::json_parse(d.json) {
         base_codec::JsonParseResult::Ok(j) =>
         match base_codec::json_get(j, "more") {
@@ -266,7 +266,11 @@ fn codec(epoch : Epoch) -> station_fs_ops::Codec {
         }
         base_codec::JsonParseResult::Err(_) => false
       }
-      Ok((d.bytes.unwrap_or(Bytes::new(0)), more))
+      let out = match d.bytes {
+        Some(b) => b.take_imm()
+        None => ImmBytes::new()
+      }
+      Ok((out, more))
     },
     close: fn(id : Int64) -> Unit {
       let _ = zstd_call(epoch, "zstd.close", "{\"id\":" + id.to_string() + "}", None)
@@ -503,8 +507,8 @@ pub fn fs_realpath_local(path : String, tell : Bool = false) -> Option[Result[Op
 fn echo(id : Int64, run : Int) -> Unit {
   let op = LOCAL_ECHO + run.to_string()
   // Rust requires a non-null JSON pointer even for a zero-length slice.
-  let ptr = op.as_cstr()
-  sth_shell_call(id, ptr, ptr, 0L, ptr, 0L, 0)
+  let ptr = unsafe { op.as_cstr() }
+  unsafe { sth_shell_call(id, ptr, ptr, 0L, ptr, 0L, 0) }
   let _ = op.length()
 }
 
@@ -517,14 +521,14 @@ fn key_of(run : Int, id : Int64) -> String {
 /// `no shell`, as any call does).
 fn done_local(id : Int64, ep : Epoch, error : String, json : String) -> Unit {
   let _ = native(ep, fn() -> Unit {
-    let kept = sth_shell_active() != 0 && LOCAL_DONE.with_lock(fn(m : Map[String, (String, String)]) -> Bool {
+    let kept = unsafe { sth_shell_active() } != 0 && LOCAL_DONE.with_lock(fn(m : Map[String, (String, String)]) -> Bool {
       if current_run() != ep.run {
         return false
       }
       m.set(key_of(ep.run, id), (error, json))
       true
     })
-    if kept || sth_shell_active() == 0 {
+    if kept || (unsafe { sth_shell_active() }) == 0 {
       echo(id, ep.run)
     }
   })
@@ -534,7 +538,7 @@ fn done_local(id : Int64, ep : Epoch, error : String, json : String) -> Unit {
 /// `no shell` as for any call; refused while the shell stops (nothing comes for it, as for any call a stopping shell
 /// drops).
 fn call_local(id : Int64, op : String, json : String, bytes : Option[Bytes]) -> Unit {
-  if sth_shell_active() == 0 {
+  if (unsafe { sth_shell_active() }) == 0 {
     native_call(id, op, json, bytes)
     return
   }
@@ -610,18 +614,18 @@ fn local_or(e : Option[HostEvent]) -> (Bool, Option[HostEvent]) {
 /// The next event of a lane (`side`: the side lane's), waiting `ms` at most in all (-1: until one comes or the shell
 /// stops), an echo of a run that ended passed over (with `ms` 0, none then).
 fn next_event(side : Bool, ms : Int64) -> Option[HostEvent] {
-  let until = if ms < 0L { -1L } else { sth_now_ms() + ms }
+  let until = if ms < 0L { -1L } else { unsafe { sth_now_ms() } + ms }
   while true {
     let left = if ms < 0L {
       -1L
     } else {
-      let l = until - sth_now_ms()
+      let l = until - unsafe { sth_now_ms() }
       if l < 0L { 0L } else { l }
     }
-    let out_len = ptr_alloc(8L)
-    ptr_write_i64(out_len, 0L, 0L)
-    let p = if side { sth_wait_side(left, out_len) } else { sth_wait(left, out_len) }
-    let (hand, out) = local_or(take_event(p, out_len))
+    let out_len = unsafe { ptr_alloc(8L) }
+    unsafe { ptr_write_i64(out_len, 0L, 0L) }
+    let p = if side { unsafe { sth_wait_side(left, out_len) } } else { unsafe { sth_wait(left, out_len) } }
+    let (hand, out) = local_or(unsafe { take_event(p, out_len) })
     if hand {
       return out
     }

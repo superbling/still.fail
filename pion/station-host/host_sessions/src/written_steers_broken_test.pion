@@ -32,7 +32,6 @@ struct WbCase {
 // should be, said once the runner is ended (a panic beside its thread, which tells a mailbox nobody reads, never returns).
 struct WbAt {
   w : World
-  sc : Scope
   s : Stuck
   pid : Int
   owner : TurnOwner
@@ -70,7 +69,7 @@ fn wb_breaks(w : World, s : Stuck, pid : Int, how : WbBreak) -> Option[RunnerSoc
 }
 
 // Its turn "t" ends as the sessions actor takes it, with the connection gone.
-fn wb_ends(at : WbAt, c : WbCase) -> Unit {
+fn wb_ends(sc : Scope, at : WbAt, c : WbCase) -> Unit {
   let owner = at.owner
   let engine = r2_test_engine(at.s.data, owner.events)
   while true {
@@ -79,7 +78,7 @@ fn wb_ends(at : WbAt, c : WbCase) -> Unit {
       Some(Ended(key, turn, error, kind)) => {
         if key != WS_KEY || turn != "t" || error.is_some() == c.whole { at.wrong.push("not ended by its connection: " + error.unwrap_or("whole")) }
         let error = if c.said != "" { Some(c.said) } else { error }
-        let _ = actor_handle_ended_with(if c.nudged { Some(at.w) } else { None }, if c.nudged { Some(at.sc) } else { None }, engine, at.db, owner, key, turn, error, at.s.data, 2500L, owner.mono_ms(), fail_kind=kind, on_stopping=fn(_ : Running) -> Unit { (c.stopped)(at) }, on_start=Some(fn(_, _, prompt, _) { at.started.push(prompt); Ok(()) }))
+        let _ = actor_handle_ended_with(if c.nudged { Some(at.w) } else { None }, if c.nudged { Some(sc) } else { None }, engine, at.db, owner, key, turn, error, at.s.data, 2500L, owner.mono_ms(), fail_kind=kind, on_stopping=fn(_ : Option[Scope], _ : Running) -> Unit { (c.stopped)(at) }, on_start=Some(fn(_, _, prompt, _) { at.started.push(prompt); Ok(()) }))
         break
       }
       _ => ()
@@ -91,15 +90,15 @@ fn wb_ends(at : WbAt, c : WbCase) -> Unit {
 
 // A turn under way on a busy runner that holds "unread words" unread, its connection then broken and the turn ended.
 // `then` answers what is wrong ("": nothing), said once the runner is ended, so that a failure leaves none.
-fn wb_broken(w : World, tag : String, c : WbCase, then : (WbAt) -> String) -> Unit {
+fn wb_broken(w : World, tag : String, c : WbCase, then : (Scope, WbAt) -> String) -> Unit {
   station_sys::set_world(w)
   let bin = match rl_runner_bin() { Some(b) => b; None => return () }
   if station_sys::os_name() == "win32" { return () }
-  let (dir, db, first, _) = ws_written(tag)
+  let (dir, db, first, _) = ws_written(w, tag)
   if c.adopted { ws_hand_over(dir, db, first) }
   let id = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, WS_KEY)
   let s = Stuck::{ bin: bin, data: dir, runners: station_drivers::runners_dir(dir, "/"), id: id, gate: dir + "/gate" }
-  debug_assert(station_sys::mkdir_p(s.runners) && mkfifo(s.gate.as_cstr(), 384) == 0)
+  debug_assert(station_sys::mkdir_p(s.runners) && unsafe { mkfifo(s.gate.as_cstr(), 384) } == 0)
   let link = wl_start(w, s, "old", true, id, says=if c.whole { "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"session_id\":\"22222222-2222-4222-8222-222222222222\"}" } else { "" })
   let pid = link.pid
   let spec = bgw_spec(dir, "claude-opus-5-5")
@@ -121,7 +120,7 @@ fn wb_broken(w : World, tag : String, c : WbCase, then : (WbAt) -> String) -> Un
       // (its thread waits for the message to be read, as one that wrote it does)
       let inbox = owner.active[WS_KEY].input
       let turn = bgw_turn(owner, WS_KEY, "t", "first words")
-      debug_assert(inbox.send("seq:1\n"))
+      debug_assert(inbox.send(wm_waits(1)))
       match warm_start(w, sc, owner, wb_row(), bin, spec, false, WarmTurn::{ ..turn, input: RunnerInput::{ ..turn.input, inbox } }) { Ok(_) => (); Err(e) => panic(e) }
     }
     debug_assert(owner.active.contains(WS_KEY) && owner.warm.contains(WS_KEY) && s.running() == 1, "its turn is under way on it")
@@ -129,11 +128,11 @@ fn wb_broken(w : World, tag : String, c : WbCase, then : (WbAt) -> String) -> Un
     if c.whole {
       while true { match owner.box.recv_timeout(10000L) { Ok(Some(RuntimeId(_, "t", _))) => break; Ok(Some(Ended(_, _, _, _))) => panic("it does not wait for the read"); Ok(Some(_)) => (); _ => panic("its reply is not told") } }
     }
-    let mut at = WbAt::{ w, sc, s, pid, owner, db, other: None, started: [], wrong: [] }
+    let mut at = WbAt::{ w, s, pid, owner, db, other: None, started: [], wrong: [] }
     (c.before)(at)
     at = WbAt::{ ..at, other: wb_breaks(w, s, pid, c.how) }
-    if !(c.cut)(at) { wb_ends(at, c) }
-    wrong = if at.wrong.length() > 0 { at.wrong.join("; ") } else { then(at) }
+    if !(c.cut)(at) { wb_ends(sc, at, c) }
+    wrong = if at.wrong.length() > 0 { at.wrong.join("; ") } else { then(sc, at) }
     owner.box.stop()
     match owner.warm.get(WS_KEY) { Some(r) => host_runtime::cancel(r.stop); None => () }
     match at.other { Some(l) => l.leave(w); None => () }
@@ -160,20 +159,20 @@ fn wb_read(at : WbAt) -> String { bgw_file(at.s.data, "in").join(", ") + ", " + 
 fn wb_then_once(at : WbAt) -> String {
   match at.other { Some(l) => { l.leave(at.w); rs_wait("let go", fn() -> Bool { host_upkeep::runner_connected(at.pid) == Some(false) }) }; None => () }
   if !wb_lives(at) || wl_got(at.s) != "" || ws_rows(at.db) != 1L || !at.owner.failover.held_runners.contains(WS_KEY) { return "not held, its process there: lives " + wb_lives(at).to_string() + ", read [" + wl_got(at.s) + "], rows " + ws_rows(at.db).to_string() + ", held " + at.owner.failover.held_runners.length().to_string() + ", left " + at.owner.left.length().to_string() }
-  let _ = wl_given(at.owner, at.db)
+  let _ = wl_given(at.w, at.owner, at.db)
   if at.owner.active.contains(WS_KEY) { return "given while its process may read them" }
   if !wl_due(at.owner, at.db) || wb_lives(at) { return "its process is not ended as asked" }
-  if !wl_given(at.owner, at.db) || ws_rows(at.db) != 0L { return "not given at once as it is over" }
+  if !wl_given(at.w, at.owner, at.db) || ws_rows(at.db) != 0L { return "not given at once as it is over" }
   if at.owner.left.contains(at.s.id) || wl_got(at.s) != "" { return "left behind, or read by it" }
   ""
 }
 
 // A person says more once the turn is over: a turn begins with it only once no process can act on what it holds.
 fn wb_none_beside(w : World, tag : String, c : WbCase) -> Unit {
-  wb_broken(w, tag, c, fn(at) {
+  wb_broken(w, tag, c, fn(_, at) {
     if wl_got(at.s) != "" || dreg_stamp_of(at.db, WS_KEY, false, "unread words") != -1L { return "not as meant: it has not read them" }
     wb_later(at)
-    let given = wl_given(at.owner, at.db)
+    let given = wl_given(at.w, at.owner, at.db)
     if !given && at.owner.active.contains(WS_KEY) { return "a turn begun without them" }
     if !given || !wb_lives(at) { return "" }
     wl_opens(w, at.s)
@@ -195,19 +194,19 @@ test "written steers broken: a turn whose reply is whole, but a message not read
 }
 
 // The next turn, where one is given them, on the process its start finds: its start's error ("" for none).
-fn wb_next(at : WbAt) -> Option[String] {
+fn wb_next(sc : Scope, at : WbAt) -> Option[String] {
   wb_later(at)
   let started : Array[String] = []
-  debug_assert(pt_deliver(at.db, at.owner, WS_KEY, [], started, 2600L).is_ok())
+  debug_assert(pt_deliver(at.w, at.db, at.owner, WS_KEY, [], started, 2600L).is_ok())
   if started.length() == 0 { return None }
-  match warm_start(at.w, at.sc, at.owner, wb_row(), at.s.bin, bgw_spec(at.s.data, "claude-opus-5-5"), false, bgw_turn(at.owner, WS_KEY, "t2", started[0])) { Ok(_) => Some(""); Err(e) => Some(e) }
+  match warm_start(at.w, sc, at.owner, wb_row(), at.s.bin, bgw_spec(at.s.data, "claude-opus-5-5"), false, bgw_turn(at.owner, WS_KEY, "t2", started[0])) { Ok(_) => Some(""); Err(e) => Some(e) }
 }
 
 test "written steers broken: the next turn never hands the same process what it has, nor takes it from another station" (w : World) {
   let wrong : Array[String] = []
   for how in [WbBreak::LetGo, WbBreak::Taken] {
-    wb_broken(w, "wb-same", wb_case(how, true), fn(at) {
-      match wb_next(at) { None => return ""; Some(e) => if e != "" { return "the next turn did not start: " + e } }
+    wb_broken(w, "wb-same", wb_case(how, true), fn(sc, at) {
+      match wb_next(sc, at) { None => return ""; Some(e) => if e != "" { return "the next turn did not start: " + e } }
       if wb_lives(at) { wl_opens(w, at.s) }
       rs_wait("the next turn's words are read", fn() -> Bool { wb_read(at).contains("later words") })
       let times = wb_read(at).split("unread words").length() - 1
@@ -219,8 +218,8 @@ test "written steers broken: the next turn never hands the same process what it 
 }
 
 test "written steers broken: begun here, they are not given to a turn that fails for the old process" (w : World) {
-  wb_broken(w, "wb-stuck", wb_case(WbBreak::LetGo, false), fn(at) {
-    match wb_next(at) { None => return ""; Some(e) => if e != "" { return "the next turn did not start: " + e } }
+  wb_broken(w, "wb-stuck", wb_case(WbBreak::LetGo, false), fn(sc, at) {
+    match wb_next(sc, at) { None => return ""; Some(e) => if e != "" { return "the next turn did not start: " + e } }
     while true {
       match at.owner.box.recv_timeout(10000L) {
         Ok(Some(Ended(_, "t2", None, _))) => break
@@ -235,24 +234,24 @@ test "written steers broken: begun here, they are not given to a turn that fails
 
 test "written steers broken: with its runner killed they are given at once" (w : World) {
   for adopted in [true, false] {
-    wb_broken(w, "wb-killed", wb_case(WbBreak::Killed, adopted), fn(at) {
-      if at.s.running() == 0 && wl_given(at.owner, at.db) && ws_rows(at.db) == 0L { "" } else { "not given once it is over" }
+    wb_broken(w, "wb-killed", wb_case(WbBreak::Killed, adopted), fn(_, at) {
+      if at.s.running() == 0 && wl_given(at.w, at.owner, at.db) && ws_rows(at.db) == 0L { "" } else { "not given once it is over" }
     })
   }
 }
 
 test "written steers broken: held while another station has the process, they are given by themselves as it is over" (w : World) {
-  for adopted in [true, false] { for whole in [false, true] { wb_broken(w, "wb-once", WbCase::{ ..wb_case(WbBreak::Taken, adopted), whole }, wb_then_once) } }
+  for adopted in [true, false] { for whole in [false, true] { wb_broken(w, "wb-once", WbCase::{ ..wb_case(WbBreak::Taken, adopted), whole }, fn(_, at) { wb_then_once(at) }) } }
 }
 
 test "written steers broken: a turn a person stopped begins none as its connection breaks" (w : World) {
   for adopted in [true, false] {
     for how in [WbBreak::LetGo, WbBreak::Taken, WbBreak::Killed] {
       let c = WbCase::{ ..wb_case(how, adopted), before: fn(at) { ws_stop(at.s.data, at.db, at.owner) } }
-      wb_broken(w, "wb-stop", c, fn(at) {
+      wb_broken(w, "wb-stop", c, fn(_, at) {
         let held = at.owner.failover.held_runners.length()
         let started : Array[String] = []
-        debug_assert(pt_deliver(at.db, at.owner, WS_KEY, [], started, 2600L).is_ok())
+        debug_assert(pt_deliver(at.w, at.db, at.owner, WS_KEY, [], started, 2600L).is_ok())
         if held != 0 || ws_rows(at.db) != 0L || started.length() != 0 || wl_due(at.owner, at.db) { "a turn begins, or is to, after the stop" } else { "" }
       })
     }
@@ -268,9 +267,9 @@ test "written steers broken: a turn stopped to go on at once does not beside the
           let stopped = if afresh { stop_quietly(at.db, at.owner, WS_KEY, fn(turn : String) -> Unit { at.owner.clearing.set(WS_KEY, (turn, true)) }) } else { stop_for_switch_now(at.db, at.owner, WS_KEY) }
           if !stopped { at.wrong.push("not stopping") }
         },
-        stopped: fn(at) { if wl_given(at.owner, at.db) { at.started.push("given") } },
+        stopped: fn(at) { if wl_given(at.w, at.owner, at.db) { at.started.push("given") } },
       }
-      wb_broken(w, "wb-switch", c, fn(at) {
+      wb_broken(w, "wb-switch", c, fn(_, at) {
         if how is LetGo { return if at.started == ["given"] && !wb_lives(at) { "" } else { "not gone on at once with them: " + at.started.join(", ") } }
         if at.started.length() > 0 { return "begun beside the old process: " + at.started.join(", ") }
         wb_then_once(at)
@@ -281,7 +280,7 @@ test "written steers broken: a turn stopped to go on at once does not beside the
 
 test "written steers broken: a turn gone on with in a new process waits for the old one to be over" (w : World) {
   for how in [WbBreak::LetGo, WbBreak::Taken] {
-    wb_broken(w, "wb-reopen", WbCase::{ ..wb_case(how, false), said: AGENT_UNHEARD }, fn(at) {
+    wb_broken(w, "wb-reopen", WbCase::{ ..wb_case(how, false), said: AGENT_UNHEARD }, fn(_, at) {
       if how is LetGo { return if at.started.length() == 1 && !wb_lives(at) && at.owner.failover.held_runners.length() == 0 { "" } else { "not gone on with at once" } }
       if at.started.length() > 0 { return "gone on with beside the old process" }
       wb_then_once(at)
@@ -290,7 +289,7 @@ test "written steers broken: a turn gone on with in a new process waits for the 
 }
 
 test "written steers broken: refused for now as its process is held, it waits for no retry beside them" (w : World) {
-  wb_broken(w, "wb-refused", WbCase::{ ..wb_case(WbBreak::Taken, false), said: "529 Overloaded" }, fn(at) {
+  wb_broken(w, "wb-refused", WbCase::{ ..wb_case(WbBreak::Taken, false), said: "529 Overloaded" }, fn(_, at) {
     if at.owner.waiting.contains(WS_KEY) || has_suspended_turn(at.owner, WS_KEY) { return "a retry waits beside them" }
     wb_then_once(at)
   })
@@ -302,7 +301,7 @@ test "written steers broken: a turn that ended with no state, or reached no tool
       let tools = at.owner.failover.tools
       if toolless { tools.proc_heard.set(WS_KEY, ("claude", tools.heard_of(WS_KEY))) }
     } }
-    wb_broken(w, "wb-nudge", c, fn(at) {
+    wb_broken(w, "wb-nudge", c, fn(_, at) {
       if at.started.length() > 0 || at.owner.active.contains(WS_KEY) || wb_turns(at) != 1L { return "gone on with beside the old process" }
       wb_then_once(at)
     })
@@ -312,8 +311,8 @@ test "written steers broken: a turn that ended with no state, or reached no tool
 test "written steers broken: with nothing unread the next turn is not given to the busy process either" (w : World) {
   for adopted in [true, false] {
     let c = WbCase::{ ..wb_case(WbBreak::LetGo, adopted), before: fn(at) { debug_assert(at.db.run("DELETE FROM written_steers", []).is_ok()) } }
-    wb_broken(w, "wb-busy", c, fn(at) {
-      match wb_next(at) { None => return "no next turn"; Some(e) => if e != "" { return "the next turn did not start: " + e } }
+    wb_broken(w, "wb-busy", c, fn(sc, at) {
+      match wb_next(sc, at) { None => return "no next turn"; Some(e) => if e != "" { return "the next turn did not start: " + e } }
       if wb_lives(at) { wl_opens(w, at.s) }
       rs_wait("the next turn's words are read", fn() -> Bool { wb_read(at).contains("later words") })
       if wl_got(at.s).contains("later words") { "read by the process busy with the turn before" } else { "" }
@@ -328,10 +327,10 @@ test "written steers broken: as the station leaves its workspace the process is 
         if suspend_workspace_actors_in_actor(at.db, at.owner, "w1", "").is_err() || !at.owner.suspending.contains(WS_KEY) { at.wrong.push("not leaving") }
         false
       } }
-      wb_broken(w, "wb-leave", c, fn(at) {
+      wb_broken(w, "wb-leave", c, fn(_, at) {
         let _ = trim_left_runners(at.owner, at.owner.mono_ms())
         if wl_asked(at.owner, at.db).length() != 0 || !wb_lives(at) { return "its process is ended" }
-        let _ = wl_given(at.owner, at.db)
+        let _ = wl_given(at.w, at.owner, at.db)
         if at.owner.active.contains(WS_KEY) || wb_turns(at) != 1L { return "a turn begins" }
         written_held_back(at.owner, fn(_ : String) -> Bool { false })
         if wl_asked(at.owner, at.db).length() != 0 { return "its process is ended with another workspace back" }
@@ -358,12 +357,12 @@ test "written steers broken: a station that hands over neither ends the process 
         true
       },
     }
-    wb_broken(w, "wb-handed", c, fn(at) {
+    wb_broken(w, "wb-handed", c, fn(sc, at) {
       if !wb_lives(at) || ws_rows(at.db) != 1L || wb_turns(at) != 1L { return "not let be and kept as it hands over" }
       let next = WbAt::{ ..at, owner: wt_test_owner(at.s.data) }
       next.owner.leave_runner(at.s.id, WS_KEY, next.owner.mono_ms() + 60000L)
       let engine = r2_test_engine(at.s.data, next.owner.events)
-      adopt_left_turns(w, at.sc, engine, at.db, next.owner, handed, auto_resume_cut_off=true, has_snapshot=true)
+      adopt_left_turns(w, sc, engine, at.db, next.owner, handed, auto_resume_cut_off=true, has_snapshot=true)
       engine.close()
       match next.owner.active.get(WS_KEY) {
         // (its turn left under way: taken up with its process, which has them)
@@ -430,12 +429,12 @@ test "written steers broken: told to close once its turn's end was on its way, t
       }
       false
     } }
-    wb_broken(w, "wb-late", c, wb_then_once)
+    wb_broken(w, "wb-late", c, fn(_, at) { wb_then_once(at) })
   }
 }
 
 test "written steers broken: held before the station leaves its workspace, its process is let be too, till it is back" (w : World) {
-  wb_broken(w, "wb-left", wb_case(WbBreak::Taken, true), fn(at) {
+  wb_broken(w, "wb-left", wb_case(WbBreak::Taken, true), fn(_, at) {
     if suspend_workspace_actors_in_actor(at.db, at.owner, "w1", "").is_err() || !at.owner.failover.held_runners.contains(WS_KEY) { return "not leaving with it held" }
     if wl_asked(at.owner, at.db).length() != 0 || !wb_lives(at) { return "its process is ended" }
     written_held_back(at.owner, fn(_ : String) -> Bool { true })
@@ -444,7 +443,7 @@ test "written steers broken: held before the station leaves its workspace, its p
 }
 
 test "written steers broken: a slot that closes is no word that its process is over, one begun since is" (w : World) {
-  wb_broken(w, "wb-slot", wb_case(WbBreak::Taken, true), fn(at) {
+  wb_broken(w, "wb-slot", wb_case(WbBreak::Taken, true), fn(_, at) {
     for closing in [true, false] {
       let slot = WarmRunner::{ ..osr_make_warm(WS_KEY, "t2"), id: at.s.id }
       if closing { host_runtime::cancel(slot.stop) }

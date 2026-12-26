@@ -81,3 +81,73 @@ test "memberships_of reads native mark and off-bus JSON fixtures and rejects inc
   if memberships_of(Some(tt_codec("{\"manages\":true,\"workspaces\":[]}"))) is Some(_) { panic("incomplete payload accepted") }
   if memberships_of(Option::None) is Some(_) || memberships_of(Some(codec::Json::Null)) is Some(_) { panic("none expected") }
 }
+
+test "preview_load_of reads native mark, last_said, explicit-null trace JSON, and omitted-option fixture JSON" {
+  let raw = "{\"percent\":50,\"total\":2,\"finished\":1,\"failed\":0,\"resources\":[{\"id\":1,\"method\":\"GET\",\"path\":\"/\",\"since\":1795176343624,\"status\":200,\"ended\":1795176343632,\"error\":null},{\"id\":2,\"method\":\"GET\",\"path\":\"/style.css\",\"since\":1795176343658,\"status\":null,\"ended\":null,\"error\":null}]}"
+  guard core_bus::view_read("previewLoad", raw) is Some(view) else { panic("previewLoad view_read") }
+  let mark = codec::Json::String("view 10")
+  let was = chats_typed_lookup.v
+  chats_typed_lookup.v = fn(v) { if physical_equal(v, mark) { Some(view) } else { Option::None } }
+  let from_mark = preview_load_of(Some(mark))
+  chats_typed_lookup.v = was
+  let from_json = preview_load_of(Some(tt_codec(raw)))
+  guard from_mark is Some(a) && from_json is Some(b) && a == b else { panic("mark vs json mismatch") }
+  if a.percent != 50 || a.total != 2 || a.finished != 1 || a.failed != 0 || a.resources.items.length() != 2 { panic("fields") }
+  let last = last_said.v
+  last_said.v = [LastSaid::{ source: made_source(), name: "previewLoad", params: collections::ordered_map_new(), key: "k", value: mark, version: -2, typed: Some(view) }]
+  let kept = preview_load_of(Some(mark))
+  last_said.v = last
+  guard kept is Some(c) && c == a else { panic("last_said mismatch") }
+  let omitted = "{\"percent\":75,\"total\":1,\"finished\":0,\"failed\":0,\"resources\":[{\"id\":4,\"method\":\"GET\",\"path\":\"/api/builds\",\"since\":70}]}"
+  guard preview_load_of(Some(tt_codec(omitted))) is Some(d) && d.resources.items.length() == 1 && d.resources.items[0].status is None && d.resources.items[0].ended is None && d.resources.items[0].error is None else { panic("omitted options") }
+  if preview_load_of(Some(tt_codec("{\"percent\":0}"))) is Some(_) { panic("incomplete payload accepted") }
+  if preview_load_of(Option::None) is Some(_) || preview_load_of(Some(codec::Json::Null)) is Some(_) { panic("none expected") }
+}
+
+///|
+test "joinable_view_of decodes wire JSON (bus_supported==false path), binds settings reader, and never caches in last_said" {
+  let raw = "{\"offered\":true,\"loading\":false,\"items\":[{\"station\":\"ws2/st9\",\"id\":\"st9\",\"name\":\"mini\",\"workspace\":\"ws2\",\"workspaceName\":\"Home\",\"online\":true,\"line\":\"Home · Online\",\"needsLock\":true,\"lockedWorkspaces\":[{\"id\":\"ws3\",\"name\":\"Lab\",\"owner\":true}],\"rig\":false,\"canFull\":true}],\"pairing\":{\"stage\":\"waiting\",\"tasks\":false,\"code\":\"K7M-4X2\",\"install\":\"curl i\"}}"
+  let wire = tt_codec(raw)
+  guard joinable_view_of(Some(wire)) is Some(jv) else { panic("joinable wire not decoded") }
+  if !jv.offered || jv.items.items.length() != 1 || !jv.items.items[0].needs_lock || jv.pairing is None { panic("decoded joinable wrong") }
+  if (settings::joinable_view_read.v)(Some(wire)) != Some(jv) { panic("settings joinable reader mismatch") }
+  let empty = ordered_none()
+  let params = codec::Json::Object(empty)
+  for policy in [true, false] {
+    if !topic_policy_sensitive("joinable", params) || topic_policy_lasting_by("joinable", params, policy) || topic_policy_keep_by("joinable", params, true, policy) != 0 || topic_policy_show_kept_by("joinable", params, true, policy) { panic("joinable policy kept") }
+  }
+  let mark = codec::Json::String("joinable mark 1")
+  guard core_bus::view_read("joinable", raw) is Some(view) else { panic("joinable view_read") }
+  let src : Source = Source::{ ..made_source(), topic_read: fn(_, _) { Topic::{ value: Some(mark), error: Option::None, version: 1 } }, reads_ahead: fn() { true } }
+  for x in [("profiles", 1), ("joinable", 0)] {
+    last_said_set([])
+    dl_marked(mark, view, fn() { read_topic_state(src, x.0, empty) |> ignore })
+    if last_said.v.length() != x.1 { panic(x.0 + ": kept in last_said " + last_said.v.length().to_string()) }
+  }
+  last_said_set([])
+  if joinable_view_of(Some(mark)) is Some(_) { panic("sensitive joinable leaked after release") }
+}
+
+///|
+test "chat_feedback_of decodes wire JSON (bus_supported==false path), reads native mark and last_said, and applies defaults" {
+  let raw = "{\"reports\":[{\"id\":\"f1\",\"workspace\":\"ws1\",\"account\":\"u1\",\"number\":12,\"label\":\"FB-12\",\"title\":\"Broken\",\"heading\":\"h\",\"latest\":\"l\",\"latestId\":\"r1\",\"dismissed\":false,\"replies\":[{\"id\":\"r1\",\"from\":\"team\",\"who\":\"Team\",\"text\":\"l\",\"when\":\"10:00\"}]}]}"
+  guard chat_feedback_of(Some(tt_codec(raw))) is Some(a) else { panic("wire chatFeedback not decoded") }
+  if a.reports.items.length() != 1 || a.reports.items[0].number != 12L || a.reports.items[0].replies.items.length() != 1 { panic("decoded chatFeedback wrong") }
+  let mark = codec::Json::String("chatFeedback mark 1")
+  guard core_bus::view_read("chatFeedback", raw) is Some(view) else { panic("chatFeedback view_read") }
+  guard dl_marked(mark, view, fn() { chat_feedback_of(Some(mark)) }) == Some(a) else { panic("native mark mismatch") }
+  let empty = ordered_none()
+  let src : Source = Source::{ ..made_source(), topic_read: fn(_, _) { Topic::{ value: Some(mark), error: Option::None, version: 1 } }, reads_ahead: fn() { true } }
+  last_said_set([])
+  dl_marked(mark, view, fn() { read_topic_state(src, "chatFeedback", empty) |> ignore })
+  if last_said.v.length() != 0 { panic("non-lasting chatFeedback kept in last_said") }
+  dl_marked(mark, view, fn() { last_put(src, "chatFeedback", empty, "chatFeedback", mark) })
+  guard chat_feedback_of(Some(mark)) == Some(a) else { panic("last_said mismatch") }
+  last_said_set([])
+  if chat_feedback_of(Some(mark)) is Some(_) { panic("mark leaked after last_said cleared") }
+  let float_raw = "{\"reports\":[{\"id\":\"f1\",\"workspace\":\"ws1\",\"account\":\"u1\",\"number\":12.0,\"label\":\"FB-12\",\"title\":\"Broken\",\"heading\":\"h\",\"latest\":\"l\",\"replies\":[]}]}"
+  if chat_feedback_of(Some(tt_codec(float_raw))) is None { panic("12.0 fixture rejected") }
+  if chat_feedback_of(Some(tt_codec("{\"reports\":[]}"))) is None { panic("empty chatFeedback rejected") }
+  if chat_feedback_of(Some(tt_codec("{}"))) is Some(_) { panic("incomplete chatFeedback accepted") }
+  if chat_feedback_of(Option::None) is Some(_) || chat_feedback_of(Some(codec::Json::Null)) is Some(_) { panic("none expected") }
+}

@@ -180,7 +180,8 @@ fn host_sleep_cancellable(w : World, stop : host_runtime::CancelToken, ms : Int)
 fn sample_member_gpus_cached(
   cache : host_upkeep::GpuSampleCache,
   now_ms : Int64,
-  spawn_bg : (() -> Unit) -> Unit,
+  bg : Option[Scope],
+  spawn_bg : (Option[Scope], () -> Unit) -> Unit,
   probe : () -> base_codec::Json,
   now_done : () -> Int64,
   wait_ms : Int64 = host_upkeep::GPU_SAMPLE_MS,
@@ -192,7 +193,7 @@ fn sample_member_gpus_cached(
     Wait(_, start) => start
   }
   if should_start {
-    spawn_bg(fn() -> Unit {
+    spawn_bg(bg, fn() -> Unit {
       let raw = base_codec::json_stringify(probe())
       cache.finish_read(now_done(), raw)
     })
@@ -225,9 +226,10 @@ fn member_host_gpus(
   sample_member_gpus_cached(
     MEMBER_GPU_CACHE,
     now_ms,
-    fn(run_sync : () -> Unit) -> Unit {
+    bg,
+    fn(bg : Option[Scope], run_sync : () -> Unit) -> Unit {
       match bg {
-        Some(s) => spawn(s, fn() -> Unit { host_upkeep::sessions_thread("member_gpus", fn() -> Unit { refresh_member_gpus_bg(w, stop) }) })
+        Some(s) => spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "member_gpus", fn(s : Scope) -> Unit { refresh_member_gpus_bg(w, stop) }) })
         None => run_sync()
       }
     },
@@ -533,11 +535,11 @@ fn HostSampleFlight::finish(self : HostSampleFlight, result : String) -> Unit {
 
 // Coalesces simultaneous `GET /host` requests so only one host sample runs in flight at a time
 // (matching `station/src/api/host.ts` `Host.sample` `#sampling` sharing).
-fn HostSampleFlight::run(self : HostSampleFlight, compute : () -> String) -> String {
+fn HostSampleFlight::run(self : HostSampleFlight, bg : Option[Scope], compute : (Option[Scope]) -> String) -> String {
   match self.begin() {
     Wait(ch) => match ch.recv() { Some(v) => v; None => "{}" }
     Run => {
-      let result = compute()
+      let result = compute(bg)
       self.finish(result)
       result
     }
@@ -553,17 +555,17 @@ struct MemberHostJob {
   ask : host_mesh::MemberAsk
 }
 
-fn run_member_host_request(ask : host_mesh::MemberAsk, stop : host_runtime::CancelToken, sample : () -> String) -> Unit {
+fn run_member_host_request(ask : host_mesh::MemberAsk, stop : host_runtime::CancelToken, bg : Option[Scope], sample : (Option[Scope]) -> String) -> Unit {
   if host_runtime::cancelled(stop) {
     ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
     return
   }
-  let body = HOST_SAMPLE_FLIGHT.run(sample)
+  let body = HOST_SAMPLE_FLIGHT.run(bg, sample)
   ask.answer(200, "application/json", body)
 }
 
 fn MemberHostJob::run(self : MemberHostJob, w : World, s : Scope) -> Unit {
-  run_member_host_request(self.ask, self.stop, fn() -> String {
-    base_codec::json_stringify(member_host_json(w, self.stop, self.data, plane=self.plane, bg=Some(s)))
+  run_member_host_request(self.ask, self.stop, Some(s), fn(bg : Option[Scope]) -> String {
+    base_codec::json_stringify(member_host_json(w, self.stop, self.data, plane=self.plane, bg=bg))
   })
 }

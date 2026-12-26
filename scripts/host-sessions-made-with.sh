@@ -15,7 +15,7 @@ esac
 files() {
   find \
     station/test/golden-corpus \
-    station/test/golden-corpus.test.ts \
+    station/test/golden-corpus-gates.test.ts \
     station/side/pion-scale-gate.test.ts \
     station/test/fixtures/agy-kept.json \
     station/test/fixtures/claude-left-by-pion.json \

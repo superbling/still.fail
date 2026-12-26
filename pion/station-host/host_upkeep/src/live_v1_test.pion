@@ -420,7 +420,7 @@ test "Light Live retires deleted generations while preserving only available ori
   brd_rm_rf(rig.root)
 }
 
-test "hotfix5: legacy live_publish retires v1 head after tail log is deleted under lock" (w : World) {
+test "hotfix5: legacy live_publish retires v1 head unlocked after tail log is deleted" (w : World) {
   station_sys::set_world(w)
   let rig = V1Upgrade::new()
   let path = rig.root+"/attachment"
@@ -432,8 +432,9 @@ test "hotfix5: legacy live_publish retires v1 head after tail log is deleted und
   let base_send = rig.bucket.send(rig.legacy.client.target.bucket)
   let mut deleted = false
   let hooked_client = station_replica::S3Client::new(rig.legacy.client.target,fn() { 1700000000000L },fn(method,url,headers,body) {
-    // Delete the small (< 1 MiB) tail batch once live_publish enters the locked legacy path.
-    if !deleted && catalog_write_locks_held() > 0 && method == "GET" && url.ends_with("/"+rig.old.key) {
+    // Delete the small (< 1 MiB) tail batch when Phase 1B reads the v1 head outside the write lock.
+    if !deleted && method == "GET" && url.ends_with("/"+rig.old.key) {
+      debug_assert(catalog_write_locks_held() == 0,"legacy head GET must run unlocked")
       deleted = true
       debug_assert(station_sys::unlink(tail_path),"unlink local tail batch")
     }
@@ -446,7 +447,7 @@ test "hotfix5: legacy live_publish retires v1 head after tail log is deleted und
       save:fn(p,_){ rig.pin = Some(p); Ok(()) },replay:empty_catalog_replay}
     Catalog::open(hooked_client,v.ws,v.origin,Some(access))
   },fn(_) { Ok(rig.paths) },fn(_) { () },true,fn(_) { () },None,"v1-hotfix5",fn(r) { rig.receipt = Some(r) })
-  debug_assert(deleted,"legacy lock hook fired")
+  debug_assert(deleted,"legacy unlocked head GET hook fired")
   debug_assert(live_ok(res) == 0,"legacy live_publish must use prefetched_logs and return 0 missing")
   debug_assert(!rig.bucket.objects.contains(rig.old.key) && !rig.bucket.objects.contains(rig.file_key),"v1 legacy head and file retired")
   rig.check_append(next,true)
@@ -471,7 +472,7 @@ test "hotfix5: segmented native pass handing off to legacy reuses prefetched fir
   let hooked_client = station_replica::S3Client::new(rig.legacy.client.target,fn() { 1700000000000L },fn(method,url,headers,body) {
     let resp = base_send(method,url,headers,body)
     // After native pass 1 PUTs batch 1 and steps (`logs_left=true`), restore the v1 legacy head
-    // and delete local batch 1 so pass 2 enters `LegacyFallback` and must reuse `prefetched_logs`.
+    // and delete local batch 1 so pass 2 migrates the v1 head unlocked and reuses `carry.logs`/`prefetched_logs`.
     if !handed_off && method == "PUT" && url.contains("/objects/log/") && resp.is_ok() {
       handed_off = true
       rig.bucket.objects.set(rig.old.key,saved_old_head)

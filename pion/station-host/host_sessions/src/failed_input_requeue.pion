@@ -32,6 +32,9 @@ struct TurnDeliveryLedger {
   mut requeued_report : Option[ZeroOutputRequeueReport]
   text_steps : Map[String, String]
   capped_steps : Map[String, Bool]
+  // Its model gave something while others waited for that model to be reached (`net_heard`), and its session's runtime.
+  mut heard : Bool
+  mut runtime : String
 }
 
 struct ZeroOutputRequeueReport {
@@ -59,6 +62,8 @@ fn ledger_for(owner : TurnOwner, key : String, turn : String) -> TurnDeliveryLed
         requeued_report: None,
         text_steps: Map::new(),
         capped_steps: Map::new(),
+        heard: false,
+        runtime: "",
       }
       owner.failover.turn_deliveries.set(key, fresh)
       fresh
@@ -371,8 +376,11 @@ fn requeue_committed_batches(
     for rid in b.bound_runs { if !all_runs.contains(rid) { all_runs.push(rid) } }
     for f in b.cmft_frames { all_frames.push(f) }
   }
+  let owes = owes_through(all_notices)
+  // (of chats another leads since)
+  let theirs : Map[String, Bool] = Map::new()
   let need_unbind = all_runs.length() > 0 && turn != ""
-  let (requeued_deliveries, requeued_letters, pending_count) = if need_db || need_unbind {
+  let (requeued_deliveries, requeued_letters, pending_count) = if need_db || need_unbind || owes.length() > 0 {
     match db.tx(fn(t : sql_db::Db) -> Result[(Int, Int, Option[Int64]), sql_db::SqlError] {
       let mut d_cnt = 0
       let mut l_cnt = 0
@@ -385,7 +393,12 @@ fn requeue_committed_batches(
           let at_j = sql_db::int64_to_json(b.at)
           for item in b.pending.deliveries {
             let table = if item.letter { "letter_deliveries" } else { "deliveries" }
-            let n = t.run("UPDATE " + table + " SET delivered_at=NULL WHERE session=?1 AND thread=?2 AND n=?3 AND delivered_at=?4", [k, item.thread, item.n, at_j])?
+            let sql = "UPDATE " + table + " SET delivered_at=NULL WHERE session=?1 AND thread=?2 AND n=?3 AND delivered_at=?4"
+            let n = if item.letter {
+              t.run(sql, [k, item.thread, item.n, at_j])?
+            } else {
+              t.run_thread_entry_json(sql, [k, item.thread, item.n, at_j], item.thread)?
+            }
             if item.letter { l_cnt += n } else { d_cnt += n }
           }
           if has_card_choices {
@@ -411,6 +424,7 @@ fn requeue_committed_batches(
       if need_unbind {
         let _ = job_runs::job_runs_unbind(job_runs::RunsDb::of(t), all_runs, turn)?
       }
+      for o in owes { if !o.owed_again(t)? { theirs.set(o.id(), true) } }
       let left = if d_cnt + l_cnt > 0 { Some(station_store::count_pending_in_tx(t, key)?) } else { None }
       Ok((d_cnt, l_cnt, left))
     }) {
@@ -420,7 +434,9 @@ fn requeue_committed_batches(
   } else {
     (0, 0, None)
   }
-  let requeued_notices = owner.notices.restore_front(key, all_notices)
+  let back : Array[InboxNotice] = []
+  for n in all_notices { if !(n.owes is Some(o) && theirs.contains(o.id())) { back.push(n) } }
+  let requeued_notices = owner.notices.restore_front(key, back)
   let (keep_frames, keep_unnamed) = match kept_batches {
     Some(ks) if owner.cmft.turns.contains(key) => {
       let kept_f : Array[CmftFrameToken] = []

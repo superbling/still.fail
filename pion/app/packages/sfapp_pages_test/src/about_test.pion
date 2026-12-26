@@ -148,17 +148,28 @@ test "关于 on a phone: back goes to settings" {
 
 ///|
 /// Each screen the update dialog opens on: a phone with a finger (a sheet from the foot), a phone's width with a mouse,
-/// a desktop's window (a dialog in the window's middle).
+/// a desktop's window (a dialog in the window's middle), an Android tablet's (that dialog, asking the leave to install
+/// apps too).
 // moved to 00_init_order_test.pion: update_screens
 
 ///|
 /// 关于 on screen (`w`, `platform`), a newer build known (0.1.3 over this 0.1.2: two lines it brings, its size), what
-/// is asked now of still.fail cloud kept in `asked`; the update dialog put up from the menu bar's 检查更新, at rest.
-fn update_dialog_tester(w : Double, platform : Int, asked : Array[(Result[codec::Json, String]) -> Unit], newer? : Bool) -> ui::Tester {
+/// is asked now of still.fail cloud kept in `asked`; the update dialog put up from the menu bar's 检查更新, at rest. `lang`:
+/// the language its prefs choose.
+fn update_dialog_tester(w : Double, platform : Int, asked : Array[(Result[codec::Json, String]) -> Unit], newer? : Bool, lang? : String) -> ui::Tester {
   let newer = match newer { Some(x) => x, None => true }
-
+  let over = fn(s : sfbase::Source) {
+    guard lang is Some(l) else { return s }
+    sfbase::Source::{ ..s, topic_read: fn(name, params) {
+      let got = s.topic(name, params).get().snapshot()
+      if name != "prefs" { return got }
+      let prefs = match got.value { Some(codec::Json::Object(o)) => o.copy(), _ => collections::ordered_map_new() }
+      prefs.set("lang", codec::Json::String(l))
+      sfbase::Topic::{ ..got, value: Some(codec::Json::Object(prefs)) }
+    } }
+  }
   sf::presenters_reset()
-  let t = one_page_tester(settings::Route::About, w, platform=platform)
+  let t = one_page_tester(settings::Route::About, w, platform=platform, over=over)
   sfbase::update_version.v = 2
   sfbase::set_update_source(Some(sfbase::UpdateSource::{ check: fn(_, now, done) { if now { asked.push(done) } }, url: fn(f) { f } }))
   if newer {
@@ -183,61 +194,78 @@ fn update_dialog_closed(t : ui::Tester, label : String, at : String) -> Unit {
 }
 
 ///|
-test "the update dialog as tall in every stage of a newer build on every screen: offered, the person's check, coming, ready, allowed, being put in place, failed" {
-  for s in update_screens {
-    let (w, platform) = s
-    let at = "\{dmath::format_double_shortest(w)} platform \{platform}"
+test "the update dialog as tall in every stage of a newer build on every screen, its two keys where they were and as wide on every frame: offered, the person's check, coming, ready, allowed, being put in place, failed" {
+  // (in English too: what its first key says is of another width there at each stage, and the line under its bar wraps
+  // on a phone once a build is ready; in Korean for the key beside it, 나중에 wider than 닫기)
+  let cases = collections::arr_concat(collections::arr_map(update_screens, fn(s) { (s, "zh") }), collections::arr_map(update_screens, fn(s) { (s, "en") }))
+  cases.push(((1280.0, 0), "ko"))
+  for c in cases {
+    let (screen, lang) = c
+    let (w, platform) = screen
+    let at = "\{dmath::format_double_shortest(w)} platform \{platform} \{lang}"
     let asked : Array[(Result[codec::Json, String]) -> Unit] = []
-    let t = update_dialog_tester(w, platform, asked)
+    let t = update_dialog_tester(w, platform, asked, lang=lang)
+    let (later, close, get) = (sf::t("desktop.update.later"), sf::t("common.close"), sf::t("desktop.update.download"))
+    let (restart, allow, retry) = (sf::t("desktop.update.restart"), sf::t("android-misc.updates.allow"), sf::t("common.retry"))
+    if later != (match lang { "en" => "Later", "ko" => "나중에", _ => "稍后" }) { panic("\{at}: in another language: \{later}") }
     // (its head where it was: a dialog in the middle as tall, a sheet from the foot as tall; its foot where it was)
-    let head = fn() { collections::opt_unwrap(t.find("当前版本 0.1.2")).1 }
-    let foot = fn() { t.get(.Button, label="稍后").rect.1 }
+    let head = fn() { collections::opt_unwrap(t.find(sf::t("web-pages.changelog.build", args=[("build", "2")]))).1 }
+    let foot = fn() { t.get(.Button, label=later).rect.1 }
     let first = head()
     let first_foot = foot()
-    let same = fn(stage : String) {
-      t.draw()
-      if !(head() == first) { panic("assert_eq failed at about_test.mbt:203: \{at}: \{stage}, as it changed") }
-      t.run_for(ui::move_most_ms)
-      if !(head() == first) { panic("assert_eq failed at about_test.mbt:205: \{at}: \{stage}") }
-    }
-    if !(t.find("有新版本 0.1.3") is Some(_)) { panic("assertion failed at about_test.mbt:207: " + at) }
-    if !(t.find("修复：二") is Some(_)) { panic("assertion failed at about_test.mbt:208: " + at) }
-    // (its foot's two keys: where they are and as wide while what was pressed is on its way; the dialog's own × is named
-    // 关闭 too)
+    // (its foot's two keys, the dialog's own × being named 关闭 too: where they are and as wide from the first to the last,
+    // on every frame, whatever they come to say (`out`, `go`))
     let keys = fn(out : String, go : String) {
       let g = t.get(.Button, label=go).rect
       (collections::arr_map(collections::arr_filter(t.all(.Button, label=out), fn(b) { (b.rect.1 - g.1).abs() < 1.0 }), fn(b) { b.rect }), g)
     }
-    let offered = keys("稍后", "下载")
-    t.click(.Button, label="下载")
-    same("the person's check")
-    if keys("稍后", "下载") != offered { panic("\{at}: its keys moved as 下载 was pressed") }
-    if !(t.find("正在检查最新版本") is Some(_)) { panic("assertion failed at about_test.mbt:211: " + at) }
+    // (as its host says it: a build ready is put in place by itself on Android, while the app is away)
+    let tells = fn(phase : String, percent : Int, why : String) {
+      t.tells_update("{\"phase\":\"\{phase}\",\"percent\":\{percent},\"error\":\"\{why}\",\"file\":\"stillfail-3.zip\",\"away\":\{platform == 2}}")
+    }
+    let offered = keys(later, get)
+    if offered.0.length() != 1 { panic("\{at}: \{offered.0.length()} keys beside \{get}") }
+    let same = fn(stage : String, out : String, go : String) {
+      t.draw()
+      if !(head() == first) { panic("assert_eq failed at about_test.mbt:203: \{at}: \{stage}, as it changed") }
+      let end = t.time() + ui::move_most_ms
+      while t.time() < end {
+        // (a computer asks no leave to install: 允许安装更新 is Android's alone)
+        if (go != allow || platform == 2) && keys(out, go) != offered { panic("\{at}: \{stage}: its keys moved") }
+        t.frame()
+      }
+      if !(head() == first) { panic("assert_eq failed at about_test.mbt:205: \{at}: \{stage}") }
+    }
+    if !(t.find(sf::t("desktop.update.available", args=[("version", "0.1.3")])) is Some(_)) { panic("assertion failed at about_test.mbt:207: " + at) }
+    if !(t.find("修复：二") is Some(_)) { panic("assertion failed at about_test.mbt:208: " + at) }
+    t.click(.Button, label=get)
+    same("the person's check", later, get)
+    if !(t.find(sf::t("android-misc.updates.checking")) is Some(_)) { panic("assertion failed at about_test.mbt:211: " + at) }
     (asked[0])(Ok(collections::opt_unwrap(sfbase::update.available.get())))
-    t.tells_update("{\"phase\":\"downloading\",\"percent\":-1,\"error\":\"\",\"file\":\"stillfail-3.zip\"}")
-    same("coming, how far unknown")
-    t.tells_update("{\"phase\":\"downloading\",\"percent\":13,\"error\":\"\",\"file\":\"stillfail-3.zip\"}")
-    same("coming")
-    if !(t.find("关闭") is Some(_)) { panic("assertion failed at about_test.mbt:217: \{at}: 关闭 while it comes") }
-    if keys("关闭", "下载") != offered { panic("\{at}: its keys moved as it comes") }
-    t.tells_update("{\"phase\":\"retrying\",\"percent\":13,\"error\":\"\",\"file\":\"stillfail-3.zip\"}")
-    same("coming again")
-    t.tells_update("{\"phase\":\"ready\",\"percent\":-1,\"error\":\"\",\"file\":\"stillfail-3.zip\"}")
-    same("ready")
-    if !(t.find("重启更新") is Some(_)) { panic("assertion failed at about_test.mbt:222: " + at) }
-    let ready = keys("稍后", "重启更新")
-    t.tells_update("{\"phase\":\"allow\",\"percent\":-1,\"error\":\"\",\"file\":\"stillfail-3.zip\"}")
-    same("allowed")
-    if !(t.find("允许安装更新") is Some(_)) { panic("assertion failed at about_test.mbt:225: " + at) }
-    t.tells_update("{\"phase\":\"installing\",\"percent\":-1,\"error\":\"\",\"file\":\"stillfail-3.zip\"}")
-    same("being put in place")
-    if keys("关闭", "重启更新") != ready { panic("\{at}: its keys moved as it is put in place") }
-    t.tells_update("{\"phase\":\"failed\",\"percent\":-1,\"error\":\"incomplete\",\"file\":\"stillfail-3.zip\"}")
-    same("failed")
-    if !(t.find("重试") is Some(_)) { panic("assertion failed at about_test.mbt:230: " + at) }
+    tells("downloading", -1, "")
+    same("coming, how far unknown", close, get)
+    tells("downloading", 13, "")
+    same("coming", close, get)
+    tells("retrying", 13, "")
+    same("coming again", close, get)
+    tells("ready", -1, "")
+    same("ready", later, restart)
+    tells("allow", -1, "")
+    same("allowed", later, allow)
+    if !(t.find(allow) is Some(_)) { panic("assertion failed at about_test.mbt:225: " + at) }
+    tells("installing", -1, "")
+    same("being put in place", close, restart)
+    tells("failed", -1, "incomplete")
+    same("failed", later, retry)
+    // (a Mac's updater that could not take the place of a mark that stayed: got by hand)
+    if platform == 0 {
+      tells("failed", -1, "updater helper rejected handoff (status 3)")
+      same("left out", later, sf::t("android-misc.updates.leftOutGet"))
+    }
     if !(foot() == first_foot) { panic("assert_eq failed at about_test.mbt:231: \{at}: its foot where it was") }
-    update_dialog_closed(t, "稍后", at)
+    update_dialog_closed(t, later, at)
   }
+  sf::set_language(Option::None)
 }
 
 ///|
@@ -262,7 +290,7 @@ test "the update dialog asked again while it is open stays the one: no second ov
 }
 
 ///|
-test "the update dialog while still.fail cloud is asked: its title, this build under it, a bar to and fro; 取消 closes it; answered none newer, 好; could not ask, why, 重试 asks again" {
+test "the update dialog while still.fail cloud is asked: its title, this build under it, a bar to and fro; 取消 closes it; answered none newer, 好; could not ask, why; 重试 asks again, a ring where its words were, that and why still said and both keys where they were on every frame till it answers" {
   for s in update_screens {
     let (w, platform) = s
     let at = "\{dmath::format_double_shortest(w)} platform \{platform}"
@@ -304,11 +332,25 @@ test "the update dialog while still.fail cloud is asked: its title, this build u
                   Some((_, why_y)) => {
 
                     if !((t.get(.Button, label="重试").rect.1 - why_y) == said_gap) { panic("assert_eq failed at about_test.mbt:291: \{at}: could not ask, as none newer") }
+                    let keys = fn() { [t.get(.Button, label="取消").rect, t.get(.Button, label="重试").rect] }
+                    let was = keys()
                     t.click(.Button, label="重试")
-                    t.run_for(ui::move_most_ms)
+                    let end = t.time() + ui::move_most_ms
+                    while t.time() < end {
+                      t.frame()
+                      if keys() != was { panic("\{at}: asked again, its keys moved") }
+                      if t.find("检查更新失败") is Option::None || collections::opt_map(t.find("无法获取最新版本：offline"), fn(p) { p.1 }) != Some(why_y) { panic("\{at}: asked again, that it could not ask, or why, no more said where it was") }
+                    }
                     if !(asked.length() == 2) { panic("assert_eq failed at about_test.mbt:294: \{at}: asked again") }
-                    if !(t.find("正在检查最新版本") is Some(_)) { panic("assertion failed at about_test.mbt:295: " + at) }
-                    update_dialog_closed(t, "取消", at)
+                    let (x, y, w, h) = was[1]
+                    if !collections::arr_any(t.drawn_arcs(), fn(a) { (a.0 - x - w / 2.0).abs() <= 0.5 && (a.1 - y - h / 2.0).abs() <= 0.5 }) { panic("\{at}: asked again, no ring in the middle of 重试") }
+                    t.click(.Button, label="重试")
+                    if asked.length() != 2 { panic("\{at}: pressed while it asks, asked once more") }
+                    (asked[1])(Ok(codec::Json::Null))
+                    t.draw()
+                    t.run_for(ui::move_most_ms)
+                    if t.find("已是最新版本") is Option::None || t.find("检查更新失败") is Some(_) { panic("\{at}: answered none newer, not said so") }
+                    update_dialog_closed(t, "好", at)
                   }
                   _ => { { panic("abort: fail at about_test.mbt:290: \{at}: no why") } }
                 }
@@ -321,5 +363,25 @@ test "the update dialog while still.fail cloud is asked: its title, this build u
       }
       _ => { { panic("abort: fail at about_test.mbt:265: \{at}: no title") } }
     }
+  }
+}
+
+///|
+test "the update dialog opened again after still.fail cloud could not be asked: it asks anew and says nothing of why it could not before" {
+  for s in update_screens {
+    let (w, platform) = s
+    let at = "\{dmath::format_double_shortest(w)} platform \{platform}"
+    let asked : Array[(Result[codec::Json, String]) -> Unit] = []
+    let t = update_dialog_tester(w, platform, asked, newer=false)
+    (asked[0])(Err("无法获取最新版本：offline"))
+    t.run_for(ui::move_most_ms)
+    if t.find("无法获取最新版本：offline") is Option::None { panic("\{at}: could not be asked, why not said") }
+    t.click(.Button, label="取消")
+    t.run_for(ui::move_most_ms)
+    t.post(hostapi::system_channel, "{\"menu\":\"update.check\"}")
+    t.draw()
+    t.run_for(ui::move_most_ms)
+    if asked.length() != 2 || t.find("正在检查最新版本") is Option::None || t.find("无法获取最新版本：offline") is Some(_) { panic("\{at}: opened again: asked \{asked.length()} times in all, or not said to be asking, or why it could not before said still") }
+    update_dialog_closed(t, "取消", at)
   }
 }

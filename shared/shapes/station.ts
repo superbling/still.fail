@@ -858,4 +858,20 @@ export const STATION_SHAPES: Record<string, Shape> = {
     ["kind", "String", { doc: "name | value | comment | other: how it is coloured." }],
     ["text", "String"],
   ], { keepNone: true }),
+  PreviewLoadResource: struct([
+    ["id", "u32"],
+    ["method", "String"],
+    ["path", "String", { said: true }],
+    ["since", "i64", { client: "I54" }],
+    ["status", opt("u32")],
+    ["ended", opt("i64"), { client: opt("I54") }],
+    ["error", opt("String"), { said: true }],
+  ], { keepNone: true, doc: "One resource requested by a preview page (`previewLoad.resources[]`)." }),
+  PreviewLoadView: struct([
+    ["percent", "u32"],
+    ["total", "u32"],
+    ["finished", "u32"],
+    ["failed", "u32"],
+    ["resources", vec("PreviewLoadResource")],
+  ], { doc: "How far a preview page loaded and each resource (the `previewLoad` topic)." }),
 };

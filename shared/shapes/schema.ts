@@ -166,5 +166,6 @@ export const TOPIC_SHAPES: Record<string, Ty> = {
   pluginChats: "PluginChatsView",
   plugins: "PluginsView",
   plugin: { opt: "PluginView" },
+  previewLoad: "PreviewLoadView",
   sttSession: { opt: "SttSessionView" },
 };

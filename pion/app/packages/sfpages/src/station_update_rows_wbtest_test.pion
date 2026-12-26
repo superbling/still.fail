@@ -1,5 +1,6 @@
 // A station's row on the stations' updates and on safe mode's upgrade wait: pressed, its 更新 turns into what goes on
-// in the same room, so the row keeps its height and the row after it does not move (su_end_slot).
+// in the same room, so the row keeps its height and the row after it does not move, and its name is cut at one place
+// (su_end_node).
 
 import "codec"
 import "collections"
@@ -9,6 +10,8 @@ import "settings"
 import "sf"
 import "sfbase"
 import "sffixture"
+import "signals"
+import "ui"
 import "view"
 
 fn sur_obj(fs : Array[(String, codec::Json)]) -> codec::Json {
@@ -67,4 +70,130 @@ test "a station's 更新 pressed on the stations' updates and the upgrade wait: 
     let after_wait = sur_next_at(fn(row, core) { upgrade_wait_row_node(row, core, fn() { Some(waiting) }) }, next_wait, w, platform)
     if before_wait != after_wait { panic("the row after moved on the upgrade wait at " + at + ": " + dmath::format_double_shortest(before_wait.0) + " to " + dmath::format_double_shortest(after_wait.0)) }
   }
+}
+
+test "a station's 更新, 重试 once it failed: one box through both" {
+  for pair in page_cases {
+    let (w, platform) = pair
+    sfbase::reset()
+    reset()
+    settings::reset()
+    sffixture::fixture_reset()
+    sf::presenters_reset()
+    sf::set_words(sfbase::fill)
+    let state = signals::signal("offered")
+    let core = sfbase::settings_core(sffixture::fixture("settings"), rig_workspace)
+    let it = fn() { core_bus::TypedStationUpdate::{ station: "ws1/st1", name: "Maple", state: state.get(), version_text: "0.1.15300 → 0.1.15389", detail: Option::None, stale: Option::None, percent: Option::None, can_update: true, can_auto: false } }
+    let t = station_part_tester(fn(p) {
+      sf::group_node(p, fn(g) { g.box(fn(row) { station_update_row_node(row, core, it, fn() { [] }) }) |> ignore })
+    }, w=w, h=400.0, platform=platform)
+    // (in Chinese the two are as wide)
+    sf::set_language(Some("en"))
+    t.run_for(ui::move_most_ms)
+    let (update, retry) = (sf::t("web-main.versions.update"), sf::t("common.retry"))
+    let at = t.get(.Button, label=update).rect
+    state.set("failed")
+    let end = t.time() + ui::move_most_ms
+    while t.time() < end {
+      t.frame()
+      let now = match t.query(.Button, label=retry) { Some(b) => b.rect, None => t.get(.Button, label=update).rect }
+      if now != at { panic("\{w}: \{now.2} wide at \{now.0}, was \{at.2} at \{at.0} as \{update}") }
+    }
+    if t.query(.Button, label=retry) is None { panic("\{w}: failed, \{retry} not said") }
+  }
+  sf::set_language(Option::None)
+}
+
+///|
+/// A row of the updates' list (or of the upgrade wait's: `waits`) of a station named longer than any row, in a window `w`
+/// wide in language `lang`: the tester, what its station's update stands at (offered, updating, failed, over: nothing to
+/// press more), and how far it is (none below 0).
+fn sur_long_row(core : AwHeld, waits : Bool, w : Double, platform : Int, lang : String) -> (ui::Tester, signals::Signal[String], signals::Signal[Int]) {
+  sfbase::reset()
+  reset()
+  settings::reset()
+  sffixture::fixture_reset()
+  sf::presenters_reset()
+  sf::set_words(sfbase::fill)
+  let (state, part) = (signals::signal("offered"), signals::signal(-1))
+  let name = "Maple, the build machine at the far end of the second floor's server room, by the window"
+  let version = "0.1.15300 → 0.1.15389"
+  let here = sfbase::settings_core(core.over(sffixture::fixture("settings")), rig_workspace)
+  let may = fn() { state.get() == "offered" || state.get() == "failed" }
+  let listed = fn() {
+    core_bus::TypedStationUpdate::{ station: "ws1/st1", name, state: state.get(), version_text: version, detail: Option::None, stale: Option::None, percent: if part.get() < 0 { Option::None } else { Some(part.get()) }, can_update: may(), can_auto: false }
+  }
+  let waited = fn() {
+    let truth = fn(b : Bool) { if b { codec::Json::True } else { codec::Json::False } }
+    let all = [("station", codec::Json::String("ws1/st1")), ("name", codec::Json::String(name)), ("updating", truth(state.get() == "updating")), ("canUpdate", truth(may())), ("failed", truth(state.get() == "failed")), ("versionText", codec::Json::String(version))]
+    if part.get() >= 0 { all.push(("percent", codec::Json::Number(part.get().to_double(), Option::None))) }
+    Some(sur_obj(all))
+  }
+  let t = station_part_tester(fn(p) {
+    sf::group_node(p, fn(g) {
+      g.box(fn(row) { if waits { upgrade_wait_row_node(row, here, waited) } else { station_update_row_node(row, here, listed, fn() { [] }) } }) |> ignore
+    })
+  }, w=w, h=400.0, platform=platform)
+  // (set as the tree is made: a Tester puts it back as it starts)
+  sf::set_language(Some(lang))
+  t.run_for(ui::move_most_ms)
+  (t, state, part)
+}
+
+test "a station's update pressed, on its way, how far said, failed, then nothing more to press, on both lists: its name cut at one place, its button one box and the bar that stands for it ending where that did, on every frame, in each language" {
+  for lang in ["zh", "en", "ja"] {
+    for pair in [(320.0, 2), (390.0, 2), (390.0, 0), (1280.0, 0)] {
+      for waits in [false, true] {
+        let (w, platform) = pair
+        let core = aw_held(["software.update"])
+        let (t, state, part) = sur_long_row(core, waits, w, platform, lang)
+        let tag = "\{lang}, \{w} wide, platform \{platform}, " + (if waits { "the upgrade wait" } else { "the updates" })
+        let (update, retry) = (sf::t("web-main.versions.update"), sf::t("common.retry"))
+        let button = fn() { match t.query(.Button, label=update) { Some(b) => Some(b.rect), None => collections::opt_map(t.query(.Button, label=retry), fn(b) { b.rect }) } }
+        // (as laid out: cut where its line ends for it)
+        let name = fn() {
+          let r = collections::opt_unwrap(collections::arr_find_first(t.words(), fn(r) { r.0.starts_with("Maple") }))
+          (r.1, r.3)
+        }
+        guard button() is Some(at) else { panic("\{tag}: no \{update} at first") }
+        let cut = name()
+        // `step` done: on every frame the name as it was, the button (one there) as it was, the bar at its right end and clear
+        // of the name
+        let goes = fn(what : String, step : () -> Unit) {
+          step()
+          let end = t.time() + ui::move_most_ms
+          while t.time() < end {
+            t.frame()
+            let now = name()
+            if (now.0 - cut.0).abs() > 0.01 || (now.1 - cut.1).abs() > 0.01 { panic("\{tag}, \{what}: its name \{now.1} wide at \{now.0}, was \{cut.1} at \{cut.0}") }
+            if button() is Some(b) { if b != at { panic("\{tag}, \{what}: its button \{b.2} wide at \{b.0}, was \{at.2} at \{at.0}") } }
+            for bar in t.all(.ProgressBar) {
+              let (x, _, bw, _) = bar.rect
+              if (x + bw - at.0 - at.2).abs() > 0.5 || x < cut.0 + cut.1 + 8.0 { panic("\{tag}, \{what}: the bar from \{x} to \{x + bw}, the button ended at \{at.0 + at.2}, the name at \{cut.0 + cut.1}") }
+            }
+          }
+        }
+        let bars = fn() { t.all(.ProgressBar).length() }
+        goes("asked", fn() { t.click(.Button, label=update) })
+        if core.asked.length() != 1 || !(aw_shows(t, at).1 is Some(_)) || bars() != 0 { panic("\{tag}: asked \{core.asked.length()} times, or no ring in it") }
+        goes("on its way", fn() {
+          (core.answers[0])(false)
+          state.set("updating")
+        })
+        if button() is Some(_) || bars() != 1 { panic("\{tag}: on its way, not the bar alone") }
+        goes("how far", fn() { part.set(42) })
+        goes("failed", fn() {
+          part.set(-1)
+          state.set("failed")
+        })
+        if t.query(.Button, label=retry) is None || bars() != 0 { panic("\{tag}: failed, not \{retry} alone") }
+        if waits {
+          goes("nothing more to press", fn() { state.set("over") })
+          if button() is Some(_) || bars() != 0 { panic("\{tag}: nothing to press, something at its end still") }
+        }
+      }
+    }
+  }
+  sf::set_language(Option::None)
+  sfbase::reset()
 }

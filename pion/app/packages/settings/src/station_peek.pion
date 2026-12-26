@@ -161,34 +161,72 @@ pub fn new_browser_tab(call : (String, codec::Json, (Result[codec::Json, codec::
 }
 
 ///|
-/// 浏览器 (the station's page, its card's 屏幕, a chat's screens): the station's browser opened at once on the tab looked
-/// at last, else its newest, else a new one; never a question first.
-pub fn open_station_browser(core : Core, address : String, from? : sf::Anchor) -> Unit {
-  let from = match from { Some(v) => v, None => .Unanchored }
-
-  ignore(from)
-  let screens_read = (core.topic)("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", str(address))]; collections::ordered_map_from_array(pairs) })).get()
-  if !screens_read.is_confirmed_known() {
-    return
+/// What is said as something on station `address` is pressed that its word is needed for (what is made or ended there) and
+/// that word does not let it be, `now` what is said of it (its `screens` or its `terminals`): not answered in this run
+/// (what it said before is no answer, a refusal neither), that it is being connected to (by its name among its
+/// workspace's `stations`), to be pressed again in a moment; else that it is to be updated, that the person may not, or
+/// that it has no browser, to be installed first.
+pub fn station_wait_words(stations : Option[codec::Json], address : String, now : Read) -> String {
+  let says = fn(key : String) { now.is_confirmed() && flag(now.value, key) }
+  let answered = says("known") && says("confirmed")
+  // (what the person's role lets them do: a screen's `control`, a terminal's `open`)
+  let refused = now.error is Some(_) || says("denied") || (answered && !says("outdated") && !says("control") && !says("open"))
+  if !refused && answered && says("outdated") {
+    let note = text(now.value, "note")
+    return if note != "" { note } else { sf::t("web-pages.remote.why.outdated") }
   }
-  let listed = collections::arr_map(collections::arr_filter(items(screens_read.value, "screens"), fn(sc) {
+  let name = peek_name_of(stations, address)
+  sf::t(if refused { "web-pages.remote.connectDenied" } else if answered { "web-pages.remote.noBrowser" } else { "web-pages.remote.connectWaiting" }, args=[("name", if name == "" { station_name(address) } else { name })])
+}
+
+///|
+/// The person's own tabs of a station's browser among its `screens`, by their ids, none still being made.
+pub fn user_browser_ids(screens : Option[codec::Json]) -> Array[String] {
+  collections::arr_map(collections::arr_filter(items(screens, "screens"), fn(sc) {
     let sv = Some(sc)
     !flag(sv, "opening") && (flag(sv, "userTab") || text(sv, "id").starts_with("browser:u_"))
   }), fn(sc) { text(Some(sc), "id") })
-  let screen = match browser_tab_to_open(address, listed) {
-    Some(screen) => screen
-    Option::None => {
-      if !(flag(screens_read.value, "browser") && flag(screens_read.value, "control")) {
-        return
-      }
-      new_browser_tab(core.call, address, listed, fn(r) {
-        if r is Err(e) {
-          (core.say)(fill("android-misc.act.failed", [("what", tr("web-pages.screen.openBrowserWhat")), ("error", error_text(e))]))
-        }
-      })
-    }
+}
+
+///|
+/// The tab 浏览器 opens on station `address` as it is pressed, `screens` what is on it as said now: the one looked at
+/// last, else its newest, as they are listed, whether the station answered in this run (`answered`) or this is what it
+/// said last (the tab's page says it where it has gone since); else a new one, asked of the station (`done` told how
+/// that went) once it has answered that the person may have one. None: it has not yet, or they may not, said by `wait`.
+pub fn browser_screen_to_open(call : (String, codec::Json, (Result[codec::Json, codec::Json]) -> Unit) -> Unit, address : String, screens : Option[codec::Json], answered~ : Bool, wait~ : () -> Unit, done : (Result[codec::Json, codec::Json]) -> Unit) -> Option[String] {
+  let listed = user_browser_ids(screens)
+  if browser_tab_to_open(address, listed) is Some(screen) { return Some(screen) }
+  guard answered && flag(screens, "browser") && flag(screens, "control") else {
+    wait()
+    return Option::None
   }
-  (core.open_screen)(address, screen)
+  Some(new_browser_tab(call, address, listed, done))
+}
+
+///|
+/// station_wait_words said, as something of station `address`'s page or card is pressed that its word is needed for, `now`
+/// what is said of it (its `screens` or its `terminals`).
+pub fn station_wait_said(core : Core, address : String, now : Read) -> Unit {
+  let stations = signals::untracked(fn() { (core.topic)("stations", collections::ordered_map_from_array([("scope", str(peek_scope(address)))])).get() })
+  (core.say)(station_wait_words(stations.value, address, now))
+}
+
+///|
+/// browser_screen_to_open of station `address` from its page and its card.
+fn station_browser_screen(core : Core, address : String) -> Option[String] {
+  let read = signals::untracked(fn() { (core.topic)("screens", collections::ordered_map_from_array([("station", str(address))])).get() })
+  browser_screen_to_open(core.call, address, read.value, answered=read.is_confirmed_known(), wait=fn() { station_wait_said(core, address, read) }, fn(r) {
+    if r is Err(e) {
+      (core.say)(fill("android-misc.act.failed", [("what", tr("web-pages.screen.openBrowserWhat")), ("error", error_text(e))]))
+    }
+  })
+}
+
+///|
+/// 浏览器 (the station's page): the station's browser opened at once on the tab looked at last, else its newest, else a
+/// new one (station_browser_screen); never a question first.
+pub fn open_station_browser(core : Core, address : String) -> Unit {
+  if station_browser_screen(core, address) is Some(screen) { (open_screen_of.v)(address, screen, "") }
 }
 
 ///|
@@ -206,10 +244,9 @@ pub fn browser_tab_to_open(address : String, listed : Array[String]) -> Option[S
 ///|
 /// Its screens as its card's 屏幕 offers them (`screens`, the core's for it): its browser (a person's own pages there, one
 /// item opening it), agent pages, and physical/simulator screens; none, why (the core's note) or that it has none, not to be chosen.
-fn peek_screen_items(core : Core, address : String, screens : Option[codec::Json], close : () -> Unit, screens_retained? : Bool) -> Array[Option[sf::MenuItem]] {
-  let screens_retained = match screens_retained { Some(x) => x, None => false }
-
-  ignore(screens_retained)
+/// One pressed opens as it is listed, as itself, whether the station answered in this run or this is what it said last:
+/// the core asks the station what is there before it shows any of it, and the page says it where it has gone since.
+fn peek_screen_items(core : Core, address : String, screens : Option[codec::Json], close : () -> Unit) -> Array[Option[sf::MenuItem]] {
   let screen_items : Array[Option[sf::MenuItem]] = []
   let user_tabs : Array[codec::Json] = []
   let agent_tabs : Array[codec::Json] = []
@@ -238,13 +275,10 @@ fn peek_screen_items(core : Core, address : String, screens : Option[codec::Json
       let sc = Some(screen)
       let sid = text(sc, "id")
       let icon = if text(sc, "kind") == "simulator" { "phone" } else { "monitor" }
-      screen_items.push(Some(sf::menu_item_of(text(sc, "title"), icon=icon, fn() {
-        let sr = (core.topic)("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", str(address))]; collections::ordered_map_from_array(pairs) })).get()
-        if !sr.is_confirmed_known() || !has_active_item(items(sr.value, "screens"), sid, "opening") {
-          return
-        }
+      let title = text(sc, "title")
+      screen_items.push(Some(sf::menu_item_of(title, icon=icon, fn() {
         close()
-        (core.open_screen)(address, sid)
+        (open_screen_of.v)(address, sid, title)
       })))
     }
   }
@@ -257,18 +291,16 @@ fn peek_screen_items(core : Core, address : String, screens : Option[codec::Json
     }
     if has_user {
       screen_items.push(Some(sf::menu_item_of(tr("web-pages.screen.openBrowserRow"), icon="web", fn() {
-        let sr = (core.topic)("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", str(address))]; collections::ordered_map_from_array(pairs) })).get()
-        if !sr.is_confirmed_known() {
-          return
-        }
+        guard station_browser_screen(core, address) is Some(screen) else { return }
         close()
-        open_station_browser(core, address)
+        (open_screen_of.v)(address, screen, "")
       })))
     }
     for screen in agent_tabs {
       let sc = Some(screen)
       let sid = text(sc, "id")
-      let parts : Array[String] = [text(sc, "title")]
+      let title = text(sc, "title")
+      let parts : Array[String] = [title]
       let chat_title = text(field(sc, "chat"), "title")
       if chat_title != "" {
         parts.push(chat_title)
@@ -278,12 +310,8 @@ fn peek_screen_items(core : Core, address : String, screens : Option[codec::Json
       }
       let label = parts.join(" · ")
       screen_items.push(Some(sf::menu_item_of(label, icon="web", fn() {
-        let sr = (core.topic)("screens", ({ let pairs : Array[(String, codec::Json)] = [("station", str(address))]; collections::ordered_map_from_array(pairs) })).get()
-        if !sr.is_confirmed_known() || !has_active_item(items(sr.value, "screens"), sid, "opening") {
-          return
-        }
         close()
-        (core.open_screen)(address, sid)
+        (open_screen_of.v)(address, sid, title)
       })))
     }
   }
@@ -302,21 +330,14 @@ fn peek_screen_items(core : Core, address : String, screens : Option[codec::Json
           let tid = text(tv, "id")
           let cwd = text(tv, "cwd")
           screen_items.push(Some(sf::menu_item_of(terminal_name(cwd), icon="terminal", fn() {
-            let tr_now = (core.topic)("terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", str(address))]; collections::ordered_map_from_array(pairs) })).get()
-            if !tr_now.is_confirmed_known() || !has_active_item(items(tr_now.value, "terminals"), tid, "ended") {
-              return
-            }
-            let watch = !flag(tr_now.value, "open")
+            // (only looked at where the station says so now)
+            let now = (core.topic)("terminals", collections::ordered_map_from_array([("station", str(address))])).get().value
             close()
-            (open_terminal_of.v)(address, tid, cwd, watch)
+            (open_terminal_of.v)(address, tid, cwd, !flag(now, "open"))
           })))
         }
         if can_term {
           screen_items.push(Some(sf::menu_item_of(sf::t("web-pages.terminal.new"), icon="terminal", fn() {
-            let tr_now = (core.topic)("terminals", ({ let pairs : Array[(String, codec::Json)] = [("station", str(address))]; collections::ordered_map_from_array(pairs) })).get()
-            if !tr_now.is_confirmed_known() || !flag(tr_now.value, "open") {
-              return
-            }
             close()
             (open_terminal_of.v)(address, "new", "", false)
           })))
@@ -524,7 +545,7 @@ fn station_peek_node(
     // where to go on: the panel's rows, their grounds out across its sides, their words on its line (in a dialog, at
     // its foot: concentric with its foot corners)
     sf::dialog_foot_rows_node(b, peek_rows(), fn(r) {
-      peek_action_rows_node(r, core, address, s, online, fn() { screens.get().value }, fn() { screens.get().is_retained() }, close)
+      peek_action_rows_node(r, core, address, s, online, fn() { screens.get().value }, close)
     }, loc="src/sfapp/settings/station_peek.pion@stillfail")
   }, loc="src/sfapp/settings/station_peek.pion@stillfail")
 }
@@ -569,15 +590,4 @@ fn sample_meters_node(p : view::View) -> Unit {
     }, loc="src/sfapp/settings/station_peek.pion@stillfail")
     |> ignore
   }, loc="src/sfapp/settings/station_peek.pion@stillfail")
-}
-
-///|
-/// Whether `xs` has the item `id` not marked `blocked_key` (a screen not still opening, a terminal not ended).
-fn has_active_item(xs : Array[codec::Json], id : String, blocked_key : String) -> Bool {
-  for x in xs {
-    if text(Some(x), "id") == id && !flag(Some(x), blocked_key) {
-      return true
-    }
-  }
-  false
 }

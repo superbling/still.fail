@@ -42,7 +42,7 @@ fn focus_refresh_targets(sess : RuntimeSession, targets : Array[(String, Option[
     sess.core.chat_sub_resolved_target(sub.id) == Some((target.0, thread)) &&
     runtime_gens(sess, sub.topic) == (sub.auth_gen, sub.vault_gen) {
       let current = if sub.unseen_change { sub.unseen_focus_val.unwrap_or(value) } else { value }
-      match sess.core.apply_focus_view((target.0, thread, target.2), sub.topic, current, now_ms=pion_core_wall_now_ms()) {
+      match sess.core.apply_focus_view((target.0, thread, target.2), sub.topic, current, now_ms=unsafe { pion_core_wall_now_ms() }) {
         sync::FocusViewStep::Unchanged => {
           if sub.unseen_change && sub.unseen_focus_val is Some(pending) {
             sub.unseen_change = false
@@ -80,13 +80,13 @@ fn focus_refresh_targets(sess : RuntimeSession, targets : Array[(String, Option[
 /// TypeScript core's event loop takes the app's messages between its tasks, so opening a chat never waits behind a
 /// burst it did not ask for.
 fn app_waits() -> Bool {
-  mb_core_queued() > 0L
+  unsafe { mb_core_queued() } > 0L
 }
 
 /// Whether a chat pressed waits to be opened now (its `subscribe`, `core_pion.c` `mb_core_open_waiting`): what a chat list
 /// being made gives way to part way through. Words typed or sent never stop one.
 fn opening_waits() -> Bool {
-  mb_core_open_waiting() > 0L
+  unsafe { mb_core_open_waiting() } > 0L
 }
 
 /// How often in a row a chat list gives way part way through, and for how long from its first time, before it is made
@@ -367,7 +367,7 @@ fn run_frame_refresh(
   whole : Option[Array[String]],
   may_yield : Option[() -> Bool] = None,
 ) -> Option[FrameRefresh] {
-  let from = pion_core_mono_us()
+  let from = unsafe { pion_core_mono_us() }
   if r.place_only && r.only is Some(pick) && keep_group_on_focus(sess, pick) { return None }
   // (a chat list, part way through too, to a chat being opened; while the caller lets it give way at all)
   let gives = match may_yield {
@@ -375,6 +375,8 @@ fn run_frame_refresh(
     Some(fn() -> Bool { opening_waits() && may() })
     _ => None
   }
+  let is_chat_refresh = r.name == "chat"
+  if is_chat_refresh { sess.telemetry.steps.chat_refresh_depth += 1 }
   let left = emit_topic_refresh_sliced(
     sess,
     r.name,
@@ -392,7 +394,8 @@ fn run_frame_refresh(
     why=r.why,
     gives_way=gives,
   )
-  sess.telemetry.steps.note_part("refresh", if r.name == "chats" { "chats:" + r.list_reason() } else { r.name }, from, pion_core_mono_us())
+  if is_chat_refresh { sess.telemetry.steps.chat_refresh_depth -= 1 }
+  sess.telemetry.steps.note_part("refresh", if r.name == "chats" { "chats:" + r.list_reason() } else { r.name }, from, unsafe { pion_core_mono_us() })
   let rest = match left {
     RefreshLeft::Done => None
     // (its pages' dirty marks not all cleared: the same refresh again, its readers after them)
@@ -403,7 +406,7 @@ fn run_frame_refresh(
       let again = r.gave > 0 && (match r.only_sub_ids { Some(was) => was.length() == ids.length(); None => false })
       Some(FrameRefresh::{
         ..r, dirty_pages: false, skip_core_deltas: true, only_sub_ids: Some(ids), changed_keys: keys_owed(r.changed_keys, owed),
-        gave: if again { r.gave + 1 } else { 1 }, gave_from: if again { r.gave_from } else { pion_core_mono_us() },
+        gave: if again { r.gave + 1 } else { 1 }, gave_from: if again { r.gave_from } else { unsafe { pion_core_mono_us() } },
       })
     }
   }
@@ -466,11 +469,11 @@ fn run_frame_refreshes(
   // (between a topic's readers too: the app's messages, or a wake's slice spent, once one of them is made; the one in
   // hand counted among what waits)
   let may_yield = fn() -> Bool {
-    q.left() < FRAME_REFRESHES_MOST && (app_waits() || (wake_from >= 0L && pion_core_mono_us() - wake_from >= WAKE_SLICE_US))
+    q.left() < FRAME_REFRESHES_MOST && (app_waits() || (wake_from >= 0L && unsafe { pion_core_mono_us() } - wake_from >= WAKE_SLICE_US))
   }
   let mut first = true
   while q.head < q.waiting.length() {
-    if !first && (app_waits() || (wake_from >= 0L && pion_core_mono_us() - wake_from >= WAKE_SLICE_US)) && q.left() <= FRAME_REFRESHES_MOST {
+    if !first && (app_waits() || (wake_from >= 0L && unsafe { pion_core_mono_us() } - wake_from >= WAKE_SLICE_US)) && q.left() <= FRAME_REFRESHES_MOST {
       break
     }
     first = false
@@ -521,11 +524,11 @@ fn run_own_refreshes(sess : RuntimeSession, whole : Option[Array[String]], yield
   let start = if q.own_from > q.head { q.own_from } else { q.head }
   let steps = slot_dev(sess).telemetry.steps
   let taken_at = steps.taken_at
-  let slice_from = if taken_at > 0L { taken_at } else { pion_core_mono_us() }
+  let slice_from = if taken_at > 0L { taken_at } else { unsafe { pion_core_mono_us() } }
   let mut at = start
   while at < q.waiting.length() {
     let rem = start - q.head + (q.waiting.length() - at)
-    if ((yield_first && app_waits()) || ((at > start || q.own_ran > 0 || steps.own_ran > 0) && (app_waits() || pion_core_mono_us() - slice_from >= OWN_REFRESH_SLICE_US))) &&
+    if ((yield_first && app_waits()) || ((at > start || q.own_ran > 0 || steps.own_ran > 0) && (app_waits() || unsafe { pion_core_mono_us() } - slice_from >= OWN_REFRESH_SLICE_US))) &&
     rem <= FRAME_REFRESHES_MOST {
       break
     }
@@ -533,7 +536,7 @@ fn run_own_refreshes(sess : RuntimeSession, whole : Option[Array[String]], yield
     at += 1
     let may_yield = fn() -> Bool {
       start - q.head + (q.waiting.length() - at) < FRAME_REFRESHES_MOST &&
-      (app_waits() || pion_core_mono_us() - slice_from >= OWN_REFRESH_SLICE_US)
+      (app_waits() || unsafe { pion_core_mono_us() } - slice_from >= OWN_REFRESH_SLICE_US)
     }
     let rest = run_frame_refresh(sess, r, whole, may_yield=Some(may_yield))
     q.own_ran += 1
@@ -597,7 +600,7 @@ fn drain_and_emit(sess : RuntimeSession, whole : Option[Array[String]] = None, c
       return drain_turn(sess, whole, all_slots(sess), call=call, yield_first=yield_first, frame_only=true, clean_archive_out=clean_archive_out)
     }
     let outer = wake.started
-    if outer < 0L { wake.started = pion_core_mono_us() }
+    if outer < 0L { wake.started = unsafe { pion_core_mono_us() } }
     wake.draining = true
     wake.opened = false
     wake.pending = false
@@ -618,9 +621,9 @@ fn drain_and_emit(sess : RuntimeSession, whole : Option[Array[String]] = None, c
   }
   // (inside an app's message: its drain a step of its own too, `drain_in:<the message's step>`, so a message that
   // held the thread says whether its own work or its drain did)
-  let from = pion_core_mono_us()
+  let from = unsafe { pion_core_mono_us() }
   let due = drain_turn(sess, whole, all_slots(sess), call=call, yield_first=yield_first, frame_alone=frame_alone, defer_refreshes=defer_refreshes, clean_archive_out=clean_archive_out)
-  steps.note_part("drain_in", steps.taking, from, pion_core_mono_us())
+  steps.note_part("drain_in", steps.taking, from, unsafe { pion_core_mono_us() })
   // (a route its own tasks told is the message's, no step of a wake's)
   let _ = answering_of(slot_dev(sess))
   due
@@ -703,7 +706,7 @@ fn drain_turn(sess : RuntimeSession, whole : Option[Array[String]], slots : Arra
   // This pass consumes notifications up to the frame. A callback during or after it needs another pass.
   if own < 0L && !frame_only { wake.pending = false }
   let mut drained = false
-  let frame_from = pion_core_mono_us()
+  let frame_from = unsafe { pion_core_mono_us() }
   for i in 0..<slots.length() {
     let caller = physical_equal(slots[i], sess)
     if !slots[i].stopped && drain_slot_frame(
@@ -712,7 +715,7 @@ fn drain_turn(sess : RuntimeSession, whole : Option[Array[String]], slots : Arra
       drained = true
     }
   }
-  steps.note_part("frame", "", frame_from, pion_core_mono_us())
+  steps.note_part("frame", "", frame_from, unsafe { pion_core_mono_us() })
   if drained && wake.upkeep > 0 { wake.more = true }
   // (topics a frame said again left for a later turn, the app's messages first: that turn comes at once after them)
   if frame_only { return next_due }
@@ -721,7 +724,7 @@ fn drain_turn(sess : RuntimeSession, whole : Option[Array[String]], slots : Arra
     return next_due
   }
   // (the app's messages waiting, or this wake already spent its slice: the fibers the frames readied run in a later turn)
-  if app_waits() || wake_yielded[0] || (wake_from >= 0L && pion_core_mono_us() - wake_from >= WAKE_SLICE_US) {
+  if app_waits() || wake_yielded[0] || (wake_from >= 0L && unsafe { pion_core_mono_us() } - wake_from >= WAKE_SLICE_US) {
     return Some(dev.sh.rt.now())
   }
   // Draining notifications can enqueue fibers (including the contact commit timer): a message's own run now (but where
@@ -742,20 +745,20 @@ fn drain_turn(sess : RuntimeSession, whole : Option[Array[String]], slots : Arra
 /// Whether this turn has no room left for background work: an app's message being taken (`own`), or a wake that gave
 /// way or spent its slice (`WAKE_SLICE_US`).
 fn wake_spent(own : Int64, wake_from : Int64, wake_yielded : Array[Bool]) -> Bool {
-  own >= 0L || wake_yielded[0] || (wake_from >= 0L && pion_core_mono_us() - wake_from >= WAKE_SLICE_US)
+  own >= 0L || wake_yielded[0] || (wake_from >= 0L && unsafe { pion_core_mono_us() } - wake_from >= WAKE_SLICE_US)
 }
 
 /// The client's traces' turn (`client_telemetry_turn`), a step of its own (`telemetry:export`): a batch due is made
 /// only by a wake with its slice left and no message of the app's waiting, never inside one being taken (`spent`).
 fn telemetry_turn_noted(dev : RuntimeSession, steps : CoreSteps, next : Option[Int64], spent : Bool) -> Option[Int64] {
-  let from = pion_core_mono_us()
+  let from = unsafe { pion_core_mono_us() }
   // (the device's one decision, once for every account; what of it was refused, tried again as it is due)
   note_accounts_unread(dev)
   let mut due = earlier_due(next, reports_again_due(dev))
   for slot in all_slots(dev) {
     due = client_telemetry_turn(slot, due, later=spent || app_waits())
   }
-  steps.note_part("telemetry", "export", from, pion_core_mono_us())
+  steps.note_part("telemetry", "export", from, unsafe { pion_core_mono_us() })
   due
 }
 
@@ -767,17 +770,17 @@ fn telemetry_turn_noted(dev : RuntimeSession, steps : CoreSteps, next : Option[I
 fn wake_turn(dev : RuntimeSession, steps : CoreSteps, wake_from : Int64, wake_yielded : Array[Bool]) -> Option[Int64] {
   let rt = dev.sh.rt
   while true {
-    let from = pion_core_mono_us()
+    let from = unsafe { pion_core_mono_us() }
     if from - wake_from >= WAKE_SLICE_US {
       wake_yielded[0] = true
       return Some(rt.now())
     }
     let shell_took = dev.sh.pump_one()
-    let secure_took = (!shell_took || pion_core_mono_us() - wake_from < WAKE_SLICE_US) && secure_drain_one()
+    let secure_took = (!shell_took || unsafe { pion_core_mono_us() } - wake_from < WAKE_SLICE_US) && secure_drain_one()
     if shell_took || secure_took {
       // (taking an answer readies what waits for it, whose task tells it, its route said as it runs: `tick_noted`;
       // what is told at once, `secure.*`'s, is said here)
-      let now = pion_core_mono_us()
+      let now = unsafe { pion_core_mono_us() }
       steps.note_part("answer", "other", from, now)
       // (one answer told: the app's messages first, or wake slice spent)
       if app_waits() || now - wake_from >= WAKE_SLICE_US {
@@ -786,7 +789,7 @@ fn wake_turn(dev : RuntimeSession, steps : CoreSteps, wake_from : Int64, wake_yi
       }
     }
     // (none told: a task at least runs, so a wake always moves the work on however many messages keep coming)
-    if !tick_noted(dev, steps, wake_from) || pion_core_mono_us() - wake_from >= WAKE_SLICE_US {
+    if !tick_noted(dev, steps, wake_from) || (unsafe { pion_core_mono_us() }) - wake_from >= WAKE_SLICE_US {
       wake_yielded[0] = true
       return Some(rt.now())
     }
@@ -803,9 +806,9 @@ fn tick_noted(dev : RuntimeSession, steps : CoreSteps, wake_from : Int64) -> Boo
   let rt = dev.sh.rt
   // (a timer named before this turn, or by a task's turn, is never told as this turn's last timers)
   let _ = timer_who_of(dev)
-  let from : Array[Int64] = [pion_core_mono_us()]
+  let from : Array[Int64] = [unsafe { pion_core_mono_us() }]
   let ticked = rt.tick_while(fn() -> Bool {
-    let now = pion_core_mono_us()
+    let now = unsafe { pion_core_mono_us() }
     // (a station answer told by this task: the step is that answer, by its route; else the task, named only when it
     // is kept, so a task under a millisecond costs a clock read and a field's look alone)
     let route = answering_of(dev)
@@ -825,7 +828,7 @@ fn tick_noted(dev : RuntimeSession, steps : CoreSteps, wake_from : Int64) -> Boo
   })
   // (what ran after the last task's look: the timers of an instant that readied no task, `fire_timer_tid`'s callbacks,
   // never followed by one; noted as the timers' step, not left to the turn's `rest`)
-  let tail_end = pion_core_mono_us()
+  let tail_end = unsafe { pion_core_mono_us() }
   if tail_end - from[0] >= 1000L {
     steps.note_part("timer", timer_who_of(dev), from[0], tail_end)
   } else {
@@ -847,9 +850,9 @@ fn tick_noted(dev : RuntimeSession, steps : CoreSteps, wake_from : Int64) -> Boo
 /// where it gave way with some left.
 fn run_tasks_noted(dev : RuntimeSession, steps : CoreSteps, wake_from : Int64) -> Bool {
   let rt = dev.sh.rt
-  let from : Array[Int64] = [pion_core_mono_us()]
+  let from : Array[Int64] = [unsafe { pion_core_mono_us() }]
   let _ = rt.run_ready_while(fn() -> Bool {
-    let now = pion_core_mono_us()
+    let now = unsafe { pion_core_mono_us() }
     // (a station answer told by this task: the step is that answer, by its route; else the task, named only when it
     // is kept, so a task under a millisecond costs a clock read and a field's look alone)
     let route = answering_of(dev)
@@ -937,6 +940,8 @@ fn drain_slot_frame(
   // topic. Only unfiltered refreshes in this slot and frame cover each other.
   let whole_queued : Array[String] = []
   let mut stations : Option[sync::StationTally] = None
+  let mut chats_all_covered = false
+  let mut chats_ws_covered : Option[String] = None
   let mut evs_len = 0
   if sess.live_sync_enabled {
     let evs = sess.core.drain_frame()
@@ -1033,7 +1038,15 @@ fn drain_slot_frame(
         }
         sync::ChatRefresh::Topic(name, only) => refresh_later(sess, name, only=Some(only))
         sync::ChatRefresh::Chat(threads, unresolved) => refresh_later(sess, "chat", touched_threads=threads, unresolved_chat_ids=unresolved)
-        sync::ChatRefresh::Chats(keys) => chats_later(sess, evs, t, keys, call)
+        sync::ChatRefresh::Chats(keys) => {
+          let lists = chats_later(sess, evs, t, keys, call)
+          if keys.is_none() {
+            match lists {
+              None => chats_all_covered = true
+              Some(ol) => if ol.read_key.is_none() { chats_ws_covered = Some(ol.ws) }
+            }
+          }
+        }
         sync::ChatRefresh::ChatsHead => refresh_later(sess, "chats", changed_keys=Some([]), header_only=true)
         sync::ChatRefresh::Made(sent) => {
           for one in sent {
@@ -1070,7 +1083,7 @@ fn drain_slot_frame(
     }
   }
   let place_only = sess.core.only_group_place()
-  let grouped = sess.core.take_grouped_chats()
+  let grouped = sess.core.take_grouped_chats_except(chats_ws_covered, all_covered=chats_all_covered || touched.contains("chats"))
   let windows = sess.core.take_chat_windows()
   let grouped_or_windows = grouped.is_some() || windows.is_some()
   if !touched.contains("chats") {
@@ -1213,7 +1226,7 @@ fn drain_slot_frame(
     c.frame_clean_send = clean_send
   }
   let clean_archive = match call {
-    Some(c) => c.name == "chat.archive" &&
+    Some(c) => (c.name == "chat.archive" || c.name == "chat.pin") &&
     c.no_prior &&
     c.single &&
     c.events == 1 &&
@@ -1250,7 +1263,7 @@ fn drain_slot_frame(
 }
 
 /// The chat lists said again for what `evs`, the frame's events, moved: in a pass of the call's own where one stands.
-fn chats_later(sess : RuntimeSession, evs : Array[sync::CoreEvent], t : sync::ChatTally, keys : Option[Array[(String, String)]], call : Option[CallRefresh]) -> Unit {
+fn chats_later(sess : RuntimeSession, evs : Array[sync::CoreEvent], t : sync::ChatTally, keys : Option[Array[(String, String)]], call : Option[CallRefresh]) -> Option[OverlayLists] {
   let lists = if keys.is_none() && !t.chat_all && evs.length() == 1 && t.overlay_workspace is Some(ws) {
     overlay_lists(sess, ws, evs[0], call)
   } else if call is Some(c) && keys is Some(ks) && ks.length() == 1 && evs.length() == 1 &&
@@ -1259,6 +1272,7 @@ fn chats_later(sess : RuntimeSession, evs : Array[sync::CoreEvent], t : sync::Ch
   } else { None }
   let sliced = if keys.is_none() && lists.is_none() && call is Some(c) { c.sliced_chats(sess) } else { None }
   refresh_later(sess, "chats", changed_keys=keys, lists=lists, sliced=sliced, why=Some(chats_event_why(evs)))
+  lists
 }
 
 /// What the frame's events were, never how much of the lists they had made again: `overlay` where all were what a person

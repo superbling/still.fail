@@ -27,10 +27,10 @@ pub struct Mailbox[T] {
   ready : Mutex[Readiness]
 }
 
-pub fn[T] Mailbox::new(capacity : Int) -> Result[Mailbox[T], String] { Mailbox::with_lines(capacity, 0) }
+pub fn[T : Send] Mailbox::new(capacity : Int) -> Result[Mailbox[T], String] { Mailbox::with_lines(capacity, 0) }
 
 // One with room for `lines` lines beside its messages.
-pub fn[T] Mailbox::with_lines(capacity : Int, lines : Int) -> Result[Mailbox[T], String] {
+pub fn[T : Send] Mailbox::with_lines(capacity : Int, lines : Int) -> Result[Mailbox[T], String] {
   if capacity < 1 || lines < 0 { return Err("empty mailbox") }
   let wake = Wake::open()?
   let counted = fn(n : Int) -> Channel[Int] {
@@ -53,7 +53,7 @@ pub fn[T] Mailbox::with_lines(capacity : Int, lines : Int) -> Result[Mailbox[T],
 
 // Called under the readiness lock. A direct receiver can consume a message
 // before its sender gets this lock, making the balance temporarily negative.
-fn[T] Mailbox::set_ready(self : Mailbox[T], old : Readiness, balance : Int, closing : Bool) -> Unit {
+fn[T : Send] Mailbox::set_ready(self : Mailbox[T], old : Readiness, balance : Int, closing : Bool) -> Unit {
   let before = old.balance > 0 || old.closing
   let after = balance > 0 || closing
   if !old.released && before && !after { self.wake.drain() }
@@ -66,7 +66,7 @@ fn[T] Mailbox::set_ready(self : Mailbox[T], old : Readiness, balance : Int, clos
 // readiness lock, which `stop` holds as it closes the queue. Were it to close between the two, one message would be
 // received in the place of another, whose sender was told it was sent. Never waits: there is room for every slot given
 // out.
-fn[T] Mailbox::stand(self : Mailbox[T], msg : T) -> Bool {
+fn[T : Send] Mailbox::stand(self : Mailbox[T], msg : T) -> Bool {
   let old = self.ready.lock()
   if !self.queue.send(move msg) || !self.places.send("") {
     self.ready.unlock()
@@ -76,7 +76,7 @@ fn[T] Mailbox::stand(self : Mailbox[T], msg : T) -> Bool {
   true
 }
 
-pub fn[T] Mailbox::send(self : Mailbox[T], msg : T) -> Bool {
+pub fn[T : Send] Mailbox::send(self : Mailbox[T], msg : T) -> Bool {
   if self.slots.recv().is_none() { return false }
   self.stand(move msg)
 }
@@ -88,7 +88,7 @@ pub enum MailboxTrySend {
 }
 
 // Non-blocking send distinguishing a full mailbox from a stopped one, constructing the message only when a slot is held.
-pub fn[T] Mailbox::try_send_checked(self : Mailbox[T], make : () -> T) -> MailboxTrySend {
+pub fn[T : Send] Mailbox::try_send_checked(self : Mailbox[T], make : () -> T) -> MailboxTrySend {
   match self.slots.try_recv() {
     Ok(Some(_)) => ()
     Ok(None) => return MailboxTrySend::Stopped
@@ -100,7 +100,7 @@ pub fn[T] Mailbox::try_send_checked(self : Mailbox[T], make : () -> T) -> Mailbo
 
 // Non-blocking send: returns `false` immediately when the mailbox is full or stopped.
 // Acquires a slot from `slots` via `try_recv` so `stand` is guaranteed non-blocking.
-pub fn[T] Mailbox::try_send(self : Mailbox[T], msg : T) -> Bool {
+pub fn[T : Send] Mailbox::try_send(self : Mailbox[T], msg : T) -> Bool {
   match self.slots.try_recv() {
     Ok(Some(_)) => ()
     _ => return false
@@ -108,7 +108,7 @@ pub fn[T] Mailbox::try_send(self : Mailbox[T], msg : T) -> Bool {
   self.stand(move msg)
 }
 
-fn[T] Mailbox::received(self : Mailbox[T], pull : () -> Result[Option[String], Unit]) -> Result[Option[T], Unit] {
+fn[T : Send] Mailbox::received(self : Mailbox[T], pull : () -> Result[Option[String], Unit]) -> Result[Option[T], Unit] {
   self.line_back()
   while true {
     match pull() {
@@ -134,26 +134,26 @@ fn[T] Mailbox::received(self : Mailbox[T], pull : () -> Result[Option[String], U
 
 // Whether a sent message is still to be received. A receiver racing a sender can make the balance lag for a moment;
 // it then says none, never one that is not there.
-pub fn[T] Mailbox::waiting(self : Mailbox[T]) -> Bool {
+pub fn[T : Send] Mailbox::waiting(self : Mailbox[T]) -> Bool {
   let r = self.ready.lock()
   let n = r.balance
   self.ready.unlock()
   n > 0
 }
 
-pub fn[T] Mailbox::try_recv(self : Mailbox[T]) -> Result[Option[T], Unit] {
+pub fn[T : Send] Mailbox::try_recv(self : Mailbox[T]) -> Result[Option[T], Unit] {
   self.received(fn() -> Result[Option[String], Unit] { self.places.try_recv() })
 }
 
-pub fn[T] Mailbox::recv_timeout(self : Mailbox[T], ms : Int64) -> Result[Option[T], Unit] {
+pub fn[T : Send] Mailbox::recv_timeout(self : Mailbox[T], ms : Int64) -> Result[Option[T], Unit] {
   self.received(fn() -> Result[Option[String], Unit] { self.places.recv_timeout(ms) })
 }
 
-pub fn[T] Mailbox::receive(self : Mailbox[T]) -> Option[T] {
+pub fn[T : Send] Mailbox::receive(self : Mailbox[T]) -> Option[T] {
   self.try_recv().unwrap_or(None)
 }
 
-pub fn[T] Mailbox::stop(self : Mailbox[T]) -> Unit {
+pub fn[T : Send] Mailbox::stop(self : Mailbox[T]) -> Unit {
   self.lines_stop()
   let old = self.ready.lock()
   self.slots.close()
@@ -165,7 +165,7 @@ pub fn[T] Mailbox::stop(self : Mailbox[T]) -> Unit {
 
 // Closes the wake descriptor under the readiness lock, so a sender still holding the mailbox never writes to a
 // descriptor closed (or reused) meanwhile.
-pub fn[T] Mailbox::release(self : Mailbox[T], w : World) -> Unit {
+pub fn[T : Send] Mailbox::release(self : Mailbox[T], w : World) -> Unit {
   let old = self.ready.lock()
   if !old.released { self.wake.close(w) }
   self.ready.set(Readiness::{ balance: old.balance, closing: old.closing, released: true })
@@ -183,7 +183,7 @@ pub struct BoundedChan[T] {
   extra : AtomicInt
 }
 
-pub fn[T] BoundedChan::new(capacity : Int) -> BoundedChan[T] {
+pub fn[T : Send] BoundedChan::new(capacity : Int) -> BoundedChan[T] {
   let cap = if capacity < 1 { 1 } else { capacity }
   let slots : Channel[Int] = Channel::new(cap)
   for _ in 0..<cap {
@@ -194,7 +194,7 @@ pub fn[T] BoundedChan::new(capacity : Int) -> BoundedChan[T] {
 
 /// One whose receiver starts later than its senders: until the receiver says `open`, `send` queues past `capacity`
 /// rather than wait. Why: a sender that the receiver's start waits for would wait for ever. `try_send` keeps the bound.
-pub fn[T] BoundedChan::new_unopened(capacity : Int) -> BoundedChan[T] {
+pub fn[T : Send] BoundedChan::new_unopened(capacity : Int) -> BoundedChan[T] {
   let bounded : BoundedChan[T] = BoundedChan::new(capacity)
   BoundedChan::{ queue: Channel::new(0), slots: bounded.slots, unopened: AtomicInt::new(1), extra: AtomicInt::new(0) }
 }
@@ -216,7 +216,7 @@ fn[T] BoundedChan::taken(self : BoundedChan[T]) -> Unit {
   let _ = self.slots.send(0)
 }
 
-pub fn[T] BoundedChan::send(self : BoundedChan[T], msg : T) -> Bool {
+pub fn[T : Send] BoundedChan::send(self : BoundedChan[T], msg : T) -> Bool {
   if self.unopened.load() != 0 {
     let _ = self.extra.fetch_add(1)
     return self.queue.send(move msg)
@@ -225,7 +225,7 @@ pub fn[T] BoundedChan::send(self : BoundedChan[T], msg : T) -> Bool {
   self.queue.send(move msg)
 }
 
-pub fn[T] BoundedChan::try_send(self : BoundedChan[T], msg : T) -> Bool {
+pub fn[T : Send] BoundedChan::try_send(self : BoundedChan[T], msg : T) -> Bool {
   match self.slots.try_recv() {
     Ok(Some(_)) => ()
     _ => return false
@@ -233,25 +233,25 @@ pub fn[T] BoundedChan::try_send(self : BoundedChan[T], msg : T) -> Bool {
   self.queue.send(move msg)
 }
 
-pub fn[T] BoundedChan::recv(self : BoundedChan[T]) -> Option[T] {
+pub fn[T : Send] BoundedChan::recv(self : BoundedChan[T]) -> Option[T] {
   let r = self.queue.recv()
   if r.is_some() { self.taken() }
   r
 }
 
-pub fn[T] BoundedChan::try_recv(self : BoundedChan[T]) -> Result[Option[T], Unit] {
+pub fn[T : Send] BoundedChan::try_recv(self : BoundedChan[T]) -> Result[Option[T], Unit] {
   let r = self.queue.try_recv()
   if r is Ok(Some(_)) { self.taken() }
   r
 }
 
-pub fn[T] BoundedChan::recv_timeout(self : BoundedChan[T], ms : Int64) -> Result[Option[T], Unit] {
+pub fn[T : Send] BoundedChan::recv_timeout(self : BoundedChan[T], ms : Int64) -> Result[Option[T], Unit] {
   let r = self.queue.recv_timeout(ms)
   if r is Ok(Some(_)) { self.taken() }
   r
 }
 
-pub fn[T] BoundedChan::close(self : BoundedChan[T]) -> Unit {
+pub fn[T : Send] BoundedChan::close(self : BoundedChan[T]) -> Unit {
   self.slots.close()
   self.queue.close()
 }

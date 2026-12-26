@@ -41,28 +41,28 @@ let FLOCKS : Mutex[FlockMap] = Mutex::new(FlockMap::{ next_id: 1L, slots: Map::n
 fn take_lock(path : String, create : Bool, nofollow : Bool, shared : Bool) -> FlockTryResult {
   let w = require_world()
   let opts = fs::OpenOptions::{ ..fs::open_options(), write: !shared, create, mode: 384, nofollow, nonblock: true }
-  let f = match fs::open(w, path, opts) {
-    Ok(v) => v
+  let io = match fs::open(w, path, opts) {
+    Ok(v) => Mutex::new(move v)
     Err(e) => return if !create && fs_code(e) == -2 { FlockTryResult::Missing } else { FlockTryResult::Error }
   }
-  if nofollow && regular(w, f).is_err() {
-    let _ = fs::close(w, f)
+  if nofollow && io.with_lock(fn(f) { regular(w, f).is_err() }) {
+    let _ = close_io(io)
     return FlockTryResult::Error
   }
-  let locked = if shared { fs::try_lock_shared_whole(w, f) } else { fs::try_lock_whole(w, f) }
+  let locked = io.with_lock(fn(f) { maybe(if shared { fs::try_lock_shared_whole(w, f) } else { fs::try_lock_whole(w, f) }) })
   match locked {
-    Ok(true) => {
+    Some(true) => {
       let id = FLOCKS.with_lock(fn(t) {
         let id = t.next_id
         t.next_id = id + 1L
-        t.slots.set(id, Mutex::new(f))
+        t.slots.set(id, io)
         id
       })
       FlockTryResult::Acquired(FlockHandle::{ handle: id })
     }
     _ => {
-      let _ = fs::close(w, f)
-      if locked.is_ok() { FlockTryResult::Busy } else { FlockTryResult::Error }
+      let _ = close_io(io)
+      if locked.is_some() { FlockTryResult::Busy } else { FlockTryResult::Error }
     }
   }
 }
@@ -117,8 +117,12 @@ let STREAMS : Mutex[StreamTable] = Mutex::new(StreamTable::{ slots: [], free: -1
 
 // The low 31 bits index the slot. Increment the generation on reuse so a
 // stale handle can neither access nor close the next file in the slot.
-fn register_file(w : World, f : fs::File, writable : Bool) -> Int64 {
-  let stream = Some(Mutex::new(Stream::{ world: w, file: f }))
+fn register_file(w : World, move f : fs::File, writable : Bool) -> Int64 {
+  register_stream(Mutex::new(Stream::{ world: w, file: move f }), writable)
+}
+
+fn register_stream(io : Mutex[Stream], writable : Bool) -> Int64 {
+  let stream = Some(io)
   STREAMS.with_lock(fn(t) {
     let index = t.free
     if index < 0 {

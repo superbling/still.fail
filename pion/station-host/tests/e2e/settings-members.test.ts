@@ -93,15 +93,19 @@ test("members' settings and chat marks over the member door: kept where Node kee
     assert.deepEqual((await ask(owner, "PUT", "/network/settings", { dht: true })).json, { congestion: "cubic", dht: false, dhtDefault: false, dhtEnvOff: true });
     assert.deepEqual(config().network, { other: 1, congestion: "cubic", dht: true });
 
-    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: true, afreshAbove: 2.5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 0 });
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: true, afreshAbove: 2.5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: true, afreshAfterCompactions: 0 });
     assert.equal(config().afreshAbove, 2.5);
     assert.equal((await ask(owner, "PUT", "/context/settings", [])).json.error, "expected an object");
-    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshAfterCompactions: 5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 5 });
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshAfterCompactions: 5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: true, afreshAfterCompactions: 5 });
     assert.equal(config().afreshAfterCompactions, 5);
-    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshAfterCompactions: 8 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 8 });
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshAfterCompactions: 8 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: true, afreshAfterCompactions: 8 });
     assert.equal(config().afreshAfterCompactions, 8, "8 turns it on: kept");
-    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: false, afreshAbove: 1, afreshAfterCompactions: 0 })).json, { afreshWhenCold: false, afreshAbove: 1, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 0 });
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: false, afreshAbove: 1, afreshAfterCompactions: 0 })).json, { afreshWhenCold: false, afreshAbove: 1, agyColdAfterHour: false, resumeAfterCrash: true, afreshAfterCompactions: 0 });
     assert.ok(!("afreshWhenCold" in config()) && !("afreshAbove" in config()) && !("afreshAfterCompactions" in config()), "the defaults are not kept");
+    assert.equal((await ask(owner, "PUT", "/context/settings", { resumeAfterCrash: false })).json.resumeAfterCrash, false);
+    assert.equal(config().resumeAfterCrash, false, "off is kept: on is the default");
+    assert.equal((await ask(owner, "PUT", "/context/settings", { resumeAfterCrash: true })).json.resumeAfterCrash, true);
+    assert.ok(!("resumeAfterCrash" in config()), "on is not kept");
 
     assert.deepEqual((await ask(owner, "PUT", "/diagnostics/settings", { logs: false })).json, { logs: false });
     assert.deepEqual(config().telemetry, { logs: false });

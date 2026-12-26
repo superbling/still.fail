@@ -1,0 +1,78 @@
+// The sockets' readers begun and ended (link_readers.pion): the order of a close and an opening is each test's own,
+// nothing sleeps. A handle here is one the shell never gave: a read of it fails at once, as one of a closed socket does.
+
+let NO_SOCKET : Int64 = 9000000001L
+
+fn lr_dropped(inbox : ConnectInbox) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for it in inbox.waiting() {
+    match it {
+      InboxItem::Dropped(conn, _) => out.push(conn)
+      _ => panic("something else than a dropped connection")
+    }
+  }
+  out
+}
+
+test "link readers: a socket opened after the channel closed is closed at once and told as dropped" {
+  let inbox = ConnectInbox::new()
+  let readers = LinkReaders::new(LinkInbox::Connect(inbox))
+  let closed : Array[Int64] = []
+  readers.opened.close()
+  readers.hand(7L, NO_SOCKET, "", close=fn(h : Int64) -> Unit { closed.push(h) })
+  debug_assert(closed == [NO_SOCKET], "its handle closed on the spot")
+  debug_assert(lr_dropped(inbox) == [7L], "the driver told as of a dropped connection")
+}
+
+test "link readers: handing never waits; past the room the socket is closed and told as dropped, those before kept" {
+  let inbox = ConnectInbox::new()
+  let readers = LinkReaders::new(LinkInbox::Connect(inbox))
+  let closed : Array[Int64] = []
+  let close = fn(h : Int64) -> Unit { closed.push(h) }
+  // (no thread takes them)
+  for i in 0..<LINKS_WAITING_MOST { readers.hand(i.to_int64(), NO_SOCKET, "", close=close) }
+  debug_assert(closed.length() == 0 && lr_dropped(inbox).length() == 0, "every one of an op's sockets has room")
+  readers.hand(99L, NO_SOCKET + 1L, "", close=close)
+  debug_assert(closed == [NO_SOCKET + 1L], "only the one too many closed")
+  debug_assert(lr_dropped(inbox) == [99L], "and told")
+}
+
+test "link readers: a socket opened just before the channel closed still has a reader, which ends with the rest" (w : World) {
+  station_sys::set_world(w)
+  let inbox = ConnectInbox::new()
+  let readers = LinkReaders::new(LinkInbox::Connect(inbox))
+  readers.hand(1L, NO_SOCKET, "")
+  readers.hand(2L, NO_SOCKET, "")
+  readers.opened.close()
+  // (both were waiting as the channel closed, before the thread that starts readers ran at all)
+  scope(w, fn(s : Scope) -> Unit { readers.run(s, -1) })
+  let told = lr_dropped(inbox)
+  told.sort()
+  debug_assert(told == [1L, 2L], "each read to its end and told")
+}
+
+test "link readers: a session whose start fails ends the readers and the thread starting them" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: 0L }
+  let told : Array[SttEvent] = []
+  let d = stream_driver("link-readers-start", FakeWire::new(), c, told)
+  let inbox = SttInbox::new()
+  let codes : Array[String] = []
+  with_link_readers(w, LinkInbox::Stt(inbox), -1, fn(readers : LinkReaders) -> Unit {
+    readers.hand(1L, NO_SOCKET, "")
+    match d.start(stt_ask("wav")) {
+      Err((code, _)) => codes.push(code)
+      Ok(_) => panic("wav taken")
+    }
+  })
+  // (it returned: no thread of its own is left)
+  debug_assert(codes == ["unsupported_format"], "the start refused")
+  let ended : Array[Int64] = []
+  for it in inbox.waiting() {
+    match it {
+      SttItem::Dropped(conn, _) => ended.push(conn)
+      _ => panic("something else than a dropped connection")
+    }
+  }
+  debug_assert(ended == [1L], "its socket's reader ended")
+}

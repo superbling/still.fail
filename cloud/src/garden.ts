@@ -281,7 +281,7 @@ export async function finishGardenConnect(
   });
   if (!result.saved) {
     await revokeGardenToken(obtained);
-    return reply({ error: result.error }, result.error === "forbidden" ? 403 : 409);
+    return reply({ error: result.error }, result.status ?? (result.error === "forbidden" ? 403 : 409));
   }
   await revokeGardenToken(result.revoke);
   return { garden: result.garden };

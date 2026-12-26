@@ -1,0 +1,460 @@
+// Deterministic end-to-end tests for mutable transcript chunk stale self-healing (`Exporter::chunk_source_stale`).
+// Covers:
+// 1. In-place `.db` modification (same byte size and mtime) after chunk eviction reports `hash_changed`/`.db`, marks
+//    `transcript_files.mtime` dirty (`-1`), clears `sealed_tr_runs` (DB and memory) and `full_transcripts_at`, retains
+//    `transcript_chunks` (`comp_size > 0`), sets `transcripts_pending`, repacks cleanly on the next empty `told` pass,
+//    and rematerializes the new chunk hash byte-for-byte.
+// 2. Requesting the stale old hash after repack (`naming.length() == 0`, reached via `retired`) does not clear
+//    `sealed_tr_runs` or the `full_transcripts_at` written by the repack sweep.
+// 3. Independent scenarios for `origin_not_file` (symlink: no dirty), `size_changed` (shrunk `.db`: dirtied and
+//    repacked), and `.db-wal` checkpoint `origin_missing` (paired main `.db` kept at same size and mtime with its old
+//    chunk still cached is dirtied together with `.db-wal` and repacked).
+// 4. Per-path `stale_paths` decoupling from diagnostic `best_reason` (mixed `read_err` + `hash_changed` in both orders,
+//    pure transient `read_err`, and capped 9th origin succeeding via `chunk_rows_naming`).
+
+import "builders_replica"
+import "crypto"
+import "host_native"
+import "host_shim"
+import "js_json"
+import "station_sys"
+
+fn ssh_write_same_mtime(path : String, body : Bytes, mtime_sec : Double) -> Unit {
+  debug_assert(station_sys::write_file_mode(path, body), "write " + path)
+  debug_assert(builders_replica::c_utimes(path, mtime_sec) == 0, "utimes " + path)
+}
+
+fn ssh_setup_sealed(tag : String, key : String, cids : Array[(String, Bool)]) -> (String, String, String, String, String, Double, builders_replica::Exporter) {
+  let (_parent, root) = rw3_tmp(tag)
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let sub = root + "/s"
+  debug_assert(station_sys::mkdir_p(sub), "mkdir s")
+  let db_path = sub + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let _ = rw3_insert_chat(db, sub, key, Some(RW3_HOME), 1)
+  for pair in cids {
+    rw40_agy_run(db, sub, key, pair.0, 1, pair.1)
+  }
+  rw40_agy_run(db, sub, key, "cid-cur", 1, false)
+  rw40_set_current(db, key, "cid-cur")
+  db.close()
+  let now = 1700000000000.0
+  let cli = rw40_cli(sub)
+  let rep = sub + "/rep"
+  let exp = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  (root, sub, db_path, cli, rep, now, exp)
+}
+
+test "mutable .db hash_changed self-heals immediately and naming=0 preserves sealed runs" (w : World) {
+  host_shim::set_world(w)
+  let mtime_sec = 1699990000.0
+  let key = "chat:mutable-db"
+  let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-selfheal-db", key, [("cid-db", false)])
+  let mut now = now0
+  let db_file = cli + "/conversations/cid-db.db"
+  let orig_bytes = rcc_noise(101, 2048).to_bytes()
+  ssh_write_same_mtime(db_file, orig_bytes, mtime_sec)
+  let _ = rw7_drain_bounded(exp, rcc_told())
+  let _ = rw40_look(exp, key)
+  debug_assert(exp.tr_runs_sealed() >= 1, "cid-db sealed in memory")
+  let old_hs = rw7_chunks_of_row(rep, db_file)
+  debug_assert(old_hs.length() == 1, "single chunk .db")
+  let old_h = old_hs[0]
+  exp.close()
+
+  zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now)))
+  let _ = station_sys::unlink(rep + "/chunks/" + old_h)
+
+  // Reopen with `full_transcripts_at` fresh, warm `known == true`, and load sealed runs before mutating disk.
+  now = now + 1000.0
+  let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+  let _ = rw40_look(exp2, key)
+  debug_assert(exp2.tr_runs_sealed() >= 1, "sealed_tr_runs loaded into exp2 memory")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") != "", "full_transcripts_at fresh before mutation")
+  debug_assert(zrm_row_mtime_ms(rep, db_file) >= 0.0, ".db row clean before mutation")
+
+  // Mutate `.db` in place keeping exact same byte length and exact same mtime.
+  let mutated_bytes = rcc_noise(202, orig_bytes.length()).to_bytes()
+  debug_assert(mutated_bytes.length() == orig_bytes.length(), "same byte size")
+  ssh_write_same_mtime(db_file, mutated_bytes, mtime_sec)
+
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [old_h]), old_h).is_none(), "mutated .db gives miss")
+  let (r, ext) = rcc_ask_miss(exp2, old_h)
+  debug_assert(r == "hash_changed" && ext == ".db", "expected hash_changed/.db, got " + r + "/" + ext)
+  debug_assert(zrm_row_mtime_ms(rep, db_file) == -1.0, "mutated .db row marked dirty (-1)")
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "sealed_tr_runs cleared in DB")
+  debug_assert(exp2.tr_runs_sealed() == 0, "sealed_tr_runs cleared in memory")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "full_transcripts_at cleared")
+  debug_assert(
+    rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + old_h + "' AND comp_size > 0") == 1,
+    "old transcript_chunks row retained with comp_size > 0",
+  )
+
+  // Immediate next pass on the same `exp2` sweeps via `transcripts_pending` and writes `full_transcripts_at`.
+  now = now + 1000.0
+  let _ = rw7_drain_bounded(exp2, rw3_nothing_told())
+  let new_hs = rw7_chunks_of_row(rep, db_file)
+  debug_assert(new_hs.length() == 1 && new_hs[0] != old_h, "repacked to new .db chunk hash")
+  let new_h = new_hs[0]
+  debug_assert(zrm_row_mtime_ms(rep, db_file) >= 0.0, "mtime restored after repack")
+  let _ = station_sys::unlink(rep + "/chunks/" + new_h)
+  match rcc_source(rw7_ask_sources(exp2, [new_h]), new_h) {
+    Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == new_h, "new .db chunk rematerialized byte-for-byte")
+    None => panic("new .db chunk failed to rematerialize")
+  }
+
+  // Re-seal the repacked `.db`, directly read the timestamp left by the repack sweep above (never rewrite `meta`),
+  // and ask for `old_h` again (still in `exp2.retired`). `naming.length() == 0` must be a zero-write no-op.
+  let _ = rw40_look(exp2, key)
+  let sealed_before = match exp2.sealed_tr_rows() {
+    Ok(n) => n
+    Err(e) => panic(e)
+  }
+  debug_assert(sealed_before >= 1 && exp2.tr_runs_sealed() >= 1, "re-sealed after repack")
+  let swept_ts = zrm_meta_value(rep, "full_transcripts_at")
+  debug_assert(swept_ts != "", "repack sweep left full_transcripts_at")
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [old_h]), old_h).is_none(), "old_h still misses after repack")
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == sealed_before, "naming=0 kept sealed_tr_runs in DB")
+  debug_assert(exp2.tr_runs_sealed() >= 1, "naming=0 kept sealed_tr_runs in memory")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") == swept_ts, "naming=0 kept swept full_transcripts_at")
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_files WHERE mtime < 0") == 0, "naming=0 dirtied no rows")
+
+  exp2.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "mutable .db size_changed, .db-wal checkpoint origin_missing, and origin_not_file" (w : World) {
+  host_shim::set_world(w)
+  let mtime_sec = 1699990000.0
+
+  // (a) `origin_not_file` (symlink): independent setup, warm + seal before symlink swap, zero dirtying.
+  {
+    let key = "chat:link"
+    let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-case-link", key, [("cid-link", false)])
+    let link_file = cli + "/conversations/cid-link.db"
+    let link_target = cli + "/conversations/cid-link-target.db"
+    ssh_write_same_mtime(link_file, rcc_noise(303, 1200).to_bytes(), mtime_sec)
+    let _ = rw7_drain_bounded(exp, rcc_told())
+    let _ = rw40_look(exp, key)
+    let link_h = rw7_chunks_of_row(rep, link_file)[0]
+    exp.close()
+
+    let _ = station_sys::unlink(rep + "/chunks/" + link_h)
+    let fresh_ts = js_json::stringify(js_json::JValue::Num(now0))
+    zrm_set_meta(rep, "full_transcripts_at", fresh_ts)
+    let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now0 + 1000.0 }, chunk_bytes=4096)
+    let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+    let _ = rw40_look(exp2, key)
+    let sealed_before = match exp2.sealed_tr_rows() { Ok(n) => n; Err(e) => panic(e) }
+    debug_assert(sealed_before >= 1 && exp2.tr_runs_sealed() >= 1, "link sealed")
+
+    let saved = rw3_read_bytes(link_file)
+    debug_assert(station_sys::unlink(link_file), "unlink link_file")
+    ssh_write_same_mtime(link_target, saved, mtime_sec)
+    debug_assert(station_sys::symlink(link_target, link_file), "symlink link_file")
+
+    debug_assert(rcc_source(rw7_ask_sources(exp2, [link_h]), link_h).is_none(), "symlink misses")
+    let (rl, el) = rcc_ask_miss(exp2, link_h)
+    debug_assert(rl == "origin_not_file" && el == ".db", "expected origin_not_file/.db, got " + rl + "/" + el)
+    debug_assert(zrm_row_mtime_ms(rep, link_file) >= 0.0, "origin_not_file row stays clean")
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == sealed_before, "origin_not_file kept sealed_tr_runs")
+    debug_assert(zrm_meta_value(rep, "full_transcripts_at") == fresh_ts, "origin_not_file kept full_transcripts_at")
+    exp2.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+
+  // (b) `size_changed`: independent setup, warm + seal before shrinking `.db`, verify dirty + repack recovery.
+  {
+    let key = "chat:size"
+    let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-case-size", key, [("cid-size", false)])
+    let size_file = cli + "/conversations/cid-size.db"
+    ssh_write_same_mtime(size_file, rcc_noise(302, 1800).to_bytes(), mtime_sec)
+    let _ = rw7_drain_bounded(exp, rcc_told())
+    let _ = rw40_look(exp, key)
+    let size_h = rw7_chunks_of_row(rep, size_file)[0]
+    exp.close()
+
+    let _ = station_sys::unlink(rep + "/chunks/" + size_h)
+    zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now0)))
+    let mut now = now0 + 1000.0
+    let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+    let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+    let _ = rw40_look(exp2, key)
+    debug_assert(exp2.tr_runs_sealed() >= 1, "size sealed")
+
+    ssh_write_same_mtime(size_file, rcc_noise(302, 600).to_bytes(), mtime_sec)
+    debug_assert(rcc_source(rw7_ask_sources(exp2, [size_h]), size_h).is_none(), "shrunk .db misses")
+    let (rs, es) = rcc_ask_miss(exp2, size_h)
+    debug_assert(rs == "size_changed" && es == ".db", "expected size_changed/.db, got " + rs + "/" + es)
+    debug_assert(zrm_row_mtime_ms(rep, size_file) < 0.0, "size_changed row dirtied")
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "size_changed cleared sealed_tr_runs")
+    debug_assert(exp2.tr_runs_sealed() == 0, "size_changed cleared sealed_tr_runs in memory")
+    debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "size_changed cleared full_transcripts_at")
+    debug_assert(
+      rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + size_h + "' AND comp_size > 0") == 1,
+      "size_changed kept transcript_chunks row",
+    )
+    now = now + 1000.0
+    let _ = rw7_drain_bounded(exp2, rw3_nothing_told())
+    let new_size_hs = rw7_chunks_of_row(rep, size_file)
+    debug_assert(new_size_hs.length() == 1 && new_size_hs[0] != size_h, "size_changed repacked to new hash")
+    exp2.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+
+  // (c) WAL checkpoint `origin_missing`: `.db` rewritten in place keeping exact size and mtime while `.db-wal` vanishes
+  // and main `.db`'s old chunk stays cached. Both `.db-wal` and paired main `.db` must be dirtied and main repacked.
+  {
+    let key = "chat:checkpoint"
+    let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-case-wal", key, [("cid-cp", true)])
+    let cp_db = cli + "/conversations/cid-cp.db"
+    let cp_wal = cli + "/conversations/cid-cp.db-wal"
+    let orig_db = rcc_noise(401, 2048).to_bytes()
+    ssh_write_same_mtime(cp_db, orig_db, mtime_sec)
+    ssh_write_same_mtime(cp_wal, rcc_noise(402, 1500).to_bytes(), mtime_sec)
+    let _ = rw7_drain_bounded(exp, rcc_told())
+    let _ = rw40_look(exp, key)
+    let old_db_h = rw7_chunks_of_row(rep, cp_db)[0]
+    let wal_h = rw7_chunks_of_row(rep, cp_wal)[0]
+    exp.close()
+
+    // Evict ONLY the WAL chunk; keep `chunks/<old_db_h>` intact so checkpoint would be missed if main weren't dirtied.
+    let _ = station_sys::unlink(rep + "/chunks/" + wal_h)
+    zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now0)))
+    let mut now = now0 + 1000.0
+    let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+    let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+    let _ = rw40_look(exp2, key)
+    debug_assert(exp2.tr_runs_sealed() >= 1, "checkpoint pair sealed")
+
+    let checkpointed_db = rcc_noise(403, orig_db.length()).to_bytes()
+    debug_assert(checkpointed_db.length() == orig_db.length(), "checkpoint keeps exact main .db size")
+    ssh_write_same_mtime(cp_db, checkpointed_db, mtime_sec)
+    debug_assert(station_sys::unlink(cp_wal), "unlink checkpointed wal")
+
+    debug_assert(rcc_source(rw7_ask_sources(exp2, [wal_h]), wal_h).is_none(), "deleted .db-wal misses")
+    let (rw_r, rw_e) = rcc_ask_miss(exp2, wal_h)
+    debug_assert(rw_r == "origin_missing" && rw_e == ".db-wal", "expected origin_missing/.db-wal, got " + rw_r + "/" + rw_e)
+    debug_assert(zrm_row_mtime_ms(rep, cp_wal) < 0.0, "origin_missing .db-wal row dirtied")
+    debug_assert(zrm_row_mtime_ms(rep, cp_db) < 0.0, "paired main .db row dirtied on wal disappearance")
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "origin_missing cleared sealed_tr_runs")
+    debug_assert(exp2.tr_runs_sealed() == 0, "origin_missing cleared sealed_tr_runs in memory")
+    debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "origin_missing cleared full_transcripts_at")
+    debug_assert(
+      rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_chunks WHERE chunk_hash = '" + wal_h + "' AND comp_size > 0") == 1,
+      "origin_missing kept wal transcript_chunks row",
+    )
+
+    now = now + 1000.0
+    let _ = rw7_drain_bounded(exp2, rw3_nothing_told())
+    let new_db_hs = rw7_chunks_of_row(rep, cp_db)
+    debug_assert(new_db_hs.length() == 1 && new_db_hs[0] != old_db_h, "paired main .db repacked after checkpoint")
+    let new_db_h = new_db_hs[0]
+    let _ = station_sys::unlink(rep + "/chunks/" + new_db_h)
+    match rcc_source(rw7_ask_sources(exp2, [new_db_h]), new_db_h) {
+      Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == new_db_h, "checkpointed main .db rematerialized")
+      None => panic("checkpointed main .db failed to rematerialize")
+    }
+    exp2.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+}
+
+test "chunk_remade uses per-path stale_paths decoupled from diagnostic best_reason and capped 9th origin" (w : World) {
+  host_shim::set_world(w)
+  let mtime_sec = 1699990000.0
+  let shared_body = rcc_noise(501, 2048).to_bytes()
+
+  // (a) Mixed `read_err` + `hash_changed` in both orders: only the `hash_changed` row is dirtied.
+  for flip in [false, true] {
+    let key = "chat:multi"
+    let tag = if flip { "stale-multi-ba" } else { "stale-multi-ab" }
+    let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed(tag, key, [("cid-a", false), ("cid-b", false)])
+    let path_a = cli + "/conversations/cid-a.db"
+    let path_b = cli + "/conversations/cid-b.db"
+    ssh_write_same_mtime(path_a, shared_body, mtime_sec)
+    ssh_write_same_mtime(path_b, shared_body, mtime_sec)
+    let _ = rw7_drain_bounded(exp, rcc_told())
+    let _ = rw40_look(exp, key)
+    let h = rw7_chunks_of_row(rep, path_a)[0]
+    debug_assert(rw7_chunks_of_row(rep, path_b)[0] == h, "shared chunk hash between A and B")
+    exp.close()
+
+    let _ = station_sys::unlink(rep + "/chunks/" + h)
+    zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now0)))
+    let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now0 + 1000.0 }, chunk_bytes=4096)
+    let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+    let _ = rw40_look(exp2, key)
+    let (transient_p, stale_p) = if flip { (path_b, path_a) } else { (path_a, path_b) }
+    exp2.set_test_faults(rw8_faults("{\"lstat_err\":[\"" + transient_p + "\"]}"))
+    ssh_write_same_mtime(stale_p, rcc_noise(502, shared_body.length()).to_bytes(), mtime_sec)
+
+    debug_assert(rcc_source(rw7_ask_sources(exp2, [h]), h).is_none(), "mixed failure misses")
+    debug_assert(zrm_row_mtime_ms(rep, stale_p) < 0.0, "stale path dirtied regardless of order")
+    debug_assert(zrm_row_mtime_ms(rep, transient_p) >= 0.0, "transient read_err path untouched")
+    exp2.set_test_faults(None)
+    exp2.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+
+  // (b) Pure transient `read_err` on all origins: zero rows dirtied and sealed runs preserved.
+  {
+    let key = "chat:transient"
+    let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-pure-readerr", key, [("cid-t1", false), ("cid-t2", false)])
+    let p1 = cli + "/conversations/cid-t1.db"
+    let p2 = cli + "/conversations/cid-t2.db"
+    ssh_write_same_mtime(p1, shared_body, mtime_sec)
+    ssh_write_same_mtime(p2, shared_body, mtime_sec)
+    let _ = rw7_drain_bounded(exp, rcc_told())
+    let _ = rw40_look(exp, key)
+    let h = rw7_chunks_of_row(rep, p1)[0]
+    exp.close()
+
+    let _ = station_sys::unlink(rep + "/chunks/" + h)
+    let fresh_ts = js_json::stringify(js_json::JValue::Num(now0))
+    zrm_set_meta(rep, "full_transcripts_at", fresh_ts)
+    let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now0 + 1000.0 }, chunk_bytes=4096)
+    let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+    let _ = rw40_look(exp2, key)
+    let sealed_before = match exp2.sealed_tr_rows() { Ok(n) => n; Err(e) => panic(e) }
+    exp2.set_test_faults(rw8_faults("{\"lstat_err\":[\"" + p1 + "\",\"" + p2 + "\"]}"))
+    debug_assert(rcc_source(rw7_ask_sources(exp2, [h]), h).is_none(), "pure read_err misses")
+    let (rr, _) = rcc_ask_miss(exp2, h)
+    debug_assert(rr == "read_err", "expected read_err, got " + rr)
+    debug_assert(zrm_row_mtime_ms(rep, p1) >= 0.0 && zrm_row_mtime_ms(rep, p2) >= 0.0, "pure read_err dirtied no rows")
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == sealed_before, "pure read_err kept sealed runs")
+    debug_assert(zrm_meta_value(rep, "full_transcripts_at") == fresh_ts, "pure read_err kept full_transcripts_at")
+    exp2.set_test_faults(None)
+    exp2.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+
+  // (c) 9 origins sharing `h` (`ORIGINS_MOST = 8`): mutate the first 8, keep the 9th intact. `chunk_rows_naming`
+  // must remake `h` from the 9th origin with zero dirtied rows and sealed runs preserved.
+  {
+    let key = "chat:capped"
+    let cids : Array[(String, Bool)] = []
+    for i in 0..<9 { cids.push(("cid-c" + i.to_string(), false)) }
+    let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-capped-9", key, cids)
+    for i in 0..<9 {
+      ssh_write_same_mtime(cli + "/conversations/cid-c" + i.to_string() + ".db", shared_body, mtime_sec)
+    }
+    let _ = rw7_drain_bounded(exp, rcc_told())
+    let _ = rw40_look(exp, key)
+    let h = rw7_chunks_of_row(rep, cli + "/conversations/cid-c0.db")[0]
+    exp.close()
+
+    let _ = station_sys::unlink(rep + "/chunks/" + h)
+    let fresh_ts = js_json::stringify(js_json::JValue::Num(now0))
+    zrm_set_meta(rep, "full_transcripts_at", fresh_ts)
+    let st = rcc_attach(rep + "/export.db")
+    let ordered : Array[String] = []
+    match st.all("SELECT path FROM transcript_files WHERE instr(chunks_json, ?) > 0 ORDER BY ws, path", [base_codec::json_str(h)]) {
+      Ok(rows) => {
+        for row in rows {
+          match row.get("path") { Some(base_codec::Json::Str(p)) => ordered.push(p); _ => () }
+        }
+      }
+      Err(e) => panic(e.message)
+    }
+    st.close()
+    debug_assert(ordered.length() == 9, "9 rows share chunk hash")
+    for i in 0..<8 {
+      ssh_write_same_mtime(ordered[i], rcc_noise(600 + i, shared_body.length()).to_bytes(), mtime_sec)
+    }
+    let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now0 + 1000.0 }, chunk_bytes=4096)
+    let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+    let _ = rw40_look(exp2, key)
+    let sealed_before = match exp2.sealed_tr_rows() { Ok(n) => n; Err(e) => panic(e) }
+    let scans_before = exp2.chunk_rows_naming_scans()
+    match rcc_source(rw7_ask_sources(exp2, [h]), h) {
+      Some(p) => debug_assert(crypto::sha256_hex(rw3_read_bytes(p)) == h, "remade from 9th intact origin")
+      None => panic("expected 9th origin to remake shared chunk")
+    }
+    debug_assert(exp2.chunk_rows_naming_scans() - scans_before == 1, "capped 9th origin scanned chunk_rows_naming once")
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM transcript_files WHERE mtime < 0") == 0, "capped 9th success dirtied no rows")
+    debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == sealed_before, "capped 9th success kept sealed runs")
+    exp2.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+}
+
+test "mutable main .db hash_changed dirties paired .db-wal and repacks both without mixing old WAL" (w : World) {
+  host_shim::set_world(w)
+  let mtime_sec = 1699990000.0
+  let key = "chat:main-wal-pair"
+  let (root, sub, db_path, cli, rep, now0, exp) = ssh_setup_sealed("stale-case-main-wal", key, [("cid-mw", true)])
+  let mw_db = cli + "/conversations/cid-mw.db"
+  let mw_wal = cli + "/conversations/cid-mw.db-wal"
+  let d0 = rcc_noise(701, 2048).to_bytes()
+  let w0 = rcc_noise(702, 1500).to_bytes()
+  ssh_write_same_mtime(mw_db, d0, mtime_sec)
+  ssh_write_same_mtime(mw_wal, w0, mtime_sec)
+  let _ = rw7_drain_bounded(exp, rcc_told())
+  let _ = rw40_look(exp, key)
+  let old_db_h = rw7_chunks_of_row(rep, mw_db)[0]
+  let old_wal_h = rw7_chunks_of_row(rep, mw_wal)[0]
+  exp.close()
+
+  // Evict ONLY D0; keep W0 intact in cache so a stale W0 row would survive into a mixed D1/W0 head if not dirtied.
+  let _ = station_sys::unlink(rep + "/chunks/" + old_db_h)
+  zrm_set_meta(rep, "full_transcripts_at", js_json::stringify(js_json::JValue::Num(now0)))
+  let mut now = now0 + 1000.0
+  let exp2 = zrm_exporter(sub, db_path, fn() -> Double { now }, chunk_bytes=4096)
+  let _ = rw7_ask_pass(exp2, rw3_nothing_told())
+  let _ = rw40_look(exp2, key)
+  debug_assert(exp2.tr_runs_sealed() >= 1, "main+wal pair sealed")
+
+  // Checkpoint + WAL reuse keeping exact byte lengths and exact same millisecond mtime on both files.
+  let d1 = rcc_noise(703, d0.length()).to_bytes()
+  let w1 = rcc_noise(704, w0.length()).to_bytes()
+  debug_assert(d1.length() == d0.length() && w1.length() == w0.length(), "checkpoint+reuse keeps exact sizes")
+  ssh_write_same_mtime(mw_db, d1, mtime_sec)
+  ssh_write_same_mtime(mw_wal, w1, mtime_sec)
+
+  debug_assert(rcc_source(rw7_ask_sources(exp2, [old_db_h]), old_db_h).is_none(), "mutated main .db misses")
+  let (r, ext) = rcc_ask_miss(exp2, old_db_h)
+  debug_assert(r == "hash_changed" && ext == ".db", "expected hash_changed/.db, got " + r + "/" + ext)
+  debug_assert(zrm_row_mtime_ms(rep, mw_db) < 0.0, "mutated main .db row dirtied")
+  debug_assert(zrm_row_mtime_ms(rep, mw_wal) < 0.0, "paired .db-wal row dirtied on main .db invalidation")
+  debug_assert(rw7_count_rows(rep + "/export.db", "SELECT COUNT(*) AS n FROM sealed_tr_runs") == 0, "main+wal cleared sealed_tr_runs")
+  debug_assert(exp2.tr_runs_sealed() == 0, "main+wal cleared sealed_tr_runs in memory")
+  debug_assert(zrm_meta_value(rep, "full_transcripts_at") == "", "main+wal cleared full_transcripts_at")
+
+  now = now + 1000.0
+  let res = rw7_drain_bounded(exp2, rw3_nothing_told())
+  let new_db_hs = rw7_chunks_of_row(rep, mw_db)
+  let new_wal_hs = rw7_chunks_of_row(rep, mw_wal)
+  debug_assert(new_db_hs.length() == 1 && new_db_hs[0] != old_db_h, "main .db repacked to D1")
+  debug_assert(new_wal_hs.length() == 1 && new_wal_hs[0] != old_wal_h, "paired .db-wal repacked to W1")
+  let head = rw7_head(res, RW3_HOME)
+  let all_head_hs : Array[String] = rw7_head_hashes(head)
+  match rw3_jget(head, "transcriptManifest") {
+    Some(js_json::JValue::Str(root_h)) => {
+      let m_root = js_json::sanitize_str(root_h)
+      if m_root != "" {
+        let (m_chunks, _) = rw7_manifest_chunks_and_leaves(rep, m_root)
+        for x in m_chunks { all_head_hs.push(x) }
+      }
+    }
+    _ => ()
+  }
+  debug_assert(all_head_hs.contains(new_db_hs[0]), "final head includes D1")
+  debug_assert(all_head_hs.contains(new_wal_hs[0]), "final head includes W1")
+  debug_assert(!all_head_hs.contains(old_db_h), "final head no longer references D0")
+  debug_assert(!all_head_hs.contains(old_wal_h), "final head no longer references W0")
+
+  exp2.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}

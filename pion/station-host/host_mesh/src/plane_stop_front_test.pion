@@ -258,3 +258,38 @@ test "plane-stop-front: direct path (front=None) with DIRECT_STOP_MS returns fal
   debug_assert(idx2 == 2, "expected 2 virtual clock reads")
   debug_assert(elapsed2 < 200L, "immediate direct expiry must not sleep: " + elapsed2.to_string() + " ms")
 }
+
+test "plane-stop-front: the socket streams are given to stays until the front closed what it gave" {
+  let (p, front) = psf_front_plane(92L)
+  let inbox = PlaneInbox::new()
+  let disk = FaultFs::new()
+  disk.files.set(front.streams, "")
+  let read_id = -900L
+  front.writing = true
+  front.calls.set(read_id, ControlRead)
+  let closing = p.issue(mesh_door::direct_iroh_close(p.net.endpoint))
+  debug_assert(inbox.input.send(PlaneMessage::Completion(-901L, "", "{}", None)), "enqueue unrelated completion")
+  debug_assert(inbox.input.send(PlaneMessage::Completion(read_id, "", "{}", Some("{\"id\":1,\"ok\":null}\n"))), "enqueue close reply")
+
+  let mut looks = 0
+  p.leave_endpoint(inbox, closing, disk.as_fs(), fn() -> Int64 {
+    looks += 1
+    debug_assert(disk.files.contains(front.streams), "a stream given while the close is not answered must find the socket")
+    1000L
+  }, waited=true)
+  debug_assert(looks >= 2, "the close was waited for, got " + looks.to_string() + " looks at the clock")
+  debug_assert(!disk.files.contains(front.streams), "the socket goes with the close")
+
+  // A stop no one waits on, and one the front never answers, take it away all the same.
+  disk.files.set(front.streams, "")
+  p.leave_endpoint(inbox, closing, disk.as_fs(), fn() -> Int64 { panic("no wait asked for") }, waited=false)
+  debug_assert(!disk.files.contains(front.streams), "taken away at once where no one waits")
+  disk.files.set(front.streams, "")
+  let times = [50000L, 50000L + STOP_MS]
+  let mut at = 0
+  p.leave_endpoint(inbox, closing, disk.as_fs(), fn() -> Int64 {
+    at += 1
+    times[if at > times.length() { times.length() - 1 } else { at - 1 }]
+  }, waited=true)
+  debug_assert(!disk.files.contains(front.streams), "taken away once the wait is over")
+}

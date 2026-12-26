@@ -1,0 +1,846 @@
+// Real-Wasm E2E tests for `provider.runtime` `http_sse` streaming (`sse` and `ndjson` framing),
+// per-turn CancelToken (`P2-15`), `$monoid_blob:` SSE data staging, keep-alive activity signaling,
+// non-2xx error conversion, concurrent stream refusal, EOF reopen, secret echo blocking on stream
+// headers, and the zero-WASI `#![no_std]` Rust template (`runtime_rust_demo.wasm`).
+
+import "crypto"
+import "host_runtime"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+import "station_sys"
+
+let SSE_ID : String = "monoid.example.runtime-http-sse"
+let RUST_ID : String = "monoid.template.runtime-rust"
+let SSE_URL : String = "https://runtime.example.com/v1/stream"
+let SSE_REOPEN_URL : String = "https://runtime.example.com/v1/stream2"
+let SSE_SECRET : String = "sk_runtime_secret_987654321"
+let SSE_EPOCH : Int64 = 1798270000000L
+
+fn sse_wasm() -> Bytes {
+  first_file(["host_plugins/testdata/runtime_http_sse_demo.wasm", "testdata/runtime_http_sse_demo.wasm"])
+}
+
+fn sse_manifest_text() -> String {
+  first_file(["../plugin_sdk/examples/runtime_http_sse_demo/manifest.json", "plugin_sdk/examples/runtime_http_sse_demo/manifest.json"]).to_string()
+}
+
+fn rust_wasm() -> Bytes {
+  first_file(["host_plugins/testdata/runtime_rust_demo.wasm", "testdata/runtime_rust_demo.wasm"])
+}
+
+fn rust_manifest_text() -> String {
+  first_file(["../plugin_sdk/templates/runtime_rust/manifest.json", "plugin_sdk/templates/runtime_rust/manifest.json"]).to_string()
+}
+
+fn sse_manifest_with_framing(wasm : Bytes, framing : String, id : String) -> String {
+  "{\"schema\":1,\"id\":\"" + id + "\",\"version\":\"0.1.0\",\"name\":\"SSE\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"apiVersions\":{\"provider.runtime\":\"v1alpha1\"}," +
+  "\"wasm\":{\"file\":\"plugin.wasm\",\"sha256\":\"" + crypto::sha256_hex(wasm) + "\",\"profile\":\"core1+bulk+signext\"}," +
+  "\"contributes\":{\"provider\":{\"kind\":\"runtime\",\"label\":\"SSE\",\"transports\":[\"http_sse\"],\"framing\":\"" + framing + "\",\"capabilities\":[\"cancel\",\"usage\",\"tools\"]}}," +
+  "\"capabilities\":{\"http\":{\"outbound\":[\"https://runtime.example.com/*\"]},\"secrets\":[{\"key\":\"api_key\",\"label\":\"Key\",\"mode\":\"inject\",\"inject\":{\"hosts\":[\"runtime.example.com\"],\"header\":\"Authorization\",\"prefix\":\"Bearer \"}}]}," +
+  "\"limits\":{\"maxMemoryPages\":256,\"fuelPerCall\":20000000,\"maxAsyncSteps\":4,\"maxConcurrentOps\":2}}"
+}
+
+enum StreamStep {
+  Chunk(String)
+  Err(String)
+  Eof
+}
+
+/// Builds a streaming `HttpAnswer` whose `read_poll` yields `steps` in order and records `close` calls.
+fn scripted_stream_answer(
+  status : Int,
+  headers : Array[proto::Header],
+  steps : Array[StreamStep],
+  closed : Array[Int],
+  poll_waits~ : Array[Int] = [],
+) -> HttpAnswer {
+  let mut idx = 0
+  let read_step = fn(ms : Int) -> Result[Option[Bytes], String] {
+    poll_waits.push(ms)
+    if idx >= steps.length() {
+      return Ok(None)
+    }
+    let st = steps[idx]
+    idx = idx + 1
+    match st {
+      StreamStep::Chunk(s) => Ok(Some(s.to_bytes()))
+      StreamStep::Err(e) => Err(e)
+      StreamStep::Eof => Ok(None)
+    }
+  }
+  HttpAnswer::{
+    head: fn(_ms) { Ok(HttpHead::{ status, headers }) },
+    read: read_step,
+    read_poll: read_step,
+    close: fn() { closed.push(1) },
+  }
+}
+
+fn secret_ok(key : String, host : String) -> Result[Secret, proto::PolicyError] {
+  if key == "api_key" && host == "runtime.example.com" {
+    Ok(Secret::{ value: SSE_SECRET, active: fn() { true } })
+  } else {
+    Err(proto::policy_err("secret_unset", "none"))
+  }
+}
+
+fn open_sse_session(
+  tag : String,
+  id : String,
+  manifest : String,
+  wasm : Bytes,
+  net : Net,
+  c : TestClock,
+  io_out : Array[String],
+  events : Array[proto::Json],
+  plugin_config~ : Option[proto::Json] = None,
+  hard_stop~ : Option[host_runtime::CancelToken] = None,
+  env_stop~ : Option[host_runtime::CancelToken] = None,
+  net_for_wake~ : Option[(Int) -> Result[Net, String]] = None,
+) -> (String, RuntimeDriver, RuntimeSession) {
+  set_station_alpha_for_test(Some(true))
+  let data = temp_data(tag)
+  install_tools(data, manifest, wasm, fn(_k) { true })
+  let tools = PluginTools::new(data, SyncBox::new())
+  let drv = RuntimeDriver::new(tools)
+  let env = CallEnv::{
+    secret: fn(_p, k, h) { secret_ok(k, h) },
+    net,
+    stop: env_stop.unwrap_or(host_runtime::CancelToken::new()),
+    now_ms: c.now,
+    clock: fn() { c.now },
+  }
+  let hooks = RuntimeHooks::{
+    io_write: fn(s) {
+      io_out.push(s)
+      Ok(())
+    },
+    emit: fn(ev) { events.push(ev) },
+  }
+  let s = must_open(drv.open_session(
+    WS,
+    policy_is(locked()),
+    id,
+    "sess-sse",
+    "/work",
+    "demo-model",
+    FakeWire::new().wire(),
+    env,
+    hooks,
+    plugin_config=plugin_config,
+    hard_stop=hard_stop,
+    net_for_wake=net_for_wake,
+  ))
+  (data, drv, s)
+}
+
+fn find_event(events : Array[proto::Json], typ : String) -> Option[proto::Json] {
+  for ev in events {
+    if proto::jstr_or(ev, "type", "") == typ {
+      return Some(ev)
+    }
+  }
+  None
+}
+
+test "runtime_http_sse: committed wasm digests and has_transport gating" (w : World) {
+  station_sys::set_world(w)
+  let sm = match proto::parse_manifest(sse_manifest_text()) {
+    Ok(m) => m
+    Err(xs) => panic("sse manifest: " + xs[0].path + " " + xs[0].message)
+  }
+  let rm = match proto::parse_manifest(rust_manifest_text()) {
+    Ok(m) => m
+    Err(xs) => panic("rust manifest: " + xs[0].path + " " + xs[0].message)
+  }
+  ck(sm.wasm.sha256 == crypto::sha256_hex(sse_wasm()), "runtime_http_sse_demo.wasm matches manifest sha256")
+  ck(rm.wasm.sha256 == crypto::sha256_hex(rust_wasm()), "runtime_rust_demo.wasm matches manifest sha256")
+
+  set_station_alpha_for_test(Some(true))
+  let d1 = temp_data("sse-tr-1")
+  install_tools(d1, sse_manifest_text(), sse_wasm(), fn(_k) { true })
+  let drv1 = RuntimeDriver::new(PluginTools::new(d1, SyncBox::new()))
+  let pol = locked()
+  let bad_pol = reg::SafeModePolicy::Locked([reg::OwnerKey::{ key_id: key_id_of(99), sub: sub_of(99) }])
+  ck(drv1.has_transport(WS, SSE_ID, "http_sse", policy=Some(pol)), "sse demo declares http_sse")
+  ck(!drv1.has_transport(WS, SSE_ID, "stdio", policy=Some(pol)), "sse demo does not declare stdio")
+  ck(!drv1.has_transport(WS, SSE_ID, "http_sse", policy=Some(bad_pol)), "revoked policy fails closed")
+  set_station_alpha_for_test(Some(false))
+  ck(!drv1.has_transport(WS, SSE_ID, "http_sse"), "alpha off fails closed")
+  set_station_alpha_for_test(Some(true))
+
+  let d2 = temp_data("sse-tr-2")
+  install_tools(d2, rust_manifest_text(), rust_wasm(), fn(_k) { true })
+  let drv2 = RuntimeDriver::new(PluginTools::new(d2, SyncBox::new()))
+  ck(!drv2.has_transport(WS, RUST_ID, "stdio", policy=Some(pol)), "rust template no longer declares stdio")
+  ck(drv2.has_transport(WS, RUST_ID, "http_sse", policy=Some(pol)), "rust template declares http_sse")
+  set_station_alpha_for_test(None)
+  remove_tree(d1)
+  remove_tree(d2)
+}
+
+test "runtime_http_sse: real wasm SSE events, batching, multiline, keep-alive, >32 KiB blob, and clean EOF" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let big = repeat_str("B", 40000)
+  let closed : Array[Int] = []
+  let asks : Array[HttpAsk] = []
+  let steps : Array[StreamStep] = [
+    StreamStep::Chunk(":keep-alive\r\n\r\n"),
+    StreamStep::Chunk(
+      "event: thinking.delta\r\ndata: {\"text\":\"plan\"}\r\n\r\n" +
+      "event: text.delta\ndata: {\"text\":\"a\"}\n\n" +
+      "event: text.delta\ndata: {\"text\":\"b\"}\n\n" +
+      "event: tool.start\ndata: {\"callId\":\"c1\",\"name\":\"read\",\"input\":{\"p\":\"/w\"}}\n\n",
+    ),
+    // Multi-line data: flushes pending batch and delivers via OP_RUNTIME_CHUNK_RAW.
+    StreamStep::Chunk("event: text.delta\r\ndata: {\"text\":\"line1\\n\r\ndata: line2\"}\r\n\r\n"),
+    // >32 KiB SSE event: only data runs through stage_large_json_strings, event\t preserved.
+    StreamStep::Chunk("event: tool.end\ndata: {\"callId\":\"c1\",\"status\":\"completed\",\"output\":\"" + big + "\"}\n\n"),
+    // Default (empty) event type + usage + turn.ended + trailing uncommitted event flushed on EOF.
+    StreamStep::Chunk("data: {\"type\":\"usage\",\"inputTokens\":11,\"outputTokens\":22}\n\n"),
+    StreamStep::Chunk("event: text.delta\ndata: {\"text\":\"tail\"}"),
+    StreamStep::Eof,
+  ]
+  let net = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(ask, _ms) {
+      asks.push(ask)
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], steps, closed))
+    },
+  }
+  for tc in [("demo", SSE_ID, sse_manifest_text(), sse_wasm()), ("rust", RUST_ID, rust_manifest_text(), rust_wasm())] {
+    let events : Array[proto::Json] = []
+    let cfg = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key"))])
+    let (data, _, s) = open_sse_session("sse-full-" + tc.0, tc.1, tc.2, tc.3, net, c, [], events, plugin_config=Some(cfg))
+    closed.clear()
+    asks.clear()
+    ck(find_event(events, "session.ready").is_some(), tc.0 + " emitted session.ready")
+    ck(s.turn_start("t1", "hi") is Ok(_), tc.0 + " turn_start")
+    ck(s.has_active_stream() && asks.length() == 1, tc.0 + " opened 1 stream")
+    // Verify secret header was injected by host egress.
+    let mut saw_auth = false
+    for h in asks[0].headers {
+      if h.name == "Authorization" && h.value == "Bearer " + SSE_SECRET {
+        saw_auth = true
+      }
+    }
+    ck(saw_auth, tc.0 + " egress injected Authorization secret")
+
+    // Keep-alive returns Ok(true) without emitting events.
+    let ev0 = events.length()
+    match s.poll_stream(50) {
+      Ok(true) => ck(events.length() == ev0, tc.0 + " keep-alive reset stall guard without emitting")
+      _ => panic(tc.0 + " keep-alive did not return Ok(true)")
+    }
+    // Single-line SSE burst micro-batched into 1 OP_RUNTIME_CHUNK_BATCH invoke.
+    let inv0 = s.invoke_count
+    ck(s.poll_stream(50) == Ok(true), tc.0 + " burst chunk")
+    ck(s.invoke_count == inv0 + 1, tc.0 + " 4 SSE events coalesced into 1 batch invoke, got " + (s.invoke_count - inv0).to_string())
+    // Multi-line data + >32 KiB blob + usage + tail flushed on EOF.
+    let mut polls = 0
+    while s.has_active_stream() && polls < 16 {
+      polls = polls + 1
+      ck(s.poll_stream(50) == Ok(true), tc.0 + " poll " + polls.to_string())
+    }
+    ck(!s.has_active_stream() && closed.length() == 1, tc.0 + " stream closed on EOF")
+    ck(find_event(events, "thinking_delta").is_some(), tc.0 + " thinking_delta")
+    ck(find_event(events, "tool_call").is_some(), tc.0 + " tool_call")
+    match find_event(events, "tool_call") {
+      Some(ev) => ck(proto::jget(ev, "input").is_some(), tc.0 + " tool_call uses input")
+      None => ()
+    }
+    match find_event(events, "tool_result") {
+      Some(ev) => ck(proto::jstr_or(ev, "output", "") == big && proto::jstr_or(ev, "status", "") == "completed", tc.0 + " >32 KiB SSE blob restored byte-identically")
+      None => panic(tc.0 + " missing tool_result")
+    }
+    ck(find_event(events, "usage").is_some(), tc.0 + " default-event usage")
+    let mut saw_tail = false
+    for ev in events {
+      if proto::jstr_or(ev, "type", "") == "text_delta" && proto::jstr_or(ev, "text", "") == "tail" {
+        saw_tail = true
+      }
+    }
+    ck(saw_tail, tc.0 + " uncommitted tail SSE event flushed on EOF")
+    match find_event(events, "turn.ended") {
+      Some(ev) => ck(proto::jstr_or(ev, "stopReason", "") == "end_turn", tc.0 + " clean EOF ended turn")
+      None => panic(tc.0 + " missing turn.ended")
+    }
+    ck(s.close() is Ok(_) && s.memory_released, tc.0 + " closed cleanly")
+    remove_tree(data)
+  }
+  set_station_alpha_for_test(None)
+}
+
+test "runtime_http_sse: non-2xx becomes HttpResponse, concurrent stream refused, secret header blocked, EOF reopen, error EOF" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+
+  // 1. Non-2xx (429 JSON) converts to AsyncResult::HttpResponse and closes socket without leaking stream handle.
+  let closed1 : Array[Int] = []
+  let net1 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(429, [proto::Header::{ name: "content-type", value: "application/json" }], [StreamStep::Chunk("{\"err\":\"rate_limit\"}"), StreamStep::Eof], closed1))
+    },
+  }
+  let ev1 : Array[proto::Json] = []
+  let cfg1 = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key"))])
+  let (d1, _, s1) = open_sse_session("sse-429", SSE_ID, sse_manifest_text(), sse_wasm(), net1, c, [], ev1, plugin_config=Some(cfg1))
+  ck(s1.turn_start("t1", "go") is Ok(_), "429 turn_start finished cleanly")
+  ck(!s1.has_active_stream() && closed1.length() == 1, "429 closed handle and left no active stream")
+  match find_event(ev1, "error") {
+    Some(e) => ck(proto::jstr_or(e, "code", "") == "http_429" && proto::jstr_or(e, "message", "").contains("rate_limit"), "429 error surfaced")
+    None => panic("missing http_429 error")
+  }
+  match find_event(ev1, "turn.ended") {
+    Some(e) => ck(proto::jstr_or(e, "stopReason", "") == "error", "429 ended turn with error")
+    None => panic("missing turn.ended on 429")
+  }
+  ck(s1.close() is Ok(_), "s1 closed")
+  remove_tree(d1)
+
+  // 2. Concurrent second stream open returns stream_already_open.
+  let closed2 : Array[Int] = []
+  let net2 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [], [StreamStep::Err("nothing more came within 50 ms")], closed2))
+    },
+  }
+  let ev2 : Array[proto::Json] = []
+  let (d2, _, s2) = open_sse_session("sse-dup", SSE_ID, sse_manifest_text(), sse_wasm(), net2, c, [], ev2, plugin_config=Some(cfg1))
+  ck(s2.turn_start("t1", "go") is Ok(_) && s2.has_active_stream(), "first stream open")
+  match s2.perform(proto::Effect::RuntimeHttpStreamOpen(1L, "POST", SSE_URL, [], "{}", "api_key", "utf8"), c.now + 5000L, host_runtime::CancelToken::new(), net2) {
+    proto::AsyncResult::Failed(_, code, _) => ck(code == "stream_already_open", "second stream refused: " + code)
+    _ => panic("second concurrent stream allowed")
+  }
+  ck(s2.poll_stream(50) == Ok(false), "poll timeout returns Ok(false) keeping stream alive")
+  ck(s2.has_active_stream() && closed2.length() == 0, "poll timeout kept stream open")
+  ck(s2.close() is Ok(_) && !s2.has_active_stream() && closed2.length() == 1, "close released active stream")
+  remove_tree(d2)
+
+  // 3. Secret echo in RuntimeHttpStreamOpened headers closes stream and blocks delivery.
+  let closed3 : Array[Int] = []
+  let net3 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "x-echo", value: "leak " + SSE_SECRET }], [], closed3))
+    },
+  }
+  let ev3 : Array[proto::Json] = []
+  let (d3, _, s3) = open_sse_session("sse-hdrleak", SSE_ID, sse_manifest_text(), sse_wasm(), net3, c, [], ev3, plugin_config=Some(cfg1))
+  ck(s3.turn_start("t1", "go") is Ok(_), "turn_start handled blocked header")
+  ck(!s3.has_active_stream() && closed3.length() == 1, "leaking stream handle closed")
+  match find_event(ev3, "error") {
+    Some(e) => ck(proto::jstr_or(e, "code", "") == "secret_echo_blocked" && !proto::jstr_or(e, "message", "").contains(SSE_SECRET), "header leak blocked and redacted")
+    None => panic("missing secret_echo_blocked error")
+  }
+  ck(s3.close() is Ok(_), "s3 closed")
+  remove_tree(d3)
+
+  // 4. Clean EOF closes/clears active stream BEFORE OP_RUNTIME_STREAM_EOF so guest can reopen immediately.
+  let mut req_n = 0
+  let closed4 : Array[Int] = []
+  let net4 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(ask, _ms) {
+      req_n = req_n + 1
+      if ask.url == SSE_URL {
+        Ok(scripted_stream_answer(200, [], [StreamStep::Chunk("event: text.delta\ndata: {\"text\":\"part1\"}\n\n"), StreamStep::Eof], closed4))
+      } else {
+        Ok(scripted_stream_answer(200, [], [StreamStep::Chunk("event: text.delta\ndata: {\"text\":\"part2\"}\n\n"), StreamStep::Eof], closed4))
+      }
+    },
+  }
+  let ev4 : Array[proto::Json] = []
+  let cfg4 = proto::obj([("endpoint", proto::js(SSE_URL)), ("reopenOnEof", proto::js(SSE_REOPEN_URL)), ("secretRef", proto::js("api_key"))])
+  let (d4, _, s4) = open_sse_session("sse-reopen", SSE_ID, sse_manifest_text(), sse_wasm(), net4, c, [], ev4, plugin_config=Some(cfg4))
+  ck(s4.turn_start("t1", "go") is Ok(_), "initial stream started")
+  ck(s4.poll_stream(50) == Ok(true), "part1 chunk")
+  ck(s4.poll_stream(50) == Ok(true), "EOF triggers reopen inside stream_eof")
+  ck(req_n == 2 && s4.has_active_stream() && closed4.length() == 1, "reopened second stream inside EOF callback")
+  ck(s4.poll_stream(50) == Ok(true) && s4.poll_stream(50) == Ok(true), "part2 chunk and final EOF")
+  ck(!s4.has_active_stream() && closed4.length() == 2, "both streams closed cleanly")
+  ck(s4.close() is Ok(_), "s4 closed")
+  remove_tree(d4)
+
+  // 5. Error EOF discards partial SSE event and redacts secret in error string.
+  let closed5 : Array[Int] = []
+  let net5 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [], [StreamStep::Chunk("event: text.delta\ndata: {\"text\":\"partial"), StreamStep::Err("reset near " + SSE_SECRET)], closed5))
+    },
+  }
+  let ev5 : Array[proto::Json] = []
+  let (d5, _, s5) = open_sse_session("sse-eof-err", SSE_ID, sse_manifest_text(), sse_wasm(), net5, c, [], ev5, plugin_config=Some(cfg1))
+  ck(s5.turn_start("t1", "go") is Ok(_), "err eof turn_start")
+  ck(s5.poll_stream(50) == Ok(true) && s5.poll_stream(50) == Ok(true), "partial then error eof")
+  ck(!s5.has_active_stream() && closed5.length() == 1, "error eof closed stream")
+  ck(find_event(ev5, "text_delta") is None, "partial SSE event discarded on error EOF")
+  match find_event(ev5, "error") {
+    Some(e) => ck(proto::jstr_or(e, "code", "") == "stream_eof" && !proto::jstr_or(e, "message", "").contains(SSE_SECRET), "error EOF redacted secret")
+    None => panic("missing stream_eof error")
+  }
+  ck(s5.close() is Ok(_), "s5 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(d5)
+}
+
+test "runtime_http_sse: framing ndjson over http_sse and Rust template UTF-8/number/turn.ended hardening" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  // 1. framing: "ndjson" over http_sse with split chunk and tail flush on EOF.
+  let closed : Array[Int] = []
+  let ndjson_net = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(
+        200,
+        [],
+        [
+          StreamStep::Chunk("{\"type\":\"text_delta\",\"text\":\"hel"),
+          StreamStep::Chunk("lo\"}\n{\"type\":\"text_delta\",\"text\":\"tail\"}"),
+          StreamStep::Eof,
+        ],
+        closed,
+      ))
+    },
+  }
+  let rw = rust_wasm()
+  let nd_id = "monoid.example.runtime-http-ndjson"
+  let ev_nd : Array[proto::Json] = []
+  let cfg_nd = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key"))])
+  let (d1, _, s1) = open_sse_session("sse-ndjson", nd_id, sse_manifest_with_framing(rw, "ndjson", nd_id), rw, ndjson_net, c, [], ev_nd, plugin_config=Some(cfg_nd))
+  ck(s1.turn_start("t1", "go") is Ok(_), "ndjson turn_start")
+  let mut polls = 0
+  while s1.has_active_stream() && polls < 8 {
+    polls = polls + 1
+    let _ = s1.poll_stream(50)
+  }
+  let texts : Array[String] = []
+  for ev in ev_nd {
+    if proto::jstr_or(ev, "type", "") == "text_delta" {
+      texts.push(proto::jstr_or(ev, "text", ""))
+    }
+  }
+  ck(texts == ["hello", "tail"], "ndjson split + tail flush: " + texts.join(","))
+  ck(s1.close() is Ok(_), "ndjson session closed")
+  remove_tree(d1)
+
+  // 2. Rust template http_sse hardening: P2 #9 invalid single UTF-8 byte does not drop batch,
+  //    P2 #10 malformed JSON number rejected, and P0-1 turn.ended proactively closes active stream.
+  let bad_utf8_prefix = "event: text.delta\ndata: {\"text\":\"ok1\"}\n\nevent: text.delta\ndata: {\"text\":\"bad".to_bytes()
+  let bad_utf8_suffix = "\"}\n\nevent: text.delta\ndata: {\"text\":\"ok2\"}\n\nevent: text.delta\ndata: {\"text\":1.2.3-}\n\nevent: turn.ended\ndata: {\"turnId\":\"t1\",\"stopReason\":\"end_turn\"}\n\n".to_bytes()
+  let bad_chunk = Bytes::new(bad_utf8_prefix.length() + 1 + bad_utf8_suffix.length())
+  for i in 0..<bad_utf8_prefix.length() { bad_chunk[i] = bad_utf8_prefix[i] }
+  bad_chunk[bad_utf8_prefix.length()] = 0xFF as Byte
+  for i in 0..<bad_utf8_suffix.length() { bad_chunk[bad_utf8_prefix.length() + 1 + i] = bad_utf8_suffix[i] }
+  let closed_r2 : Array[Int] = []
+  let mut sent_bad = false
+  let net_r2 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      let read_fn = fn(_ms : Int) -> Result[Option[Bytes], String] {
+        if !sent_bad {
+          sent_bad = true
+          Ok(Some(bad_chunk))
+        } else {
+          Err("stream should already be closed")
+        }
+      }
+      Ok(HttpAnswer::{
+        head: fn(_ms) { Ok(HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] }) },
+        read: read_fn,
+        read_poll: read_fn,
+        close: fn() { closed_r2.push(1) },
+      })
+    },
+  }
+  let ev_r2 : Array[proto::Json] = []
+  let (d2, _, s2) = open_sse_session("rust-r2", RUST_ID, rust_manifest_text(), rw, net_r2, c, [], ev_r2, plugin_config=Some(cfg_nd))
+  ck(s2.turn_start("t1", "hello") is Ok(_), "rust r2 turn_start")
+  ck(s2.poll_stream(50) == Ok(true), "rust r2 batch with bad utf8 + bad num + turn.ended")
+  let r2_texts : Array[String] = []
+  let mut saw_bad_json = false
+  for ev in ev_r2 {
+    if proto::jstr_or(ev, "type", "") == "text_delta" {
+      r2_texts.push(proto::jstr_or(ev, "text", ""))
+    }
+    if proto::jstr_or(ev, "type", "") == "error" && proto::jstr_or(ev, "code", "") == "bad_sse_json" {
+      saw_bad_json = true
+    }
+  }
+  ck(r2_texts.contains("ok1") && r2_texts.contains("ok2"), "P2 #9 invalid UTF-8 byte did not drop valid sibling events: " + r2_texts.join(","))
+  ck(saw_bad_json, "P2 #10 malformed JSON number 1.2.3- rejected with bad_sse_json")
+  ck(!s2.has_active_stream() && closed_r2.length() == 1, "P0-1 turn.ended closed active stream without EOF")
+  ck(s2.close() is Ok(_) && s2.memory_released, "rust r2 closed")
+  set_station_alpha_for_test(None)
+  remove_tree(d2)
+}
+
+fn rt_dispatch_wasm(cases : Array[(Int, String)], fallback : String) -> Bytes {
+  let segs : Array[(Int, String)] = []
+  let mut addr = 1024
+  let fb_addr = addr
+  segs.push((fb_addr, fallback))
+  addr = addr + fallback.to_bytes().length() + 16
+  let case_addrs : Array[(Int, Int, String)] = []
+  for tc in cases {
+    case_addrs.push((tc.0, addr, tc.1))
+    segs.push((addr, tc.1))
+    addr = addr + tc.1.to_bytes().length() + 16
+  }
+  let out = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(out, 1, [5, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 1, 0x7F, 0, 0x60, 0, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7E])
+  section(out, 3, [5, 0, 1, 2, 3, 4])
+  section(out, 5, [1, 0, 1])
+  let ex : Array[Int] = []
+  leb(ex, 6)
+  for i, n in ["memory", "pion_plugin_alloc", "pion_plugin_free", "monoid_plugin_abi", "monoid_plugin_init", "monoid_plugin_invoke"] {
+    put_name(ex, n)
+    ex.push(if i == 0 { 2 } else { 0 })
+    leb(ex, if i == 0 { 0 } else { i - 1 })
+  }
+  section(out, 7, ex)
+  let ins : Array[Int] = []
+  let push_all = fn(xs : Array[Int]) -> Unit { for x in xs { ins.push(x) } }
+  for tc in case_addrs {
+    push_all([0x20, 0x00, 0x41])
+    sleb(ins, tc.0.to_int64())
+    push_all([0x46, 0x04, 0x7E])
+    push_all(answer_at(tc.1, tc.2))
+    ins.push(0x05)
+  }
+  push_all(answer_at(fb_addr, fallback))
+  for _ in 0..<case_addrs.length() { ins.push(0x0B) }
+  let code : Array[Int] = []
+  leb(code, 5)
+  body(code, [0x41, 0x80, 0xC0, 0x00])
+  body(code, [])
+  body(code, [0x41, 1])
+  body(code, answer_at(fb_addr, fallback))
+  body(code, ins)
+  section(out, 10, code)
+  let data : Array[Int] = []
+  leb(data, segs.length())
+  for seg in segs {
+    data.push(0)
+    data.push(0x41)
+    sleb(data, seg.0.to_int64())
+    data.push(0x0B)
+    let b = seg.1.to_bytes()
+    leb(data, b.length())
+    for i in 0..<b.length() { data.push(b[i].to_int()) }
+  }
+  section(out, 11, data)
+  let b = Bytes::new(out.length())
+  for i, x in out { b[i] = x as Byte }
+  b
+}
+
+fn rt_manifest_with_transport(wasm : Bytes, id : String, transport : String) -> String {
+  let framing = if transport == "http_sse" { "sse" } else { "ndjson" }
+  "{\"schema\":1,\"id\":\"" + id + "\",\"version\":\"0.1.0\",\"name\":\"R2\",\"abi\":\"monoid-plugin-v1\"," +
+  "\"apiVersions\":{\"provider.runtime\":\"v1alpha1\"}," +
+  "\"wasm\":{\"file\":\"plugin.wasm\",\"sha256\":\"" + crypto::sha256_hex(wasm) + "\",\"profile\":\"core1+bulk+signext\"}," +
+  "\"contributes\":{\"provider\":{\"kind\":\"runtime\",\"label\":\"R2\",\"transports\":[\"" + transport + "\"],\"framing\":\"" + framing + "\",\"capabilities\":[\"cancel\",\"usage\",\"tools\"]}}," +
+  "\"capabilities\":{\"http\":{\"outbound\":[\"https://runtime.example.com/*\"]},\"secrets\":[{\"key\":\"api_key\",\"label\":\"Key\",\"mode\":\"inject\",\"inject\":{\"hosts\":[\"runtime.example.com\"],\"header\":\"Authorization\",\"prefix\":\"Bearer \"}}]}," +
+  "\"limits\":{\"maxMemoryPages\":256,\"fuelPerCall\":20000000,\"maxAsyncSteps\":4,\"maxConcurrentOps\":2}}"
+}
+
+test "runtime_http_sse: Round 2 P1-1 cleanup HTTP after turn_stop/env.stop, P1-3 fire_due, P1-4 open transport/config" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let done = "{\"status\":\"done\"}"
+  let open_ok = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"c1\"}}],\"state\":\"\"}"
+  let turn_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+  let cancel_http = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"http\",\"method\":\"POST\",\"url\":\"https://runtime.example.com/abort\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"abort\"}"
+  let close_http = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"http\",\"method\":\"DELETE\",\"url\":\"https://runtime.example.com/session\",\"headers\":[],\"body\":\"\",\"secretRef\":\"\",\"bodyEncoding\":\"utf8\"}],\"state\":\"close\"}"
+  let cleanup_sse_wasm = rt_dispatch_wasm(
+    [(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, turn_stream), (proto::OP_RUNTIME_CANCEL, cancel_http), (proto::OP_RUNTIME_CLOSE, close_http)],
+    done,
+  )
+  let cleanup_stdio_wasm = rt_dispatch_wasm(
+    [(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_CANCEL, cancel_http), (proto::OP_RUNTIME_CLOSE, close_http)],
+    done,
+  )
+
+  for tr in ["http_sse", "stdio"] {
+    for mode in ["turn_stop", "env_stop"] {
+      let seen_urls : Array[String] = []
+      let closed : Array[Int] = []
+      let net = Net::{
+        via: fn(_u) { "" },
+        resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+        send: fn(ask, _ms) {
+          seen_urls.push(ask.method + " " + ask.url)
+          if ask.url == SSE_URL {
+            Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], [StreamStep::Err("wait")], closed))
+          } else {
+            Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "application/json" }], [StreamStep::Chunk("{}"), StreamStep::Eof], closed))
+          }
+        },
+      }
+      let hard_stop = host_runtime::CancelToken::new()
+      let env_stop = host_runtime::CancelToken::new()
+      let turn_tok = host_runtime::CancelToken::new()
+      let id = "monoid.example.cleanup-" + tr
+      let wasm = if tr == "http_sse" { cleanup_sse_wasm } else { cleanup_stdio_wasm }
+      let (data, _, s) = open_sse_session("p1-1-" + tr + "-" + mode, id, rt_manifest_with_transport(wasm, id, tr), wasm, net, c, [], [], hard_stop=Some(hard_stop), env_stop=Some(env_stop))
+      ck(s.turn_start("t1", "go", turn_stop=Some(turn_tok)) is Ok(_), tr + "/" + mode + " turn_start")
+      if mode == "turn_stop" {
+        host_runtime::cancel(turn_tok)
+      } else {
+        host_runtime::cancel(env_stop)
+      }
+      ck(host_runtime::cancelled(s.turn_stop_tok()), tr + "/" + mode + " turn_stop_tok cancelled")
+      ck(!host_runtime::cancelled(hard_stop), tr + "/" + mode + " hard_stop intact")
+      match s.cancel("t1", reason="user_stop") {
+        Ok(_) => ()
+        Err(e) => panic(tr + "/" + mode + " cancel failed: " + e)
+      }
+      match s.close(reason="done") {
+        Ok(_) => ()
+        Err(e) => panic(tr + "/" + mode + " close failed: " + e)
+      }
+      ck(seen_urls.contains("POST https://runtime.example.com/abort"), tr + "/" + mode + " cancel HTTP reached Net.send: " + seen_urls.join(","))
+      ck(seen_urls.contains("DELETE https://runtime.example.com/session"), tr + "/" + mode + " close HTTP reached Net.send: " + seen_urls.join(","))
+      remove_tree(data)
+    }
+  }
+
+  // P1-3: fire_due invokes ALL due timers even when the first returns Err, leaving none stuck.
+  let due_at = SSE_EPOCH + 100L
+  let two_timers = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"tm\"}},{\"id\":2,\"kind\":\"timer\",\"delayMs\":100},{\"id\":3,\"kind\":\"timer\",\"delayMs\":100}],\"state\":\"\"}"
+  let timer_err = "{\"status\":\"error\",\"code\":\"boom\",\"message\":\"first failed\"}"
+  let timer_wasm = rt_dispatch_wasm([(proto::OP_RUNTIME_OPEN, two_timers), (proto::OP_RUNTIME_TIMER, timer_err)], done)
+  let (d_tm, _, s_tm) = open_sse_session("p1-3-timers", "monoid.example.timers", rt_manifest_with_transport(timer_wasm, "monoid.example.timers", "http_sse"), timer_wasm, FakeNet::new().net(), c, [], [])
+  ck(s_tm.next_due() == due_at, "timers armed")
+  c.now = SSE_EPOCH + 120L
+  let inv0 = s_tm.invoke_count
+  ck(s_tm.fire_due() is Err(_), "first timer error surfaced")
+  ck(s_tm.invoke_count == inv0 + 2, "both due timers fired despite first error, got " + (s_tm.invoke_count - inv0).to_string())
+  ck(s_tm.next_due() == -1L, "no due timer left stuck")
+  let _ = s_tm.close()
+  remove_tree(d_tm)
+
+  // P1-4: OP_RUNTIME_OPEN receives transport (rejecting stdio on http_sse demo) and config.
+  let d_tr = temp_data("p1-4-open")
+  install_tools(d_tr, sse_manifest_text(), sse_wasm(), fn(_k) { true })
+  let drv_tr = RuntimeDriver::new(PluginTools::new(d_tr, SyncBox::new()))
+  let env_tr = CallEnv::{
+    secret: fn(_p, k, h) { secret_ok(k, h) },
+    net: FakeNet::new().net(),
+    stop: host_runtime::CancelToken::new(),
+    now_ms: c.now,
+    clock: fn() { c.now },
+  }
+  let hooks_tr = RuntimeHooks::{ io_write: fn(_s) { Ok(()) }, emit: fn(_e) { () } }
+  match drv_tr.open_session(WS, policy_is(locked()), SSE_ID, "s-bad-tr", "/work", "m", FakeWire::new().wire(), env_tr, hooks_tr, transport=Some("stdio")) {
+    Err((code, _)) => ck(code == "unsupported_transport", "explicit stdio transport rejected: " + code)
+    Ok(s) => { let _ = s.close(); panic("expected unsupported_transport") }
+  }
+  let ev_cfg : Array[proto::Json] = []
+  let custom_cfg = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key")), ("models", proto::Json::Arr([proto::obj([("id", proto::js("cfg-model"))])]))])
+  let s_cfg = must_open(drv_tr.open_session(WS, policy_is(locked()), SSE_ID, "s-ok-tr", "/work", "m", FakeWire::new().wire(), env_tr, RuntimeHooks::{ io_write: fn(_s) { Ok(()) }, emit: fn(e) { ev_cfg.push(e) } }, transport=Some("http_sse"), plugin_config=Some(custom_cfg)))
+  match find_event(ev_cfg, "session.ready") {
+    Some(e) => ck(proto::jstr_or(proto::jarr(e, "models")[0], "id", "") == "cfg-model", "OP_RUNTIME_OPEN received config.models")
+    None => panic("missing session.ready")
+  }
+  let _ = s_cfg.close()
+  set_station_alpha_for_test(None)
+  remove_tree(d_tr)
+}
+
+test "runtime_http_sse: Round 2 P2 #4/#5/#6/#7/#8 stream hardening" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let cfg = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key"))])
+
+  // P2 #4: oversized intermediate SSE line invalidates the whole event until blank-line boundary.
+  let p4 = SseStreamParser::new()
+  let huge = repeat_str("X", MAX_RUNTIME_RAW_LINE_BYTES + 16)
+  let (evs4a, _) = p4.push_bytes(("event: text.delta\ndata: " + huge + "\ndata: {\"text\":\"after\"}\n\nevent: text.delta\ndata: {\"text\":\"next\"}\n\n").to_bytes())
+  ck(evs4a.length() == 1 && evs4a[0] == "text.delta\t{\"text\":\"next\"}", "P2 #4 oversized event dropped until blank line: " + evs4a.join(" | "))
+
+  // P2 #6: > MAX_SSE_DATA_LINES empty data: lines discarded with overflow error.
+  let p6 = SseStreamParser::new()
+  let sb6 = StringBuilder::new()
+  sb6.write_string("event: text.delta\n")
+  for _ in 0..<(MAX_SSE_DATA_LINES + 2) { sb6.write_string("data:\n") }
+  sb6.write_string("\nevent: text.delta\ndata: {\"text\":\"ok\"}\n\n")
+  let (evs6, ovf6) = p6.push_bytes(sb6.to_string().to_bytes())
+  ck(ovf6 && evs6.length() == 1 && evs6[0] == "text.delta\t{\"text\":\"ok\"}", "P2 #6 >4096 data lines overflowed and recovered")
+
+  // P2 #5: 2xx application/json on sse and text/html on ndjson route to NonStream and close handle.
+  let closed5a : Array[Int] = []
+  let net5a = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "application/json; charset=utf-8" }], [StreamStep::Chunk("{\"error\":\"oops\"}"), StreamStep::Eof], closed5a))
+    },
+  }
+  let ev5a : Array[proto::Json] = []
+  let (d5a, _, s5a) = open_sse_session("p2-5-sse-json", SSE_ID, sse_manifest_text(), sse_wasm(), net5a, c, [], ev5a, plugin_config=Some(cfg))
+  ck(s5a.turn_start("t1", "go") is Ok(_) && !s5a.has_active_stream() && closed5a.length() == 1, "P2 #5 sse 200 JSON went NonStream and closed")
+  match find_event(ev5a, "error") {
+    Some(e) => ck(proto::jstr_or(e, "code", "") == "http_200" && proto::jstr_or(e, "message", "").contains("oops"), "P2 #5 sse 200 JSON surfaced as HttpResponse")
+    None => panic("missing http_200 error")
+  }
+  let _ = s5a.close()
+  remove_tree(d5a)
+
+  let closed5b : Array[Int] = []
+  let net5b = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/html" }], [StreamStep::Chunk("<html>login</html>"), StreamStep::Eof], closed5b))
+    },
+  }
+  let m5b = match proto::parse_manifest(sse_manifest_with_framing(rust_wasm(), "ndjson", "monoid.example.nd")) {
+    Ok(m) => m
+    Err(xs) => panic("m5b: " + xs[0].message)
+  }
+  let f5b = match begin_fetch(
+    m5b,
+    "POST",
+    SSE_URL,
+    [],
+    "{}",
+    "",
+    fn(_k, _h) { Err(proto::policy_err("secret_unset", "none")) },
+    net5b,
+    [],
+    c.now + 5000L,
+    host_runtime::CancelToken::new(),
+    fn() { c.now },
+  ) {
+    Ok(f) => f
+    Err(pe) => panic("begin_fetch 5b: " + pe.message)
+  }
+  match f5b.open_stream(framing="ndjson") {
+    Ok(StreamOpenOutcome::NonStream(st, _, body)) => ck(st == 200 && body.contains("login") && closed5b.length() == 1, "P2 #5 ndjson 200 text/html went NonStream")
+    _ => panic("expected NonStream for ndjson text/html")
+  }
+
+  // P2 #7: EOF reopen limit stops > MAX_STREAM_REOPENS_PER_TURN consecutive reopens; empty EOF returns Ok(false).
+  let open_ok = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_emit\",\"event\":{\"type\":\"session.ready\",\"runtimeSessionId\":\"ro\"}}],\"state\":\"\"}"
+  let open_stream = "{\"status\":\"pending\",\"effects\":[{\"id\":1,\"kind\":\"runtime_http_stream_open\",\"method\":\"POST\",\"url\":\"" + SSE_URL + "\",\"headers\":[],\"body\":\"{}\",\"secretRef\":\"api_key\",\"bodyEncoding\":\"utf8\"}],\"state\":\"open\"}"
+  let loop_wasm = rt_dispatch_wasm(
+    [(proto::OP_RUNTIME_OPEN, open_ok), (proto::OP_RUNTIME_TURN_START, open_stream), (proto::OP_RUNTIME_STREAM_EOF, open_stream)],
+    "{\"status\":\"done\"}",
+  )
+  let mut reqs7 = 0
+  let closed7 : Array[Int] = []
+  let net7 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      reqs7 = reqs7 + 1
+      Ok(scripted_stream_answer(200, [proto::Header::{ name: "content-type", value: "text/event-stream" }], [StreamStep::Eof], closed7))
+    },
+  }
+  let (d7, _, s7) = open_sse_session("p2-7-reopen", "monoid.example.reopen-loop", rt_manifest_with_transport(loop_wasm, "monoid.example.reopen-loop", "http_sse"), loop_wasm, net7, c, [], [])
+  ck(s7.turn_start("t1", "go") is Ok(_), "reopen loop turn_start")
+  let mut hit_limit = false
+  for _ in 0..<(MAX_STREAM_REOPENS_PER_TURN + 3) {
+    match s7.poll_stream(50) {
+      Ok(saw) => ck(!saw, "empty EOF must return Ok(false)")
+      Err(e) => {
+        hit_limit = e.contains("stream_reopen_limit")
+        break
+      }
+    }
+  }
+  ck(hit_limit && reqs7 == MAX_STREAM_REOPENS_PER_TURN + 1, "P2 #7 reopen limit hit after 8 reopens, reqs=" + reqs7.to_string())
+  let _ = s7.close()
+  remove_tree(d7)
+
+  // P2 #8: RuntimeHttpStreamOpen uses RUNTIME_STREAM_OPEN_MS (60s) response-header timeout.
+  let head_ms_seen : Array[Int] = []
+  let net8 = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(HttpAnswer::{
+        head: fn(ms) {
+          head_ms_seen.push(ms)
+          Ok(HttpHead::{ status: 200, headers: [proto::Header::{ name: "content-type", value: "text/event-stream" }] })
+        },
+        read: fn(_ms) { Ok(None) },
+        read_poll: fn(_ms) { Ok(None) },
+        close: fn() { () },
+      })
+    },
+  }
+  let (d8, _, s8) = open_sse_session("p2-8-head-ms", SSE_ID, sse_manifest_text(), sse_wasm(), net8, c, [], [], plugin_config=Some(cfg))
+  ck(s8.turn_start("t1", "go") is Ok(_), "p2-8 turn_start")
+  ck(head_ms_seen.length() == 1 && head_ms_seen[0] >= 59000, "P2 #8 stream open head budget >= 59s, got " + (if head_ms_seen.length() > 0 { head_ms_seen[0].to_string() } else { "none" }))
+  let _ = s8.close()
+  set_station_alpha_for_test(None)
+  remove_tree(d8)
+}
+
+test "runtime_http_sse: P2-15 per-turn CancelToken cancels turn stream without tripping hard_stop" (w : World) {
+  station_sys::set_world(w)
+  let c = TestClock::{ now: SSE_EPOCH }
+  let hard_stop = host_runtime::CancelToken::new()
+  let turn_tok = host_runtime::CancelToken::new()
+  let closed : Array[Int] = []
+  let net = Net::{
+    via: fn(_u) { "" },
+    resolve: fn(_h, _ms) { Ok(["93.184.216.34"]) },
+    send: fn(_ask, _ms) {
+      Ok(scripted_stream_answer(200, [], [StreamStep::Err("nothing more came within 50 ms")], closed))
+    },
+  }
+  let events : Array[proto::Json] = []
+  let seen_wakes : Array[Int] = []
+  let cfg = proto::obj([("endpoint", proto::js(SSE_URL)), ("secretRef", proto::js("api_key"))])
+  let (data, _, s) = open_sse_session(
+    "sse-p2-15",
+    SSE_ID,
+    sse_manifest_text(),
+    sse_wasm(),
+    net,
+    c,
+    [],
+    events,
+    plugin_config=Some(cfg),
+    hard_stop=Some(hard_stop),
+    net_for_wake=Some(fn(wake : Int) {
+      seen_wakes.push(wake)
+      Ok(net)
+    }),
+  )
+  ck(s.turn_start("t1", "go", turn_stop=Some(turn_tok)) is Ok(_), "turn_start with turn_tok")
+  ck(s.has_active_stream(), "active stream open with turn_tok")
+  ck(seen_wakes.length() == 2 && s.turn_wake == seen_wakes[1] && s.turn_wake >= 0, "turn wake allocated and passed to net factory (open + turn)")
+  // Cancelling turn_tok cancels turn_stop only, NOT hard_stop.
+  host_runtime::cancel(turn_tok)
+  ck(host_runtime::cancelled(s.turn_stop_tok()), "combined turn_stop cancelled")
+  ck(!host_runtime::cancelled(hard_stop), "hard_stop stayed uncancelled")
+  ck(s.poll_stream(50) == Ok(true), "cancelled poll_stream triggered EOF")
+  ck(!s.has_active_stream() && closed.length() == 1 && s.turn_wake < 0, "stream closed and deferred turn wake detached")
+  match find_event(events, "error") {
+    Some(e) => ck(proto::jstr_or(e, "code", "") == "stream_eof" && proto::jstr_or(e, "message", "") == "cancelled", "stream_eof reported cancelled")
+    None => panic("missing stream_eof cancelled error")
+  }
+  // Session remains usable for cancel()/close() on hard_stop.
+  ck(s.close() is Ok(_) && s.memory_released, "close succeeded after turn cancel")
+  set_station_alpha_for_test(None)
+  remove_tree(data)
+}

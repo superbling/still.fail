@@ -41,8 +41,15 @@ fn ta_chat() -> TaChat {
   TaChat::{ fake, db, md: store::MdStore::new(db, TA_ST), memo: ChatMessages::new() }
 }
 
-/// The chat with `agents` known of it, and `joined` in it, one after another (those agents, where it says none).
-fn TaChat::shown(self : TaChat, agents : Array[String], said : Array[(Int, base_codec::Json)], joined : Array[String] = []) -> core_bus::TypedChatView {
+/// The chat with `agents` known of it, and `joined` in it, one after another (those agents, where it says none); `kept`,
+/// the numbers they go by, as its station says them once one of them was deleted for good (`agentNumbers`).
+fn TaChat::shown(
+  self : TaChat,
+  agents : Array[String],
+  said : Array[(Int, base_codec::Json)],
+  joined : Array[String] = [],
+  kept : String = "",
+) -> core_bus::TypedChatView {
   let row = "{\"id\":\"c\",\"thread\":42,\"agents\":[" + agents.join(",") + "]}"
   let meta = parse_json_or_null(row)
   let keys : Array[String] = []
@@ -53,6 +60,8 @@ fn TaChat::shown(self : TaChat, agents : Array[String], said : Array[(Int, base_
   }
   let members : Array[base_codec::Json] = []
   for key in keys { members.push(base_codec::json_obj([("session", base_codec::json_str(key))])) }
+  let thread : Array[(String, base_codec::Json)] = [("title", base_codec::json_str("T")), ("sessions", base_codec::json_arr(members))]
+  if kept != "" { thread.push(("agentNumbers", parse_json_or_null(kept))) }
   self.fake.threads.set(TA_ST + ":42", FakeThreadRow::{
     id: 42,
     last: Some(said.length()),
@@ -62,7 +71,7 @@ fn TaChat::shown(self : TaChat, agents : Array[String], said : Array[(Int, base_
     created_at: 1L,
     surface: Some("chat"),
     first_member: None,
-    json: base_codec::json_stringify(base_codec::json_obj([("title", base_codec::json_str("T")), ("sessions", base_codec::json_arr(members))])),
+    json: base_codec::json_stringify(base_codec::json_obj(thread)),
   })
   self.fake.chats.clear()
   self.fake.chats.push(FakeChatEntry::{ station: TA_ST, archived: 0, id: "c", ord: 0.0, thread: Some(42), session: None, pinned_at: None, last_active: 1L, unread: None, mine: 1, hidden: 0, led: 0, watched: 0, json: row })
@@ -87,7 +96,7 @@ fn ta_heads(view : core_bus::TypedChatView) -> String {
 }
 
 test "an agent's number is its place among all who joined, shown while another runs its model" {
-  let shown = fn(joined : Array[String], running : Array[(String, String)]) -> String {
+  let shown = fn(joined : Array[(String, Int)], running : Array[(String, String)]) -> String {
     let names = AgentNames::of(joined, running)
     let out : Array[String] = []
     for a in running { out.push(agent_told(names, a.0, a.1, a.1)) }
@@ -95,9 +104,9 @@ test "an agent's number is its place among all who joined, shown while another r
   }
   ta_is(shown([], []) + shown([], [("a", "X")]) + shown([], [("a", "X"), ("b", "Y")]), "XX Y", "no other runs it: none")
   ta_is(shown([], [("a", "X"), ("b", "Y"), ("c", "X"), ("d", "X")]), "X #1 Y X #3 X #4", "as they joined, whatever they run")
-  ta_is(shown(["gone", "a", "b"], [("a", "X"), ("b", "X")]), "X #2 X #3", "one nothing is known of keeps its place")
-  ta_is(shown(["a", "b", "c"], [("c", "X"), ("a", "X")]), "X #3 X #1", "in whatever order they are listed")
-  ta_is(shown(["a"], [("new", "X"), ("a", "X")]), "X #2 X #1", "one not among those who joined comes after them")
+  ta_is(shown([("gone", 1), ("a", 2), ("b", 3)], [("a", "X"), ("b", "X")]), "X #2 X #3", "one nothing is known of keeps its place")
+  ta_is(shown([("a", 1), ("b", 2), ("c", 3)], [("c", "X"), ("a", "X")]), "X #3 X #1", "in whatever order they are listed")
+  ta_is(shown([("a", 4)], [("new", "X"), ("a", "X")]), "X #5 X #4", "one not among those who joined comes after them")
   // (one agent listed twice is one)
   ta_is(shown([], [("a", "X"), ("a", "X")]) + ", " + shown([], [("a", "X"), ("b", "X"), ("a", "X")]), "X X, X #1 X #2 X #1", "one agent is itself")
 }
@@ -120,11 +129,51 @@ test "an agent keeps its number as efforts and models change, over what it said 
   let opus = chat.shown([ta_agent("one"), three, ta_agent("two", model="claude-opus-5-6")], said)
   ta_is(ta_names(opus), "one=GPT-6.3 Astra · high, three=Opus 5.6 · high #2/2, two=Opus 5.6 · high #3/3", "another model")
   ta_must(ta_heads(opus).starts_with("GPT-6.3 Astra · high, GPT-6.3 Astra · high #3, GPT-6.3 Astra · low #3, "), "its own still: " + ta_heads(opus))
-  // (and another agent's change alone tells it from that one, or no more)
+  // (one that goes by a number goes by it in what it said before too, whoever runs that model now)
   let none = chat.shown([ta_agent("one", model="claude-sonnet-5-6"), three, ta_agent("two", model="claude-opus-5-6")], said)
-  ta_must(ta_heads(none).starts_with("GPT-6.3 Astra · high, GPT-6.3 Astra · high, GPT-6.3 Astra · low, "), "nobody runs it now: " + ta_heads(none))
+  ta_is(ta_names(none), "one=Sonnet 5.6 · high, three=Opus 5.6 · high #2/2, two=Opus 5.6 · high #3/3", "one on a model of its own")
+  ta_must(ta_heads(none).starts_with("GPT-6.3 Astra · high, GPT-6.3 Astra · high #3, GPT-6.3 Astra · low #3, "), "nobody runs it now: " + ta_heads(none))
   let again = chat.shown([ta_agent("one"), three, ta_agent("two", model="claude-opus-5-6")], said)
   ta_is(ta_heads(again), ta_heads(opus), "told apart again")
+}
+
+test "two agents changed to one model together are still told apart in what they said before" {
+  let chat = ta_chat()
+  let said = [ta_said(1, "one"), ta_said(2, "two"), ta_said(3, "one", effort="low")]
+  let heads = "GPT-6.3 Astra · high #1, GPT-6.3 Astra · high #2, GPT-6.3 Astra · low #1"
+  ta_is(ta_heads(chat.shown([ta_agent("one"), ta_agent("two")], said)), heads, "on the one they had")
+  let view = chat.shown([ta_agent("one", model="claude-opus-5-6"), ta_agent("two", model="claude-opus-5-6", effort="max")], said)
+  ta_is(ta_names(view), "one=Opus 5.6 · high #1/1, two=Opus 5.6 · max #2/2", "on another")
+  ta_is(ta_heads(view), heads, "as they were")
+}
+
+test "an agent keeps its number as another of its chat is deleted for good" {
+  let chat = ta_chat()
+  let said = [ta_said(1, "one"), ta_said(2, "gone"), ta_said(3, "two")]
+  let heads = "GPT-6.3 Astra · high #1, GPT-6.3 Astra · high #2, GPT-6.3 Astra · high #3"
+  let all = chat.shown([ta_agent("one"), ta_agent("gone"), ta_agent("two")], said)
+  ta_is(ta_names(all), "one=GPT-6.3 Astra · high #1/1, gone=GPT-6.3 Astra · high #2/2, two=GPT-6.3 Astra · high #3/3", "the three of them")
+  ta_is(ta_heads(all), heads, "what each said")
+  let kept = "{\"one\":1,\"gone\":2,\"two\":3}"
+  let left = chat.shown([ta_agent("one"), ta_agent("two")], said, kept~)
+  ta_is(ta_names(left), "one=GPT-6.3 Astra · high #1/1, two=GPT-6.3 Astra · high #3/3", "one deleted")
+  ta_is(ta_heads(left), heads, "and what it said is still its own")
+  // (one that joins after comes after them all, and one that comes back is who it was)
+  let more = chat.shown([ta_agent("one"), ta_agent("two"), ta_agent("new")], said, kept~)
+  ta_is(ta_names(more), "one=GPT-6.3 Astra · high #1/1, two=GPT-6.3 Astra · high #3/3, new=GPT-6.3 Astra · high #4/4", "one more")
+  let back = chat.shown([ta_agent("one"), ta_agent("two"), ta_agent("gone")], said, kept~)
+  ta_is(ta_names(back), "one=GPT-6.3 Astra · high #1/1, two=GPT-6.3 Astra · high #3/3, gone=GPT-6.3 Astra · high #2/2", "back")
+  // (alone, its own number is not shown, but in what others said it is told from them)
+  let alone = chat.shown([ta_agent("two")], said, kept~)
+  ta_is(ta_names(alone) + "; " + ta_heads(alone), "two=GPT-6.3 Astra · high; GPT-6.3 Astra · high #1, GPT-6.3 Astra · high #2, GPT-6.3 Astra · high", "the last one")
+}
+
+test "an agent keeps its number where its chat numbers some of those deleted no more" {
+  let chat = ta_chat()
+  let said = [ta_said(1, "one"), ta_said(2, "forgotten"), ta_said(3, "gone"), ta_said(4, "two")]
+  let view = chat.shown([ta_agent("one"), ta_agent("two"), ta_agent("new")], said, kept="{\"two\":102,\"one\":3,\"gone\":101}")
+  ta_is(ta_names(view), "one=GPT-6.3 Astra · high #3/3, two=GPT-6.3 Astra · high #102/102, new=GPT-6.3 Astra · high #103/103", "each its own, whatever order they are said in")
+  ta_is(ta_heads(view), "GPT-6.3 Astra · high #3, GPT-6.3 Astra · high, GPT-6.3 Astra · high #101, GPT-6.3 Astra · high #102", "one it numbers no more goes by none, nor by another's")
 }
 
 test "an agent nothing is known of keeps its place and is told by it" {
@@ -143,13 +192,14 @@ test "an agent nothing is known of keeps its place and is told by it" {
 test "a page that draws a chat's messages itself names its agents as the chat does" {
   let chat = ta_chat()
   for of in [
-    ([ta_agent("one")], []),
-    ([ta_agent("one"), ta_agent("two", model="claude-opus-5-6")], []),
-    ([ta_agent("one"), ta_agent("two", effort="low"), ta_agent("three", model="claude-opus-5-6")], []),
-    ([ta_agent("one"), ta_agent("two")], ["gone", "one", "two"]),
+    ([ta_agent("one")], [], ""),
+    ([ta_agent("one"), ta_agent("two", model="claude-opus-5-6")], [], ""),
+    ([ta_agent("one"), ta_agent("two", effort="low"), ta_agent("three", model="claude-opus-5-6")], [], ""),
+    ([ta_agent("one"), ta_agent("two")], ["gone", "one", "two"], ""),
+    ([ta_agent("one"), ta_agent("two")], [], "{\"one\":5,\"gone\":6,\"two\":7}"),
   ] {
-    let (agents, joined) = of
-    let page = chat.shown(agents, [ta_said(1, "one")], joined=joined)
+    let (agents, joined, kept) = of
+    let page = chat.shown(agents, [ta_said(1, "one")], joined=joined, kept=kept)
     let names : Array[String] = []
     for a in page.agents.items { names.push(a.session.key + "=" + a.session.agent_text) }
     let head = match project_chat_head(chat.db, TA_ST, 42, "en", ChatReads::none()) { Some(h) => h.0; None => panic("no head") }

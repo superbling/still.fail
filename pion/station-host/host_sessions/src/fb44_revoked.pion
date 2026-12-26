@@ -57,10 +57,15 @@ fn ProfileDoor::revoke_login(
   cloud : Option[base_codec::Json],
   words : host_upkeep::Words,
   now_ms : Int64,
+  from_turn~ : Bool = true,
 ) -> Option[String] {
   let _ = self.tokens.borrowed.borrow_failed.remove(id)
   let prev_at = self.tokens.borrowed.auth_revoked.get(id).unwrap_or(0L)
   self.tokens.borrowed.auth_revoked.set(id, max_i64(prev_at, before_at))
+  if from_turn {
+    let prev_turn_at = self.tokens.borrowed.turn_auth_revoked.get(id).unwrap_or(0L)
+    self.tokens.borrowed.turn_auth_revoked.set(id, max_i64(prev_turn_at, now_ms))
+  }
   let (prev_check, _) = status_of(db, id)
   if (match prev_check { Some(c) => field(c, "state") == "login"; None => false }) {
     return None
@@ -172,7 +177,7 @@ fn ProfileDoor::apply_borrowed_recheck_said(
     let _ = self.tokens.borrowed.borrow_failed.remove(id)
     if quota_confirmed {
       let _ = self.tokens.borrowed.auth_revoked.remove(id)
-      self.login_cooldown.clear(id)
+      let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
     }
     let c_opt = match check_j { Obj(_) => Some(check_j); _ => None }
     let q_opt = if quota_confirmed { match quota_j { Obj(_) => Some(quota_j); _ => None } } else { None }
@@ -231,7 +236,7 @@ fn ProfileDoor::apply_local_recheck(
   if good {
     if quota_confirmed {
       let _ = self.tokens.borrowed.auth_revoked.remove(id)
-      self.login_cooldown.clear(id)
+      let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
     }
     let _ = keep_check_and_quota_at(db, id, Some(check_j), None, now_ms)
     return ("ok", unanswered)
@@ -243,9 +248,11 @@ fn ProfileDoor::apply_local_recheck(
 
 // Guards a local `Checked` result against un-revoking a profile that was revoked after a quota refusal
 // (`station/test/fb44-accounts-revoked.test.ts:120-128`): a plain `check=ok` alone does not undo `auth_revoked`
-// until a confirmed `ok`/`unsupported` quota reading arrives.
-fn ProfileDoor::checked_preserves_revoked(self : ProfileDoor, id : String, borrowed : Bool, next_state : String, quota_text : String, kept_revoked~ : Bool = false) -> Bool {
+// until a confirmed `ok`/`unsupported` quota reading arrives. For real-turn auth revocations (`turn_auth_revoked`),
+// routine background checks (`background=true`) never un-revoke even with `quota=ok`.
+fn ProfileDoor::checked_preserves_revoked(self : ProfileDoor, id : String, borrowed : Bool, next_state : String, quota_text : String, kept_revoked~ : Bool = false, background~ : Bool = false) -> Bool {
   if borrowed || next_state != "ok" || !(self.tokens.borrowed.auth_revoked.contains(id) || kept_revoked) { return false }
+  if background && self.tokens.borrowed.turn_auth_revoked.contains(id) { return true }
   if quota_text != "" {
     match base_codec::json_parse(quota_text) {
       Ok(q) => {
@@ -253,7 +260,10 @@ fn ProfileDoor::checked_preserves_revoked(self : ProfileDoor, id : String, borro
         let unans = prop(q, "unanswered") is Bool(true)
         if !unans && (qst == "ok" || qst == "unsupported") {
           let _ = self.tokens.borrowed.auth_revoked.remove(id)
-          self.login_cooldown.clear(id)
+          let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
+          if !background {
+            self.login_cooldown.clear(id)
+          }
           return false
         }
       }
@@ -277,17 +287,18 @@ fn ProfileDoor::apply_checked_fb44(
   cloud_opt : Option[base_codec::Json],
   words : host_upkeep::Words,
   now_ms : Int64,
+  background~ : Bool = false,
 ) -> (base_codec::Json, Bool, Bool) {
   if self.tokens.borrowed.local_recheck.get(id) == Some(ticket) {
     let _ = self.tokens.borrowed.local_recheck.remove(id)
     let (st, unans) = self.apply_local_recheck(db, id, false, text, quota_text, prof_opt, cloud_opt, words, now_ms)
     self.tokens.borrowed.lent_gate.recheck_unanswered.set(id, unans)
     let (stored_c, _) = status_of(db, id)
-    // When local recheck recovers to `ok`, still run `on_checked_transition` (clears cooldown & broadcasts `LoginUpdated`).
+    // When local recheck recovers to `ok`, still run `on_checked_transition` (broadcasts `LoginUpdated`).
     return (stored_c.unwrap_or(check), true, st != "ok")
   }
   let kept_revoked = match prev_check { Some(c) => prop(c, "codexRevoked") is Bool(true); None => false }
-  if self.checked_preserves_revoked(id, borrowed, field(check, "state"), quota_text, kept_revoked=kept_revoked) {
+  if self.checked_preserves_revoked(id, borrowed, field(check, "state"), quota_text, kept_revoked=kept_revoked, background~) {
     let kept = match prev_check {
       Some(c) if field(c, "state") == "login" => c
       _ => base_codec::json_obj([
@@ -301,13 +312,46 @@ fn ProfileDoor::apply_checked_fb44(
   (check, false, false)
 }
 
-fn ProfileDoor::sync_auth_revoked_on_quota(self : ProfileDoor, id : String, clean_quota : base_codec::Json, unanswered : Bool, signed_out : Bool) -> Unit {
+fn ProfileDoor::sync_auth_revoked_on_quota(self : ProfileDoor, id : String, clean_quota : base_codec::Json, unanswered : Bool, signed_out : Bool, background~ : Bool = false) -> Unit {
   if signed_out {
     let prev = self.tokens.borrowed.auth_revoked.get(id).unwrap_or(0L)
     self.tokens.borrowed.auth_revoked.set(id, prev)
   } else if !unanswered && field(clean_quota, "state") == "ok" {
+    if background && self.tokens.borrowed.turn_auth_revoked.contains(id) {
+      return
+    }
     let _ = self.tokens.borrowed.auth_revoked.remove(id)
-    self.login_cooldown.clear(id)
+    let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
+    if !background {
+      self.login_cooldown.clear(id)
+    }
+  }
+}
+
+// FB-279: a real turn completed without error on profile `id` (any runtime: agy, claude, codex, etc.).
+// Clears real-turn auth revocation, `auth_revoked`, and 4h login cooldown; restores `check` from `login` to `ok`.
+fn ProfileDoor::on_turn_succeeded(self : ProfileDoor, db : sql_db::Db, id : String, now_ms : Int64) -> Unit {
+  if id == "" { return }
+  let had_turn = self.tokens.borrowed.turn_auth_revoked.contains(id)
+  let had_revoked = self.tokens.borrowed.auth_revoked.contains(id)
+  let _ = self.tokens.borrowed.turn_auth_revoked.remove(id)
+  let _ = self.tokens.borrowed.auth_revoked.remove(id)
+  self.login_cooldown.clear(id)
+  if had_turn || had_revoked {
+    let (prev_check, _) = self.status_of_with_pending(db, id)
+    match prev_check {
+      Some(Obj(fs)) if field(base_codec::json_obj(fs), "state") == "login" => {
+        let kept : Array[(String, base_codec::Json)] = []
+        for kv in fs {
+          if kv.0 != "codexRevoked" { kept.push(kv) }
+        }
+        base_codec::json_obj_set(kept, "state", base_codec::json_str("ok"))
+        base_codec::json_obj_set(kept, "detail", base_codec::json_str(""))
+        base_codec::json_obj_set(kept, "checkedAt", sql_db::int64_to_json(now_ms))
+        let _ = keep_check_and_quota_at(db, id, Some(base_codec::json_obj(kept)), None, now_ms)
+      }
+      _ => ()
+    }
   }
 }
 
@@ -520,7 +564,7 @@ fn handle_open_failure_failover_outcome(
   if is_missing_or_disabled_profile_error(err) {
     let skip_mark = owner.failover.handoff_skip_preturn.get(key).unwrap_or("")
     if skip_mark == "skip" { let _ = owner.failover.handoff_skip_preturn.remove(key) }
-    let finish_local_switch = fn(updated : Map[String, base_codec::Json]) -> OpenFailoverOutcome {
+    let finish_local_switch = fn(s_opt : Option[Scope], updated : Map[String, base_codec::Json]) -> OpenFailoverOutcome {
       // Respect account concurrency caps when the rescued profile is currently full: enqueue on
       // `cap_queue` and settle the unstarted turn instead of bypassing the cap via `begin_failover`.
       let cfg = failover_disk_json(w_opt, owner.data + "/config.json").unwrap_or(base_codec::json_obj([]))
@@ -555,7 +599,7 @@ fn handle_open_failure_failover_outcome(
       }
     }
     match try_switch_missing_profile_locally(w_opt, db, owner, row, key, now_ms, tried~, allow_cross_station=true, skip_preturn=skip_mark == "skip") {
-      Some(updated) => return finish_local_switch(updated)
+      Some(updated) => return finish_local_switch(s_opt, updated)
       None => ()
     }
     let pinned = !(sql_db::row_val(row, "profile_pinned") is Num(n, _) && n == 0.0)
@@ -580,7 +624,7 @@ fn handle_open_failure_failover_outcome(
     }
     if handoff_submit_failed {
       match try_switch_missing_profile_locally(w_opt, db, owner, row, key, now_ms, tried~, allow_cross_station=false) {
-        Some(updated) => return finish_local_switch(updated)
+        Some(updated) => return finish_local_switch(s_opt, updated)
         None => ()
       }
     }

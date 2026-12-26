@@ -14,19 +14,19 @@ fn ugk_group(day : Int64, i : Int) -> KeptGroup {
 }
 
 /// Days `lo ..< hi`, day `d` with `rows(d)` groups.
-fn ugk_days(lo : Int64, hi : Int64, rows : (Int64) -> Int) -> Map[Int64, Array[KeptGroup]] {
-  let m : Map[Int64, Array[KeptGroup]] = Map::new()
+fn ugk_days(lo : Int64, hi : Int64, rows : (Int64) -> Int) -> imm_map::ImmMap[Int64, ImmArray[KeptGroup]] {
+  let m : Map[Int64, ImmArray[KeptGroup]] = Map::new()
   let mut d = lo
   while d < hi {
     let arr : Array[KeptGroup] = []
     for i in 0..<rows(d) { arr.push(ugk_group(d, i)) }
-    m.set(d, arr)
+    m.set(d, arr.to_imm())
     d = d + 1L
   }
-  m
+  imm_map::take_imm(m)
 }
 
-fn ugk_sorted(m : Map[Int64, Array[KeptGroup]]) -> Array[Int64] {
+fn ugk_sorted(m : imm_map::ImmMap[Int64, ImmArray[KeptGroup]]) -> Array[Int64] {
   let out : Array[Int64] = []
   for d in m.keys() { out.push(d) }
   out.sort()
@@ -40,18 +40,29 @@ fn ugk_kept(rows : Int, today_rows : Int, seq : Int) -> UsageKept {
     let done : Array[KeptGroup] = []
     for i in 0..<today_rows { done.push(ugk_group(99L, i)) }
     Some(KeptToday::{
-      day: 99L, done_q: 1L, done_calls: 0L, done_tokens: 0L, done_groups: done, done_slots: [], done_ids: Map::new(), done_quarters: Map::new(), done_sigs: Map::new(), done_quarter_rows: 0, cur_q: 1L, cur_calls: 0L,
-      cur_tokens: 0L, cur_valid: true, cur_groups: [ugk_group(99L, -1)],
+      day: 99L, done_q: 1L, done_calls: 0L, done_tokens: 0L, done_groups: done.to_imm(), done_slots: no_slots(), done_ids: imm_map::empty(), done_quarters: imm_map::empty(), done_sigs: imm_map::empty(), done_quarter_rows: 0, cur_q: 1L, cur_calls: 0L,
+      cur_tokens: 0L, cur_valid: true, cur_groups: [ugk_group(99L, -1)].to_imm(),
     })
   }
   let days = ugk_days(0L, 1L, fn(_d) { rows })
   let sigs : Map[Int64, (Int64, Int64)] = Map::new()
-  sigs.set(0L, day_sig(days[0L]))
+  sigs.set(0L, day_sig(days.get(0L).unwrap_or(no_groups())))
   UsageKept::{
-    gen: 0, sess_gen: 0, sig: HistSig::{ tail_q0: 0L, calls: 0L, tokens: 0L, since: None }, days: days, day_sigs: sigs,
+    gen: 0, sess_gen: 0, sig: HistSig::{ tail_q0: 0L, calls: 0L, tokens: 0L, since: None }, days: days, day_sigs: imm_map::take_imm(sigs),
     rows: rows, today: today, seq: seq,
   }
 }
+
+/// One slot, counting nothing yet.
+fn ugk_slots() -> Mutex[Array[KeptGroupSlot]] {
+  Mutex::new([KeptGroupSlot::{
+    day: "d", session: "s", thread: 0L, person: "", profile: "", runtime: "r", model: "m", fast: false,
+    count: 0, calls: 0L, input: 0L, cache_read: 0L, cache_write: 0L, cache_write_long: 0L, output: 0L,
+  }])
+}
+
+/// The first slot's count and output.
+fn ugk_first(slots : Mutex[Array[KeptGroupSlot]]) -> (Int, Int64) { slots.with_lock(fn(ss) { (ss[0].count, ss[0].output) }) }
 
 fn ugk_total(m : Map[String, UsageKept]) -> Int {
   let mut n = 0
@@ -63,7 +74,7 @@ test "usage_groups_cache: within the bounds the days are kept as they are" {
   let days = ugk_days(10L, 41L, fn(d) { (d % 3L).to_int() + 1 })
   let (kept, rows) = trim_kept_days(days, 366, 100)
   ugk_assert(kept.length() == 31 && rows == 62, "as they are: " + rows.to_string())
-  let (none, n0) = trim_kept_days(Map::new(), 366, 100)
+  let (none, n0) = trim_kept_days(imm_map::empty(), 366, 100)
   ugk_assert(none.length() == 0 && n0 == 0, "none")
 }
 
@@ -74,8 +85,9 @@ test "usage_groups_cache: past the most groups the newest days stay and a day la
   let order = ugk_sorted(kept)
   ugk_assert(kept.length() == 30 && rows == 300 && order[0] == 101L && order[29] == 130L, "the newest 30 days")
   // A day later (day 131 read): the oldest kept goes, the rest stay.
-  kept.set(131L, ugk_days(131L, 132L, fn(_d) { 10 })[131L])
-  let (next, rows2) = trim_kept_days(kept, 366, 300)
+  let more = kept.to_map()
+  more.set(131L, ugk_days(131L, 132L, fn(_d) { 10 }).get(131L).unwrap_or(no_groups()))
+  let (next, rows2) = trim_kept_days(imm_map::take_imm(more), 366, 300)
   let order2 = ugk_sorted(next)
   ugk_assert(next.length() == 30 && rows2 == 300 && order2[0] == 102L && order2[29] == 131L, "the oldest alone goes")
   // A suffix ends at the first day that does not fit: never a gap past it.
@@ -132,51 +144,45 @@ test "usage_groups_cache: past the most entries the oldest goes, a key put again
 }
 
 test "usage_groups_cache: quarter deltas preserve zero rows and drop deleted groups" {
-  let slots = [KeptGroupSlot::{
-    day: "d", session: "s", thread: 0L, person: "", profile: "", runtime: "r", model: "m", fast: false,
-    count: 0, calls: 0L, input: 0L, cache_read: 0L, cache_write: 0L, cache_write_long: 0L, output: 0L,
-  }]
+  let slots = ugk_slots()
   let both = empty_quarter_rows()
   add_quarter_row(both, slots, 0, 1L, 2L, 3L, 4L, 5L, 6L)
   add_quarter_row(both, slots, 0, 6L, 5L, 4L, 3L, 2L, 1L)
   let zero = empty_quarter_rows()
   add_quarter_row(zero, slots, 0, 0L, 0L, 0L, 0L, 0L, 0L)
-  ugk_assert(slots[0].count == 3 && day_sig(slot_groups(slots)) == (7L, 35L), "two scopes")
-  subtract_quarter(both, slots)
+  ugk_assert(ugk_first(slots).0 == 3 && day_sig(slot_groups(slots)) == (7L, 35L), "two scopes")
+  subtract_quarter(both.kept(), slots)
   let g = slot_groups(slots)
   ugk_assert(g.length() == 1 && g[0].calls == 0L && g[0].input == 0L && g[0].cache_read == 0L && g[0].cache_write == 0L && g[0].cache_write_long == 0L && g[0].output == 0L, "zero row")
-  subtract_quarter(zero, slots)
+  subtract_quarter(zero.kept(), slots)
   ugk_assert(slot_groups(slots).length() == 0, "last row removed")
   add_quarter_row(empty_quarter_rows(), slots, 0, 1L, 2L, 3L, 4L, 5L, 6L)
   ugk_assert(slot_groups(slots)[0].output == 6L, "slot reused")
 }
 
 test "usage_groups_cache: rollback excludes the new current quarter and coalesced spans" {
-  let slots = [KeptGroupSlot::{
-    day: "d", session: "s", thread: 0L, person: "", profile: "", runtime: "r", model: "m", fast: false,
-    count: 0, calls: 0L, input: 0L, cache_read: 0L, cache_write: 0L, cache_write_long: 0L, output: 0L,
-  }]
-  let src : Map[Int64, QuarterRows] = Map::new()
-  let old : Map[Int64, (Int64, Int64)] = Map::new()
+  let slots = ugk_slots()
+  let src : Map[Int64, KeptQuarter] = Map::new()
+  let old_draft : Map[Int64, (Int64, Int64)] = Map::new()
   let sigs : Map[Int64, (Int64, Int64)] = Map::new()
   for q in [1L, 2L, 3L, 4L] {
     let r = empty_quarter_rows()
     add_quarter_row(r, slots, 0, 1L, 0L, 0L, 0L, 0L, q)
-    src.set(q, r)
-    old.set(q, (1L, q))
+    src.set(q, r.kept())
+    old_draft.set(q, (1L, q))
     if q < 4L { sigs.set(q, (1L, q)) }
   }
+  let old = imm_map::take_imm(old_draft)
   let td = KeptToday::{
     day: 0L, done_q: 5L, done_calls: 4L, done_tokens: 10L, done_groups: slot_groups(slots),
-    done_slots: slots, done_ids: Map::new(), done_quarters: src, done_sigs: old, done_quarter_rows: 4,
-    cur_q: 5L, cur_calls: 0L, cur_tokens: 0L, cur_valid: false, cur_groups: [],
+    done_slots: slots, done_ids: imm_map::empty(), done_quarters: imm_map::take_imm(src), done_sigs: old, done_quarter_rows: 4,
+    cur_q: 5L, cur_calls: 0L, cur_tokens: 0L, cur_valid: false, cur_groups: no_groups(),
   }
-  let dst : Map[Int64, QuarterRows] = Map::new()
-  let next : Array[KeptGroupSlot] = []
-  copy_kept_quarters(td, [(2L, 3L)], next, Map::new(), dst, sigs)
+  let dst : Map[Int64, KeptQuarter] = Map::new()
+  let next = copy_kept_quarters(td, [(2L, 3L)], Map::new(), dst, sigs)
   ugk_assert(dst.length() == 2 && dst.contains(1L) && dst.contains(3L) && sigs.length() == 2, "half-open copy")
-  ugk_assert(next[0].count == 2 && next[0].output == 4L, "removed rollbacks and overlaps")
-  ugk_assert(slots[0].count == 4 && slots[0].output == 10L && old.length() == 4, "unchanged source")
+  ugk_assert(ugk_first(next) == (2, 4L), "removed rollbacks and overlaps")
+  ugk_assert(ugk_first(slots) == (4, 10L) && old.length() == 4, "unchanged source")
   let min = -9223372036854775807L - 1L
   ugk_assert(usage_row_id(None, "a", "", "", "", "", false, min) == "1:a0:0:0:0:0-9223372036854775808", "minimum thread")
 }

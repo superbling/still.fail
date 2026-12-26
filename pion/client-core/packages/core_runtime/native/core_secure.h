@@ -209,6 +209,9 @@ static char *cs_str(const char *p, int64_t n) {
 
 // The answer to call `id` made under `gen`: `error`, else `json` (and `bytes`, where `has_bytes`). The core's thread is
 // woken to take it.
+#ifdef PION_CORE_APP_CALLS_TEST
+static void (*cs_test_on_dropped)(void);
+#endif
 static void cs_answer(uint64_t gen, int64_t id, const char *json, const char *error, const uint8_t *bytes, size_t blen, int has_bytes) {
   const char *text = error ? error : (json ? json : "{}");
   size_t tn = strlen(text);
@@ -233,6 +236,9 @@ static void cs_answer(uint64_t gen, int64_t id, const char *json, const char *er
   if (!live) {
     cs_wipe(f->data, f->len);
     free(f);
+#ifdef PION_CORE_APP_CALLS_TEST
+    if (cs_test_on_dropped) cs_test_on_dropped();
+#endif
     return;
   }
   mb_core_wake();

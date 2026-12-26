@@ -46,9 +46,9 @@ struct Borrowing {
   // Async share events from Sharing actor (BorrowUnavailable, HostRecovered, HostStatusAsk), non-blocking.
   share_events : host_upkeep::ShareEventQueue
   // Borrowed Copilot leases in flight, by lend_key(profile, ws).
-  copilot_asking : Map[String,Channel[Result[host_upkeep::CopilotLease,String]]]
+  copilot_asking : Map[String,host_runtime::WaitChan[Result[host_upkeep::CopilotLease,String]]]
   // Borrowed concurrency slot claims in flight / ready / held / capped, by session key.
-  slot_asking : Map[String,(String,Channel[Result[String,String]])]
+  slot_asking : Map[String,(String,host_runtime::WaitChan[Result[String,String]])]
   slot_ready : Map[String,(String,Result[String,String])]
   slot_held : Map[String,String]
   slot_capped : Map[String,SlotDenial]
@@ -127,7 +127,7 @@ fn Borrowing::waits(self : Borrowing, w : World, owner : TurnOwner, profile : St
   if runtime == "copilot" {
     if self.copilot_asking.contains(key) { return true }
     let share = match self.share { Some(sh) => sh; None => { self.lent.set(key,Err("this station borrows no logins")); return false } }
-    let ch : Channel[Result[host_upkeep::CopilotLease,String]] = Channel::new(1)
+    let ch : host_runtime::WaitChan[Result[host_upkeep::CopilotLease,String]] = host_runtime::WaitChan::new(1)
     self.copilot_asking.set(key,ch)
     if !share.send(host_upkeep::ShareMsg::CopilotLease(profile,"",ch)) {
       let _ = self.copilot_asking.remove(key)
@@ -181,7 +181,7 @@ fn Borrowing::waits_slot_at(self : Borrowing, session : String, profile : String
   // (asked of another account's lender, or given there: no turn begins on that one now)
   if self.slot_asking.contains(session) || self.slot_ready.contains(session) { self.release_slot(session) }
   let share = match self.share { Some(sh) => sh; None => return false }
-  let ch : Channel[Result[String,String]] = Channel::new(1)
+  let ch : host_runtime::WaitChan[Result[String,String]] = host_runtime::WaitChan::new(1)
   self.slot_asking.set(session,(profile,ch))
   if !share.send(host_upkeep::ShareMsg::SlotClaim(profile,session,ws,force,ch,group)) {
     let _ = self.slot_asking.remove(session)
@@ -683,7 +683,7 @@ fn spawn_claude_lend_renewal(
   share : Option[host_upkeep::ShareHandle],
   out : Option[Channel[(String, String)]],
 ) -> Unit {
-  spawn(s, fn() -> Unit { host_upkeep::sessions_thread("claude_lend_renewal", fn() -> Unit {
+  spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "claude_lend_renewal", fn(s : Scope) -> Unit {
     let why = match claude_oauth_token_detailed(w, stop, claude_url, cred_dir, is_machine, rejected, "", data=data, margin=CLAUDE_LEND_RENEW_MARGIN_MS, profile_id=profile) {
       Ok(_) => ""
       Err(RenewRefused(_, msg)) => "the host's login has expired: " + msg
@@ -722,7 +722,7 @@ fn Borrowing::renew(self : Borrowing, w : World, s : Scope, data : String, owner
             if !serving {
               let stop = owner.stop
               let vibe_home = vibe_lend_profile_home(data, profile)
-              spawn(s,fn() -> Unit { host_upkeep::sessions_thread("codex_lend_renewal", fn() -> Unit {
+              spawn(s,fn() -> Unit { host_upkeep::sessions_thread(s, "codex_lend_renewal", fn(s : Scope) -> Unit {
                 let why = match vibe_home { Some(vh) => vibe_oauth_renew(w,stop,data,vh,profile_id=profile); None => renew_unhosted_codex(w,stop,data,profile) }
                 let _ = share.send(host_upkeep::ShareMsg::Renewed(profile,why))
               }) })

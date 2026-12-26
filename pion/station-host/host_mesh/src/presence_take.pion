@@ -23,12 +23,13 @@ fn PlaneInbox::burst_next(self : PlaneInbox) -> Result[Option[PlaneMessage], Uni
 }
 
 // `first` and what is ready after it, up to `PLANE_BURST` messages, each handed to `take` (true where it looked at
-// the mesh files itself); stopped by a stop, a probe's wake (the round looks at the disk for it) or the inbox
+// the mesh files itself; given `proc_scope`, which a tool's process starts in); stopped by a stop, a probe's wake (the round looks at the disk for it) or the inbox
 // closing, never waiting for more. Says how it ended and whether a message looked at the disk.
 fn take_burst(
   first : Result[Option[PlaneMessage], Unit],
   ready : () -> Result[Option[PlaneMessage], Unit],
-  take : (PlaneMessage) -> Bool,
+  take : (Option[Scope], PlaneMessage) -> Bool,
+  proc_scope : Option[Scope] = None,
 ) -> (BurstEnd, Bool) {
   let mut next = first
   let mut taken = 0
@@ -39,7 +40,7 @@ fn take_burst(
       Ok(Some(Stop(done))) => return (BurstEnd::BurstStopped(done), looked)
       Ok(Some(ProbeWake)) => return (BurstEnd::ProbeWoke, looked)
       Err(_) => return (BurstEnd::Drained, looked)
-      Ok(Some(msg)) => if take(msg) { looked = true }
+      Ok(Some(msg)) => if take(proc_scope, msg) { looked = true }
     }
     taken += 1
     // (nothing is taken off the inbox past the burst: it would be lost)
@@ -51,7 +52,7 @@ fn take_burst(
 
 // One message the plane was sent (all but a stop, a probe's wake and the inbox closing, which the loop takes): true
 // where it looked at the mesh files itself (`ReloadCloud`), so the round need not again.
-fn Plane::take_message(self : Plane, w : World, store : station_cloud::CloudStore, msg : PlaneMessage, now : Int64, secs : Int64) -> Bool {
+fn Plane::take_message(self : Plane, w : World, store : station_cloud::CloudStore, msg : PlaneMessage, now : Int64, secs : Int64, proc_scope : Option[Scope] = None) -> Bool {
   let p = self
   match msg {
     Stop(_) | ProbeWake => ()
@@ -59,7 +60,7 @@ fn Plane::take_message(self : Plane, w : World, store : station_cloud::CloudStor
       let d=host_shim::ShellDone::{id:id,error:error,json:json,bytes:match raw { Some(b) => Some(b.to_bytes()); None => None }}
       let at=clock_monotonic_us()/1000L
       let wall=clock_now_ms(w)/1000L
-      if !p.hub_completed(d,at,wall) && !p.front_completed(d) { p.dispatch_shell_done(w,d,at,wall) }
+      if !p.hub_completed(d,at,wall) && !p.front_completed(d) { p.dispatch_shell_done(w,d,at,wall,proc_scope=proc_scope) }
     }
     List(ws,name,reply) => p.lookup(ws,name,reply,clock_monotonic_us()/1000L,clock_now_ms(w)/1000L)
     Ask(ws,peer,request,bytes,allow_rig,reply) => p.ask(ws,peer,decoded(request),match bytes { Some(b) => Some(b.to_bytes()); None => None },None,reply,clock_monotonic_us()/1000L,clock_now_ms(w)/1000L,allow_rig=allow_rig)
@@ -191,7 +192,7 @@ fn Plane::take_message(self : Plane, w : World, store : station_cloud::CloudStor
               came: MemberCame::now("local"),
             }
             if queue.put(MemberNote::Asked(ask)) {
-              if wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+              if wake != 0L { unsafe { sth_push_sys(wake, ptr_null(), 0L) } }
             } else {
               let _ = p.members.tool_asks.remove(token)
               let _ = reply.send((503, "{\"error\":\"the station is stopping\"}"))

@@ -1,0 +1,120 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "station_store"
+import "station_sys"
+
+// What a workspace's Garden is sent for a suggestion, by all it received: the chat only after its word, given that moment,
+// that its owner has suggestions on.
+
+let SAF_ON : String = "{\"model\":\"example/small\",\"updated_at\":\"2026-01-01T00:00:00Z\"}"
+
+// What happens as Garden's word is waited for.
+enum SafMeanwhile { Nothing; Connected(String, String); MemberOff }
+
+fn saf_member_off(db : sql_db::Db) -> Unit {
+  match db.exec("UPDATE reply_suggest_prefs SET json='{\"enabled\":false,\"rev\":2,\"at\":2,\"told\":true}'") { Ok(_) => (); Err(e) => panic(e.message) }
+}
+
+struct SafGarden {
+  lfd : Int
+  origin : String
+  // The station's data directory, whose workspace it is connected to.
+  dir : String
+  // What it answers the next reading of its setting with (a status line, "" to hang up unanswered, and a body), what
+  // happens before it does, and every request it received.
+  says : Mutex[(String, String)]
+  next : Mutex[SafMeanwhile]
+  got : Mutex[Array[String]]
+}
+
+// Connects the workspace to a Garden workspace by its slug and a token: "" to let go of it.
+fn SafGarden::connect(self : SafGarden, slug : String, token : String) -> Unit {
+  let garden = if slug == "" { "" } else { ",\"garden\":{\"origin\":\"" + self.origin + "\",\"tenant_slug\":\"" + slug + "\",\"handle\":\"bot\",\"token\":\"" + token + "\"}" }
+  let text = "{\"origin\":\"https://cloud.example.com\",\"station\":\"station-a\",\"workspace\":\"w1\"" + garden + "}"
+  if !station_sys::mkdir_p(self.dir + "/mesh") || !station_sys::write_file_mode(self.dir + "/mesh/cloud.json", text.to_bytes(), 384) { panic("cloud.json") }
+}
+
+fn SafGarden::serve(self : SafGarden, w : World) -> Unit {
+  while true {
+    let peer = tcp_accept(w, self.lfd)
+    if peer < 0 { panic("accept") }
+    let raw = tt_read_http_req(w, peer)
+    if raw.starts_with("GET /over ") {
+      let _ = tcp_write(w, peer, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      tcp_close(w, peer)
+      return
+    }
+    self.got.with_lock(fn(xs) { xs.push(raw) })
+    let (status, body) = if raw.starts_with("GET /api/v1/prompts/settings ") {
+      match self.next.with_lock(fn(n) { n }) {
+        Connected(slug, token) => self.connect(slug, token)
+        MemberOff => match sql_db::Db::create(self.dir + "/stillfail.db") { Ok(db) => { saf_member_off(db); db.close() }; Err(e) => panic(e.message) }
+        Nothing => ()
+      }
+      self.says.with_lock(fn(s) { s })
+    } else { ("200 OK", "{\"items\":[\"Ship it\"]}") }
+    if status != "" {
+      let _ = tcp_write(w, peer, "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body)
+    }
+    tcp_close(w, peer)
+  }
+}
+
+test "a chat goes to its Garden only on that Garden's word, given that moment, that suggestions are on" (w : World) {
+  station_sys::set_world(w)
+  let (db, dir, _) = ask_file_store("suggest-asks-first")
+  let must = fn(sql : String) -> Unit { match db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message) } }
+  must(station_store::REPLY_SUGGEST_PREFS_DDL)
+  must("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','1','Pairing title',1)")
+  must("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','lin@example.com','secret plan',1)")
+  must("INSERT INTO reply_suggest_prefs(ws,sub,json) VALUES('w1','alice','{\"enabled\":true,\"rev\":1,\"at\":1,\"told\":true}')")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let origin = "http://127.0.0.1:" + tcp_local_port(w, lfd).to_string()
+  let g = SafGarden::{ lfd, origin, dir, says: Mutex::new(("", "")), next: Mutex::new(Nothing), got: Mutex::new([]) }
+  let stop = host_runtime::CancelToken::new()
+  // One ask of the member's: what Garden received of it, with what happened meanwhile.
+  let asked = fn(status : String, body : String, meanwhile : SafMeanwhile) -> Array[String] {
+    g.says.set((status, body))
+    g.next.set(meanwhile)
+    g.got.with_lock(fn(xs) { xs.clear() })
+    let garden = match suggest_garden(dir, "w1") { Some(x) => x; None => panic("connected") }
+    let ask = host_mesh::MemberAsk::new(viewer_of("w1", true, "member"), "POST", "/threads/1/suggest", "{}", "", 1L, host_mesh::PlaneInbox::new())
+    SuggestJob::{ thread: 1L, garden, data: dir, ask }.run(w, stop, None)
+    g.got.with_lock(fn(xs) { xs.to_imm() }).to_array()
+  }
+  let asks_alone = fn(got : Array[String], what : String) -> Unit {
+    if got.length() != 1 || !got[0].starts_with("GET /api/v1/prompts/settings ") { panic(what + ": " + got.join("\n--\n")) }
+    if got[0].contains("secret plan") || got[0].contains("Pairing title") || !got[0].ends_with("\r\n\r\n") { panic(what + ", of the chat: " + got[0]) }
+  }
+  let sent = fn(got : Array[String], what : String) -> Unit {
+    if got.length() != 2 { panic(what + ": " + got.join("\n--\n")) }
+    asks_alone([got[0]], what)
+    if !got[1].starts_with("POST /api/v1/prompts/suggest ") || !got[1].contains("secret plan") || !got[1].contains("Pairing title") { panic(what + ": " + got[1]) }
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { g.serve(w) })
+    g.connect("acme", "tok_1")
+    asks_alone(asked("200 OK", "null", Nothing), "off")
+    sent(asked("200 OK", SAF_ON, Nothing), "on")
+    asks_alone(asked("200 OK", "null", Nothing), "turned off since the last ask")
+    sent(asked("200 OK", SAF_ON, Nothing), "on again")
+    for no in [("404 Not Found", "{}"), ("401 Unauthorized", "{}"), ("403 Forbidden", SAF_ON), ("429 Too Many Requests", "{}"), ("500 Internal Server Error", SAF_ON), ("200 OK", "{}"), ("200 OK", "<html>"), ("", "")] {
+      asks_alone(asked(no.0, no.1, Nothing), "no word: " + no.0 + " " + no.1)
+    }
+    asks_alone(asked("200 OK", SAF_ON, Connected("other", "tok_1")), "another Garden workspace connected meanwhile")
+    g.connect("acme", "tok_1")
+    asks_alone(asked("200 OK", SAF_ON, Connected("acme", "tok_2")), "another token meanwhile")
+    asks_alone(asked("200 OK", SAF_ON, Connected("", "")), "let go of meanwhile")
+    g.connect("other", "tok_3")
+    asks_alone(asked("200 OK", "null", Nothing), "the other's own word")
+    let on = asked("200 OK", SAF_ON, Nothing)
+    sent(on, "the other, on")
+    for r in on { if !r.contains("Bearer tok_3") { panic("its own token: " + r) } }
+    asks_alone(asked("200 OK", SAF_ON, MemberOff), "the member turned them off meanwhile")
+    let _ = host_connects::http_request_cancel(w, stop, "GET", origin + "/over", [], "", 10000)
+  })
+  tcp_close(w, lfd)
+  db.close()
+}

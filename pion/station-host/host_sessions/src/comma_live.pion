@@ -144,7 +144,7 @@ fn comma_task_models_from_cfg(
 struct CommaModelsCacheEntry {
   config_hash : String
   status_sig : String
-  map : Map[String, Array[String]]
+  map : Map[String, ImmArray[String]]
   builds : Int
 }
 
@@ -194,12 +194,13 @@ fn comma_task_models_compute(
   }
   let config_hash = crypto::sha256_hex(config_raw.to_bytes())
   let models : Map[String, Array[String]] = Map::new()
+  let kept : Array[(String, ImmArray[String])] = []
   let mut hit = false
   let prev_builds = COMMA_MODELS_CACHE.with_lock(fn(mc) {
     match mc.get(ck) {
       Some(e) => {
         if e.config_hash == config_hash && e.status_sig == status_sig {
-          for k in e.map.keys() { models.set(k, e.map[k].copy()) }
+          for k in e.map.keys() { kept.push((k, e.map[k])) }
           hit = true
         }
         e.builds
@@ -208,12 +209,17 @@ fn comma_task_models_compute(
     }
   })
   // (what it builds is made again of the models: a `Json` is never kept under a lock other threads take)
-  if hit { return (models, comma_models_to_json(models)) }
+  if hit {
+    for kv in kept { models.set(kv.0, kv.1.to_array()) }
+    return (models, comma_models_to_json(models))
+  }
   let cfg = match base_codec::json_parse(config_raw) { Ok(j) => j; Err(_) => base_codec::json_null() }
   let m = comma_task_models_from_cfg(cfg, statuses, eff_ws, home_ws)
   let out = comma_models_to_json(m)
   COMMA_MODELS_CACHE.with_lock(fn(mc2) {
-    mc2.set(ck, CommaModelsCacheEntry::{ config_hash: config_hash, status_sig: status_sig, map: m, builds: prev_builds + 1 })
+    let map : Map[String, ImmArray[String]] = Map::new()
+    for k in m.keys() { map.set(k, m[k].to_imm()) }
+    mc2.set(ck, CommaModelsCacheEntry::{ config_hash: config_hash, status_sig: status_sig, map: move map, builds: prev_builds + 1 })
   })
   (m, out)
 }
@@ -988,7 +994,7 @@ fn comma_stands_at(
     Ok(_) => match s_opt {
       Some(s) => {
         let label = connect_id + "/" + tts
-        spawn(s, fn() -> Unit { host_upkeep::sessions_thread("comma_stands_at", fn() -> Unit {
+        spawn(s, fn() -> Unit { host_upkeep::sessions_thread(s, "comma_stands_at", fn(s : Scope) -> Unit {
           match comma_recv_reply(reply_ch, stop, 35000L, "comma worker closed", "comma standsAt timed out") {
             Ok(_) => ()
             Err(e) => io_eprintln(w, "comma standsAt remote rejected (" + label + "): " + e)

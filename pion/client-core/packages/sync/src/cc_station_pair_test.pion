@@ -3,6 +3,7 @@
 // cloud says of the machine is believed without the key the code makes.
 
 import "base_codec"
+import "core_bus"
 import "effect"
 import "form"
 import "pair"
@@ -35,12 +36,16 @@ struct SpWorld {
   mut pairing : String
 }
 
-fn sp_pairing(core : ClientCore) -> base_codec::Json {
-  rg_at(core.joinable_value(LW_WS), "pairing")
+fn sp_pairing(core : ClientCore) -> Option[core_bus::TypedStationPairing] {
+  core.joinable_value(LW_WS).pairing
+}
+
+fn sp_pair_str(core : ClientCore, f : (core_bus::TypedStationPairing) -> Option[String]) -> String {
+  match sp_pairing(core) { Some(p) => f(p).unwrap_or(""); None => "" }
 }
 
 fn sp_stage(w : SpWorld) -> String {
-  rg_str(sp_pairing(w.core), "stage")
+  match sp_pairing(w.core) { Some(p) => p.stage; None => "" }
 }
 
 /// The next call of the cloud's not answered yet whose line holds `what`, answered.
@@ -96,7 +101,7 @@ fn SpWorld::comes(self : SpWorld, secret : Option[String]) -> Bool {
   let mine = match secret {
     Some(s) => s
     None => {
-      let code = rg_str(sp_pairing(self.core), "code")
+      let code = sp_pair_str(self.core, fn(p) { p.code })
       match pair::typed_station_code(code) { Some((_, s)) => s; None => panic("no code shown: " + code) }
     }
   }
@@ -137,8 +142,8 @@ test "station pairing: a cloud from before codes ends it by its code, its own wo
   rg_must(at < cloud.asked.length(), "the cloud was asked")
   cloud.answer(rt, at, Err(protocol::CoreError::{ code: "not_found", message: "not found" }))
   let _ = rt.run_ready()
-  rg_must(rg_str(sp_pairing(core), "stage") == "failed", "over")
-  rg_must(rg_str(sp_pairing(core), "error") == "", "no words of the cloud's: " + rg_str(sp_pairing(core), "error"))
+  rg_must(sp_pair_str(core, fn(p) { Some(p.stage) }) == "failed", "over")
+  rg_must(sp_pair_str(core, fn(p) { p.error }) == "", "no words of the cloud's: " + sp_pair_str(core, fn(p) { p.error }))
 }
 
 fn sp_asked(w : SpWorld, what : String) -> Bool {
@@ -160,25 +165,26 @@ test "station pairing: in safe mode one yes gives the machine its token and lock
   let locks = LwCloud::new(rt)
   locks.wire(core)
   let w = sp_begun(rt, core, false)
-  let shown = sp_pairing(core)
-  let code = rg_str(shown, "code")
+  let shown = match sp_pairing(core) { Some(p) => p; None => panic("no pairing") }
+  let code = shown.code.unwrap_or("")
   rg_must(code.starts_with("K7") && code.length() == 7, "the code: " + code)
-  rg_must(rg_str(shown, "install") == "curl -fsSL https://c/i | sh -s " + code, "the command holds the code: " + rg_str(shown, "install"))
-  rg_must(rg_str(shown, "installDocker") == "docker run x " + code, "the container's too")
-  rg_must(!cj_true_of(shown, "unsigned"), "this device signs: " + rg_s(shown))
+  rg_must(shown.install.unwrap_or("") == "curl -fsSL https://c/i | sh -s " + code, "the command holds the code: " + shown.install.unwrap_or(""))
+  rg_must(shown.install_windows.unwrap_or("") == "& ([scriptblock]::Create((irm https://c/ps))) " + code, "the Windows command holds the code: " + shown.install_windows.unwrap_or(""))
+  rg_must(shown.install_docker.unwrap_or("") == "docker run x " + code, "the container's too")
+  rg_must(shown.unsigned != Some(true), "this device signs")
   // the cloud was told the slot's workspace alone, never the secret
   for a in w.cloud.asked { rg_must(!a.contains(code.slice(3, 7)) && !a.contains(code), "the code told the cloud: " + a) }
 
   w.tell("\"event\":\"arrived\",\"host\":\"studio\",\"os\":\"macOS\"")
-  rg_must(sp_stage(w) == "arrived" && rg_str(sp_pairing(core), "host") == "studio", "installing")
+  rg_must(sp_stage(w) == "arrived" && sp_pair_str(core, fn(p) { p.host }) == "studio" && sp_pair_str(core, fn(p) { p.station }) == "", "installing, no station before proved")
   rg_must(w.comes(None), "the app proves the code first")
   w.proves()
   rg_must(sp_stage(w) == "asking", "waiting for the person: " + sp_stage(w))
   rg_must(!sp_asked(w, "/enrollments ") && asked.length() == 0, "no token before the yes, nobody asked yet")
   let _ = w.answer("\"t\":\"wait\"", "{\"sent\":true}")
 
-  let seen = sp_pairing(core)
-  rg_must(rg_str(seen, "os") == "macOS 26.1" && rg_str(seen, "about") == "Apple M4, 16 GB" && rg_str(seen, "user") == "lin" && rg_str(seen, "name") == "studio", "what it says of itself: " + rg_s(seen))
+  let seen = match sp_pairing(core) { Some(p) => p; None => panic("no pairing") }
+  rg_must(seen.os == Some("macOS 26.1") && seen.about == Some("Apple M4, 16 GB") && seen.user == Some("lin") && seen.name == Some("studio"), "what it says of itself: " + seen.os.unwrap_or("") + " " + seen.name.unwrap_or(""))
   // the person calls it something else
   rg_must(lw_call(core, 2, "station.pairConfirm", "{\"workspace\":\"" + LW_WS + "\",\"name\":\" den \"}").is_none(), "answered later")
   let _ = rt.run_ready()
@@ -195,18 +201,14 @@ test "station pairing: in safe mode one yes gives the machine its token and lock
 
   w.joined()
   let _ = rt.run_ready()
-  rg_must(locks.waiting() == 1, "signed into the lock, by the yes already given: " + rg_s(sp_pairing(core)))
+  rg_must(locks.waiting() == 1, "signed into the lock, by the yes already given: " + sp_stage(w))
   let (_, _, path, entry) = locks.asked[reads]
   rg_must(path == "/v1/workspaces/" + LW_WS + "/lock" && entry.contains("\"kind\":\"station\"") && entry.contains(SP_STATION), "the machine's own key: " + entry)
   rg_must(asked.length() == 1, "asked no second time")
   rg_must(sp_stage(w) == "joining", "not said joined before it is signed in")
   locks.reply(200, base_codec::json_obj([]))
   st.reply(200, "{\"head\":{\"seq\":1}}")
-  rg_must(sp_stage(w) == "joined" && rg_str(sp_pairing(core), "station") == SP_STATION, "joined: " + sp_stage(w))
-}
-
-fn cj_true_of(j : base_codec::Json, k : String) -> Bool {
-  match base_codec::json_get(j, k) { Some(base_codec::Json::Bool(b)) => b; _ => false }
+  rg_must(sp_stage(w) == "joined" && sp_pair_str(core, fn(p) { p.station }) == SP_STATION, "joined: " + sp_stage(w))
 }
 
 test "station pairing: a mistyped code is counted, three end it, and a proof not made of the key is one of them" {
@@ -216,7 +218,7 @@ test "station pairing: a mistyped code is counted, three end it, and a proof not
   let w = sp_begun(rt, core, false)
   rg_must(!w.comes(Some("2222")), "another code believes nothing")
   w.says("{\"t\":\"wrong\"}")
-  rg_must(sp_stage(w) == "waiting" && cj_true_of(sp_pairing(core), "wrong"), "the code waits on, said wrong")
+  rg_must(sp_stage(w) == "waiting" && (match sp_pairing(core) { Some(p) => p.wrong == Some(true); None => false }), "the code waits on, said wrong")
   // (the cloud, or anyone between, making up the machine's proof)
   rg_must(w.comes(None), "the right code")
   w.says("{\"t\":\"proof\",\"mac\":\"" + "0".to_string() + "\"}")
@@ -225,7 +227,7 @@ test "station pairing: a mistyped code is counted, three end it, and a proof not
   w.says("{\"t\":\"wrong\"}")
   rg_must(sp_stage(w) == "over", "the third ends it: " + sp_stage(w))
   rg_must(sp_asked(w, "DELETE /v1/workspaces/" + LW_WS + "/pairings/K7/p1"), "the mailbox given back")
-  rg_must(rg_str(sp_pairing(core), "code") == "", "no code shown any more")
+  rg_must(sp_pair_str(core, fn(p) { p.code }) == "", "no code shown any more")
 }
 
 test "station pairing: a machine gone before it joined leaves the code waiting, and closing the panel tells it no" {
@@ -244,7 +246,7 @@ test "station pairing: a machine gone before it joined leaves the code waiting, 
   let _ = rt.run_ready()
   let _ = w.answer("\"t\":\"refused\"", "{\"sent\":true}")
   rg_must(sp_asked(w, "DELETE /v1/workspaces/" + LW_WS + "/pairings/K7/p1"), "the mailbox given back")
-  rg_must(sp_pairing(core) is base_codec::Json::Null, "nothing is being added")
+  rg_must(sp_pairing(core).is_none(), "nothing is being added")
 }
 
 test "station pairing: what was told while the events socket was closed is read as it opens, in order and once" {
@@ -259,7 +261,7 @@ test "station pairing: what was told while the events socket was closed is read 
   rg_must(sp_stage(w) == "arrived", "caught up: " + sp_stage(w))
   // the same told again changes nothing; one ahead has all read
   w.tell("\"event\":\"arrived\",\"host\":\"other\",\"os\":\"x\"")
-  rg_must(rg_str(sp_pairing(core), "host") == "studio", "taken once")
+  rg_must(sp_pair_str(core, fn(p) { p.host }) == "studio", "taken once")
   w.n = 4
   w.tell("\"event\":\"expired\"")
   rg_must(sp_stage(w) == "arrived", "one missed: read first")
@@ -284,7 +286,7 @@ test "station pairing: this machine is asked about as it is pressed, joins with 
   let _ = w.answer("/pairings ", "{\"id\":\"p1\",\"slot\":\"K7\",\"install\":\"i -s -- {code}\",\"installWindows\":\"\"}")
   let code = rg_str(rg_at(rg_frame(core, 1), "ok"), "code")
   rg_must(code.starts_with("K7") && code.length() == 7, "answered with its code: " + code)
-  rg_must(sp_pairing(core) is base_codec::Json::Null, "shown nowhere")
+  rg_must(sp_pairing(core).is_none(), "shown nowhere")
   // 添加 station opened and closed meanwhile
   let _ = lw_call(core, 2, "station.pair", "{\"workspace\":\"" + LW_WS + "\"}")
   let _ = rt.run_ready()
@@ -315,16 +317,16 @@ test "station pairing: two windows show one code, the last to close ends it; ano
   let st = LwStation::new(rt)
   let (core, _, _) = rg_core(rt, "sp-windows", lw_seed(247), st)
   let w = sp_begun(rt, core, false)
-  let code = rg_str(sp_pairing(core), "code")
+  let code = sp_pair_str(core, fn(p) { p.code })
   let _ = lw_call(core, 2, "station.pair", "{\"workspace\":\"" + LW_WS + "\",\"holder\":\"b\"}")
   let _ = rt.run_ready()
   rg_must(rg_str(rg_at(rg_frame(core, 2), "ok"), "code") == code, "the second window is given the same code")
   let _ = lw_call(core, 3, "station.pairEnd", "{\"workspace\":\"" + LW_WS + "\"}")
   let _ = rt.run_ready()
-  rg_must(rg_str(sp_pairing(core), "code") == code && !sp_asked(w, "DELETE "), "the first window closed, the second goes on")
+  rg_must(sp_pair_str(core, fn(p) { p.code }) == code && !sp_asked(w, "DELETE "), "the first window closed, the second goes on")
   let _ = lw_call(core, 4, "station.pairEnd", "{\"workspace\":\"" + LW_WS + "\",\"holder\":\"b\"}")
   let _ = rt.run_ready()
-  rg_must(sp_pairing(core) is base_codec::Json::Null && sp_asked(w, "DELETE "), "the last closed")
+  rg_must(sp_pairing(core).is_none() && sp_asked(w, "DELETE "), "the last closed")
 }
 
 test "station pairing: with safe mode off too the person says yes, to one that only runs tasks if they say so; a token refused leaves it waiting" {
@@ -344,4 +346,6 @@ test "station pairing: with safe mode off too the person says yes, to one that o
   rg_must(sp_pairing_tasks(core), "it is to be one that only runs tasks")
 }
 
-fn sp_pairing_tasks(core : ClientCore) -> Bool { cj_true_of(sp_pairing(core), "tasks") }
+fn sp_pairing_tasks(core : ClientCore) -> Bool {
+  match sp_pairing(core) { Some(p) => p.tasks; None => false }
+}

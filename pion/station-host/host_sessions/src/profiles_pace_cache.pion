@@ -135,11 +135,11 @@ struct PaceFetched {
   has_15m : Bool
   has_scope_totals : Bool
   has_cache : Bool
-  quotas : Option[Array[PaceQuotaRow]]
-  spend : Option[Array[PaceSpendRow]]
-  speed_quarters : Option[Array[PaceSpeedRow]]
-  cache_hours : Option[Array[PaceCacheRow]]
-  cache_quarters : Option[Array[PaceCacheRow]]
+  quotas : Option[ImmArray[PaceQuotaRow]]
+  spend : Option[ImmArray[PaceSpendRow]]
+  speed_quarters : Option[ImmArray[PaceSpeedRow]]
+  cache_hours : Option[ImmArray[PaceCacheRow]]
+  cache_quarters : Option[ImmArray[PaceCacheRow]]
   /// Where each was read from (the hours or quarters before as kept).
   spend_from : Int64
   speed_from : Int64
@@ -297,7 +297,10 @@ fn pace_read_fetch(db : sql_db::Db, plan : PaceReadPlan, prev_quotas : Array[Pac
   } else {
     prev_flags.unwrap_or((false, false, false))
   }
-  let quotas = if full { Some(pace_read_quotas(db, plan.from_hour, prev_quotas)?) } else if plan.quota_tail { Some(pace_read_quotas(db, plan.tail_from_hour, prev_quotas)?) } else { None }
+  let quotas = if full || plan.quota_tail {
+    let rows = pace_read_quotas(db, if full { plan.from_hour } else { plan.tail_from_hour }, prev_quotas)?
+    Some(rows.take_imm())
+  } else { None }
   if !usage {
     return Ok(PaceFetched::{ full: false, has_15m: has_15m, has_scope_totals: has_scope_totals, has_cache: has_cache, quotas: quotas, spend: None, speed_quarters: None, cache_hours: None, cache_quarters: None, spend_from: plan.from_hour, speed_from: plan.speed_qtr_from, cache_from: plan.from_hour, cache_q_from: plan.speed_qtr_from, spend_hist: None, cache_hist: None })
   }
@@ -349,7 +352,7 @@ fn pace_read_fetch(db : sql_db::Db, plan : PaceReadPlan, prev_quotas : Array[Pac
   } else {
     (None, None)
   }
-  Ok(PaceFetched::{ full: full, has_15m: has_15m, has_scope_totals: has_scope_totals, has_cache: has_cache, quotas: quotas, spend: Some(spend), speed_quarters: Some(speed), cache_hours: Some(cache_hours), cache_quarters: Some(cache_quarters), spend_from, speed_from, cache_from, cache_q_from, spend_hist, cache_hist })
+  Ok(PaceFetched::{ full: full, has_15m: has_15m, has_scope_totals: has_scope_totals, has_cache: has_cache, quotas: quotas, spend: Some(spend.take_imm()), speed_quarters: Some(speed.take_imm()), cache_hours: Some(cache_hours.take_imm()), cache_quarters: Some(cache_quarters.take_imm()), spend_from, speed_from, cache_from, cache_q_from, spend_hist, cache_hist })
 }
 
 fn pace_sort_quotas(rows : Array[PaceQuotaRow]) -> Unit {
@@ -435,7 +438,7 @@ fn pace_cache_rows_same(a : Array[PaceCacheRow], b : Array[PaceCacheRow]) -> Boo
 }
 
 /// The hours of `old` in [from, before), then `fresh` (read from `before` on).
-fn pace_tail_merge[T](old : Array[T], fresh : Array[T], hour_of : (T) -> Int64, from : Int64, before : Int64) -> Array[T] {
+fn pace_tail_merge[T](old : Array[T], fresh : ImmArray[T], hour_of : (T) -> Int64, from : Int64, before : Int64) -> Array[T] {
   let out : Array[T] = []
   for r in old {
     let h = hour_of(r)
@@ -449,7 +452,7 @@ fn pace_tail_merge[T](old : Array[T], fresh : Array[T], hour_of : (T) -> Int64, 
 
 /// `#paceCommit` under the book's lock: what was read put on what is kept, the quota writes told meanwhile put again,
 /// and the version moved only where anything changed.
-fn pace_read_commit(book : PaceReadBook, data : String, plan : PaceReadPlan, f : PaceFetched, muts : Array[PaceQuotaMut], now : Int64, dv : Int64) -> PaceReadState {
+fn pace_read_commit(book : PaceReadBook, data : String, plan : PaceReadPlan, f : PaceFetched, now : Int64, dv : Int64) -> PaceReadState {
   let prev = book.states.get(data)
   let (q0, s0, sq0, ch0, cq0) = match prev {
     Some(s) => (s.quotas, s.spend, s.speed_quarters, s.cache_hours, s.cache_quarters)
@@ -457,7 +460,7 @@ fn pace_read_commit(book : PaceReadBook, data : String, plan : PaceReadPlan, f :
   }
   let usage = f.spend.is_some()
   let mut quotas = match f.quotas {
-    Some(read) if f.full => read
+    Some(read) if f.full => read.to_array()
     Some(read) => {
       let merged = pace_tail_merge(q0, read, fn(q : PaceQuotaRow) -> Int64 { q.hour }, plan.from_hour, plan.tail_from_hour)
       pace_sort_quotas(merged)
@@ -471,11 +474,11 @@ fn pace_read_commit(book : PaceReadBook, data : String, plan : PaceReadPlan, f :
       kept
     }
   }
-  for m in muts {
+  for m in book.muts.get(data).unwrap_or([]) {
     quotas = pace_quota_apply(quotas, m, plan.from_hour)
   }
   let spend = match f.spend {
-    Some(read) if f.spend_from == plan.from_hour => read
+    Some(read) if f.spend_from == plan.from_hour => read.to_array()
     Some(read) => {
       let merged = pace_tail_merge(s0, read, fn(r : PaceSpendRow) -> Int64 { r.hour }, plan.from_hour, f.spend_from)
       pace_sort_spend(merged)
@@ -586,7 +589,7 @@ fn pace_read_ensure(data : String, now : Int64, dv : Int64, open : () -> Result[
 }
 
 fn pace_read_ensure_held(data : String, now : Int64, dv : Int64, open : () -> Result[sql_db::Db, String], close : (sql_db::Db) -> Unit, stop : Option[IndexStop]) -> Result[PaceReadSnap, String] {
-  let mut prev_quotas : Array[PaceQuotaRow] = []
+  let prev_quotas : Array[PaceQuotaRow] = []
   let mut prev_hist : (Option[PaceSpendHist], Option[PaceCacheHist]) = (None, None)
   let mut cached : Option[PaceReadSnap] = None
   let (plan, prev_flags) = PACE_READ_CACHE.with_lock(fn(book) {
@@ -595,7 +598,7 @@ fn pace_read_ensure_held(data : String, now : Int64, dv : Int64, open : () -> Re
     let flags = match prev {
       Some(s) => {
         if plan.reads() {
-          prev_quotas = s.quotas.copy()
+          for q in s.quotas { prev_quotas.push(q) }
           prev_hist = (s.spend_hist, s.cache_hist)
         } else {
           book.tick += 1L
@@ -621,12 +624,11 @@ fn pace_read_ensure_held(data : String, now : Int64, dv : Int64, open : () -> Re
   }
   let mut out : Result[PaceReadSnap, String] = Err("nothing kept")
   PACE_READ_CACHE.with_lock(fn(book2) {
-    let muts = book2.muts.get(data).unwrap_or([])
-    book2.muts.remove(data)
     out = match fetched {
-      Ok(f) => Ok(pace_snap_of(pace_read_commit(book2, data, plan, f, muts, now, dv)))
+      Ok(f) => Ok(pace_snap_of(pace_read_commit(book2, data, plan, move f, now, dv)))
       Err(e) => Err(e)
     }
+    book2.muts.remove(data)
   })
   out
 }

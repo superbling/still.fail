@@ -507,7 +507,7 @@ station_vault = { path = "${p("pion/station-main/packages/station_vault")}" }
 base_codec = { path = "${p("pion/base/packages/base_codec")}" }
 form = { path = "${p("pion/rules/packages/form")}" }
 lock = { path = "${p("pion/rules/packages/lock")}" }
-http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.2.0", subdir = "packages/http1" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.2.1", subdir = "packages/http1" }
 net = { git = "https://github.com/AFK-surf/pion.git", rev = "${netRev}", subdir = "std/net" }
 
 [link.linux]

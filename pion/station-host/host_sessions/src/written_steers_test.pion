@@ -14,7 +14,7 @@ fn ws_rows(db : sql_db::Db) -> Int64 {
 
 // A station whose Claude Code was written one message (`letter`: a letter) in its turn "t" and has not read it.
 // `told` false: its runner has not said it wrote it yet.
-fn ws_written(tag : String, letter~ : Bool = false, told~ : Bool = true) -> (String, sql_db::Db, TurnOwner, Running) {
+fn ws_written(w : World, tag : String, letter~ : Bool = false, told~ : Bool = true) -> (String, sql_db::Db, TurnOwner, Running) {
   let dir = fo_temp("written-" + tag)
   let db = hr_open_db(dir)
   let owner = wt_test_owner(dir)
@@ -22,7 +22,7 @@ fn ws_written(tag : String, letter~ : Bool = false, told~ : Bool = true) -> (Str
   let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), steerable: true, opening: false, queue: steer_queue("claude") }
   owner.active.set(WS_KEY, run)
   dreg_insert_incoming(db, WS_KEY, letter, 100, "unread words", 2010L)
-  debug_assert(pt_deliver(db, owner, WS_KEY, [], [], 2050L).is_ok() && run.input.try_recv() is Ok(Some(_)), "written to the process")
+  debug_assert(pt_deliver(w, db, owner, WS_KEY, [], [], 2050L).is_ok() && run.input.try_recv() is Ok(Some(_)), "written to the process")
   if told { debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Wrote, 2100L).is_ok() && ws_rows(db) == 1L) }
   debug_assert(dreg_stamp_of(db, WS_KEY, letter, "unread words") == -1L, "not delivered till read")
   (dir, db, owner, run)
@@ -39,14 +39,14 @@ fn ws_hand_over(dir : String, db : sql_db::Db, owner : TurnOwner) -> Unit {
 }
 
 // The next station, following the turn on the process left.
-fn ws_follow(dir : String, db : sql_db::Db) -> (TurnOwner, Running) {
+fn ws_follow(w : World, dir : String, db : sql_db::Db) -> (TurnOwner, Running) {
   let next = wt_test_owner(dir)
   let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), steerable: true, opening: false, queue: steer_queue("claude") }
   debug_assert(written_steers_taken_up(db, WS_KEY, run, run.input).is_ok())
   next.active.set(WS_KEY, run)
   written_steers_left(db, next, fn(why : String) -> Unit { panic(why) })
-  debug_assert(run.input.try_recv() is Ok(Some("seq:1\n")), "its runner told to wait for the read")
-  debug_assert(pt_deliver(db, next, WS_KEY, [], [], 2300L).is_ok() && !(run.input.try_recv() is Ok(Some(_))), "never written a second time")
+  debug_assert(wm_named(wm_taken(run)), "its runner told to wait for the read")
+  debug_assert(pt_deliver(w, db, next, WS_KEY, [], [], 2300L).is_ok() && !(run.input.try_recv() is Ok(Some(_))), "never written a second time")
   (next, run)
 }
 
@@ -57,7 +57,7 @@ fn ws_close(dir : String, db : sql_db::Db) -> Unit {
 
 test "written steers: read, a message is delivered and nothing of it is kept" (w : World) {
   station_sys::set_world(w)
-  let (dir, db, owner, _) = ws_written("read")
+  let (dir, db, owner, _) = ws_written(w, "read")
   debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok())
   debug_assert(dreg_stamp_of(db, WS_KEY, false, "unread words") == 2150L && ws_rows(db) == 0L)
   ws_close(dir, db)
@@ -67,16 +67,16 @@ test "written steers: after a hand-over or a crash the process that holds a mess
   station_sys::set_world(w)
   for crash in [false, true] {
     for letter in [false, true] {
-      let (dir, db, owner, _) = ws_written("follow", letter~)
+      let (dir, db, owner, _) = ws_written(w, "follow", letter~)
       if !crash { ws_hand_over(dir, db, owner) }
-      let (next, _) = ws_follow(dir, db)
+      let (next, _) = ws_follow(w, dir, db)
       debug_assert(batch_receipt(db, next, WS_KEY, "t", 1, BatchReceipt::Through, 2400L).is_ok())
       debug_assert(dreg_stamp_of(db, WS_KEY, letter, "unread words") == (if crash { 2400L } else { 2200L }) && ws_rows(db) == 0L)
       debug_assert(db.exec("UPDATE turns SET declared='final' WHERE id='t'").is_ok())
       let engine = r2_test_engine(dir, next.events)
       let _ = actor_handle_ended_with(None, None, engine, db, next, WS_KEY, "t", None, dir, 2500L, 2500L)
       let started : Array[String] = []
-      debug_assert(pt_deliver(db, next, WS_KEY, [], started, 2600L).is_ok() && started.length() == 0, "read: never given again")
+      debug_assert(pt_deliver(w, db, next, WS_KEY, [], started, 2600L).is_ok() && started.length() == 0, "read: never given again")
       engine.close()
       ws_close(dir, db)
     }
@@ -87,15 +87,15 @@ test "written steers: after a hand-over or a crash a message its process never r
   station_sys::set_world(w)
   for crash in [false, true] {
     for letter in [false, true] {
-      let (dir, db, owner, _) = ws_written("lost", letter~)
+      let (dir, db, owner, _) = ws_written(w, "lost", letter~)
       if !crash { ws_hand_over(dir, db, owner) }
-      let (next, _) = ws_follow(dir, db)
+      let (next, _) = ws_follow(w, dir, db)
       debug_assert(db.exec("UPDATE turns SET declared='final' WHERE id='t'").is_ok())
       let engine = r2_test_engine(dir, next.events)
       let _ = actor_handle_ended_with(None, None, engine, db, next, WS_KEY, "t", None, dir, 2500L, 2500L)
       debug_assert(dreg_stamp_of(db, WS_KEY, letter, "unread words") == -1L && ws_rows(db) == 0L, "undelivered as its turn ends")
       let started : Array[String] = []
-      for _ in 0..<2 { debug_assert(pt_deliver(db, next, WS_KEY, [], started, 2600L).is_ok()) }
+      for _ in 0..<2 { debug_assert(pt_deliver(w, db, next, WS_KEY, [], started, 2600L).is_ok()) }
       debug_assert(started.length() == 1 && started[0].contains("unread words"), "given to the next turn once")
       engine.close()
       ws_close(dir, db)
@@ -106,7 +106,7 @@ test "written steers: after a hand-over or a crash a message its process never r
 test "written steers: with its process gone as the station starts a message is given again" (w : World) {
   station_sys::set_world(w)
   for crash in [false, true] {
-    let (dir, db, owner, _) = ws_written("gone")
+    let (dir, db, owner, _) = ws_written(w, "gone")
     if !crash { ws_hand_over(dir, db, owner) }
     let next = wt_test_owner(dir)
     written_steers_left(db, next, fn(why : String) -> Unit { panic(why) })
@@ -117,7 +117,7 @@ test "written steers: with its process gone as the station starts a message is g
 
 test "written steers: a message read under a station that keeps none of this is not given again" (w : World) {
   station_sys::set_world(w)
-  let (dir, db, owner, _) = ws_written("before")
+  let (dir, db, owner, _) = ws_written(w, "before")
   ws_hand_over(dir, db, owner)
   debug_assert(db.exec("UPDATE turns SET ended_at=2300, outcome='completed' WHERE id='t'").is_ok())
   written_steers_left(db, wt_test_owner(dir), fn(why : String) -> Unit { panic(why) })
@@ -128,7 +128,7 @@ test "written steers: a message read under a station that keeps none of this is 
 test "written steers: the runner of a turn taken up writes nothing and reports the read" (w : World) {
   station_sys::set_world(w)
   let input = warm_input("")
-  debug_assert(input.inbox.send("seq:1\n"))
+  debug_assert(input.inbox.send(wm_waits(1)))
   let mut i = 0
   let read = fn() -> Result[AgentOutput, String] {
     i += 1
@@ -146,12 +146,12 @@ test "written steers: the runner of a turn taken up writes nothing and reports t
 // What wiped a state a turn had said: a second copy of a message, given as the turn took up the first by itself.
 test "declared read: the read of a second copy, and nothing before it, clears the state" (w : World) {
   station_sys::set_world(w)
-  let (dir, db, owner, _) = ws_written("second-copy")
+  let (dir, db, owner, _) = ws_written(w, "second-copy")
   let declared = fn() -> String { text_column(dreg_turn_row(db, WS_KEY, "t"), "declared") }
   dreg_arm_wait(db, owner, WS_KEY, "t", 2110L, 60)
   debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Wrote, 2120L).is_ok() && declared() == "waiting", "a write clears nothing")
   debug_assert(handle_turn_written(db, owner, WS_KEY, "t", 2130L).is_ok() && declared() == "waiting")
-  debug_assert(pt_deliver(db, owner, WS_KEY, [], [], 2140L).is_ok() && declared() == "waiting", "nor does a look at what waits")
+  debug_assert(pt_deliver(w, db, owner, WS_KEY, [], [], 2140L).is_ok() && declared() == "waiting", "nor does a look at what waits")
   debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2150L).is_ok() && declared() == "", "its read does (`undeclare_read`)")
   dreg_arm_wait(db, owner, WS_KEY, "t", 2160L, 60)
   debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Through, 2170L).is_ok() && declared() == "waiting", "once")
@@ -163,11 +163,11 @@ fn ws_stop(dir : String, db : sql_db::Db, owner : TurnOwner) -> Unit {
 }
 
 // The turn ends; what waits is given. Answers the turns it began.
-fn ws_ends(dir : String, db : sql_db::Db, owner : TurnOwner) -> Array[String] {
+fn ws_ends(w : World, dir : String, db : sql_db::Db, owner : TurnOwner) -> Array[String] {
   let engine = r2_test_engine(dir, owner.events)
   let _ = actor_handle_ended_with(None, None, engine, db, owner, WS_KEY, "t", None, dir, 2500L, 2500L)
   let started : Array[String] = []
-  debug_assert(pt_deliver(db, owner, WS_KEY, [], started, 2600L).is_ok())
+  debug_assert(pt_deliver(w, db, owner, WS_KEY, [], started, 2600L).is_ok())
   engine.close()
   started
 }
@@ -176,11 +176,11 @@ test "written steers: a person's stop lets go of a message its process holds unr
   station_sys::set_world(w)
   for how in ["written", "write told after", "handed over"] {
     for letter in [false, true] {
-      let (dir, db, first, _) = ws_written("stopped", letter~, told=how != "write told after")
-      let owner = if how == "handed over" { ws_hand_over(dir, db, first); let (next, _) = ws_follow(dir, db); next } else { first }
+      let (dir, db, first, _) = ws_written(w, "stopped", letter~, told=how != "write told after")
+      let owner = if how == "handed over" { ws_hand_over(dir, db, first); let (next, _) = ws_follow(w, dir, db); next } else { first }
       ws_stop(dir, db, owner)
       if how == "write told after" { debug_assert(batch_receipt(db, owner, WS_KEY, "t", 1, BatchReceipt::Wrote, 2360L).is_ok()) }
-      let started = ws_ends(dir, db, owner)
+      let started = ws_ends(w, dir, db, owner)
       debug_assert(started.length() == 0, how + ": a turn began after the stop")
       debug_assert(dreg_stamp_of(db, WS_KEY, letter, "unread words") >= 0L && ws_rows(db) == 0L, how + ": let go")
       ws_close(dir, db)
@@ -190,9 +190,9 @@ test "written steers: a person's stop lets go of a message its process holds unr
 
 test "written steers: a turn stopped for a change of its run gives the message to the next" (w : World) {
   station_sys::set_world(w)
-  let (dir, db, owner, _) = ws_written("switched")
+  let (dir, db, owner, _) = ws_written(w, "switched")
   debug_assert(stop_for_switch_now(db, owner, WS_KEY), "stopping")
-  let started = ws_ends(dir, db, owner)
+  let started = ws_ends(w, dir, db, owner)
   debug_assert(started.length() == 1 && started[0].contains("unread words"), "given again")
   ws_close(dir, db)
 }
@@ -200,13 +200,13 @@ test "written steers: a turn stopped for a change of its run gives the message t
 test "written steers: a thread's stop lets go of what came before it alone, a hand-over's too" (w : World) {
   station_sys::set_world(w)
   for before in [true, false] {
-    let (dir, db, first, _) = ws_written("upto")
+    let (dir, db, first, _) = ws_written(w, "upto")
     ws_hand_over(dir, db, first)
-    let (owner, _) = ws_follow(dir, db)
+    let (owner, _) = ws_follow(w, dir, db)
     let row = match db.first("SELECT thread,n FROM written_steers", []) { Ok(Some(r)) => r; _ => panic("nothing kept") }
     let upto = station_store::HandedBound::{ at: if before { 2010L } else { 2009L }, thread: int_column(row, "thread"), n: int_column(row, "n") }
     debug_assert(drop_pending(db, WS_KEY, 2350L, upto=Some(upto)).is_ok())
-    let started = ws_ends(dir, db, owner)
+    let started = ws_ends(w, dir, db, owner)
     debug_assert(started.length() == (if before { 0 } else { 1 }), "given again only if it came after the stop")
     ws_close(dir, db)
   }
@@ -215,10 +215,10 @@ test "written steers: a thread's stop lets go of what came before it alone, a ha
 test "written steers: a member's stop on another station's word lets go of a message its process holds unread" (w : World) {
   station_sys::set_world(w)
   for over in [false, true] {
-    let (dir, db, first, _) = ws_written("member-stop")
-    let owner = if over { ws_hand_over(dir, db, first); let (next, _) = ws_follow(dir, db); next } else { first }
+    let (dir, db, first, _) = ws_written(w, "member-stop")
+    let owner = if over { ws_hand_over(dir, db, first); let (next, _) = ws_follow(w, dir, db); next } else { first }
     debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { let _ = drop_pending_in_tx(t, WS_KEY, 2350L)?; Ok(()) }).is_ok())
-    debug_assert(ws_ends(dir, db, owner).length() == 0 && ws_rows(db) == 0L, "let go")
+    debug_assert(ws_ends(w, dir, db, owner).length() == 0 && ws_rows(db) == 0L, "let go")
     ws_close(dir, db)
   }
 }

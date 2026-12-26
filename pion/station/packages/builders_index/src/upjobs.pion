@@ -145,25 +145,62 @@ fn workspace_old_rowids(cursor : String, end : String, first : Bool) -> String {
   } else {
     " AND j.rowid>(SELECT " + cursor + " FROM workspace_up_meta WHERE id=1)"
   }
-  "SELECT j.rowid,NULL FROM jobs j INDEXED BY jobs_state WHERE j.state=? AND j.rowid<=(SELECT " +
+  "SELECT CAST(j.rowid AS TEXT) AS job_rowid FROM jobs j INDEXED BY jobs_state WHERE j.state=? AND j.rowid<=(SELECT " +
   end +
   " FROM workspace_up_meta WHERE id=1)" +
   after +
   " ORDER BY j.rowid LIMIT ?"
 }
 
-fn count_workspace_batch(db : sql_db::Db) -> Result[Int, builders_core::StepError] {
-  match db.all("SELECT COUNT(*) AS n FROM workspace_up_batch", []) {
-    Ok(rows) => {
-      if rows.length() > 0 {
-        Ok(row_num_int(rows[0], "n"))
+fn make_placeholders(start_idx : Int, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<count {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string("?")
+    sb.write_string((start_idx + i).to_string())
+  }
+  sb.to_string()
+}
+
+fn rowids_to_json(rowids : Array[Int64], prefix : Array[base_codec::Json] = []) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for p in prefix { out.push(p) }
+  for id in rowids { out.push(sql_db::int64_to_json(id)) }
+  out
+}
+
+fn parse_rowid_col(row : Map[String, base_codec::Json], key : String) -> Result[Int64, builders_core::StepError] {
+  match row.get(key) {
+    Some(base_codec::Json::Str(s)) => match sql_db::parse_int64_strict(s) {
+      Some(v) => Ok(v)
+      None => Err(builders_core::StepError::App("invalid rowid: " + s))
+    }
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr != "" {
+        match sql_db::parse_int64_strict(repr) {
+          Some(v) => Ok(v)
+          None => Err(builders_core::StepError::App("invalid rowid repr"))
+        }
       } else {
-        Ok(0)
+        Ok(builders_core::double_to_i64_saturating(n))
       }
     }
-    Err(e) => Err(builders_core::StepError::Sql(e))
+    _ => Err(builders_core::StepError::App("missing rowid column: " + key))
   }
 }
+
+fn append_rowids(
+  dst : Array[Int64],
+  rows : Array[Map[String, base_codec::Json]],
+  key : String,
+) -> Result[Unit, builders_core::StepError] {
+  for row in rows {
+    dst.push(parse_rowid_col(row, key)?)
+  }
+  Ok(())
+}
+
+let WORKSPACE_UP_MAX_BATCH : Int = 512
 
 /// One batch of the old up jobs copied into the station-wide lookup (`workspaceUpJobsStep`); whether it is complete.
 pub fn workspace_up_jobs_step(
@@ -173,6 +210,7 @@ pub fn workspace_up_jobs_step(
   if limit < 1 {
     return Err(builders_core::StepError::App("workspace up job batch must be positive"))
   }
+  let batch_limit = if limit > WORKSPACE_UP_MAX_BATCH { WORKSPACE_UP_MAX_BATCH } else { limit }
   db.tx_err(
     fn(tx_db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
       let meta = match builders_core::check_index_version(
@@ -187,6 +225,7 @@ pub fn workspace_up_jobs_step(
       if is_num_one(meta.get("ready")) {
         return Ok(true)
       }
+      tx_db.verify_tracked_write_base()
       let cursor_rows = match tx_db.all(
         "SELECT phase, port_batches, last_rowid IS NULL AS first, guard_last IS NULL AS guard_first FROM workspace_up_meta WHERE id=1",
         [],
@@ -203,78 +242,88 @@ pub fn workspace_up_jobs_step(
       let is_first = row_num_int(cursor, "first") == 1
       let is_guard_first = row_num_int(cursor, "guard_first") == 1
       let guard_scan = phase == 1 && port_batches >= PORT_BATCHES_PER_GUARD
-      let lim = base_codec::json_int(limit)
+      let lim = base_codec::json_int(batch_limit)
 
-      match tx_db.exec("CREATE TEMP TABLE IF NOT EXISTS workspace_up_batch(job_rowid INTEGER PRIMARY KEY,port); DELETE FROM workspace_up_batch;") {
-        Ok(_) => ()
-        Err(e) => return Err(builders_core::StepError::Sql(e))
-      }
-
+      // Keep the batch in memory (no CREATE TEMP TABLE / multi-statement exec) so shared caches
+      // and file commit stamps stay tracked across every backfill step.
+      let batch_rowids : Array[Int64] = []
       if phase == 0 {
-        let _ = match tx_db.run(
-          "INSERT INTO workspace_up_batch " + workspace_old_rowids("last_rowid", "running_end", is_first),
+        let rows = match tx_db.all(
+          workspace_old_rowids("last_rowid", "running_end", is_first),
           [base_codec::json_str("running"), lim],
         ) {
-          Ok(n) => n
+          Ok(r) => r
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
+        append_rowids(batch_rowids, rows, "job_rowid")?
       } else if guard_scan {
-        let _ = match tx_db.run(
-          "INSERT INTO workspace_up_batch " + workspace_old_rowids("guard_last", "guard_end", is_guard_first),
+        let rows = match tx_db.all(
+          workspace_old_rowids("guard_last", "guard_end", is_guard_first),
           [base_codec::json_str("exited"), lim],
         ) {
-          Ok(n) => n
+          Ok(r) => r
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
+        append_rowids(batch_rowids, rows, "job_rowid")?
       } else if is_first {
-        let _ = match tx_db.run(
-          "INSERT INTO workspace_up_batch SELECT j.rowid,j.port FROM jobs j INDEXED BY jobs_up WHERE j.state='exited' AND j.port IS NOT NULL ORDER BY j.port,j.rowid LIMIT ?",
+        let rows = match tx_db.all(
+          "SELECT CAST(j.rowid AS TEXT) AS job_rowid FROM jobs j INDEXED BY jobs_up WHERE j.state='exited' AND j.port IS NOT NULL ORDER BY j.port,j.rowid LIMIT ?",
           [lim],
         ) {
-          Ok(n) => n
+          Ok(r) => r
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
+        append_rowids(batch_rowids, rows, "job_rowid")?
       } else {
-        let _ = match tx_db.run(
-          "INSERT INTO workspace_up_batch SELECT j.rowid,j.port FROM jobs j INDEXED BY jobs_up WHERE j.state=? AND j.port=(SELECT last_port FROM workspace_up_meta WHERE id=1) AND j.rowid>(SELECT last_rowid FROM workspace_up_meta WHERE id=1) ORDER BY j.rowid LIMIT ?",
+        let same_rows = match tx_db.all(
+          "SELECT CAST(j.rowid AS TEXT) AS job_rowid FROM jobs j INDEXED BY jobs_up WHERE j.state=? AND j.port=(SELECT last_port FROM workspace_up_meta WHERE id=1) AND j.rowid>(SELECT last_rowid FROM workspace_up_meta WHERE id=1) ORDER BY j.rowid LIMIT ?",
           [base_codec::json_str("exited"), lim],
         ) {
+          Ok(r) => r
+          Err(e) => return Err(builders_core::StepError::Sql(e))
+        }
+        append_rowids(batch_rowids, same_rows, "job_rowid")?
+        let same = batch_rowids.length()
+        if same < batch_limit {
+          let next_rows = match tx_db.all(
+            "SELECT CAST(j.rowid AS TEXT) AS job_rowid FROM jobs j INDEXED BY jobs_up WHERE j.state=? AND j.port>(SELECT last_port FROM workspace_up_meta WHERE id=1) ORDER BY j.port,j.rowid LIMIT ?",
+            [base_codec::json_str("exited"), base_codec::json_int(batch_limit - same)],
+          ) {
+            Ok(r) => r
+            Err(e) => return Err(builders_core::StepError::Sql(e))
+          }
+          append_rowids(batch_rowids, next_rows, "job_rowid")?
+        }
+      }
+
+      let count = batch_rowids.length()
+      if count > 0 {
+        let ph = make_placeholders(1, count)
+        let params = rowids_to_json(batch_rowids)
+        let ins_rows_sql = "INSERT INTO session_up_job_rows(session,job_rowid) SELECT j.session_key,j.rowid FROM jobs j WHERE j.rowid IN (" +
+        ph +
+        ") AND " +
+        UP_CONDITION +
+        " AND NOT EXISTS (SELECT 1 FROM session_up_job_rows u WHERE u.session=j.session_key AND u.job_rowid=j.rowid)"
+        let _ = match tx_db.run(ins_rows_sql, params) {
           Ok(n) => n
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
-        let same = match count_workspace_batch(tx_db) {
+        let ins_sessions_sql = "INSERT INTO workspace_up_sessions(session,scope,ws) SELECT DISTINCT j.session_key, " +
+        workspace_fields_sql() +
+        " FROM jobs j LEFT JOIN sessions s ON s.key=j.session_key WHERE j.rowid IN (" +
+        ph +
+        ") AND " +
+        UP_CONDITION +
+        " ON CONFLICT(session) DO UPDATE SET scope=excluded.scope, ws=excluded.ws WHERE scope IS NOT excluded.scope OR ws IS NOT excluded.ws"
+        let _ = match tx_db.run(ins_sessions_sql, params) {
           Ok(n) => n
-          Err(e) => return Err(e)
-        }
-        if same < limit {
-          let _ = match tx_db.run(
-            "INSERT INTO workspace_up_batch SELECT j.rowid,j.port FROM jobs j INDEXED BY jobs_up WHERE j.state=? AND j.port>(SELECT last_port FROM workspace_up_meta WHERE id=1) ORDER BY j.port,j.rowid LIMIT ?",
-            [base_codec::json_str("exited"), base_codec::json_int(limit - same)],
-          ) {
-            Ok(n) => n
-            Err(e) => return Err(builders_core::StepError::Sql(e))
-          }
+          Err(e) => return Err(builders_core::StepError::Sql(e))
         }
       }
 
-      let count = match count_workspace_batch(tx_db) {
-        Ok(n) => n
-        Err(e) => return Err(e)
-      }
-      let copy_sql = "INSERT INTO session_up_job_rows(session,job_rowid) SELECT j.session_key,j.rowid FROM workspace_up_batch b CROSS JOIN jobs j ON j.rowid=b.job_rowid WHERE " +
-      UP_CONDITION +
-      " AND NOT EXISTS (SELECT 1 FROM session_up_job_rows u WHERE u.session=j.session_key AND u.job_rowid=j.rowid); INSERT INTO workspace_up_sessions(session,scope,ws) SELECT DISTINCT j.session_key, " +
-      workspace_fields_sql() +
-      " FROM workspace_up_batch b CROSS JOIN jobs j ON j.rowid=b.job_rowid LEFT JOIN sessions s ON s.key=j.session_key WHERE " +
-      UP_CONDITION +
-      " ON CONFLICT(session) DO UPDATE SET scope=excluded.scope, ws=excluded.ws WHERE scope IS NOT excluded.scope OR ws IS NOT excluded.ws;"
-      match tx_db.exec(copy_sql) {
-        Ok(_) => ()
-        Err(e) => return Err(builders_core::StepError::Sql(e))
-      }
-
-      let done = phase == 1 && count < limit
-      if count < limit {
+      let done = phase == 1 && count < batch_limit
+      if count < batch_limit {
         let _ = match tx_db.run(
           "UPDATE workspace_up_meta SET phase=?,last_port=NULL,last_rowid=NULL,ready=? WHERE id=1",
           [base_codec::json_int(phase + 1), base_codec::json_int(if done { 1 } else { 0 })],
@@ -283,18 +332,30 @@ pub fn workspace_up_jobs_step(
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
       } else if phase == 0 {
-        match tx_db.exec("UPDATE workspace_up_meta SET last_rowid=(SELECT MAX(job_rowid) FROM workspace_up_batch) WHERE id=1") {
-          Ok(_) => ()
+        // Inside BEGIN IMMEDIATE, batch_rowids is strictly ascending by rowid.
+        let _ = match tx_db.run(
+          "UPDATE workspace_up_meta SET last_rowid=?1 WHERE id=1",
+          [sql_db::int64_to_json(batch_rowids[count - 1])],
+        ) {
+          Ok(n) => n
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
       } else if guard_scan {
-        match tx_db.exec("UPDATE workspace_up_meta SET port_batches=0, guard_last=(SELECT MAX(job_rowid) FROM workspace_up_batch) WHERE id=1") {
-          Ok(_) => ()
+        let _ = match tx_db.run(
+          "UPDATE workspace_up_meta SET port_batches=0, guard_last=?1 WHERE id=1",
+          [sql_db::int64_to_json(batch_rowids[count - 1])],
+        ) {
+          Ok(n) => n
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
       } else {
-        match tx_db.exec("UPDATE workspace_up_meta SET port_batches=port_batches+1, last_port=(SELECT port FROM workspace_up_batch ORDER BY port DESC,job_rowid DESC LIMIT 1), last_rowid=(SELECT job_rowid FROM workspace_up_batch ORDER BY port DESC,job_rowid DESC LIMIT 1) WHERE id=1") {
-          Ok(_) => ()
+        // Both query branches emit rows in strictly ascending (port, rowid) order inside BEGIN IMMEDIATE,
+        // and reading port back from jobs preserves every SQLite storage class (INTEGER/REAL/TEXT/BLOB/NULL).
+        let _ = match tx_db.run(
+          "UPDATE workspace_up_meta SET port_batches=port_batches+1, last_port=(SELECT port FROM jobs WHERE rowid=?1), last_rowid=?1 WHERE id=1",
+          [sql_db::int64_to_json(batch_rowids[count - 1])],
+        ) {
+          Ok(n) => n
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
       }
@@ -314,7 +375,12 @@ pub fn workspace_up_jobs_step(
 
 let JOB_NAME_FIRST_VERSION : Int = 1
 
-let BATCH_BEST : String = "(SELECT rowid FROM thread_sessions WHERE rowid IN (SELECT member FROM job_name_first_batch) ORDER BY joined_at,rowid LIMIT 1)"
+fn job_name_first_batch_sql(first : Bool) -> String {
+  let scan = job_name_first_scan_sql(first)
+  let prefix = "SELECT rowid FROM "
+  let tail = scan.slice(prefix.length(), scan.length())
+  "SELECT CAST(rowid AS TEXT) AS rowid_text, typeof(joined_at) AS jt, CASE WHEN typeof(joined_at) = 'integer' THEN CAST(joined_at AS TEXT) ELSE '' END AS jtxt FROM " + tail
+}
 
 pub fn job_name_first_scan_sql(first : Bool) -> String {
   let after = if first {
@@ -352,6 +418,7 @@ pub fn job_name_first_step(
       }
       let o = base_codec::json_str(owner)
       let t = base_codec::json_num(thread.to_double())
+      tx_db.verify_tracked_write_base()
       let _ = match tx_db.run(
         "INSERT OR IGNORE INTO job_name_first(owner,thread,through_session) SELECT ?1,?2,(SELECT session FROM thread_sessions WHERE thread=?2 ORDER BY session DESC LIMIT 1) WHERE EXISTS (SELECT 1 FROM session_up_job_rows WHERE session=?1 LIMIT 1)",
         [o, t],
@@ -385,36 +452,82 @@ pub fn job_name_first_step(
       } else {
         true
       }
-      match tx_db.exec("CREATE TEMP TABLE IF NOT EXISTS job_name_first_batch(member INTEGER PRIMARY KEY); DELETE FROM job_name_first_batch;") {
-        Ok(_) => ()
-        Err(e) => return Err(builders_core::StepError::Sql(e))
-      }
-      let count = match tx_db.run(
-        "INSERT INTO job_name_first_batch " + job_name_first_scan_sql(is_first),
+      let batch_rows = match tx_db.all(
+        job_name_first_batch_sql(is_first),
         [t, o, base_codec::json_int(limit)],
       ) {
-        Ok(n) => n
+        Ok(r) => r
         Err(e) => return Err(builders_core::StepError::Sql(e))
       }
+      let count = batch_rows.length()
       if count > 0 {
+        // Compute batch_best_rowid in memory for standard NULL/INTEGER joined_at values
+        // (matching SQLite NULL-first, joined_at ASC, rowid ASC); fall back to SQL for mixed types.
+        let rowids : Array[Int64] = []
+        let mut all_simple = true
+        let mut best_rowid = 0L
+        let mut best_is_null = false
+        let mut best_joined = 0L
+        for i in 0..<count {
+          let row = batch_rows[i]
+          let rid = parse_rowid_col(row, "rowid_text")?
+          rowids.push(rid)
+          if !all_simple { continue }
+          match row.get("jt") {
+            Some(base_codec::Json::Str("null")) => {
+              if i == 0 || !best_is_null || rid < best_rowid {
+                best_is_null = true
+                best_joined = 0L
+                best_rowid = rid
+              }
+            }
+            Some(base_codec::Json::Str("integer")) => {
+              match row.get("jtxt") {
+                Some(base_codec::Json::Str(s)) => match sql_db::parse_int64_strict(s) {
+                  Some(jv) => {
+                    if i == 0 || (!best_is_null && (jv < best_joined || (jv == best_joined && rid < best_rowid))) {
+                      best_is_null = false
+                      best_joined = jv
+                      best_rowid = rid
+                    }
+                  }
+                  None => all_simple = false
+                }
+                _ => all_simple = false
+              }
+            }
+            _ => all_simple = false
+          }
+        }
+        let batch_best_rowid = if all_simple {
+          best_rowid
+        } else {
+          let ph = make_placeholders(1, count)
+          let best_rows = match tx_db.all(
+            "SELECT CAST(rowid AS TEXT) AS rowid_text FROM thread_sessions WHERE rowid IN (" + ph + ") ORDER BY joined_at,rowid LIMIT 1",
+            rowids_to_json(rowids),
+          ) {
+            Ok(r) => r
+            Err(e) => return Err(builders_core::StepError::Sql(e))
+          }
+          if best_rows.length() == 0 {
+            return Err(builders_core::StepError::App("job name first batch row disappeared"))
+          }
+          parse_rowid_col(best_rows[0], "rowid_text")?
+        }
+        let best_json = sql_db::int64_to_json(batch_best_rowid)
         let _ = match tx_db.run(
-          "UPDATE job_name_first SET best=" +
-          BATCH_BEST +
-          " WHERE owner=?1 AND best IS NOT " +
-          BATCH_BEST +
-          " AND (best IS NULL OR (SELECT rowid FROM thread_sessions WHERE rowid IN (best," +
-          BATCH_BEST +
-          ") ORDER BY joined_at,rowid LIMIT 1)=" +
-          BATCH_BEST +
-          ")",
-          [o],
+          "UPDATE job_name_first SET best=?2 WHERE owner=?1 AND best IS NOT ?2 AND (best IS NULL OR (SELECT rowid FROM thread_sessions WHERE rowid IN (best,?2) ORDER BY joined_at,rowid LIMIT 1)=?2)",
+          [o, best_json],
         ) {
           Ok(n) => n
           Err(e) => return Err(builders_core::StepError::Sql(e))
         }
+        // Inside BEGIN IMMEDIATE, rowids is ordered by session ASC; copying session inside SQL
+        // preserves NUL bytes and raw non-UTF-8 bytes losslessly.
         let _ = match tx_db.run(
-          "UPDATE job_name_first SET after_session=(SELECT session FROM thread_sessions WHERE rowid IN (SELECT member FROM job_name_first_batch) ORDER BY session DESC LIMIT 1) WHERE owner=?1",
-          [o],
+          "UPDATE job_name_first SET after_session=(SELECT session FROM thread_sessions WHERE rowid=?2) WHERE owner=?1",
+          [o, sql_db::int64_to_json(rowids[count - 1])],
         ) {
           Ok(n) => n
           Err(e) => return Err(builders_core::StepError::Sql(e))

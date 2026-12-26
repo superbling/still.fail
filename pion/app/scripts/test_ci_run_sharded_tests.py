@@ -22,10 +22,11 @@ Verifies:
 12. Build-only and normal save/reuse round-trips and fail-closed metadata checks.
 13. The testbin comes from `pionc test --release --no-run --json [-D K=V ...] -o <out>` (a stand-in
     `pionc`): `--fps` / `--judge` become build defines, one testbin per pass; its env reaches the
-    testbin, and a failed build, non-JSON output, `ok` not true, zero or two binaries, a binary
-    elsewhere or not executable, a test list out of order, or testbins whose defines differ
-    coming out the same bytes (a switch the tests never read) exits 2. `--build-only` links the same
-    testbins under the same checks and runs no test.
+    testbin, `binaries[0]["files"]` supplies the per-test file list (with `src/` normalization), and
+    a failed build, non-JSON output, `ok` not true, zero or two binaries, a binary elsewhere or not
+    executable, missing/malformed/mismatched `files`, a `(tests, files)` mismatch across variants,
+    or testbins whose defines differ coming out the same bytes (a switch the tests never read) exits 2.
+    `--build-only` links the same testbins under the same checks and runs no test.
 14. Unified single-pool `--motion-fps` mode: runs normal + motion 60/120fps in one worker pool, the
     normal pass on the testbin built with no defines and each motion pass on its own built with
     `-D INVAR_TEST_MOTION=judge -D INVAR_TEST_FPS=<fps>`, attributes motion-only failures with
@@ -114,7 +115,7 @@ def main() -> int:
             '  if x != 2 { panic("math broke") }\n'
             "}\n\n"
             'test "case_early_exit" {\n'
-            "  c_exit0()\n"
+            "  unsafe { c_exit0() }\n"
             "}\n\n"
             'test "case_panic" {\n'
             '  panic("fail: expected_exact_needle_42")\n'
@@ -163,7 +164,7 @@ def main() -> int:
 
         # 2c) --include-file exact basename matching with real pionc:
         # extra_alpha_test.pion panics if selected, proving --include-file alpha_test.pion
-        # never matches its superstring neighbor, rejects unmatched/excluded selectors before build,
+        # never matches its superstring neighbor, rejects unmatched/excluded selectors with exit 2,
         # and unions cleanly with --include-file-substr.
         exact_pkg = os.path.join(tmp, "pkg_exact")
         os.makedirs(os.path.join(exact_pkg, "src"))
@@ -339,7 +340,7 @@ def main() -> int:
         if r8.returncode != 1 or "passed=0, expected_upstream_red=0, unexpected_failed=1" not in r8.stdout:
             sys.stderr.write(f"CASE 8 FAILED (rc={r8.returncode}):\n{r8.stdout}\n{r8.stderr}\n")
             return 1
-        print("PASS 8/10: wasm32-only file before native test preserves exact index via [targets]+pionc's test list (exit 1)")
+        print("PASS 8/10: wasm32-only file before native test preserves exact index via pionc's tests+files lists (exit 1)")
 
         # 9) Known-fail and heavy tests are isolated into 1-test chunks so normal passing batches never re-run
         sample_tests = [(i, "f.pion", f"t{i}") for i in range(6)]
@@ -481,17 +482,47 @@ def main() -> int:
         if r12_no_meta.returncode != 2:
             sys.stderr.write(f"CASE 12-no-meta FAILED: expected exit 2, got {r12_no_meta.returncode}\n")
             return 1
-        # Mismatched test list in companion metadata -> exit 2
-        bad_tests_bin = os.path.join(tmp, "saved", "bad_tests.testbin")
-        shutil.copy2(saved_bin, bad_tests_bin)
-        os.chmod(bad_tests_bin, 0o755)
+        # Mismatched test list / missing or malformed files / invalid JSON in companion metadata -> exit 2
         with open(runner_mod.testbin_meta_path(saved_bin), encoding="utf-8") as f:
             orig_meta = json.load(f)
-        bad_meta = dict(orig_meta, tests=["stale test"])
-        write_json(bad_meta, runner_mod.testbin_meta_path(bad_tests_bin))
-        r12_bad_tests = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", bad_tests_bin], env)
-        if r12_bad_tests.returncode != 2:
-            sys.stderr.write(f"CASE 12-bad-tests FAILED: expected exit 2, got {r12_bad_tests.returncode}\n")
+        if orig_meta.get("files") != ["src/alpha_test.pion", "src/beta_test.pion", "src/extra_alpha_test.pion"]:
+            sys.stderr.write(f"CASE 12-save meta files mismatch: {orig_meta}\n")
+            return 1
+        bad_meta_cases = [
+            ("bad_tests", dict(orig_meta, tests=["stale test"]), "mismatched tests (1) and files (3)"),
+            ("no_files", {k: v for k, v in orig_meta.items() if k != "files"}, "no valid file list"),
+            ("files_type", dict(orig_meta, files="src/alpha_test.pion"), "no valid file list"),
+            ("files_elem", dict(orig_meta, files=["src/alpha_test.pion", 42, "src/extra_alpha_test.pion"]), "no valid file list"),
+            ("files_empty", dict(orig_meta, files=["src/alpha_test.pion", "", "src/extra_alpha_test.pion"]), "no valid file list"),
+            ("files_norm_empty", dict(orig_meta, files=["src/", "src/beta_test.pion", "src/extra_alpha_test.pion"]), "empty normalized file"),
+            ("files_len", dict(orig_meta, files=["src/alpha_test.pion", "src/beta_test.pion"]), "mismatched tests (3) and files (2)"),
+            ("tests_type", dict(orig_meta, tests="exact_alpha"), "no valid test list"),
+            ("no_env", {k: v for k, v in orig_meta.items() if k != "env"}, "no testbin env"),
+        ]
+        for tag, bad_meta, needle in bad_meta_cases:
+            bad_bin = os.path.join(tmp, "saved", f"{tag}.testbin")
+            shutil.copy2(saved_bin, bad_bin)
+            os.chmod(bad_bin, 0o755)
+            write_json(bad_meta, runner_mod.testbin_meta_path(bad_bin))
+            r_bad = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", bad_bin], env)
+            if r_bad.returncode != 2 or needle not in r_bad.stderr:
+                sys.stderr.write(f"CASE 12-{tag} FAILED (rc={r_bad.returncode}, want {needle!r}):\n{r_bad.stderr}\n")
+                return 1
+        bad_json_bin = os.path.join(tmp, "saved", "bad_json.testbin")
+        shutil.copy2(saved_bin, bad_json_bin)
+        os.chmod(bad_json_bin, 0o755)
+        Path(runner_mod.testbin_meta_path(bad_json_bin)).write_text("{not json", encoding="utf-8")
+        r_bad_json = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", bad_json_bin], env)
+        if r_bad_json.returncode != 2 or "invalid JSON" not in r_bad_json.stderr:
+            sys.stderr.write(f"CASE 12-bad-json FAILED (rc={r_bad_json.returncode}):\n{r_bad_json.stderr}\n")
+            return 1
+        list_json_bin = os.path.join(tmp, "saved", "list_json.testbin")
+        shutil.copy2(saved_bin, list_json_bin)
+        os.chmod(list_json_bin, 0o755)
+        write_json([], runner_mod.testbin_meta_path(list_json_bin))
+        r_list_json = run_runner([exact_pkg, "--shard", "1/1", "--reuse-testbin", list_json_bin], env)
+        if r_list_json.returncode != 2 or "JSON object" not in r_list_json.stderr:
+            sys.stderr.write(f"CASE 12-list-json FAILED (rc={r_list_json.returncode}):\n{r_list_json.stderr}\n")
             return 1
         # Tampered binary (binary_sha256 mismatch) -> exit 2
         tampered_bin = os.path.join(tmp, "saved", "tampered.testbin")
@@ -545,9 +576,27 @@ def main() -> int:
             "]) + '\\n')",
             "os.chmod(out, 0o644 if mode == 'noexec' else 0o755)",
             "names = ['exact_alpha', 'exact_beta', 'extra_alpha_must_not_run']",
-            "if mode == 'order':",
+            "files = ['src/alpha_test.pion', 'src/beta_test.pion', 'src/extra_alpha_test.pion']",
+            "is_v2 = 'INVAR_TEST_FPS=120' in defines",
+            "if mode == 'order' and is_v2:",
             "    names = ['exact_beta', 'exact_alpha', 'extra_alpha_must_not_run']",
-            "entry = {'package': 'pkg_exact', 'binary': out, 'env': {'PION_TEST_PKG_DIR': '/stub/pkg'}, 'tests': names, 'selected': [0, 1, 2]}",
+            "if mode == 'files_order' and is_v2:",
+            "    files = ['src/beta_test.pion', 'src/alpha_test.pion', 'src/extra_alpha_test.pion']",
+            "if mode == 'files_len':",
+            "    files = files[:2]",
+            "if mode == 'files_type':",
+            "    files = 'src/alpha_test.pion'",
+            "if mode == 'files_elem':",
+            "    files = ['src/alpha_test.pion', 123, 'src/extra_alpha_test.pion']",
+            "if mode == 'files_empty':",
+            "    files = ['src/alpha_test.pion', '', 'src/extra_alpha_test.pion']",
+            "if mode == 'files_norm_empty':",
+            "    files = ['src/', 'src/beta_test.pion', 'src/extra_alpha_test.pion']",
+            "if mode == 'sub_src':",
+            "    files = ['src/alpha_test.pion', 'src/sub/beta_test.pion', 'src/extra_alpha_test.pion']",
+            "entry = {'package': 'pkg_exact', 'binary': out, 'env': {'PION_TEST_PKG_DIR': '/stub/pkg'}, 'tests': names, 'files': files, 'selected': [0, 1, 2]}",
+            "if mode == 'no_files':",
+            "    del entry['files']",
             "if mode == 'elsewhere':",
             "    other = out + '.other'",
             "    os.rename(out, other)",
@@ -587,14 +636,57 @@ def main() -> int:
             ("two", "pionc reported 2"),
             ("noexec", "missing or not executable"),
             ("elsewhere", "not the asked"),
+            ("no_files", "no valid file list"),
+            ("files_type", "no valid file list"),
+            ("files_elem", "no valid file list"),
+            ("files_empty", "no valid file list"),
+            ("files_norm_empty", "empty normalized file"),
+            ("files_len", "mismatched tests (3) and files (2)"),
             ("order", "first diff at idx 0"),
+            ("files_order", "first diff at idx 0"),
             ("samebytes", "are the same bytes"),
         ):
-            extra = ["--fps", "60,120"] if mode == "samebytes" else []
+            extra = ["--fps", "60,120"] if mode in ("samebytes", "order", "files_order") else []
             r13 = run_runner([exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion"] + extra, dict(stub_env, STUB_MODE=mode))
             if r13.returncode != 2 or needle not in r13.stderr:
                 sys.stderr.write(f"CASE 13-{mode} FAILED (expected rc=2 with {needle!r}, got {r13.returncode}):\n{r13.stdout}\n{r13.stderr}\n")
                 return 1
+        # Verify `src/` prefix stripping preserves subdirs, does not trip `--exclude-file-substr src`, and feeds `files_w`.
+        w13 = os.path.join(tmp, "w13.json")
+        write_json({"files": {"alpha_test.pion": 5.0, "sub/beta_test.pion": 3.0}}, w13)
+        r13_norm = run_runner(
+            [
+                exact_pkg, "--shard", "1/1",
+                "--include-file", "alpha_test.pion",
+                "--include-file", "sub/beta_test.pion",
+                "--exclude-file-substr", "src",
+                "--weights-file", w13,
+            ],
+            dict(stub_env, STUB_MODE="sub_src"),
+        )
+        if r13_norm.returncode != 0 or "2/2 tests (total pkg tests=3" not in r13_norm.stdout:
+            sys.stderr.write(f"CASE 13-sub-src FAILED (rc={r13_norm.returncode}):\n{r13_norm.stdout}\n{r13_norm.stderr}\n")
+            return 1
+        # Verify --reuse-testbin + --motion-fps rejects a motion variant whose (tests, files) drifts from .testmeta.json.
+        saved13_motion = os.path.join(tmp, "saved13", "stub_motion.testbin")
+        r13_msave = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion", "--save-testbin", saved13_motion],
+            dict(stub_env, STUB_MODE="ok"),
+        )
+        r13_mdrift = run_runner(
+            [
+                exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion",
+                "--reuse-testbin", saved13_motion,
+                "--motion-fps", "120", "--motion-include-file", "alpha_test.pion",
+            ],
+            dict(stub_env, STUB_MODE="files_order"),
+        )
+        if r13_msave.returncode != 0 or r13_mdrift.returncode != 2 or "first diff at idx 0" not in r13_mdrift.stderr:
+            sys.stderr.write(
+                f"CASE 13-reuse-motion-drift FAILED (save={r13_msave.returncode}, drift={r13_mdrift.returncode}):\n"
+                f"{r13_mdrift.stdout}\n{r13_mdrift.stderr}\n"
+            )
+            return 1
         # --build-only links the very testbins the passes would run (the same defines, the same refusals) and runs none.
         def linked(r) -> list[str]:
             return sorted(re.search(r"^Linked \d+ testbin\(s\) for \S+ in [\d.]+s(?: \(overlapped\))?: (.*)$", r.stdout, re.M).group(1).split(", "))
@@ -617,7 +709,7 @@ def main() -> int:
             ):
                 sys.stderr.write(f"CASE 13-build-only {passes} FAILED:\n{r13_build.stdout}\n{r13_build.stderr}\n{r13_run.stdout}\n{r13_same.stderr}\n")
                 return 1
-        print("PASS 13/15: pionc test --no-run --json testbin contract (env carried through save/reuse, 9 fail-closed answers exit 2)")
+        print("PASS 13/15: pionc test --no-run --json testbin contract (files normalization, env carried through save/reuse, fail-closed answers exit 2)")
 
         # 14) Unified single-pool --motion-fps mode (stub pionc verifying exact env per pass,
         # independent pass counts, motion-only failure attribution, --motion-known-fail-file,
@@ -652,7 +744,8 @@ def main() -> int:
             "]) + '\\n')",
             "os.chmod(out, 0o755)",
             "names = ['exact_alpha', 'exact_beta', 'extra_alpha_must_not_run']",
-            "entry = {'package': 'pkg_exact', 'binary': out, 'env': {'PION_TEST_PKG_DIR': '/stub/pkg'}, 'tests': names, 'selected': [0, 1, 2]}",
+            "files = ['src/alpha_test.pion', 'src/beta_test.pion', 'src/extra_alpha_test.pion']",
+            "entry = {'package': 'pkg_exact', 'binary': out, 'env': {'PION_TEST_PKG_DIR': '/stub/pkg'}, 'tests': names, 'files': files, 'selected': [0, 1, 2]}",
             "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
         ]) + "\n")
         os.chmod(motion_stub_pionc, 0o755)
@@ -802,9 +895,9 @@ def main() -> int:
 
 class ShardedRunnerTests(unittest.TestCase):
     def test_replay_shard_union(self) -> None:
-        items = runner_mod.discover_tests(os.path.join(REPO_ROOT, "pion/app/packages/sfreplay_flows"))
-        self.assertTrue(items)
         _, tests, files = runner_mod.load_weights(os.path.join(SCRIPT_DIR, "replay-flows-weights.json"))
+        items = [(idx, *key.split("::", 1)) for idx, key in enumerate(tests)]
+        self.assertTrue(items)
         for weights in ((tests, files), ({}, {})):
             def select(spec):
                 shards, count = runner_mod.parse_shard_spec(spec)
@@ -843,31 +936,24 @@ class ShardedRunnerTests(unittest.TestCase):
     def test_world_parameter_tests_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-sharded-world-") as tmp:
             pkg = self._world_pkg(tmp)
-            self.assertEqual(
-                runner_mod.discover_tests(pkg),
-                [(0, "a_test.pion", "plain first"), (1, "a_test.pion", "world (used) {"),
-                 (2, "a_test.pion", "world unused"), (3, "b_test.pion", "plain last")],
-            )
             r = run_runner([pkg, "--shard", "1/1", "--jobs", "1"], os.environ.copy())
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("::error::FAIL: world (used) {", r.stdout)
             self.assertIn("world body reached", r.stdout)
             self.assertIn("passed=3, expected_upstream_red=0, unexpected_failed=1", r.stdout)
+            r_b = run_runner([pkg, "--shard", "1/1", "--include-file", "b_test.pion", "--jobs", "1"], os.environ.copy())
+            self.assertEqual(r_b.returncode, 0, r_b.stdout + r_b.stderr)
+            self.assertIn("1/1 tests (total pkg tests=4", r_b.stdout)
+            self.assertIn("passed=1, expected_upstream_red=0, unexpected_failed=0", r_b.stdout)
 
-    def test_undiscovered_test_stops_the_run(self) -> None:
-        # A declaration the source scan does not know must never be left out of a green run.
-        plain_only = re.compile(r'^test\s+"((?:\\.|[^"\\])*)"\s*\{', re.M)
-        with tempfile.TemporaryDirectory(prefix="test-sharded-missed-") as tmp:
-            pkg = self._world_pkg(tmp)
-            saved = os.path.join(tmp, "saved.testbin")
-            with patch.object(runner_mod, "TEST_RE", plain_only):
-                for args in (["--shard", "1/1"], ["--shard", "1/1", "--build-only", "--save-testbin", saved]):
-                    r = run_runner([pkg, *args], os.environ.copy())
-                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                    self.assertIn("discover_tests (2) and pionc's test list (4)", r.stderr)
-                    self.assertIn("first diff at idx 1: discovered='plain last' vs pionc='world (used) {'", r.stderr)
-                    self.assertNotIn("passed=", r.stdout)
-            self.assertFalse(os.path.exists(saved))
+    def test_normalize_test_file(self) -> None:
+        self.assertEqual(runner_mod.normalize_test_file("src/foo_test.pion"), "foo_test.pion")
+        self.assertEqual(runner_mod.normalize_test_file("./src/foo_test.pion"), "foo_test.pion")
+        self.assertEqual(runner_mod.normalize_test_file("src\\sub\\foo_test.pion"), "sub/foo_test.pion")
+        self.assertEqual(runner_mod.normalize_test_file("src/src/foo_test.pion"), "src/foo_test.pion")
+        self.assertEqual(runner_mod.normalize_test_file("tests/foo_test.pion"), "tests/foo_test.pion")
+        self.assertEqual(runner_mod.normalize_test_file("foo_test.pion"), "foo_test.pion")
+        self.assertEqual(runner_mod.normalize_test_file("src/"), "")
 
     def test_runner(self) -> None:
         self.assertEqual(main(), 0)
@@ -995,7 +1081,7 @@ class ShardedRunnerSignalTests(unittest.TestCase):
                     "with open(out, 'w', encoding='utf-8') as f:",
                     "    f.write('#!/usr/bin/env python3\\nimport sys\\nprint(sys.argv[2])\\nfor _ in sys.argv[3:]: print(sys.argv[2])\\n')",
                     "os.chmod(out, 0o755)",
-                    "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'selected': [0, 1]}",
+                    "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'files': ['src/alpha_test.pion', 'src/beta_test.pion'], 'selected': [0, 1]}",
                     "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
                 ]) + "\n")
             else:
@@ -1014,7 +1100,7 @@ class ShardedRunnerSignalTests(unittest.TestCase):
                     "out = args[args.index('-o') + 1]",
                     f"with open(out, 'w', encoding='utf-8') as f: f.write({testbin_body!r})",
                     "os.chmod(out, 0o755)",
-                    "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'selected': [0, 1]}",
+                    "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'files': ['src/alpha_test.pion', 'src/beta_test.pion'], 'selected': [0, 1]}",
                     "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
                 ]) + "\n")
             os.chmod(stub_pionc, 0o755)
@@ -1246,7 +1332,7 @@ class ShardedRunnerOverlapTests(unittest.TestCase):
                 "body = '#!/usr/bin/env python3\\n' + body.replace('#!/usr/bin/env python3\\n', '')",
                 "with open(out, 'w', encoding='utf-8') as f: f.write(body)",
                 "os.chmod(out, 0o755)",
-                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'selected': [0, 1]}",
+                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'files': ['src/alpha_test.pion', 'src/beta_test.pion'], 'selected': [0, 1]}",
                 "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
             ]) + "\n")
             os.chmod(stub_pionc, 0o755)
@@ -1284,7 +1370,7 @@ class ShardedRunnerOverlapTests(unittest.TestCase):
                 "        time.sleep(0.02)",
                 f"with open(out, 'w', encoding='utf-8') as f: f.write({chunk_code!r})",
                 "os.chmod(out, 0o755)",
-                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'selected': [0, 1]}",
+                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'files': ['src/alpha_test.pion', 'src/beta_test.pion'], 'selected': [0, 1]}",
                 "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
             ]) + "\n")
             os.chmod(stub_pionc, 0o755)
@@ -1327,7 +1413,7 @@ class ShardedRunnerOverlapTests(unittest.TestCase):
                 "    sys.exit(1)",
                 f"with open(out, 'w', encoding='utf-8') as f: f.write({chunk_code!r})",
                 "os.chmod(out, 0o755)",
-                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'selected': [0, 1]}",
+                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'files': ['src/alpha_test.pion', 'src/beta_test.pion'], 'selected': [0, 1]}",
                 "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
             ]) + "\n")
             os.chmod(stub_pionc, 0o755)
@@ -1335,6 +1421,49 @@ class ShardedRunnerOverlapTests(unittest.TestCase):
             r = run_runner([pkg, "--shard", "1/1", "--fps", "60,120", "--chunk-size", "2", "--jobs", "2"], env)
             self.assertEqual(r.returncode, 2, f"rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
             self.assertIn("pionc test --no-run failed", r.stderr)
+            self.assertNotIn("::error::FAIL", r.stdout)
+            with open(marker, encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertTrue(_wait_pid_dead(data["child_pid"], 2.0))
+            self.assertTrue(_wait_pid_dead(data["grand_pid"], 2.0))
+
+    def test_overlap_file_list_mismatch_cancels_running_chunk_and_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-sharded-ov-files-") as tmp:
+            pkg = _make_stub_pkg(tmp)
+            marker = os.path.join(tmp, "chunk.json")
+            stub_pionc = os.path.join(tmp, "stub_pionc.py")
+            chunk_code = (
+                "#!/usr/bin/env python3\n"
+                "import json, os, subprocess, sys, time\n"
+                "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "tmp_m = os.environ['STUB_MARKER'] + '.tmp'\n"
+                "with open(tmp_m, 'w') as f: json.dump({'child_pid': os.getpid(), 'grand_pid': grand.pid}, f)\n"
+                "os.replace(tmp_m, os.environ['STUB_MARKER'])\n"
+                "grand.wait()\n"
+            )
+            Path(stub_pionc).write_text("\n".join([
+                "#!/usr/bin/env python3",
+                "import json, os, sys, time",
+                "args = sys.argv[1:]",
+                "out = args[args.index('-o') + 1]",
+                "d = dict(args[i + 1].split('=', 1) for i in range(len(args)) if args[i] == '-D')",
+                "files = ['src/alpha_test.pion', 'src/beta_test.pion']",
+                "if d.get('INVAR_TEST_FPS') == '120':",
+                "    deadline = time.monotonic() + 5.0",
+                "    while not os.path.isfile(os.environ['STUB_MARKER']):",
+                "        if time.monotonic() > deadline: sys.exit(9)",
+                "        time.sleep(0.02)",
+                "    files = ['src/beta_test.pion', 'src/alpha_test.pion']",
+                f"with open(out, 'w', encoding='utf-8') as f: f.write({chunk_code!r})",
+                "os.chmod(out, 0o755)",
+                "entry = {'package': 'sig_selftest', 'binary': out, 'env': {}, 'tests': ['sig_alpha', 'sig_beta'], 'files': files, 'selected': [0, 1]}",
+                "print(json.dumps({'ok': True, 'no_run': True, 'binaries': [entry]}))",
+            ]) + "\n")
+            os.chmod(stub_pionc, 0o755)
+            env = dict(os.environ, PIONC=stub_pionc, STUB_MARKER=marker)
+            r = run_runner([pkg, "--shard", "1/1", "--fps", "60,120", "--chunk-size", "2", "--jobs", "2"], env)
+            self.assertEqual(r.returncode, 2, f"rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+            self.assertIn("first diff at idx 0", r.stderr)
             self.assertNotIn("::error::FAIL", r.stdout)
             with open(marker, encoding="utf-8") as f:
                 data = json.load(f)

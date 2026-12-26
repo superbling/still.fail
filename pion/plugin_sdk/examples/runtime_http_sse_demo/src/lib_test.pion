@@ -1,0 +1,127 @@
+import "plugin_proto" as proto
+import "plugin_sdk" as sdk
+
+fn ck(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn call(op : Int, req : String) -> proto::InvokeResult {
+  match proto::parse_result(plugin().handle(op, req)) {
+    Ok(r) => r
+    Err(e) => panic("bad answer: " + e)
+  }
+}
+
+test "runtime_http_sse_demo: open, stream, multiline, blob passthrough, non-2xx, cancel, and eof" {
+  reset_state()
+  // open emits session.ready
+  match call(proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s1\",\"cwd\":\"/w\",\"model\":\"demo-1\",\"nowMs\":1,\"config\":{\"endpoint\":\"https://runtime.example.com/v1/sse\",\"secretRef\":\"api_key\"}}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      ck(proto::jstr_or(ev, "type", "") == "session.ready" && proto::jstr_or(ev, "runtimeSessionId", "") == "s1", "session.ready")
+      _ => ck(false, "expected session.ready emit")
+    }
+    _ => ck(false, "expected pending on open")
+  }
+  // turn_start opens SSE stream with secretRef
+  match call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"input\":\"hello\",\"nowMs\":2,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, st) => {
+      ck(st == "runtime:open_stream:t1", "tagged state: " + st)
+      match es[0] {
+        proto::Effect::RuntimeHttpStreamOpen(1L, "POST", "https://runtime.example.com/v1/sse", _, body, "api_key", _) =>
+        ck(body.contains("\"turnId\":\"t1\""), "request body")
+        _ => ck(false, "expected stream open effect")
+      }
+    }
+    _ => ck(false, "expected pending on turn_start")
+  }
+  // 2xx stream opened
+  let opened = proto::json_text(proto::async_request_json("runtime:open_stream:t1", [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 42L, 200, [])], 3L))
+  ck(call(proto::OP_ASYNC_COMPLETE, opened) is proto::InvokeResult::Done(_), "stream opened ok")
+  // batch SSE lines: thinking, text, tool_call, usage
+  let batch = "thinking.delta\t{\"text\":\"hmm\"}\ntext.delta\t{\"text\":\"hi\"}\ntool.start\t{\"callId\":\"c1\",\"name\":\"read\",\"args\":{\"p\":\"a\"}}\nusage\t{\"inputTokens\":3,\"outputTokens\":5}"
+  match call(proto::OP_RUNTIME_CHUNK_BATCH, batch) {
+    proto::InvokeResult::Pending(es, "") => {
+      ck(es.length() == 4, "4 events in batch")
+      match es[2] {
+        proto::Effect::RuntimeEmit(_, ev) =>
+        ck(proto::jstr_or(ev, "type", "") == "tool_call" && proto::jget(ev, "input").is_some(), "tool_call carries input field")
+        _ => ck(false, "expected tool_call")
+      }
+    }
+    _ => ck(false, "expected pending batch")
+  }
+  // raw SSE line with $monoid_blob: placeholder preserved verbatim
+  let raw_blob = "tool.end\t{\"callId\":\"c1\",\"isError\":false,\"output\":\"$monoid_blob:abcdef0123456789:0$\"}"
+  match call(proto::OP_RUNTIME_CHUNK_RAW, raw_blob) {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      ck(proto::jstr_or(ev, "type", "") == "tool_result" && proto::jstr_or(ev, "status", "") == "completed" && proto::jstr_or(ev, "output", "") == "$monoid_blob:abcdef0123456789:0$", "blob passthrough")
+      _ => ck(false, "expected tool_result")
+    }
+    _ => ck(false, "expected pending blob raw")
+  }
+  // cancel closes active stream and ends turn
+  match call(proto::OP_RUNTIME_CANCEL, "{\"sessionId\":\"s1\",\"turnId\":\"t1\",\"nowMs\":4,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, "") => {
+      ck(es.length() == 2, "close + turn.ended")
+      ck(es[0] is proto::Effect::RuntimeHttpStreamClose(1L, 42L), "close active stream 42")
+      match es[1] {
+        proto::Effect::RuntimeEmit(_, ev) => ck(proto::jstr_or(ev, "stopReason", "") == "cancelled", "cancelled")
+        _ => ck(false, "expected turn.ended")
+      }
+    }
+    _ => ck(false, "expected pending on cancel")
+  }
+  // non-2xx HttpResponse emits error + turn.ended("error")
+  let _ = call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t2\",\"input\":\"bad\",\"nowMs\":5,\"config\":{}}")
+  let err_resp = proto::json_text(proto::async_request_json("runtime:open_stream:t2", [proto::AsyncResult::HttpResponse(1L, 429, [], "{\"error\":\"rate limit\"}")], 6L))
+  match call(proto::OP_ASYNC_COMPLETE, err_resp) {
+    proto::InvokeResult::Pending(es, "") => {
+      ck(es.length() == 2, "error + turn.ended")
+      match (es[0], es[1]) {
+        (proto::Effect::RuntimeEmit(_, e1), proto::Effect::RuntimeEmit(_, e2)) =>
+        ck(proto::jstr_or(e1, "code", "") == "http_429" && proto::jstr_or(e2, "stopReason", "") == "error", "http 429 mapped")
+        _ => ck(false, "expected two emits")
+      }
+    }
+    _ => ck(false, "expected pending on 429")
+  }
+  // stream_eof with error ends active turn
+  let _ = call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t3\",\"input\":\"eof\",\"nowMs\":7,\"config\":{}}")
+  let _ = call(proto::OP_ASYNC_COMPLETE, proto::json_text(proto::async_request_json("runtime:open_stream:t3", [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 55L, 200, [])], 8L)))
+  match call(proto::OP_RUNTIME_STREAM_EOF, "{\"sessionId\":\"s1\",\"stream\":55,\"error\":\"reset\",\"nowMs\":9,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, "") => ck(es.length() == 2, "eof error + turn.ended")
+    _ => ck(false, "expected pending on error eof")
+  }
+  // 0-event clean EOF emits empty_stream error + turn.ended("error")
+  let _ = call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s1\",\"turnId\":\"t4\",\"input\":\"empty\",\"nowMs\":10,\"config\":{}}")
+  let _ = call(proto::OP_ASYNC_COMPLETE, proto::json_text(proto::async_request_json("runtime:open_stream:t4", [proto::AsyncResult::RuntimeHttpStreamOpened(1L, 56L, 200, [])], 11L)))
+  match call(proto::OP_RUNTIME_STREAM_EOF, "{\"sessionId\":\"s1\",\"stream\":56,\"nowMs\":12,\"config\":{}}") {
+    proto::InvokeResult::Pending(es, "") => {
+      ck(es.length() == 2, "0-event eof emits error + turn.ended")
+      match (es[0], es[1]) {
+        (proto::Effect::RuntimeEmit(_, e1), proto::Effect::RuntimeEmit(_, e2)) =>
+        ck(proto::jstr_or(e1, "code", "") == "empty_stream" && proto::jstr_or(e2, "stopReason", "") == "error", "0-event eof empty_stream")
+        _ => ck(false, "expected two emits on 0-event eof")
+      }
+    }
+    _ => ck(false, "expected pending on 0-event eof")
+  }
+  // ndjson framing does not split JSON lines containing literal tab whitespace
+  let _ = call(proto::OP_RUNTIME_OPEN, "{\"sessionId\":\"s2\",\"cwd\":\"/w\",\"model\":\"demo-1\",\"nowMs\":13,\"config\":{\"framing\":\"ndjson\"}}")
+  let _ = call(proto::OP_RUNTIME_TURN_START, "{\"sessionId\":\"s2\",\"turnId\":\"t5\",\"input\":\"nd\",\"nowMs\":14,\"config\":{}}")
+  match call(proto::OP_RUNTIME_CHUNK_RAW, "{\"type\":\"text_delta\",\t\"text\":\"tab-ok\"}") {
+    proto::InvokeResult::Pending(es, "") =>
+    match es[0] {
+      proto::Effect::RuntimeEmit(_, ev) =>
+      ck(proto::jstr_or(ev, "type", "") == "text_delta" && proto::jstr_or(ev, "text", "") == "tab-ok", "ndjson literal tab preserved")
+      _ => ck(false, "expected text_delta")
+    }
+    _ => ck(false, "expected pending on ndjson tab")
+  }
+}

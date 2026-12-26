@@ -7,6 +7,8 @@ import "station_sys"
 // process's commit to the store's file is told by its stamp; a store with no stamp keeps to data_version.
 
 // What the keeper (or its builder) answers another station asking `args` of w1 at `now_ms` on `db`, through `rc`.
+fn ccfs_first(c : Mutex[ChatsCache]) -> ChatsKept { c.with_lock(fn(x : ChatsCache) -> ChatsKept { x.kept[0] }) }
+
 fn ccfs_answer(rc : CommaReadCache, db : sql_db::Db, dir : String, fills : OccFills, args : String, now_ms : Int64) -> String {
   let en = occ_words(station_ops::Lang::En)
   let (asked, home) = comma_peer_args(dir, "w1", args, en)
@@ -161,24 +163,24 @@ test "comma-chats-file-stamp: T4 a store with no stamp keeps to data_version" (w
   // (a URI path has no file stamp: `external_write_token` says none)
   let reads = match sql_db::Db::attach("file:" + dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
   debug_assert(reads.external_write_token() is None, "no token")
-  let c = ChatsCache::new()
+  let c = Mutex::new(ChatsCache::new())
   let n = OccFills::{ n: 0 }
   let fill = fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("a", false)) }
-  let _ = c.answer(reads, dir, "k", OCC_NOW, fill)
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW, fill)
   let mark = reads.meter_mark()
-  let _ = c.answer(reads, dir, "k", OCC_NOW + 60000L, fill)
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW + 60000L, fill)
   debug_assert(n.n == 1 && occ_data_versions(reads, mark) == 1, "past the window, the same version: kept, by data_version")
   occ_run(writer, "INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('u4',1,'s1','claude',1,0,0,0,1)")
-  let _ = c.answer(reads, dir, "k", OCC_NOW + 70000L, fill)
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW + 70000L, fill)
   debug_assert(n.n == 1, "another version within the window it was checked in: kept")
-  let _ = c.answer(reads, dir, "k", OCC_NOW + 75000L, fill)
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW + 75000L, fill)
   debug_assert(n.n == 2, "another version past it: read again")
   // (pruning likewise)
   occ_run(writer, "INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('u5',1,'s1','claude',1,0,0,0,1)")
-  c.prune_stale(OCC_NOW + 80000L, Some(reads))
-  debug_assert(c.kept.length() == 1, "within the window: kept")
-  c.prune_stale(OCC_NOW + 90000L, Some(reads))
-  debug_assert(c.kept.length() == 0, "another version past it: let go")
+  chats_prune(c, OCC_NOW + 80000L, Some(reads))
+  debug_assert(ccb_kept(c).length() == 1, "within the window: kept")
+  chats_prune(c, OCC_NOW + 90000L, Some(reads))
+  debug_assert(ccb_kept(c).length() == 0, "another version past it: let go")
   // (a version of another connection, or another version, is never one that stands)
   let dv = usage_data_version(reads)
   let k = ChatsKept::{ path: "", conn_id: reads.handle_id(), chat_gen: 0, at_ms: 0L, key: "x", version: dv.unwrap_or(0L), ext_token: None, aux: "", answer: "a", size: 1 }
@@ -196,21 +198,21 @@ test "comma-chats-file-stamp: T5 an answer checked past the window stands a new 
   let dir = occ_dir("ccfs-t5")
   let writer = occ_store(dir)
   let reads = ccfs_attach(dir)
-  let c = ChatsCache::new()
+  let c = Mutex::new(ChatsCache::new())
   let n = OccFills::{ n: 0 }
   let fill = fn() -> Result[(String, Bool), String] { n.n = n.n + 1; Ok(("a", false)) }
-  let _ = c.answer(reads, dir, "k", OCC_NOW, fill)
-  debug_assert(c.kept[0].ext_token is Some(_) && c.kept[0].at_ms == OCC_NOW, "kept with the file's stamp")
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW, fill)
+  debug_assert(ccfs_first(c).ext_token is Some(_) && ccfs_first(c).at_ms == OCC_NOW, "kept with the file's stamp")
   occ_run(writer, "INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('u6',1,'s1','claude',1,0,0,0,1)")
-  let _ = c.answer(reads, dir, "k", OCC_NOW + 20000L, fill)
-  debug_assert(n.n == 1 && c.kept[0].at_ms == OCC_NOW + 20000L, "checked: its window begins again")
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW + 20000L, fill)
+  debug_assert(n.n == 1 && ccfs_first(c).at_ms == OCC_NOW + 20000L, "checked: its window begins again")
   // (within the new window, a commit of another process is not looked for: nothing at all is run)
   occ_external(dir, "INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('u7',1,'s1','claude',1,0,0,0,1)")
   let mark = reads.meter_mark()
-  for i in 0..<200 { let _ = c.answer(reads, dir, "k", OCC_NOW + 20001L + i.to_int64(), fill) }
+  for i in 0..<200 { let _ = chats_answer(c, reads, dir, "k", OCC_NOW + 20001L + i.to_int64(), fill) }
   let (ran, _) = reads.ran_since(mark)
   debug_assert(n.n == 1 && ran.length() == 0, "200 asks within it: nothing run")
-  let _ = c.answer(reads, dir, "k", OCC_NOW + 35000L, fill)
+  let _ = chats_answer(c, reads, dir, "k", OCC_NOW + 35000L, fill)
   debug_assert(n.n == 2, "past it, another process wrote: read again")
   reads.close()
   writer.close()

@@ -25,10 +25,10 @@ let TOLD_EVERY_MS : Int64 = 5000L
 let STEPS_ENDED_MOST : Int = 256
 
 // Waiters for async `move.repo.made` callbacks when a peer's `move.repo.make` returns `{ cloning: true }`.
-let REPO_MADE_WAITERS : Mutex[Map[String, Channel[Result[Unit, String]]]] = Mutex::new(Map::new())
+let REPO_MADE_WAITERS : Mutex[Map[String, host_runtime::WaitChan[Result[Unit, String]]]] = Mutex::new(Map::new())
 
-fn repo_made_register(url : String) -> Channel[Result[Unit, String]] {
-  let ch : Channel[Result[Unit, String]] = Channel::new(1)
+fn repo_made_register(url : String) -> host_runtime::WaitChan[Result[Unit, String]] {
+  let ch : host_runtime::WaitChan[Result[Unit, String]] = host_runtime::WaitChan::new(1)
   REPO_MADE_WAITERS.with_lock(fn(m) {
     m.set(url, ch)
   })
@@ -56,7 +56,7 @@ fn repo_made_notify(url : String, err : String) -> Unit {
 // Every clone waited for let go of: this move, or this station, stops.
 fn repo_made_stopped() -> Unit {
   let waiting = REPO_MADE_WAITERS.with_lock(fn(m) {
-    let waiting : Array[Channel[Result[Unit, String]]] = []
+    let waiting : Array[host_runtime::WaitChan[Result[Unit, String]]] = []
     for url in m.keys() { match m.get(url) { Some(ch) => waiting.push(ch); None => () } }
     waiting
   })
@@ -66,6 +66,11 @@ fn repo_made_stopped() -> Unit {
 // What a clone of `url` on `station` not ended in `ms` is told as.
 fn clone_late(lang : host_upkeep::Words, url : String, station : String, ms : Int64) -> String {
   host_upkeep::why_in(lang, "cloneLate", [("url", url), ("station", station), ("minutes", (ms / 60000L).to_string())])
+}
+
+enum MoveItemsLooseJob {
+  RepoClone(String, String, String, String, host_upkeep::Words)
+  StepHeartbeat(Channel[Bool], host_upkeep::Words, String, String, String)
 }
 
 pub struct MoveItems {
@@ -79,16 +84,57 @@ pub struct MoveItems {
   quit : Channel[Bool]
   // Told as the station stops: what is being measured for another station is given up.
   stop_token : host_runtime::CancelToken
-  // Where what a stop may leave runs (host_main loose.pion); none in a test, which joins it with the rest.
-  loose : Option[Scope]
+  // Channel to the leavable `move_items_loose` dispatcher (host_main loose.pion); none in unit tests, which join in `s`.
+  loose_ch : Option[Channel[MoveItemsLooseJob]]
 }
 
 fn items_ok() -> base_codec::Json { base_codec::json_obj([("ok", base_codec::json_bool(true))]) }
 
+fn run_move_repo_clone(w : World, data : String, plane : host_mesh::PlaneInbox, clones : Mutex[Map[String, Bool]], stop_token : host_runtime::CancelToken, peer : String, ws : String, url : String, name : String, lang : host_upkeep::Words) -> Unit {
+  let made : Array[(String, base_codec::Json)] = [("method", base_codec::json_str("move.repo.made")), ("url", base_codec::json_str(url))]
+  match host_upkeep::move_repo_clone(w, data, url, name, stop=stop_token) {
+    Ok(_) => ()
+    // (told nothing: it did not fail, and asked again the next process makes it)
+    Err(_) if host_runtime::cancelled(stop_token) => return
+    Err(e) => {
+      let (error, said) = host_upkeep::clone_failed(e, url, here_name(w, data), lang)
+      made.push(("error", base_codec::json_str(error)))
+      made.push(("said", base_codec::json_bool(said)))
+    }
+  }
+  clones.with_lock(fn(c2) {
+    let _ = c2.remove(url)
+  })
+  let _ = ask_station(lang, plane, ws, peer, base_codec::json_obj(made), None)
+}
+
+fn run_move_step_heartbeat(plane : host_mesh::PlaneInbox, done : Channel[Bool], lang : host_upkeep::Words, ws : String, peer : String, told : String) -> Unit {
+  while true {
+    match done.recv_timeout(TOLD_EVERY_MS) {
+      Err(_) => { let _ = tell_step(lang, plane, ws, peer, told, [("progress", base_codec::json_obj([]))]) }
+      _ => break
+    }
+  }
+}
+
 pub fn MoveItems::start(w : World, s : Scope, loose : Scope, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> MoveItems {
-  let m = MoveItems::{ peers: host_mesh::PeerQueue::new(), steps: Mutex::new(Map::new()), ended: Mutex::new([]), clones: Mutex::new(Map::new()), quit: Channel::new(1), stop_token: host_runtime::CancelToken::new(), loose: Some(loose) }
+  let loose_ch : Channel[MoveItemsLooseJob] = Channel::new(64)
+  let m = MoveItems::{ peers: host_mesh::PeerQueue::new(), steps: Mutex::new(Map::new()), ended: Mutex::new([]), clones: Mutex::new(Map::new()), quit: Channel::new(1), stop_token: host_runtime::CancelToken::new(), loose_ch: Some(loose_ch) }
+  let loose_clones = m.clones
+  let loose_stop = m.stop_token
+  spawn(loose, fn() -> Unit { host_mesh::loose_thread("move_items_loose", fn() -> Unit {
+    scope(w, fn(loose : Scope) -> Unit {
+      while true {
+        match loose_ch.recv() {
+          None => break
+          Some(RepoClone(peer, ws, url, name, lang)) => spawn(loose, fn() -> Unit { host_mesh::loose_thread("move_repo_clone", fn() -> Unit { run_move_repo_clone(w, data, plane, loose_clones, loose_stop, peer, ws, url, name, lang) }) })
+          Some(StepHeartbeat(done, lang, ws, peer, told)) => spawn(loose, fn() -> Unit { host_mesh::loose_thread("move_step_heartbeat", fn() -> Unit { run_move_step_heartbeat(plane, done, lang, ws, peer, told) }) })
+        }
+      }
+    })
+  }) })
   for _ in 0..<2 {
-    spawn(s, fn() -> Unit { host_mesh::owner_thread("move_items", fn() -> Unit {
+    spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "move_items", fn(s : Scope) -> Unit {
       while true {
         let req = match m.peers.recv() { Some(r) => r; None => break }
         if req.is_cancelled() { req.discard_spool(); continue }
@@ -110,6 +156,7 @@ pub fn MoveItems::stop(self : MoveItems) -> Unit {
   host_runtime::cancel(self.stop_token)
   self.peers.close()
   self.quit.close()
+  match self.loose_ch { Some(ch) => ch.close(); None => () }
 }
 
 fn here_name(w : World, data : String) -> String {
@@ -142,24 +189,14 @@ fn MoveItems::answer(self : MoveItems, w : World, s : Scope, data : String, plan
       let peer = req.peer
       let ws = req.workspace
       let name = field(request, "name")
-      let loose = self.loose.unwrap_or(s)
-      spawn(loose, fn() -> Unit { host_mesh::loose_thread("move_repo_clone", fn() -> Unit {
-        let made : Array[(String, base_codec::Json)] = [("method", base_codec::json_str("move.repo.made")), ("url", base_codec::json_str(url))]
-        match host_upkeep::move_repo_clone(w, data, url, name, stop=self.stop_token) {
-          Ok(_) => ()
-          // (told nothing: it did not fail, and asked again the next process makes it)
-          Err(_) if host_runtime::cancelled(self.stop_token) => return
-          Err(e) => {
-            let (error, said) = host_upkeep::clone_failed(e, url, here_name(w, data), lang)
-            made.push(("error", base_codec::json_str(error)))
-            made.push(("said", base_codec::json_bool(said)))
-          }
+      match self.loose_ch {
+        Some(ch) => { let _ = ch.send(MoveItemsLooseJob::RepoClone(peer, ws, url, name, lang)) }
+        None => {
+          let clones = self.clones
+          let stop_token = self.stop_token
+          spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "move_items_test_clone", fn(_s : Scope) -> Unit { run_move_repo_clone(w, data, plane, clones, stop_token, peer, ws, url, name, lang) }) })
         }
-        self.clones.with_lock(fn(c2) {
-          let _ = c2.remove(url)
-        })
-        let _ = ask_station(lang, plane, ws, peer, base_codec::json_obj(made), None)
-      }) })
+      }
       Some(Ok(base_codec::json_obj([("cloning", base_codec::json_bool(true))])))
     }
     "move.repo.bundle" => {
@@ -249,16 +286,11 @@ fn MoveItems::run_step(self : MoveItems, w : World, s : Scope, data : String, la
   }
   let done : Channel[Bool] = Channel::new(1)
   // (timer: a heartbeat, a step under way telling its asker it still works)
-  let loose = self.loose.unwrap_or(s)
-  spawn(loose, fn() -> Unit { host_mesh::loose_thread("move_step_heartbeat", fn() -> Unit {
-    while true {
-      match done.recv_timeout(TOLD_EVERY_MS) {
-        Err(_) => { let _ = tell_step(lang, plane, ws, peer, told, [("progress", base_codec::json_obj([]))]) }
-        _ => break
-      }
-    }
-  }) })
-  spawn(s, fn() -> Unit { host_mesh::owner_thread("move_step", fn() -> Unit {
+  match self.loose_ch {
+    Some(ch) => { let _ = ch.send(MoveItemsLooseJob::StepHeartbeat(done, lang, ws, peer, told)) }
+    None => spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "move_items_test_heartbeat", fn(_s : Scope) -> Unit { run_move_step_heartbeat(plane, done, lang, ws, peer, told) }) })
+  }
+  spawn(s, fn() -> Unit { host_mesh::owner_thread(s, "move_step", fn(s : Scope) -> Unit {
     let r = match work { Fetch(repo, bundle) => host_upkeep::move_repo_fetch(w, repo, bundle, stop=self.stop_token); Drop(url) => host_upkeep::move_repo_drop(w, data, url, stop=self.stop_token) }
     let _ = done.send(true)
     // (cut short by a stop: no end of it, here or there; asked again, the next process does it from its start)

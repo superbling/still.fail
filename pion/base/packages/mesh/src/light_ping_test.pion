@@ -1,0 +1,182 @@
+// Regression tests for lightweight control-stream ping negotiation (`{"ping":true}`)
+// and idle way-steering restraint (skipping periodic exploration while idle and healthy).
+
+import "effect"
+import "base_codec"
+
+fn lp_must(ok : Bool, what : String) -> Unit {
+  if !ok {
+    panic("light_ping_test: " + what)
+  }
+}
+
+struct LpDoor {
+  mesh : Mesh
+  echo_ping : Bool
+  mut hello_saw_ping_opt : Bool
+  mut light_pings : Int
+  mut cred_lines : Int
+}
+
+fn LpDoor::serve_ctrl_k(
+  self : LpDoor,
+  first : Bool,
+  ctrl : Inbound,
+  carry : wire::Carry,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  match carry.line() {
+    Some(line) => {
+      let mut is_first = first
+      let reply = match base_codec::json_parse(line) {
+        base_codec::JsonParseResult::Ok(j) => {
+          let has_cred = json_get_str(j, "credential").is_some()
+          let has_ping = json_get_bool(j, "ping") == Some(true)
+          if is_first {
+            if has_ping {
+              self.hello_saw_ping_opt = true
+            }
+            if has_cred {
+              self.cred_lines += 1
+            }
+            is_first = false
+            if self.echo_ping && has_ping {
+              base_codec::json_obj([("ok", base_codec::json_bool(true)), ("ping", base_codec::json_bool(true))])
+            } else {
+              base_codec::json_obj([("ok", base_codec::json_bool(true))])
+            }
+          } else {
+            if has_ping && !has_cred {
+              self.light_pings += 1
+            } else if has_cred {
+              self.cred_lines += 1
+            }
+            base_codec::json_obj([("ok", base_codec::json_bool(true))])
+          }
+        }
+        _ => base_codec::json_obj([("ok", base_codec::json_bool(true))])
+      }
+      let out = (base_codec::json_stringify(reply) + "\n").to_bytes()
+      ctrl.out.write_k(out, fn(wex : effect::Exit[Unit]) -> Unit {
+        match wex {
+          effect::Exit::Succeeded(_) => self.serve_ctrl_k(is_first, ctrl, carry, k)
+          _ => k(effect::Exit::Succeeded(()))
+        }
+      })
+      return
+    }
+    None => ()
+  }
+  ctrl.take_k(fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(Some(b)) => {
+        carry.push(b)
+        self.serve_ctrl_k(first, ctrl, carry, k)
+      }
+      _ => k(effect::Exit::Succeeded(()))
+    }
+  })
+}
+
+fn LpDoor::accept_k(self : LpDoor, rt : effect::Runtime, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  self.mesh.incoming_k(fn(ex : effect::Exit[Option[Incoming]]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(Some(inc)) => {
+        let _ = rt.fork_quiet(fn(ck : (effect::Exit[Unit]) -> Unit) -> Unit {
+          inc.accept_k(fn(cex : effect::Exit[Option[Inbound]]) -> Unit {
+            match cex {
+              effect::Exit::Succeeded(Some(ctrl)) => self.serve_ctrl_k(true, ctrl, wire::Carry::new(), ck)
+              _ => ck(effect::Exit::Succeeded(()))
+            }
+          })
+        })
+        self.accept_k(rt, k)
+      }
+      _ => k(effect::Exit::Succeeded(()))
+    }
+  })
+}
+
+fn lp_make_pair(net : SimNet, echo_ping : Bool, idle_ref : Array[Bool]) -> (Mesh, Mesh, LpDoor) {
+  let _ = net.relay(sim_r1, 20)
+  let _ = net.relay(sim_r2, 25)
+  let relays = [sim_r1, sim_r2]
+  let (c_store, _) = make_mem_store()
+  let (s_store, _) = make_mem_store()
+  let server = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[1], s_store, Options::new(sim_alpn, relays), k, binding=Binding::{ lookup: false, takes: [sim_alpn], entries: [] })
+  }) {
+    effect::Exit::Succeeded(m) => m
+    _ => panic("lp_make_pair: server make failed")
+  }
+  let opts = Options::new(sim_alpn, relays, idle=Some(fn(_ : String) -> Bool { idle_ref[0] }))
+  let client = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[0], c_store, opts, k)
+  }) {
+    effect::Exit::Succeeded(m) => m
+    _ => panic("lp_make_pair: client make failed")
+  }
+  let door = LpDoor::{ mesh: server, echo_ping: echo_ping, hello_saw_ping_opt: false, light_pings: 0, cred_lines: 0 }
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { door.accept_k(net.rt, k) })
+  let _ = net.rt.run_ready()
+  (client, server, door)
+}
+
+test "light_ping: sends compact ping line when server opts in, keeps full credential on renew" {
+  let net = SimNet::new()
+  let idle = [false]
+  let (client, server, door) = lp_make_pair(net, true, idle)
+  let link = woke_link(net, client, server.device_id(), theirs=Some([sim_r1, sim_r2]))
+  match run_sync(net.rt, fn(k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { link.admitted_k(k) }) {
+    effect::Exit::Succeeded(_) => ()
+    _ => panic("light_ping: admit failed")
+  }
+  lp_must(door.hello_saw_ping_opt, "client hello must advertise ping opt-in")
+  lp_must(link.light_ping, "link must enable light_ping when server echoes ping:true")
+  let creds_after_hello = door.cred_lines
+  // Advance across multiple ping ticks (< renew_ms): pings must use compact {"ping":true}.
+  ht_advance(net, tick_ms * 4)
+  lp_must(door.light_pings >= 3, "expected >=3 lightweight pings, got " + door.light_pings.to_string())
+  lp_must(door.cred_lines == creds_after_hello, "pings must not resend full credential when light_ping is enabled")
+  // Advance past renew_ms: periodic renewal must still send a credential line.
+  ht_advance(net, renew_ms + tick_ms)
+  lp_must(door.cred_lines > creds_after_hello, "renew_k must still present full credential after renew_ms")
+  woke_close(net, client, server)
+}
+
+test "light_ping: falls back to full credential ping when legacy server omits ping:true" {
+  let net = SimNet::new()
+  let idle = [false]
+  let (client, server, door) = lp_make_pair(net, false, idle)
+  let link = woke_link(net, client, server.device_id(), theirs=Some([sim_r1, sim_r2]))
+  match run_sync(net.rt, fn(k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { link.admitted_k(k) }) {
+    effect::Exit::Succeeded(_) => ()
+    _ => panic("light_ping legacy: admit failed")
+  }
+  lp_must(door.hello_saw_ping_opt, "client hello must still advertise ping opt-in")
+  lp_must(!link.light_ping, "link must keep light_ping=false when legacy server omits ping:true")
+  let creds_after_hello = door.cred_lines
+  ht_advance(net, tick_ms * 3)
+  lp_must(door.light_pings == 0, "must not send compact ping to legacy server")
+  lp_must(door.cred_lines > creds_after_hello, "legacy server pings must resend full credential")
+  woke_close(net, client, server)
+}
+
+test "steer_ways: idle healthy station skips periodic explore dials across explore_ms" {
+  let net = SimNet::new()
+  let _ = net.relay(ht_r3, 30)
+  let idle = [false]
+  let (client, server, _door) = lp_make_pair(net, true, idle)
+  let link = woke_link(net, client, server.device_id(), theirs=Some([sim_r1, sim_r2, ht_r3]))
+  match run_sync(net.rt, fn(k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { link.admitted_k(k) }) {
+    effect::Exit::Succeeded(_) => ()
+    _ => panic("steer_ways idle: admit failed")
+  }
+  idle[0] = true
+  // Wait for any in-flight opening to settle, then verify zero exploration dials over 2x explore_ms.
+  ht_advance(net, idle_tick_ms + tick_ms)
+  let dials_before = net.connects.length()
+  ht_advance(net, explore_ms * 2 + idle_tick_ms)
+  lp_must(net.connects.length() == dials_before, "idle healthy station dialed " + (net.connects.length() - dials_before).to_string() + " exploration ways")
+  woke_close(net, client, server)
+}

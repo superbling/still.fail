@@ -20,11 +20,43 @@ pub struct ProfilesBatch {
   /// A batch of 分享 / 停止分享 runs (its button's progress; it locks nothing), and those asked meanwhile, in order.
   sharing : signals::Signal[Bool]
   share_waiting : Array[ShareBatch]
+  /// The bar's key pressed for what runs (ProfilesBatch::press; a batch of 分享 / 停止分享 its own, as it begins): that
+  /// one is at work, the others only held.
+  by : signals::Signal[BatchKey]
+}
+
+///|
+/// A key of the batch bar that sets something going.
+#derive(Eq)
+pub enum BatchKey {
+  Settings
+  Labels
+  Share
+  Refresh
+  More
 }
 
 ///|
 pub fn ProfilesBatch::new() -> ProfilesBatch {
-  ProfilesBatch::{ chosen: sf::LiveMap::new(), serial: signals::ref_new(0), include_hidden: signals::signal(false), busy: signals::signal(false), sharing: signals::signal(false), share_waiting: [] }
+  ProfilesBatch::{ chosen: sf::LiveMap::new(), serial: signals::ref_new(0), include_hidden: signals::signal(false), busy: signals::signal(false), sharing: signals::signal(false), share_waiting: [], by: signals::signal(BatchKey::Share, same=fn(a, b) { a == b }) }
+}
+
+///|
+/// Whether a batch runs.
+fn ProfilesBatch::runs(self : ProfilesBatch) -> Bool {
+  self.busy.get() || self.sharing.get()
+}
+
+///|
+/// Key `key` of the bar pressed: the next batch is its own.
+fn ProfilesBatch::press(self : ProfilesBatch, key : BatchKey) -> Unit {
+  if !signals::untracked(fn() { self.runs() }) { self.by.set(key) }
+}
+
+///|
+/// Whether what key `key` of the bar set going runs.
+fn ProfilesBatch::works(self : ProfilesBatch, key : BatchKey) -> Bool {
+  self.runs() && self.by.get() == key
 }
 
 ///|
@@ -115,7 +147,7 @@ pub fn profiles_batch_bar_node(f : view::View, core : settings::Core, batch : Pr
   let offline = fn() { all.get().length() - online.get().length() }
   let picked = fn() { if batch.include_hidden.get() { online.get() } else { within.get() } }
   let wide = fn() { sf::width_is_wide(width) }
-  let blocked = fn() { batch.busy.get() || batch.sharing.get() || picked().is_empty() }
+  let blocked = fn() { batch.runs() || picked().is_empty() }
   let finish = fn(snapshot : Array[ProfileRow]) {
     let before = batch.chosen.copy()
     let generation = batch.serial.v
@@ -172,12 +204,14 @@ pub fn profiles_batch_bar_node(f : view::View, core : settings::Core, batch : Pr
   }
   let build_actions = fn(acts : view::View) {
     sf::button_node(acts, fn() { sf::t("web-pages.profiles.bulk.settings") }, fn() {
+      batch.press(.Settings)
       let now = signals::untracked(picked)
       pb_open(editor(now), wide(), known=fn() { pb_known_labels(rows()) })
-    }, tone=.Primary, pad_x=8.0, disabled=blocked) |> ignore
+    }, tone=.Primary, pad_x=8.0, busy=fn() { batch.works(.Settings) }, disabled=blocked) |> ignore
     if core.read_only == "" {
       let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       let btn = sf::button_node(acts, fn() { sf::t("web-pages.labels.title") }, fn() {
+        batch.press(.Labels)
         let from = if wide() {
           match btn_ref.v {
             Some(v) => sf::Anchor::Node(v)
@@ -187,7 +221,7 @@ pub fn profiles_batch_bar_node(f : view::View, core : settings::Core, batch : Pr
           sf::Anchor::Unanchored
         }
         pb_labels(editor(signals::untracked(picked)), direct=wide(), from=from, known=fn() { pb_known_labels(rows()) })
-      }, tone=.Plain, pad_x=6.0, disabled=blocked)
+      }, tone=.Plain, pad_x=6.0, busy=fn() { batch.works(.Labels) }, disabled=blocked)
       btn_ref.v = Some(btn)
     }
     sf::button_node(acts, fn() { sf::t("web-pages.profiles.manage.actionShare") }, fn() {
@@ -201,36 +235,49 @@ pub fn profiles_batch_bar_node(f : view::View, core : settings::Core, batch : Pr
         on_edit_one(sh[0])
       } else {
         let edit = editor(all_p)
-        pick_stations_many(core, sh, signals::untracked(stations), batch.sharing, batch.share_waiting, edit.done, watch=pb_watch(edit), edit=edit, skipped=all_p.length() - sh.length(), still_here=still_here)
+        pick_stations_many(core, sh, signals::untracked(stations), batch, edit.done, watch=pb_watch(edit), edit=edit, skipped=all_p.length() - sh.length(), still_here=still_here)
       }
-    }, tone=.Plain, pad_x=6.0, busy=fn() { batch.busy.get() || batch.sharing.get() }, disabled=fn() { shareable().is_empty() || batch.busy.get() || stations().is_empty() }, loc="src/sfpages/profiles_batch.pion@stillfail")
+    }, tone=.Plain, pad_x=6.0, busy=fn() { batch.works(.Share) }, disabled=fn() { shareable().is_empty() || batch.busy.get() || stations().is_empty() }, loc="src/sfpages/profiles_batch.pion@stillfail")
     |> ignore
     acts.show(at_once=true, wide, fn(box) {
-      sf::button_node(box, fn() { sf::t("web-pages.profiles.refresh") }, refresh, tone=.Plain, disabled=blocked) |> ignore
+      sf::button_node(box, fn() { sf::t("web-pages.profiles.refresh") }, fn() {
+        batch.press(.Refresh)
+        refresh()
+      }, tone=.Plain, busy=fn() { batch.works(.Refresh) }, disabled=blocked) |> ignore
     })
+    // (刷新 is a key of its own on a wide bar alone, else one of these: its ring where it is as the window stands now)
+    let more_works = fn() { batch.works(.More) || (!wide() && batch.works(.Refresh)) }
+    let more_held = fn() { batch.busy.get() || picked().is_empty() }
     sf::action_box_node(acts, fn() { sf::t("web-pages.profiles.manage.more") }, fn(at) {
       let now = signals::untracked(picked)
       let any_shared = collections::arr_iter(now).any(fn(r) { r.can_share && r.shared })
       let can_delete = collections::arr_iter(now).any(fn(r) { !r.machine })
       let items : Array[Option[sf::MenuItem]] = []
-      if !wide() { items.push(Some(sf::menu_item_of(sf::t("web-pages.profiles.refresh"), refresh, disabled=blocked()))) }
+      if !wide() { items.push(Some(sf::menu_item_of(sf::t("web-pages.profiles.refresh"), fn() {
+        batch.press(.Refresh)
+        refresh()
+      }, disabled=blocked()))) }
       items.push(Some(sf::menu_item_of(sf::t("web-pages.profiles.batch.stop"), fn() {
-        stop_sharing_many(core, now, batch.sharing, batch.share_waiting, finish(now), still_here=still_here, watch=pb_watch(editor(now)))
+        stop_sharing_many(core, now, batch, .More, finish(now), still_here=still_here, watch=pb_watch(editor(now)))
       }, icon="share", disabled=!any_shared)))
       items.push(Some(sf::menu_item_of(sf::t("web-pages.profiles.manage.moveTo"), fn() {
+        batch.press(.More)
         move_profiles_many(core, now, signals::untracked(stations), batch.busy, finish(now), still_here=still_here, watch=pb_watch(editor(now)))
       }, disabled=batch.sharing.get() || !has_move_target(), further=true)))
       items.push(None)
       items.push(Some(sf::menu_item_of(sf::t("web-pages.profiles.manage.delete"), fn() {
+        batch.press(.More)
         delete_profiles_many(core, now, signals::untracked(stations), batch.busy, finish(now), still_here=still_here, watch=pb_watch(editor(now)))
       }, danger=true, disabled=batch.sharing.get() || !can_delete)))
       sf::menu(items, from=sf::Beside::Node(at), side=view::Side::Top)
     }, fn(btn) {
       let bh = sf::button_height()
       sf::style_node(btn, fn() { pb_more_btn().then(ui::style(min_w=.Fixed(bh), min_h=.Fixed(bh))) }, in_row=true, loc="src/sfpages/profiles_batch.pion@stillfail")
-      sf::hover_ground_node(btn)
-      sf::icon_node(btn, "more", 18.0, .By(fn() { sf::theme().p.text }), loc="src/sfpages/profiles_batch.pion@stillfail") |> ignore
-    }, disabled=fn() { batch.busy.get() || picked().is_empty() }, loc="src/sfpages/profiles_batch.pion@stillfail")
+      sf::hover_ground_node(btn, on=fn() { !more_works() })
+      let ink = fn() { if more_held() && !more_works() { sf::off_ink() } else { sf::theme().p.text } }
+      let mark = sf::icon_node(btn, "more", 18.0, .By(ink), loc="src/sfpages/profiles_batch.pion@stillfail")
+      sf::icon_at_work_node(btn, mark, 18.0, fn() { sf::theme().p.text }, more_works, loc="src/sfpages/profiles_batch.pion@stillfail")
+    }, disabled=more_held, busy=more_works, loc="src/sfpages/profiles_batch.pion@stillfail")
     |> ignore
   }
   let roomy = fn() {
@@ -260,6 +307,8 @@ pub fn profiles_batch_bar_node(f : view::View, core : settings::Core, batch : Pr
       sf::action_box_node(head, count, fn(_) {
         let selected = all.get()
         let live_row = fn(k : String) { live.get().get(k) }
+        // (as it is now, where it can be chosen still: there, and the account it was)
+        let choosable = fn(r : ProfileRow) { match live_row(r.key) { Some(now) if pb_same(now, r) => Some(now); _ => None } }
         sf::panel_nodes(count(), from=.Unanchored, steps=true, fn(v, _) {
           v.show(at_once=true, fn() { outside() > 0 }, fn(row) {
             sf::panel_switch_row_node(row, fn() { sf::t("web-pages.profiles.bulk.outside", args=[("n", outside().to_string())]) }, fn() { batch.include_hidden.get() }, fn(on) { batch.include_hidden.set(on) })
@@ -271,8 +320,8 @@ pub fn profiles_batch_bar_node(f : view::View, core : settings::Core, batch : Pr
                 if outside() == 0 { batch.include_hidden.set(false) }
                 return
               }
-              if live_row(r.key) is Some(now) { if pb_same(now, r) { batch.choose(now, true, keep_scope=true) } }
-            }, note=fn() {
+              if choosable(r) is Some(now) { batch.choose(now, true, keep_scope=true) }
+            }, disabled=fn() { !batch.matches(r) && choosable(r) is None }, note=fn() {
               let visible_now = collections::arr_iter(visible()).any(fn(x) { pb_same(r, x) })
               let why = if live_row(r.key) is None { sf::t("web-pages.profiles.batch.why.offline") } else if visible_now { "" } else { sf::t("web-pages.profiles.bulk.hidden") }
               pm_station_name(stations(), r.station) + (if why == "" { "" } else { "  " + why })

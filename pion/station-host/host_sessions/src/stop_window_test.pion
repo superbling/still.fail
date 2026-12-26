@@ -11,6 +11,7 @@ import "station_sys"
 // tests/hub_rig/src/stop_window_suite.pion.
 
 struct StopWindowRig {
+  w : World
   dir : String
   db : sql_db::Db
   engine : SessionEngine
@@ -19,7 +20,7 @@ struct StopWindowRig {
   leaving : host_runtime::CancelToken
 }
 
-fn sw_rig(name : String, keys : Array[String]) -> StopWindowRig {
+fn sw_rig(w : World, name : String, keys : Array[String]) -> StopWindowRig {
   let dir = scratch(name)
   let config = "{\"language\":\"zh\",\"profiles\":[{\"id\":\"cc\",\"name\":\"lin\",\"runtime\":\"claude\",\"home\":\"homes/cc\",\"access\":{\"kind\":\"subscription\"}}]}"
   debug_assert(station_sys::write_file_atomic(dir + "/config.json", config.to_bytes()), "config")
@@ -41,7 +42,7 @@ fn sw_rig(name : String, keys : Array[String]) -> StopWindowRig {
     debug_assert(db.exec(sql).is_ok(), "seed " + key)
     owner.active.set(key, hr_mk_running("t-" + key, (i + 1).to_int64(), None, opening=false))
   }
-  StopWindowRig::{ dir, db, engine: r2_test_engine(dir, admin), owner, box, leaving }
+  StopWindowRig::{ w, dir, db, engine: r2_test_engine(dir, admin), owner, box, leaving }
 }
 
 fn StopWindowRig::ends(self : StopWindowRig, key : String, error : Option[String], fail_kind~ : TurnFailKind = TurnFailKind::Other) -> Unit {
@@ -81,7 +82,7 @@ fn sw_must(got : String, want : String, why : String) -> Unit { debug_assert(got
 
 test "stop window: a turn whose agent goes after the stop began is cut by the stop, and the next process goes on with it" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-gone", ["join", "exec", "line", "server", "late", "manual"])
+  let rig = sw_rig(w, "stop-window-gone", ["join", "exec", "line", "server", "late", "manual"])
   host_runtime::cancel(rig.leaving)
   rig.ends("join", Some("claude exited (code 126) during the turn"), fail_kind=TurnFailKind::Exited)
   rig.ends("exec", Some("claude exited (code 127) during the turn"), fail_kind=TurnFailKind::Exited)
@@ -101,7 +102,7 @@ test "stop window: a turn whose agent goes after the stop began is cut by the st
   // The next process, by the way it takes up every turn a restart cut off: goes on by itself, or where it does not, says so.
   let resumed : Array[String] = []
   let next = wt_test_owner(rig.dir)
-  adopt_cut_off_turns_with(rig.engine, rig.db, next, handed, true, 4000L,
+  adopt_cut_off_turns_with_bare(w, rig.engine, rig.db, next, handed, true, 4000L,
     fn(key : String, _t : String, _i : Int64) -> Unit { resumed.push(key) },
     fn(key : String, _t : String) -> Unit { panic("not gone on with: " + key) },
     fn(msg : String) -> Unit { panic(msg) },
@@ -114,12 +115,12 @@ test "stop window: a turn whose agent goes after the stop began is cut by the st
 
 test "stop window: a turn cut by the stop that is not gone on with by itself says the station restarted" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-words", ["a"])
+  let rig = sw_rig(w, "stop-window-words", ["a"])
   host_runtime::cancel(rig.leaving)
   rig.ends("a", Some("claude exited (code 127) during the turn"), fail_kind=TurnFailKind::Exited)
   let handed = rig.settles()
   let manual : Array[String] = []
-  adopt_cut_off_turns_with(rig.engine, rig.db, wt_test_owner(rig.dir), handed, false, 4000L,
+  adopt_cut_off_turns_with_bare(w, rig.engine, rig.db, wt_test_owner(rig.dir), handed, false, 4000L,
     fn(key : String, _t : String, _i : Int64) -> Unit { panic("gone on with: " + key) },
     fn(key : String, turn : String) -> Unit {
       manual.push(key)
@@ -135,7 +136,7 @@ test "stop window: a turn cut by the stop that is not gone on with by itself say
 
 test "stop window: before the stop an agent gone is a crash, and in it every other end stays what it is" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-others", ["crash", "done", "said", "refused", "stopped", "stopped-late", "said-late", "crash-late"])
+  let rig = sw_rig(w, "stop-window-others", ["crash", "done", "said", "refused", "stopped", "stopped-late", "said-late", "crash-late"])
   rig.ends("crash", Some("claude exited (code 137) during the turn"), fail_kind=TurnFailKind::Exited)
   sw_must(rig.told("crash"), "failed station.notice.exited", "a crash before the stop")
 
@@ -151,7 +152,7 @@ test "stop window: before the stop an agent gone is a crash, and in it every oth
   // (stopped by a person: ended as stopped by the callback the actor gives)
   rig.owner.stopping.set("stopped", "t-stopped")
   let stopped : Array[String] = []
-  let _ = actor_handle_ended_with(None, None, rig.engine, rig.db, rig.owner, "stopped", "t-stopped", Some("claude exited (code 137) during the turn"), rig.dir, 2000L, 2000L, fail_kind=TurnFailKind::Exited, on_stopping=fn(run : Running) -> Unit { stopped.push(run.turn) })
+  let _ = actor_handle_ended_with(None, None, rig.engine, rig.db, rig.owner, "stopped", "t-stopped", Some("claude exited (code 137) during the turn"), rig.dir, 2000L, 2000L, fail_kind=TurnFailKind::Exited, on_stopping=fn(_s : Option[Scope], run : Running) -> Unit { stopped.push(run.turn) })
   debug_assert(stopped == ["t-stopped"], "one a person stopped")
   // (and those the settling hears of)
   rig.owner.stopping.set("stopped-late", "t-stopped-late")
@@ -169,7 +170,7 @@ test "stop window: before the stop an agent gone is a crash, and in it every oth
 
 test "stop window: a runner still at work is handed over as ever" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-hot", ["works", "gone"])
+  let rig = sw_rig(w, "stop-window-hot", ["works", "gone"])
   rig.owner.warm.set("works", osr_make_warm("works", "t-works"))
   host_runtime::cancel(rig.leaving)
   rig.ends("gone", Some("claude exited (code 137) during the turn"), fail_kind=TurnFailKind::Exited)
@@ -181,12 +182,12 @@ test "stop window: a runner still at work is handed over as ever" (w : World) {
 
 test "stop window: what waits begins no turn once the stop began, and is there for the next process" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-input", ["a"])
+  let rig = sw_rig(w, "stop-window-input", ["a"])
   rig.owner.active_drop("a")
   debug_assert(rig.db.exec("UPDATE turns SET ended_at=1500,outcome='completed',declared='all_done'; UPDATE sessions SET running=0; INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1000.1','message','person','lin@example.com','go on',1600); INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,'a',NULL)").is_ok(), "waits")
   let begun : Array[String] = []
   let gives = fn(owner : TurnOwner) -> Unit {
-    let r = deliver_pending_with(rig.db, owner, None,
+    let r = deliver_pending_with_bare(w, rig.db, owner, None,
       fn(_k : String, _t : host_runtime::CancelToken, _b : host_runtime::Mailbox[Request]) -> Unit { () },
       fn(_k : String) -> Bool { true },
       fn(_row : Map[String, base_codec::Json]) -> Option[String] { None },
@@ -222,9 +223,9 @@ fn StopWindowRig::opens(self : StopWindowRig, key : String, id : Int64) -> Unit 
 fn StopWindowRig::next_goes_on(self : StopWindowRig, at : Int64) -> Map[String, String] {
   let said : Map[String, String] = Map::new()
   let next = wt_test_owner(self.dir)
-  adopt_cut_off_turns_with(self.engine, self.db, next, Map::new(), true, at,
+  adopt_cut_off_turns_with_bare(self.w, self.engine, self.db, next, Map::new(), true, at,
     fn(key : String, turn : String, tid : Int64) -> Unit {
-      auto_resume_turn_with(None, self.db, next, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
+      auto_resume_turn_with_bare(self.w, None, self.db, next, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
         fn(_row : Map[String, base_codec::Json], words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] { said.set(key, words); Ok(ResumeTurnOutcome::Started) }, at)
     },
     fn(key : String, _t : String) -> Unit { panic("not gone on with: " + key) },
@@ -268,7 +269,7 @@ test "stop window: whatever its driver says as its agent goes, a turn is cut by 
   for i in 0..<said.length() { keys.push("before-" + i.to_string()) }
   for i in 0..<said.length() { keys.push("in-" + i.to_string()) }
   keys.push("let-go")
-  let rig = sw_rig("stop-window-said", keys)
+  let rig = sw_rig(w, "stop-window-said", keys)
   for i in 0..<said.length() {
     if said[i].1 is TurnFailKind::Network { continue }
     let key = "before-" + i.to_string()
@@ -294,7 +295,7 @@ test "stop window: a turn whose agent goes as it opens is given its words by the
   let unsent = ["runner closed before ready", "runner connection closed", "Codex app-server stopped", "Pi disconnected before get_state reply"]
   let keys = ["maybe", "maybe-late"]
   for i in 0..<unsent.length() { keys.push("unsent-" + i.to_string()) }
-  let rig = sw_rig("stop-window-opening", keys)
+  let rig = sw_rig(w, "stop-window-opening", keys)
   for i in 0..<keys.length() { rig.opens(keys[i], (i + 1).to_int64()) }
   host_runtime::cancel(rig.leaving)
   for i in 0..<unsent.length() { rig.ends("unsent-" + i.to_string(), Some(unsent[i])) }
@@ -324,7 +325,7 @@ test "stop window: a turn whose agent goes as it opens is given its words by the
 
 test "stop window: a turn that would go on in a new process of its account is left to the next station" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-reopen", ["unheard", "lent"])
+  let rig = sw_rig(w, "stop-window-reopen", ["unheard", "lent"])
   host_runtime::cancel(rig.leaving)
   rig.ends("unheard", Some(AGENT_UNHEARD))
   rig.ends("lent", Some(ACP_LENT_REOPEN + "sign-in expired"), fail_kind=TurnFailKind::Auth)
@@ -339,7 +340,7 @@ test "stop window: a turn that would go on in a new process of its account is le
 test "stop window: a cut-off turn not gone on with as the station stops again is left as it was" (w : World) {
   station_sys::set_world(w)
   // `mid`: the stop begins as its resume is under way.
-  let rig = sw_rig("stop-window-resume", ["asked", "mid"])
+  let rig = sw_rig(w, "stop-window-resume", ["asked", "mid"])
   let reading = fn(_row : Map[String, base_codec::Json]) -> Bool { false }
   let resume = fn(_row : Map[String, base_codec::Json], _words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] {
     host_runtime::cancel(rig.leaving)
@@ -349,12 +350,12 @@ test "stop window: a cut-off turn not gone on with as the station stops again is
   for item in [("mid", 2L), ("asked", 1L)] {
     let (key, tid) = item
     debug_assert(end_cut_off_in_db(rig.db, key, "t-" + key, 2000L, bind_notice=false) is Ok(true), "cut off")
-    auto_resume_turn_with(None, rig.db, rig.owner, key, "t-" + key, tid, reading, resume, 2100L)
+    auto_resume_turn_with_bare(w, None, rig.db, rig.owner, key, "t-" + key, tid, reading, resume, 2100L)
     sw_must(rig.told(key), "open", key + ": told nothing, under way as before")
     debug_assert(hr_running_flag(rig.db, key) == 1 && !rig.owner.interrupted.contains(key), key + ": not left for a person")
   }
   // (a station told to stop as it takes them up ends none)
-  adopt_cut_off_turns_with(rig.engine, rig.db, rig.owner, Map::new(), true, 2200L,
+  adopt_cut_off_turns_with_bare(w, rig.engine, rig.db, rig.owner, Map::new(), true, 2200L,
     fn(key : String, _t : String, _i : Int64) -> Unit { panic("gone on with: " + key) },
     fn(key : String, _t : String) -> Unit { panic("ended: " + key) },
     fn(msg : String) -> Unit { panic(msg) },
@@ -366,7 +367,7 @@ test "stop window: a cut-off turn not gone on with as the station stops again is
 
 test "stop window: a retry asked in it is refused with nothing of the chat's changed" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-retry", ["a"])
+  let rig = sw_rig(w, "stop-window-retry", ["a"])
   rig.ends("a", Some("claude exited (code 137) during the turn"), fail_kind=TurnFailKind::Exited)
   let n = match rig.db.first("SELECT about_n FROM turns WHERE id='t-a'", []) { Ok(Some(r)) => int_column(r, "about_n"); _ => panic("its notice") }
   let owner = rig.owner
@@ -404,7 +405,7 @@ test "stop window: a Codex update done in it begins nothing, and its turn is end
 
 test "stop window: what waits for a login, a loan or a check of its account is the settling's" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-pumps", ["login", "loan", "check"])
+  let rig = sw_rig(w, "stop-window-pumps", ["login", "loan", "check"])
   let owner = rig.owner
   let row = match rig.db.first("SELECT * FROM sessions WHERE key='loan'", []) { Ok(Some(r)) => r; _ => panic("row") }
   let started : Array[String] = []
@@ -425,7 +426,7 @@ test "stop window: what waits for a login, a loan or a check of its account is t
   settle_borrowed_failover_waiters(None, None, rig.engine, rig.db, owner, due)
   debug_assert(pop_next_auth_recheck_waiter(owner, "cc", false, 1L) is None, "the check begins nothing")
   scope(w, fn(s : Scope) -> Unit {
-    resume_login_starts(w, s, rig.engine, rig.db, owner, Some("cc"), fn(key : String, _t : String, _e : Option[String], _k : TurnFailKind) -> Unit { panic("ended: " + key) })
+    resume_login_starts(w, s, rig.engine, rig.db, owner, Some("cc"), fn(_s : Scope, key : String, _t : String, _e : Option[String], _k : TurnFailKind) -> Unit { panic("ended: " + key) })
   })
   debug_assert(started.length() == 0 && has_suspended_turn(owner, "loan") && has_suspended_turn(owner, "check") && owner.failover.login_starts.contains("login"), "each waits still")
   let _ = settle_for_handover_at(Some(w), rig.engine, rig.db, owner, rig.box, fn() -> Int64 { 3000L }, wait_ms=20L)
@@ -440,7 +441,7 @@ test "stop window: an agent that goes is cut by the stop even where its account 
   let said = sw_gone_said()
   let keys : Array[String] = ["before"]
   for i in 0..<said.length() { keys.push("in-" + i.to_string()) }
-  let rig = sw_rig("stop-window-limit", keys)
+  let rig = sw_rig(w, "stop-window-limit", keys)
   let full = "{\"state\":\"ok\",\"checkedAt\":0,\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"minutes\":300}]}"
   debug_assert(rig.db.run("INSERT INTO profile_status(profile,check_json,checked_at,quota_json,quota_at) VALUES('cc','{\"state\":\"ok\"}',1,?1,1)", [base_codec::json_str(full)]).is_ok(), "allowance used up")
   // (the actor's own two steps, `Request::Ended` and the round after)
@@ -476,11 +477,11 @@ test "stop window: words that may not have arrived are said so by whatever goes 
           debug_assert(line.contains(READ_CHAT_FIRST) == out, how + ": " + line)
           return
         }
-        adopt_cut_off_turns_with(engine, db, owner, Map::new(), how != "left", 2100L,
+        adopt_cut_off_turns_with_bare(w, engine, db, owner, Map::new(), how != "left", 2100L,
           fn(key : String, turn : String, tid : Int64) -> Unit {
             // (it does not go on by itself: its account cannot run it, or it waits for the loan another account ends)
             if how == "switched" { debug_assert(borrow_schedule_auto_resume(None, db, owner, key, turn, tid, 0L), "waits"); return }
-            auto_resume_turn_with(None, db, owner, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
+            auto_resume_turn_with_bare(w, None, db, owner, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
               fn(_row : Map[String, base_codec::Json], _words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] { Err((500, "no program")) }, 2200L)
           },
           by_hand,
@@ -489,7 +490,7 @@ test "stop window: words that may not have arrived are said so by whatever goes 
         if how == "switched" {
           let words : Array[String] = []
           let shown = fn(profile : String) -> RunShown { match run_shown_from_db(db, "s1", base_codec::json_obj([])) { Ok(r) => RunShown::{ ..r, profile }; Err(e) => panic(e.message) } }
-          after_session_configured_with(None, db, owner, "s1", ConfigureEffect::{ before: shown(BPR_PROFILE), after: shown("other"), updated: true, afresh_only: false, by: "", afresh: None }, 2300L, on_resume=Some(fn(_, _, line) { words.push(line); true }))
+          after_session_configured_with(None, db, owner, "s1", ConfigureEffect::{ before: shown(BPR_PROFILE), after: shown("other"), updated: true, afresh_only: false, by: "", afresh: None }, 2300L, on_resume=Some(fn(_, _, _, line) { words.push(line); true }))
           debug_assert(words.length() == 1 && words[0].contains("The station restarted") && words[0].contains(READ_CHAT_FIRST) == out, how + ": " + words.join("|"))
           return
         }
@@ -504,17 +505,20 @@ test "stop window: words that may not have arrived are said so by whatever goes 
   }
 }
 
-// A turn the last restart cut off, whose resume waits here for its room, its login, a loan, a place on its account or
-// its workspace.
+// A turn the last restart cut off, whose resume waits here for its room, its login, a loan, a place on its account, its
+// workspace or the end of the process it had (written_held.pion).
 fn sw_resume_waits(rig : StopWindowRig, how : String, key : String, unread : Bool) -> Unit {
   let (owner, turn) = (rig.owner, "t-" + key)
   owner.active_drop(key)
   debug_assert(leave_to_next(rig.db, key, turn, unread).is_ok(), "left by the last stop")
   if how == "room" { debug_assert(owner.rooms.start(key, true), "in use") }
-  adopt_cut_off_turns_with(rig.engine, rig.db, owner, Map::new(), true, 2000L,
+  if how == "held" { written_hold(owner, key, "r-" + key, None) }
+  adopt_cut_off_turns_with_bare(rig.w, rig.engine, rig.db, owner, Map::new(), true, 2000L,
     fn(key : String, turn : String, tid : Int64) -> Unit {
       match how {
-        "login" => auto_resume_turn_with(None, rig.db, owner, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { true },
+        "held" => auto_resume_turn_with_bare(rig.w, None, rig.db, owner, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
+          fn(_row : Map[String, base_codec::Json], _words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] { panic("not begun") }, 2000L)
+        "login" => auto_resume_turn_with_bare(rig.w, None, rig.db, owner, key, turn, tid, fn(_row : Map[String, base_codec::Json]) -> Bool { true },
           fn(_row : Map[String, base_codec::Json], _words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] { panic("not begun") }, 2000L)
         "loan" => owner.retries.borrow_queue_set(BorrowQueueKind::AutoResume, key, BorrowRetry::{ key, host: "h", cache: "c", turn, tid, due_mono_ms: 9000L, scheduled_at: 0L })
         "workspace" => owner.failover.unbound_resumes.set(key, (turn, tid))
@@ -530,10 +534,10 @@ fn sw_resume_waits(rig : StopWindowRig, how : String, key : String, unread : Boo
 
 test "stop window: a restart's resume still waiting as the station stops is the next process's, its chat told nothing" (w : World) {
   station_sys::set_world(w)
-  let ways = ["room", "login", "loan", "place", "workspace"]
+  let ways = ["room", "login", "loan", "place", "workspace", "held"]
   let keys : Array[String] = []
   for how in ways { keys.push(how); keys.push(how + "-unread") }
-  let rig = sw_rig("stop-window-waits", keys)
+  let rig = sw_rig(w, "stop-window-waits", keys)
   // (taken up one by one: each ended as cut off before the next is left)
   for key in keys { rig.owner.active_drop(key); debug_assert(end_cut_off_in_db(rig.db, key, "t-" + key, 1500L, bind_notice=false) is Ok(true) && rig.db.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "cut off") }
   for i in 0..<keys.length() { sw_resume_waits(rig, ways[i / 2], keys[i], i % 2 == 1) }
@@ -554,7 +558,7 @@ test "stop window: a restart's resume still waiting as the station stops is the 
 test "stop window: a restart's resume that waited is left to a person behind a newer turn, and let be in a chat stopped, archived or handed over" (w : World) {
   station_sys::set_world(w)
   let keys = ["newer", "archived", "handed", "stopped"]
-  let rig = sw_rig("stop-window-waits-not", keys)
+  let rig = sw_rig(w, "stop-window-waits-not", keys)
   for key in keys { rig.owner.active_drop(key); debug_assert(end_cut_off_in_db(rig.db, key, "t-" + key, 1500L, bind_notice=false) is Ok(true) && rig.db.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "cut off") }
   for i in 0..<keys.length() { sw_resume_waits(rig, if keys[i] == "stopped" { "login" } else { "room" }, keys[i], false) }
   rig.owner.stopping.set("stopped", "t-stopped")
@@ -569,7 +573,7 @@ test "stop window: a restart's resume that waited is left to a person behind a n
   rig.close()
 }
 
-// Chats whose restart's resume waits for its room or its workspace, each stopped by a person the two ways there are: the
+// Chats whose restart's resume waits for its room, its workspace or its process, each stopped by a person the two ways there are: the
 // chat's own stop, and its thread's as the hub gives it.
 fn sw_put_off_stopped(w : World, rig : StopWindowRig, keys : Array[String]) -> Unit {
   let jobs = waiting_jobs(rig.dir)
@@ -577,7 +581,7 @@ fn sw_put_off_stopped(w : World, rig : StopWindowRig, keys : Array[String]) -> U
     let key = keys[i]
     rig.owner.active_drop(key)
     debug_assert(end_cut_off_in_db(rig.db, key, "t-" + key, 1500L, bind_notice=false) is Ok(true) && rig.db.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "cut off")
-    sw_resume_waits(rig, if key.starts_with("room") { "room" } else { "workspace" }, key, false)
+    sw_resume_waits(rig, key.split("-")[0], key, false)
     if key.ends_with("-thread") {
       let inbox = station_store::HubInboxScope::{ hub_id: "ws://hub.example/v1/hub/ws", station_id: "st", workspace_id: "W1", seq: (i + 1).to_int64(), msg_id: "stop-" + key }
       debug_assert(stop_remote_connect_sessions(rig.db, rig.owner, jobs, "chat", "CHAT", (i + 1).to_string(), "W1", 2500L, fn(_k : String) -> Result[Unit, (Int, String)] { Ok(()) }, hub_inbox_key=Some(inbox)) is Ok(()), key + ": thread stopped")
@@ -590,8 +594,8 @@ fn sw_put_off_stopped(w : World, rig : StopWindowRig, keys : Array[String]) -> U
 
 test "stop window: a restart's resume a person stopped as it waited is not the next process's" (w : World) {
   station_sys::set_world(w)
-  let keys = ["room", "room-thread", "workspace", "workspace-thread"]
-  let rig = sw_rig("stop-window-stopped-waits", keys)
+  let keys = ["room", "room-thread", "workspace", "workspace-thread", "held", "held-thread"]
+  let rig = sw_rig(w, "stop-window-stopped-waits", keys)
   sw_put_off_stopped(w, rig, keys)
   host_runtime::cancel(rig.leaving)
   let _ = rig.settles()
@@ -602,14 +606,18 @@ test "stop window: a restart's resume a person stopped as it waited is not the n
   rig.close()
 }
 
-test "stop window: a restart's resume a person stopped as it waited does not begin once its room or workspace is there" (w : World) {
+test "stop window: a restart's resume a person stopped as it waited does not begin once its room or workspace is there, or its process over" (w : World) {
   station_sys::set_world(w)
-  let keys = ["room", "room-thread", "workspace", "workspace-thread"]
-  let rig = sw_rig("stop-window-stopped-lifted", keys)
+  let keys = ["room", "room-thread", "workspace", "workspace-thread", "held", "held-thread"]
+  let rig = sw_rig(w, "stop-window-stopped-lifted", keys)
   let (owner, jobs) = (rig.owner, waiting_jobs(rig.dir))
   sw_put_off_stopped(w, rig, keys)
   let bad : Array[String] = []
   scope(w, fn(s : Scope) -> Unit {
+    // (its process over, its end asked before the stop)
+    for key in ["held", "held-thread"] {
+      let _ = written_held_over(s, rig.db, owner, key, "r-" + key, true, Map::new(), fn(_s : Scope, _turn : String, _tid : Int64) -> Unit { bad.push(key + " began") }, fn(why : String) -> Unit { panic(why) })
+    }
     // (in no workspace yet: a room's resume that began would wait for that next)
     for key in ["room", "room-thread"] {
       handle_release(w, s, rig.engine, rig.db, jobs, owner, key, false, None, None, None)
@@ -631,7 +639,7 @@ test "stop window: a restart's resume a person stopped as it waited does not beg
 test "stop window: a restart's resume the stop finds under way is left to a person behind a newer turn" (w : World) {
   station_sys::set_world(w)
   let keys = ["refused", "before"]
-  let rig = sw_rig("stop-window-leave-newer", keys)
+  let rig = sw_rig(w, "stop-window-leave-newer", keys)
   for key in keys {
     rig.owner.active_drop(key)
     debug_assert(end_cut_off_in_db(rig.db, key, "t-" + key, 1500L, bind_notice=false) is Ok(true), "cut off")
@@ -640,7 +648,7 @@ test "stop window: a restart's resume the stop finds under way is left to a pers
   // (the first is refused as the stop begins, the second comes to it begun)
   let bad : Array[String] = []
   for key in keys {
-    auto_resume_turn_with(None, rig.db, rig.owner, key, "t-" + key, 1L, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
+    auto_resume_turn_with_bare(w, None, rig.db, rig.owner, key, "t-" + key, 1L, fn(_row : Map[String, base_codec::Json]) -> Bool { false },
       fn(_row : Map[String, base_codec::Json], _words : String, _pending : Option[PendingInput]) -> Result[ResumeTurnOutcome, (Int, String)] {
         debug_assert(key == "refused", "not begun in the stop")
         host_runtime::cancel(rig.leaving)
@@ -655,7 +663,7 @@ test "stop window: a restart's resume the stop finds under way is left to a pers
 
 test "stop window: a turn cut off as the station left its workspace is not ended as it comes back in it" (w : World) {
   station_sys::set_world(w)
-  let rig = sw_rig("stop-window-back", ["a"])
+  let rig = sw_rig(w, "stop-window-back", ["a"])
   rig.owner.active_drop("a")
   host_runtime::cancel(rig.leaving)
   scope(w, fn(s : Scope) -> Unit { debug_assert(!recover_cut_off(w, s, rig.engine, rig.db, rig.owner, "a"), "nothing given instead") })

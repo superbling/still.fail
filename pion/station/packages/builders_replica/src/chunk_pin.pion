@@ -1,0 +1,179 @@
+// Pin/unpin protection and non-PII miss diagnostics for `chunks/` (`chunk_cache.pion`).
+
+/// Hard safety ceiling for `chunks/` when pinned chunks prevent trimming to `chunk_cache_bytes`.
+pub let CHUNK_CACHE_HARD_MAX_BYTES : Double = 268435456.0
+
+/// Maximum per-request miss diagnostics included in `sources` `diag.misses`.
+let SOURCES_MISSES_MOST : Int = 256
+
+fn chunk_cache_hard_limit(soft : Double, explicit_hard : Double) -> Double {
+  if explicit_hard > 0.0 {
+    if explicit_hard > soft { explicit_hard } else { soft }
+  } else {
+    let scaled = soft * 4.0
+    if scaled > CHUNK_CACHE_HARD_MAX_BYTES { scaled } else { CHUNK_CACHE_HARD_MAX_BYTES }
+  }
+}
+
+/// Non-PII extension category for a transcript source path. Never returns any path or filename.
+pub fn chunk_ext_class(path : String) -> String {
+  if path == "" {
+    return "none"
+  }
+  let low = str_to_ascii_lower(path)
+  if low.ends_with(".db-wal") || low.ends_with(".sqlite-wal") {
+    ".db-wal"
+  } else if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") {
+    ".db"
+  } else if low.ends_with(".jsonl") {
+    ".jsonl"
+  } else if low.ends_with(".zst") {
+    ".zst"
+  } else if low.ends_with(".json") {
+    ".json"
+  } else if low.ends_with(".md") {
+    ".md"
+  } else if low.ends_with(".txt") {
+    ".txt"
+  } else if low.ends_with(".log") {
+    ".log"
+  } else {
+    "other"
+  }
+}
+
+fn chunk_miss_rank(reason : String) -> Int {
+  if reason == "zstd_drifted" || reason == "hash_changed" || reason == "size_changed" || reason == "read_err" {
+    3
+  } else if reason == "origin_not_file" || reason == "path_disallowed" || reason == "invalid_len" {
+    2
+  } else if reason == "origin_missing" {
+    1
+  } else {
+    0
+  }
+}
+
+/// Registers (replacing any prior set for `pin_scope`) the chunk hashes protected from soft-budget eviction.
+pub fn Exporter::pin_chunks(self : Exporter, pin_scope : String, hashes : Array[String]) -> Int {
+  if pin_scope == "" {
+    return self.pinned_counts.length()
+  }
+  let released = self.release_pin_scope(pin_scope)
+  let next : Map[String, Bool] = Map::new()
+  for i in 0..<hashes.length() {
+    let h = hashes[i]
+    if h == "" || next.contains(h) {
+      continue
+    }
+    next.set(h, true)
+    let cur = self.pinned_counts.get(h).unwrap_or(0)
+    self.pinned_counts.set(h, cur + 1)
+  }
+  if next.length() > 0 {
+    self.pinned_chunks.set(pin_scope, next)
+  }
+  if released {
+    self.chunk_cache_trim([])
+  }
+  self.pinned_counts.length()
+}
+
+/// Releases all chunk hashes pinned under `pin_scope` and immediately trims `chunks/` back to `chunk_cache_bytes`.
+pub fn Exporter::unpin_chunks(self : Exporter, pin_scope : String) -> (Bool, Int) {
+  let released = self.release_pin_scope(pin_scope)
+  if released {
+    self.chunk_cache_trim([])
+  }
+  (released, self.pinned_counts.length())
+}
+
+fn Exporter::release_pin_scope(self : Exporter, pin_scope : String) -> Bool {
+  match self.pinned_chunks.get(pin_scope) {
+    Some(prev) => {
+      for h in prev.keys() {
+        let cur = self.pinned_counts.get(h).unwrap_or(0)
+        if cur <= 1 {
+          let _ = self.pinned_counts.remove(h)
+          match self.chunk_cache {
+            Some(cache) => cache.note_unpinned(h)
+            None => ()
+          }
+        } else {
+          self.pinned_counts.set(h, cur - 1)
+        }
+      }
+      let _ = self.pinned_chunks.remove(pin_scope)
+      true
+    }
+    None => false
+  }
+}
+
+pub fn Exporter::is_chunk_pinned(self : Exporter, h : String) -> Bool {
+  self.pinned_counts.contains(h)
+}
+
+pub fn Exporter::chunk_cache_hard_evicts(self : Exporter) -> Int {
+  self.chunk_cache_hard_evicts
+}
+
+fn Exporter::record_sources_miss(self : Exporter, h : String, reason : String, ext : String) -> Unit {
+  if self.sources_misses.length() < SOURCES_MISSES_MOST {
+    self.sources_misses.push((h, reason, ext))
+  }
+}
+
+pub fn Exporter::sources_misses_json(self : Exporter) -> Option[String] {
+  if self.sources_misses.length() == 0 {
+    return None
+  }
+  let entries : Array[(String, js_json::JValue)] = []
+  for i in 0..<self.sources_misses.length() {
+    let (h, reason, ext) = self.sources_misses[i]
+    entries.push((h, jval_obj([("reason", jval_str(reason)), ("ext", jval_str(ext))])))
+  }
+  Some(js_json::stringify(jval_obj(entries)))
+}
+
+/// Binary min-heap helpers for `ChunkCache.unpinned_heap` (ordered by ascending `turn`).
+fn unpinned_heap_sift_down(heap : Array[(Int, String)], start : Int) -> Unit {
+  let n = heap.length()
+  let mut i = start
+  while true {
+    let left = i * 2 + 1
+    if left >= n { return }
+    let right = left + 1
+    let best = if right < n && heap[right].0 < heap[left].0 { right } else { left }
+    if heap[best].0 >= heap[i].0 { return }
+    let tmp = heap[i]
+    heap[i] = heap[best]
+    heap[best] = tmp
+    i = best
+  }
+}
+
+fn unpinned_heap_push(heap : Array[(Int, String)], item : (Int, String)) -> Unit {
+  let mut i = heap.length()
+  heap.push(item)
+  while i > 0 {
+    let p = (i - 1) / 2
+    if heap[p].0 <= heap[i].0 { return }
+    let tmp = heap[p]
+    heap[p] = heap[i]
+    heap[i] = tmp
+    i = p
+  }
+}
+
+fn unpinned_heap_pop(heap : Array[(Int, String)]) -> Option[(Int, String)] {
+  let n = heap.length()
+  if n == 0 { return None }
+  let top = heap[0]
+  let last = match heap.pop() { Some(x) => x; None => return None }
+  if n > 1 {
+    heap[0] = last
+    unpinned_heap_sift_down(heap, 0)
+  }
+  Some(top)
+}

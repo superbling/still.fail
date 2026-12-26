@@ -37,37 +37,41 @@ test "parity(linux-mic): virtual mic demand epoch, share toggle, 9600B (100ms) b
 
   // 2. Activate feed at epoch 3.
   pulse_mic_tell(state, true, 3L, Some(feed))
-  state.update(fn(s0) {
+  state.with_lock(fn(s0) {
     debug_assert(s0.available && s0.epoch == 3L && s0.changed && s0.pcm == "", "pulse_mic_tell sets epoch and clears pcm")
 
     // 3. Before kind=22 share=1, kind=23 PCM is ignored.
-    let (s1, w1) = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, "ABCD"))
-    debug_assert(!w1 && s1.pcm == "", "unshared mic ignores PCM")
+    let w1 = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, "ABCD"))
+    debug_assert(!w1 && s0.pcm == "", "unshared mic ignores PCM")
 
     // 4. Enable sharing via kind=22 \x01.
-    let (s2, w2) = pulse_mic_apply_packet(s1, 22, "\x01")
-    debug_assert(!w2 && s2.shared, "kind=22 \\x01 enables shared")
+    let w2 = pulse_mic_apply_packet(s0, 22, "\x01")
+    debug_assert(!w2 && s0.shared, "kind=22 \\x01 enables shared")
 
     // 5. Stale epoch PCM is dropped.
-    let (s3, w3) = pulse_mic_apply_packet(s2, 23, lxm_mic_payload(2L, "STALE!"))
-    debug_assert(!w3 && s3.pcm == "", "stale epoch PCM dropped")
+    let w3 = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(2L, "STALE!"))
+    debug_assert(!w3 && s0.pcm == "", "stale epoch PCM dropped")
 
     // 6. Backpressure cap: 9600 bytes (100ms @ 48kHz mono s16le) keeps newest tail and drops oldest bytes.
     let chunk_a = lxm_repeat("A", 3600)
     let chunk_b = lxm_repeat("B", 3600)
     let chunk_c = lxm_repeat("C", 3600)
-    let (s4a, w4a) = pulse_mic_apply_packet(s3, 23, lxm_mic_payload(3L, chunk_a))
-    debug_assert(w4a && s4a.pcm.length() == 3600, "first 3600B buffered")
-    let (s4b, w4b) = pulse_mic_apply_packet(s4a, 23, lxm_mic_payload(3L, chunk_b))
-    debug_assert(w4b && s4b.pcm.length() == 7200, "second 3600B buffered")
-    let (s5, w5) = pulse_mic_apply_packet(s4b, 23, lxm_mic_payload(3L, chunk_c))
-    debug_assert(w5 && s5.pcm.length() == 9600, "backpressure caps buffer at 9600B (100ms)")
-    debug_assert(s5.pcm.slice(0, 2400) == lxm_repeat("A", 2400) && s5.pcm.slice(2400, 6000) == chunk_b && s5.pcm.slice(6000, 9600) == chunk_c, "oldest 1200B of A dropped")
+    let w4a = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, chunk_a))
+    debug_assert(w4a && s0.pcm.length() == 3600, "first 3600B buffered")
+    let w4b = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, chunk_b))
+    debug_assert(w4b && s0.pcm.length() == 7200, "second 3600B buffered")
+    let w5 = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, chunk_c))
+    debug_assert(w5 && s0.pcm.length() == 9600, "backpressure caps buffer at 9600B (100ms)")
+    debug_assert(s0.pcm.slice(0, 2400) == lxm_repeat("A", 2400) && s0.pcm.slice(2400, 6000) == chunk_b && s0.pcm.slice(6000, 9600) == chunk_c, "oldest 1200B of A dropped")
 
     // Disabling sharing clears PCM while the buffer is still full.
-    let (s6, _) = pulse_mic_apply_packet(s5, 22, "\x00")
-    debug_assert(!s6.shared && s6.pcm == "", "unshare clears buffered PCM")
-    s5
+    let _ = pulse_mic_apply_packet(s0, 22, "\x00")
+    debug_assert(!s0.shared && s0.pcm == "", "unshare clears buffered PCM")
+
+    // Shared again and full again, for the drains below.
+    let _ = pulse_mic_apply_packet(s0, 22, "\x01")
+    for chunk in [chunk_a, chunk_b, chunk_c] { let _ = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, chunk)) }
+    debug_assert(s0.shared && s0.pcm.length() == 9600, "full again")
   })
 
   // 7. pulse_take_pcm drains 3840B chunks while epoch & shared match.
@@ -355,11 +359,10 @@ test "parity(linux-mic): query failure transitions active to inactive with epoch
   let feed = LinuxMicFeed::{ stop: host_runtime::CancelToken::new(), wake }
   let state = Mutex::new(empty_linux_mic())
   pulse_mic_tell(state, true, 3L, Some(feed))
-  state.update(fn(s0) {
-    let (s1, _) = pulse_mic_apply_packet(s0, 22, "\x01")
-    let (s2, w2) = pulse_mic_apply_packet(s1, 23, lxm_mic_payload(3L, "PCM!"))
-    debug_assert(w2 && s2.pcm == "PCM!" && s2.feed.is_some(), "active feed accepts PCM before exit")
-    s2
+  state.with_lock(fn(s0) {
+    let _ = pulse_mic_apply_packet(s0, 22, "\x01")
+    let w2 = pulse_mic_apply_packet(s0, 23, lxm_mic_payload(3L, "PCM!"))
+    debug_assert(w2 && s0.pcm == "PCM!" && s0.feed.is_some(), "active feed accepts PCM before exit")
   })
 
   // Stale epoch clear is a no-op.
@@ -372,8 +375,8 @@ test "parity(linux-mic): query failure transitions active to inactive with epoch
   pulse_clear_dead_feed(state, 3L)
   state.with_lock(fn(after_dead) {
     debug_assert(after_dead.feed.is_none() && after_dead.pcm == "", "dead pacat clears feed and buffered PCM")
-    let (s3, w3) = pulse_mic_apply_packet(after_dead, 23, lxm_mic_payload(3L, "LATE"))
-    debug_assert(!w3 && s3.pcm == "", "PCM after pacat self-exit is dropped")
+    let w3 = pulse_mic_apply_packet(after_dead, 23, lxm_mic_payload(3L, "LATE"))
+    debug_assert(!w3 && after_dead.pcm == "", "PCM after pacat self-exit is dropped")
   })
 
   // 3. Intermediate inactive epoch + query error reason preserved in queued state packets.

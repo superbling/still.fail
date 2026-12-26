@@ -19,3 +19,205 @@ test "a login that ended with no word of its own is said in the station's words"
   t_assert(ended_login("", by_time) == "登录超时", "out of time")
   t_assert(ended_login("error: no network\r\n", by_code).contains("no network"), "its program's words first")
 }
+
+test "LoginsManager::list orders active before newest-ended without duplicating history" {
+  let mgr = LoginsManager::new()
+  let by = LoginStarter::{
+    by: LoginPerson::{ email: "lin@example.com", name: "Lin" },
+    workspace: Some("w1"),
+    chat: Some("c1"),
+    chat_title: Some("Deploy"),
+  }
+  let v1 = match mgr.start_words(["gh", "auth", "login"], by, None, false, 1000L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let v2 = match mgr.start_words(["gcloud", "auth", "login"], by, None, false, 2000L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let v3 = match mgr.start_words(["aws", "sso", "login"], by, None, false, 3000L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let exited = fn(code : String) -> String { "exited " + code }
+  let _ = mgr.finish_exit(v2.id, Some(0), None, 4000L, exited)
+  let _ = mgr.cancel(v1.id, None, 5000L)
+
+  let listed = mgr.list()
+  t_assert(listed.length() == 3, "list must not duplicate ended logins from history, got " + listed.length().to_string())
+  t_assert(listed[0].id == v3.id, "active login must come first")
+  t_assert(listed[1].id == v1.id, "most recently ended login must come before earlier ended logins")
+  t_assert(listed[2].id == v2.id, "earlier ended login must come last")
+}
+
+test "LoginsManager::record_ended caps kept ended entries and falls back to stripped history" {
+  let mgr = LoginsManager::new()
+  let by = LoginStarter::{
+    by: LoginPerson::{ email: "lin@example.com", name: "Lin" },
+    workspace: Some("w1"),
+    chat: Some("c1"),
+    chat_title: Some("Deploy"),
+  }
+  let active = match mgr.start_words(["gh", "auth", "login"], by, None, false, 1000L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let exited = fn(code : String) -> String { "exited " + code }
+  let relayed_by = Some(LoginPerson::{ email: "ops@example.com", name: "Ops" })
+  let ended_ids : Array[String] = []
+  let total_ended = 25
+  for i in 0..<total_ended {
+    let t0 = 2000L + i.to_int64() * 100L
+    let started = match mgr.start_words(["tool-" + i.to_string(), "login"], by, None, false, t0) {
+      Ok(v) => v
+      Err(e) => panic(e.message)
+    }
+    match mgr.get_run(started.id) {
+      Some(run) => run.output("Open https://auth.example.com/device\r\n")
+      None => panic("missing run")
+    }
+    let kind = i % 5
+    let done_opt = if kind == 0 {
+      mgr.finish_exit(started.id, Some(1), None, t0 + 10L, exited)
+    } else if kind == 1 {
+      mgr.finish_timeout(started.id, "timed out", t0 + 10L)
+    } else if kind == 2 {
+      mgr.finish_failed(started.id, "failed", t0 + 10L)
+    } else if kind == 3 {
+      mgr.finish_stalled(started.id, "stalled", t0 + 10L)
+    } else {
+      match mgr.cancel(started.id, None, t0 + 10L) {
+        Ok(v) => Some(v)
+        Err(e) => panic(e.message)
+      }
+    }
+    match done_opt {
+      Some(v) => t_assert(v.id == started.id, "ending login must return its own view")
+      None => panic("ending login must return Some(view)")
+    }
+    if i == 0 {
+      mgr.mark_relayed(started.id, relayed_by)
+    }
+    ended_ids.push(started.id)
+  }
+
+  let listed = mgr.list()
+  t_assert(listed.length() == total_ended + 1, "list must return active + all unique ended logins")
+  t_assert(listed[0].id == active.id, "active login must remain first and never be evicted")
+  t_assert(listed[1].id == ended_ids[24], "newest ended login must follow active")
+  t_assert(listed[total_ended].id == ended_ids[0], "oldest ended login must be last")
+
+  // Oldest 5 ended logins (beyond cap 20) must be evicted from live entries/screens and served stripped from history.
+  for i in 0..<5 {
+    t_assert(mgr.screen(ended_ids[i]) is None, "evicted ended login must release its screen")
+    match mgr.get(ended_ids[i]) {
+      Some(h) => {
+        t_assert(h.url is None && h.error is None && h.step is None && !h.waiting, "evicted history record must strip ephemeral fields")
+        if i == 0 {
+          match h.done_by {
+            Some(p) => t_assert(p.email == "ops@example.com", "evicted history record must keep mark_relayed done_by")
+            None => panic("evicted history record lost mark_relayed done_by")
+          }
+        }
+      }
+      None => panic("evicted ended login must stay readable from history")
+    }
+  }
+  // Newest 20 ended logins and the active login keep their in-memory screens.
+  t_assert(mgr.screen(active.id) is Some(_), "active login keeps its screen")
+  t_assert(mgr.screen(ended_ids[5]) is Some(_), "20th newest ended login keeps its screen")
+  t_assert(mgr.screen(ended_ids[24]) is Some(_), "newest ended login keeps its screen")
+}
+
+test "LoginsManager::record_ended preserves active again chain past history cap and evicts once reopened login ends" {
+  let mgr = LoginsManager::new()
+  let by = LoginStarter::{
+    by: LoginPerson::{ email: "lin@example.com", name: "Lin" },
+    workspace: Some("w1"),
+    chat: Some("c1"),
+    chat_title: Some("Deploy"),
+  }
+  let exited = fn(code : String) -> String { "exited " + code }
+
+  // Multi-hop chain: a -> a2 -> b (b remains active).
+  let a = match mgr.start_words(["gh", "auth", "login"], by, None, false, 1000L) { Ok(v) => v; Err(e) => panic(e.message) }
+  match mgr.get_run(a.id) { Some(r) => r.output("Open https://auth.example.com/a\r\n"); None => panic("missing a") }
+  let _ = mgr.finish_timeout(a.id, "timed out", 1010L)
+  let a2 = match mgr.start_words(["gh", "auth", "login"], by, None, false, 1100L) { Ok(v) => v; Err(e) => panic(e.message) }
+  mgr.link_again(a.id, a2.id)
+  let _ = mgr.finish_timeout(a2.id, "timed out", 1110L)
+  let b = match mgr.start_words(["gh", "auth", "login"], by, None, false, 1200L) { Ok(v) => v; Err(e) => panic(e.message) }
+  mgr.link_again(a2.id, b.id)
+
+  // Single-hop switch chain: c (cancelled) -> d (active).
+  let c = match mgr.start_words(["gcloud", "auth", "login"], by, Some(["gcloud", "auth", "login", "--no-browser"]), false, 1300L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let d = match mgr.start_words(["gcloud", "auth", "login", "--no-browser"], by, None, true, 1305L) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  mgr.link_again(c.id, d.id)
+  let _ = mgr.cancel(c.id, None, 1310L)
+
+  // End > LOGIN_HISTORY_MOST (50) unrelated logins while b and d are active.
+  for i in 0..<(LOGIN_HISTORY_MOST + 5) {
+    let t0 = 2000L + i.to_int64() * 100L
+    let u = match mgr.start_words(["other-" + i.to_string(), "login"], by, None, false, t0) { Ok(v) => v; Err(e) => panic(e.message) }
+    let _ = mgr.finish_exit(u.id, Some(0), None, t0 + 10L, exited)
+  }
+
+  // Old ended ancestors release terminal screens but stay resolvable via get() and list() while their target is active.
+  t_assert(mgr.screen(a.id) is None, "old ancestor a must release its terminal screen")
+  t_assert(mgr.screen(a2.id) is None, "old ancestor a2 must release its terminal screen")
+  t_assert(mgr.screen(c.id) is None, "old ancestor c must release its terminal screen")
+  t_assert(mgr.screen(b.id) is Some(_), "active reopened login b keeps its screen")
+  t_assert(mgr.screen(d.id) is Some(_), "active switched login d keeps its screen")
+
+  match mgr.get(a.id) {
+    Some(va) => {
+      t_assert(va.again == Some(a2.id), "a must keep again link to a2 past history cap")
+      t_assert(va.url is None && va.error is None && va.step is None && !va.waiting, "a must be served stripped")
+    }
+    None => panic("ancestor a of active login b must stay resolvable past history cap")
+  }
+  match mgr.get(a2.id) {
+    Some(va2) => t_assert(va2.again == Some(b.id), "a2 must keep again link to b past history cap")
+    None => panic("ancestor a2 of active login b must stay resolvable past history cap")
+  }
+  match mgr.get(c.id) {
+    Some(vc) => t_assert(vc.again == Some(d.id), "c must keep again link to d past history cap")
+    None => panic("ancestor c of active login d must stay resolvable past history cap")
+  }
+
+  let listed = mgr.list()
+  t_assert(listed[0].id == b.id && listed[1].id == d.id, "active logins b and d stay first in list()")
+  let mut saw_a = false
+  let mut saw_a2 = false
+  let mut saw_c = false
+  let seen_ids : Map[String, Bool] = Map::new()
+  for v in listed {
+    t_assert(seen_ids.get(v.id).is_none(), "list() must not duplicate login id " + v.id)
+    seen_ids.set(v.id, true)
+    if v.id == a.id { saw_a = true }
+    if v.id == a2.id { saw_a2 = true }
+    if v.id == c.id { saw_c = true }
+  }
+  t_assert(saw_a && saw_a2 && saw_c, "list() must include active again-chain ancestors")
+
+  // Once b ends, a and a2 are no longer ancestors of an active login and are evicted; c stays while d is active.
+  let _ = mgr.finish_exit(b.id, Some(0), None, 9000L, exited)
+  t_assert(mgr.get(a.id) is None, "ancestor a must be evicted once b ends")
+  t_assert(mgr.get(a2.id) is None, "ancestor a2 must be evicted once b ends")
+  match mgr.get(c.id) {
+    Some(vc) => t_assert(vc.again == Some(d.id), "ancestor c must remain while d is still active")
+    None => panic("ancestor c must remain while d is still active")
+  }
+
+  // Once d ends too, c is evicted and list() returns to LOGIN_HISTORY_MOST ended entries.
+  let _ = mgr.finish_exit(d.id, Some(0), None, 9100L, exited)
+  t_assert(mgr.get(c.id) is None, "ancestor c must be evicted once d ends")
+  t_assert(mgr.list().length() == LOGIN_HISTORY_MOST, "list() returns to history cap once active chains end")
+}
